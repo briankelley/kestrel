@@ -122,7 +122,13 @@ impl Feed {
             .property::<gst::Structure>("stats")
             .get::<u64>("rendered")
             .unwrap_or(0);
-        if frames != self.frames {
+        // A paused file can preroll without increasing the rendered-frame count.
+        // Once the transition completes, review can apply a queued seek while paused.
+        let prerolled = !self.live
+            && self.state == Health::Waiting
+            && self.pipeline.current_state() == gst::State::Paused
+            && self.pipeline.pending_state() == gst::State::VoidPending;
+        if frames != self.frames || prerolled {
             self.frames = frames;
             self.last = Instant::now();
             self.state = Health::Running;

@@ -188,24 +188,31 @@ impl Capture {
                     let base = *self.start.get_or_insert_with(|| now() - stamp);
                     if opened {
                         self.fragments.insert(path, (stamp, base + stamp));
-                    } else if let Some((start, wall)) = self.fragments.remove(&path) {
+                    } else {
+                        let &(start, wall) = self
+                            .fragments
+                            .get(&path)
+                            .context("Unexpected fragment closure")?;
                         let length = stamp - start;
-                        if length > 0. && length < 3600. {
-                            let final_path = path.with_extension("mp4");
-                            ensure!(!final_path.exists(), "File already exists");
-                            fs::rename(&path, &final_path)?;
-                            db.execute(
-                                "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
+                        ensure!(
+                            length > 0. && length < 3600.,
+                            "Invalid fragment duration. Check for unfinished segments."
+                        );
+                        let final_path = path.with_extension("mp4");
+                        ensure!(!final_path.exists(), "File already exists");
+                        fs::rename(&path, &final_path)?;
+                        db.execute(
+                            "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
                                  VALUES (?1,?2,?3,?4,?5)",
-                                (
-                                    &cam.id,
-                                    final_path.to_str().context("Invalid recording path")?,
-                                    wall,
-                                    wall + length,
-                                    fs::metadata(&final_path)?.len(),
-                                ),
-                            )?;
-                        }
+                            (
+                                &cam.id,
+                                final_path.to_str().context("Invalid recording path")?,
+                                wall,
+                                wall + length,
+                                fs::metadata(&final_path)?.len(),
+                            ),
+                        )?;
+                        self.fragments.remove(&path);
                     }
                 }
                 _ => {}
@@ -242,6 +249,17 @@ fn prepare_store(root: &Path) -> Result<PathBuf> {
         "Use a dedicated store owned by the recorder user with mode 700"
     );
     Ok(root)
+}
+
+fn check_storage(db: &Connection, root: &Path, limit: u64) -> Result<()> {
+    let used: u64 = db.query_row("SELECT COALESCE(SUM(bytes),0) FROM recordings", [], |r| {
+        r.get(0)
+    })?;
+    ensure!(
+        used < limit && fs2::available_space(root)? >= RESERVE,
+        "Recording limit or free-space reserve reached. No files were deleted."
+    );
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -293,15 +311,9 @@ fn main() -> Result<()> {
     let mut exit = None;
     let mut reason: Option<anyhow::Error> = None;
     while exit.is_none_or(|t| Instant::now() < t) {
-        if exit.is_none() && Instant::now() >= check {
-            let used: u64 =
-                db.query_row("SELECT COALESCE(SUM(bytes),0) FROM recordings", [], |r| {
-                    r.get(0)
-                })?;
-            if used >= limit || fs2::available_space(&root)? < RESERVE {
-                reason = Some(anyhow::anyhow!(
-                    "Recording limit or free-space reserve reached. No files were deleted."
-                ));
+        if !stop.load(Ordering::Relaxed) && Instant::now() >= check {
+            if let Err(error) = check_storage(&db, &root, limit) {
+                reason = Some(error);
                 stop.store(true, Ordering::Relaxed);
             }
             check = Instant::now() + Duration::from_secs(3);
@@ -319,7 +331,15 @@ fn main() -> Result<()> {
                 continue;
             }
             if s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry {
-                s.feed = Some(Capture::connect(&cfg, &s.cam, &root)?);
+                match Capture::connect(&cfg, &s.cam, &root) {
+                    Ok(feed) => s.feed = Some(feed),
+                    Err(error) => {
+                        reason =
+                            Some(error.context(format!("{}: cannot start recording", s.cam.id)));
+                        stop.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                }
             }
             let Some(f) = &mut s.feed else { continue };
             let state = match f.poll(&db, &s.cam) {
