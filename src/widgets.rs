@@ -1,0 +1,89 @@
+use gtk::prelude::*;
+use gtk::{Align, Box as BoxUi, Button, Image, Label, Orientation};
+pub fn class(w: &impl IsA<gtk::Widget>, s: &str) {
+    w.style_context().add_class(s);
+}
+pub fn active(b: &Button, on: bool) {
+    if on {
+        class(b, "active")
+    } else {
+        b.style_context().remove_class("active");
+    }
+}
+pub fn row(gap: i32) -> BoxUi {
+    BoxUi::new(Orientation::Horizontal, gap)
+}
+pub fn col(gap: i32) -> BoxUi {
+    BoxUi::new(Orientation::Vertical, gap)
+}
+pub fn label(s: &str, style: &str) -> Label {
+    let l = Label::new(Some(s));
+    class(&l, style);
+    l
+}
+pub fn spacer(b: &BoxUi) {
+    b.pack_start(&row(0), true, true, 0);
+}
+pub fn divider() -> gtk::Separator {
+    let w = gtk::Separator::new(Orientation::Vertical);
+    w.set_size_request(1, 20);
+    w.set_valign(Align::Center);
+    w
+}
+pub fn icon(name: &str, size: i32) -> Image {
+    let d = match name {
+        "wall" => "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+        "events" => "M3 12a9 9 0 1 0 2.2-6M3 3v5h5M12 7v5l3 2",
+        "expand" => "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
+        "shrink" => "M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5",
+        "tiles" => "M2 4h20v16H2zM2 12h20M12 4v16M7 12v8M17 12v8",
+        "rows" => "M2 3h20v18H2zM2 9h20M2 15h20M9 3v18M15 3v18",
+        "close" => "M6 6l12 12M6 18L18 6",
+        "min" => "M5 12h14",
+        "left" => "M15 5l-7 7 7 7",
+        "right" => "M9 5l7 7-7 7",
+        "back" => "M20 12H4m7-7-7 7 7 7",
+        "play" => "M7 4l12 8-12 8Z",
+        "pause" => "M8 5v14M16 5v14",
+        "camera" => "M2 6h13v12H2zM15 10l7-4v12l-7-4",
+        _ => "M12 4v16M4 12h16",
+    };
+    let body = if name == "logo" {
+        r##"<path d="M1 4L23 1L14 9L8 9Z" fill="#8cf2cb"/><path d="M8 11L20 9L6 23L10 15Z" fill="#4bd4a1"/><path d="M16 11L22 10L20 14Z" fill="#c4ffe6"/>"##.to_owned()
+    } else {
+        format!(
+            r##"<path fill="none" stroke="#cad3de" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{d}"/>"##
+        )
+    };
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">{body}</svg>"#
+    );
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    loader.write(svg.as_bytes()).unwrap();
+    loader.close().unwrap();
+    Image::from_pixbuf(loader.pixbuf().as_ref())
+}
+pub fn button(name: &str, text: &str, tip: &str) -> Button {
+    let b = Button::new();
+    b.set_valign(Align::Center);
+    b.set_tooltip_text(Some(tip));
+    b.set_can_focus(false);
+    if !text.is_empty() {
+        b.set_label(text);
+    } else {
+        class(&b, "square");
+    }
+    b.set_always_show_image(true);
+    b.set_image(Some(&icon(name, 17)));
+    b
+}
+pub fn placeholder(heading: &str, detail: &str) -> BoxUi {
+    let b = col(9);
+    class(&b, "blank");
+    b.set_halign(Align::Center);
+    b.set_valign(Align::Center);
+    b.add(&icon("camera", 30));
+    b.add(&label(heading, "heading"));
+    b.add(&label(detail, "dim"));
+    b
+}

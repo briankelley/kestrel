@@ -1,0 +1,624 @@
+use crate::{model::*, video::*, widgets::*};
+use gst::prelude::*;
+use gtk::{prelude::*, Box as BoxUi, Button, ComboBoxText, Label, ListBox, Orientation, Scale};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+const PAGE: usize = 50;
+
+fn local(t: i64, format: &str) -> String {
+    chrono::DateTime::from_timestamp(t, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format(format).to_string())
+        .unwrap_or_default()
+}
+fn title(s: &str) -> String {
+    let mut parts = s.chars();
+    match parts.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), parts.as_str()),
+        None => String::new(),
+    }
+}
+fn stamp(t: f64) -> String {
+    let sec = t.max(0.) as i64;
+    format!("{:02}:{:02}", sec / 60, sec % 60)
+}
+
+struct Playback {
+    clips: Vec<Clip>,
+    camera: usize,
+    active: usize,
+    feed: Option<Feed>,
+    seek: Option<f64>,
+    paused: bool,
+    finished: bool,
+}
+pub struct Review {
+    pub view: BoxUi,
+    archive: RefCell<Option<Archive>>,
+    footage: bool,
+    cfg: Rc<Config>,
+    holder: BoxUi,
+    play: Button,
+    name: Label,
+    time: Label,
+    scale: Scale,
+    count: Label,
+    list: ListBox,
+    which: ComboBoxText,
+    kind: ComboBoxText,
+    source: ComboBoxText,
+    days: ComboBoxText,
+    hours: ComboBoxText,
+    updating: Cell<bool>,
+    pager: BoxUi,
+    newer: Button,
+    older: Button,
+    range: Label,
+    offset: Cell<usize>,
+    visible: RefCell<Vec<usize>>,
+    player: RefCell<Playback>,
+    pub open: Cell<bool>,
+}
+impl Review {
+    pub fn new(cfg: Rc<Config>, archive: Option<Archive>, footage: bool) -> Rc<Self> {
+        let view = row(0);
+        let side = col(0);
+        class(&side, "side");
+        side.set_width_request(318);
+        let head = col(12);
+        class(&head, "sidebar-head");
+        let line = row(6);
+        line.add(&label(
+            if footage { "Recordings" } else { "Events" },
+            "heading",
+        ));
+        spacer(&line);
+        let count = label("", "dim");
+        line.add(&count);
+        head.add(&line);
+        let which = ComboBoxText::new();
+        which.append_text("All cameras");
+        for cam in &cfg.camera {
+            which.append_text(&cam.name);
+        }
+        which.set_active(Some(0));
+        let kind = ComboBoxText::new();
+        kind.append_text("All types");
+        if let Some(a) = &archive {
+            for k in a
+                .events
+                .iter()
+                .map(|e| &e.label)
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                kind.append(Some(k), &title(k));
+            }
+        }
+        kind.set_active(Some(0));
+        let filters = row(5);
+        filters.pack_start(&which, true, true, 0);
+        if !footage {
+            filters.pack_start(&kind, true, true, 0);
+        }
+        head.add(&filters);
+        let source = ComboBoxText::new();
+        source.set_no_show_all(true);
+        if footage {
+            head.add(&source);
+        }
+        let days = ComboBoxText::new();
+        let hours = ComboBoxText::new();
+        hours.append_text("All hours");
+        for hour in 0..24 {
+            hours.append(Some(&format!("{hour:02}")), &format!("{hour:02}:00"));
+        }
+        hours.set_active(Some(0));
+        let when = row(5);
+        when.pack_start(&days, true, true, 0);
+        when.pack_start(&hours, true, true, 0);
+        head.add(&when);
+        side.add(&head);
+        let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        let list = ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::Single);
+        scroll.add(&list);
+        side.pack_start(&scroll, true, true, 0);
+        let pager = row(4);
+        class(&pager, "pager");
+        let newer = button("left", "", "Newer results");
+        let older = button("right", "", "Older results");
+        let range = label("", "dim");
+        pager.add(&newer);
+        pager.pack_start(&range, true, true, 0);
+        pager.add(&older);
+        side.add(&pager);
+        view.add(&side);
+        let stage = col(0);
+        view.pack_start(&stage, true, true, 0);
+        let holder = col(0);
+        class(&holder, "tile");
+        let overlay = gtk::Overlay::new();
+        let base = col(0);
+        class(&base, "tile");
+        overlay.add(&base);
+        overlay.add_overlay(&holder);
+        stage.pack_start(&overlay, true, true, 0);
+        let bar = col(9);
+        class(&bar, "playbar");
+        stage.add(&bar);
+        let line = row(10);
+        let prev = button("left", "", "Previous result");
+        let play = button("play", "", "Play or pause  (Space)");
+        class(&play, "outline");
+        let next = button("right", "", "Next result");
+        for b in [&prev, &play, &next] {
+            line.add(b);
+        }
+        let name = label("Choose an event", "evtitle");
+        let time = label("", "clock");
+        line.add(&name);
+        spacer(&line);
+        line.add(&time);
+        let scale = Scale::with_range(Orientation::Horizontal, 0., 1., 0.1);
+        scale.set_draw_value(false);
+        scale.set_can_focus(false);
+        bar.add(&scale);
+        bar.add(&line);
+        let r = Rc::new(Self {
+            view,
+            archive: RefCell::new(archive),
+            footage,
+            cfg,
+            holder,
+            play,
+            name,
+            time,
+            scale,
+            count,
+            list,
+            which,
+            kind,
+            source,
+            days,
+            hours,
+            updating: Cell::new(false),
+            pager,
+            newer,
+            older,
+            range,
+            offset: Cell::new(0),
+            visible: RefCell::new(Vec::new()),
+            open: Cell::new(false),
+            player: RefCell::new(Playback {
+                clips: vec![],
+                camera: 0,
+                active: 0,
+                feed: None,
+                seek: None,
+                paused: true,
+                finished: false,
+            }),
+        });
+        r.update_days();
+        let weak = Rc::downgrade(&r);
+        r.source.connect_changed(move |_| {
+            if let Some(r) = weak.upgrade() {
+                if !r.updating.get() {
+                    r.load_library();
+                }
+            }
+        });
+        for filter in [&r.which, &r.kind, &r.days, &r.hours] {
+            let weak = Rc::downgrade(&r);
+            filter.connect_changed(move |_| {
+                if let Some(r) = weak.upgrade() {
+                    if !r.updating.get() {
+                        r.populate();
+                    }
+                }
+            });
+        }
+        let weak = Rc::downgrade(&r);
+        r.list.connect_row_selected(move |_, item| {
+            if let (Some(r), Some(row)) = (weak.upgrade(), item) {
+                let index = r
+                    .visible
+                    .borrow()
+                    .get(r.offset.get() + row.index() as usize)
+                    .copied();
+                if let Some(i) = index {
+                    r.select(i);
+                }
+            }
+        });
+        for (b, forward) in [(&r.newer, false), (&r.older, true)] {
+            let weak = Rc::downgrade(&r);
+            b.connect_clicked(move |_| {
+                if let Some(r) = weak.upgrade() {
+                    let first = r.offset.get();
+                    r.page(
+                        if forward {
+                            first + PAGE
+                        } else {
+                            first.saturating_sub(PAGE)
+                        },
+                        0,
+                    );
+                }
+            });
+        }
+        let weak = Rc::downgrade(&r);
+        r.play.connect_clicked(move |_| {
+            if let Some(r) = weak.upgrade() {
+                r.toggle();
+            }
+        });
+        for (b, delta) in [(prev, -1), (next, 1)] {
+            let weak = Rc::downgrade(&r);
+            b.connect_clicked(move |_| {
+                if let Some(r) = weak.upgrade() {
+                    r.step(delta);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&r);
+        r.scale.connect_change_value(move |_, _, value| {
+            if let Some(r) = weak.upgrade() {
+                r.scrub(value);
+            }
+            glib::Propagation::Stop
+        });
+        r
+    }
+    pub fn step(&self, d: i32) {
+        let n = self.list.selected_row().map(|row| row.index()).unwrap_or(0);
+        if let Some(next) = self.list.row_at_index(n + d) {
+            self.list.select_row(Some(&next));
+            next.grab_focus();
+        } else if d > 0 && self.offset.get() + PAGE < self.visible.borrow().len() {
+            self.page(self.offset.get() + PAGE, 0);
+        } else if d < 0 && self.offset.get() > 0 {
+            self.page(self.offset.get() - PAGE, PAGE - 1);
+        }
+    }
+    fn update_days(&self) {
+        self.updating.set(true);
+        let day = self.days.active_id();
+        self.days.remove_all();
+        self.days.append_text("All dates");
+        if let Some(a) = self.archive.borrow().as_ref() {
+            let mut last = String::new();
+            for event in &a.events {
+                let id = local(event.start, "%Y-%m-%d");
+                if id != last {
+                    self.days
+                        .append(Some(&id), &local(event.start, "%b %-d, %Y"));
+                    last = id;
+                }
+            }
+        }
+        self.days.set_active(Some(0));
+        if day.is_some() {
+            self.days.set_active_id(day.as_deref());
+        }
+        self.updating.set(false);
+    }
+    fn load_library(&self) {
+        let native = self.source.active_id().as_deref() == Some("native");
+        self.archive
+            .replace(Archive::footage(&self.cfg, native).ok());
+        self.update_days();
+        self.populate();
+    }
+    fn populate(&self) {
+        let db = self.archive.borrow();
+        let which = self.which.active().unwrap_or(0) as usize;
+        let kind = self.kind.active_id();
+        let day = self.days.active_id();
+        let hour = self.hours.active_id();
+        let mut visible = vec![];
+        for (n, e) in db.iter().flat_map(|a| &a.events).enumerate() {
+            if which > 0 && e.camera + 1 != which
+                || kind.as_ref().is_some_and(|k| k.as_str() != e.label)
+                || day
+                    .as_ref()
+                    .is_some_and(|d| d.as_str() != local(e.start, "%Y-%m-%d"))
+                || hour
+                    .as_ref()
+                    .is_some_and(|h| h.as_str() != local(e.start, "%H"))
+            {
+                continue;
+            }
+            visible.push(n);
+        }
+        self.count.set_text(&visible.len().to_string());
+        self.visible.replace(visible);
+        self.page(0, 0);
+    }
+    fn page(&self, first: usize, selected: usize) {
+        for w in self.list.children() {
+            self.list.remove(&w);
+        }
+        self.offset.set(first);
+        let visible = self.visible.borrow();
+        let count = visible.len();
+        let end = (first + PAGE).min(count);
+        self.pager.set_visible(count > PAGE);
+        self.newer.set_sensitive(first > 0);
+        self.older.set_sensitive(end < count);
+        self.range
+            .set_text(&format!("{} – {} of {}", first + 1, end, count));
+        let db = self.archive.borrow();
+        let Some(a) = db.as_ref() else {
+            self.blank(if self.footage {
+                "No footage indexed"
+            } else {
+                "No event archive configured"
+            });
+            return;
+        };
+        for &n in visible.iter().skip(first).take(PAGE) {
+            let e = &a.events[n];
+            let group = row(12);
+            if let Some(path) = &e.thumbnail {
+                if let Ok(buf) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 56, 56, true) {
+                    group.add(&gtk::Image::from_pixbuf(Some(&buf)));
+                }
+            }
+            let item = col(5);
+            item.set_valign(gtk::Align::Center);
+            group.pack_start(&item, true, true, 0);
+            let top = row(8);
+            let heading = if self.footage {
+                self.cfg.camera[e.camera].name.clone()
+            } else {
+                title(&e.label)
+            };
+            top.add(&label(&heading, "evtitle"));
+            spacer(&top);
+            top.add(&label(&local(e.start, "%H:%M:%S"), "clock"));
+            item.add(&top);
+            let sub = row(6);
+            let subtitle = if self.footage {
+                stamp((e.end - e.start) as f64)
+            } else {
+                self.cfg.camera[e.camera].name.clone()
+            };
+            sub.add(&label(&subtitle, "dim"));
+            spacer(&sub);
+            sub.add(&label(&local(e.start, "%b %-d"), "dim"));
+            item.add(&sub);
+            self.list.add(&group);
+        }
+        self.list.show_all();
+        if let Some(r) = self.list.row_at_index(selected as i32) {
+            self.list.select_row(Some(&r));
+            r.grab_focus();
+            if selected == 0 {
+                if let Some(scroll) = self.list.adjustment() {
+                    scroll.set_value(0.);
+                }
+            }
+        } else {
+            self.blank("No matching results");
+        }
+    }
+    pub fn enter(&self) {
+        if self.open.replace(true) {
+            return;
+        }
+        if self.footage {
+            self.updating.set(true);
+            let chosen = self.source.active_id();
+            self.source.remove_all();
+            let native = self
+                .cfg
+                .store
+                .as_ref()
+                .is_some_and(|p| p.join("index.db").is_file());
+            let imported = self.cfg.archive_db.is_some() && self.cfg.recordings.is_some();
+            if native {
+                self.source.append(Some("native"), "Kestrel");
+            }
+            if imported {
+                self.source.append(Some("import"), "Frigate archive");
+            }
+            self.source.set_visible(native && imported);
+            self.source.set_active(Some(0));
+            if chosen.is_some() {
+                self.source.set_active_id(chosen.as_deref());
+            }
+            self.updating.set(false);
+            self.load_library();
+        } else if let Some(r) = self.list.selected_row() {
+            self.select(self.visible.borrow()[self.offset.get() + r.index() as usize]);
+        } else {
+            self.populate();
+        }
+    }
+    pub fn leave(&self) {
+        self.open.set(false);
+        self.clear();
+    }
+    fn clear(&self) {
+        self.player.borrow_mut().feed = None;
+        for w in self.holder.children() {
+            self.holder.remove(&w);
+        }
+    }
+    fn blank(&self, reason: &str) {
+        self.clear();
+        self.player.borrow_mut().clips.clear();
+        self.name.set_text(reason);
+        self.time.set_text("");
+        self.scale.set_value(0.);
+        let w = placeholder(reason, "Choose another result or adjust the filters");
+        self.holder.pack_start(&w, true, true, 0);
+        w.show_all();
+        self.play.set_sensitive(false);
+    }
+    fn select(&self, n: usize) {
+        let db = self.archive.borrow();
+        let Some(a) = db.as_ref() else { return };
+        let e = &a.events[n];
+        let cam = &self.cfg.camera[e.camera];
+        let clips = if self.footage {
+            a.group(cam, e)
+        } else {
+            a.clips(cam, e.start - 5, e.end.max(e.start + 5) + 5)
+        }
+        .unwrap_or_default();
+        if clips.is_empty() {
+            self.blank("Recording unavailable");
+            return;
+        }
+        self.name.set_text(&format!(
+            "{}    /    {}    /    {}",
+            cam.name,
+            title(&e.label),
+            local(e.start, "%b %-d, %Y   %H:%M:%S")
+        ));
+        let to = clips.last().unwrap().end - clips[0].start;
+        self.scale.set_range(0., to.max(1.));
+        self.scale.clear_marks();
+        self.scale.add_mark(
+            (e.start as f64 - clips[0].start).max(0.),
+            gtk::PositionType::Bottom,
+            None,
+        );
+        self.scale.set_value(0.);
+        {
+            let mut p = self.player.borrow_mut();
+            p.clips = clips;
+            p.camera = e.camera;
+            p.paused = false;
+        }
+        self.play.set_sensitive(true);
+        let (index, offset) = {
+            let p = self.player.borrow();
+            let desired = if self.footage { e.start } else { e.start - 3 } as f64;
+            let index = p.clips.iter().position(|c| c.end > desired).unwrap_or(0);
+            (index, (desired - p.clips[index].start).max(0.))
+        };
+        self.show_clip(index, offset);
+    }
+    fn show_clip(&self, i: usize, offset: f64) {
+        self.clear();
+        let mut p = self.player.borrow_mut();
+        let Ok(mut f) = Feed::new(
+            &self.cfg,
+            &self.cfg.camera[p.camera],
+            Some(&p.clips[i].path),
+        ) else {
+            drop(p);
+            self.blank("Cannot open video");
+            return;
+        };
+        self.holder.pack_start(&f.widget, true, true, 0);
+        f.widget.show();
+        f.start();
+        p.active = i;
+        p.finished = false;
+        p.seek = Some(offset);
+        p.feed = Some(f);
+        self.play
+            .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
+    }
+    pub fn toggle(&self) {
+        let mut p = self.player.borrow_mut();
+        if p.finished && !p.clips.is_empty() {
+            p.paused = false;
+            drop(p);
+            self.show_clip(0, 0.);
+            return;
+        }
+        p.paused = !p.paused;
+        if let Some(f) = &p.feed {
+            let _ = f.pipeline.set_state(if p.paused {
+                gst::State::Paused
+            } else {
+                gst::State::Playing
+            });
+            self.play
+                .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
+        }
+    }
+    pub fn jump(&self, delta: f64) {
+        self.scrub((self.scale.value() + delta).clamp(0., self.scale.adjustment().upper()));
+    }
+    fn scrub(&self, value: f64) {
+        let mut p = self.player.borrow_mut();
+        if p.clips.is_empty() {
+            return;
+        }
+        let when = p.clips[0].start + value;
+        let i = p
+            .clips
+            .iter()
+            .position(|c| c.end > when)
+            .unwrap_or(p.clips.len() - 1);
+        let offset =
+            (when - p.clips[i].start).clamp(0., (p.clips[i].end - p.clips[i].start - 0.1).max(0.));
+        self.scale.set_value(value);
+        if i == p.active && !p.finished {
+            if let Some(f) = &mut p.feed {
+                f.seek(offset);
+            }
+        } else {
+            drop(p);
+            self.show_clip(i, offset);
+        }
+    }
+    pub fn tick(&self) {
+        if !self.open.get() {
+            return;
+        }
+        let mut p = self.player.borrow_mut();
+        if p.finished {
+            return;
+        }
+        let Some(f) = p.feed.as_mut() else {
+            return;
+        };
+        match f.check() {
+            Health::Ended => {
+                let i = p.active + 1;
+                if i < p.clips.len() {
+                    drop(p);
+                    self.show_clip(i, 0.);
+                } else {
+                    p.finished = true;
+                    self.play.set_image(Some(&icon("play", 17)));
+                }
+            }
+            Health::Running => {
+                let paused = p.paused;
+                if let Some(t) = p.seek.take() {
+                    let feed = p.feed.as_mut().unwrap();
+                    if t > 0. {
+                        feed.seek(t);
+                    }
+                    if paused {
+                        let _ = feed.pipeline.set_state(gst::State::Paused);
+                    }
+                }
+                let first = p.clips[0].start;
+                let t = p.clips[p.active].start - first + p.feed.as_ref().unwrap().position();
+                self.scale.set_value(t);
+                self.time.set_text(&format!(
+                    "{}  /  {}",
+                    stamp(t),
+                    stamp(p.clips.last().unwrap().end - first)
+                ));
+            }
+            Health::Waiting => {}
+            _ => {
+                drop(p);
+                self.blank("Playback failed");
+            }
+        }
+    }
+}

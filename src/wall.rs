@@ -1,0 +1,398 @@
+use crate::{model::*, video::*, widgets::*};
+use gtk::{prelude::*, Align, Box as BoxUi, Button, Label};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+#[derive(serde::Deserialize)]
+struct ViewSettings {
+    balanced: bool,
+    labels: bool,
+}
+
+struct Tile {
+    shell: gtk::EventBox,
+    holder: BoxUi,
+    badge: BoxUi,
+    waiting: Label,
+    sample: Option<PathBuf>,
+    feed: Option<Feed>,
+    retry: Instant,
+    failures: u32,
+    blocked: bool,
+}
+pub struct Wall {
+    pub view: BoxUi,
+    pub status: Label,
+    pub light: Label,
+    pub mode: Label,
+    pub layout_button: Button,
+    pub nav: BoxUi,
+    pub focus: Cell<Option<usize>>,
+    cfg: Rc<Config>,
+    grid: gtk::Grid,
+    tiles: RefCell<Vec<Tile>>,
+    balanced: Cell<bool>,
+    sample: bool,
+    labels: Cell<bool>,
+}
+impl Wall {
+    pub fn new(cfg: Rc<Config>, samples: Vec<PathBuf>) -> Rc<Self> {
+        let view = col(0);
+        let grid = gtk::Grid::new();
+        grid.set_column_homogeneous(true);
+        grid.set_row_homogeneous(true);
+        grid.set_column_spacing(3);
+        grid.set_row_spacing(3);
+        view.pack_start(&grid, true, true, 0);
+        let status = label(
+            if samples.is_empty() {
+                "Connecting"
+            } else {
+                "Loading"
+            },
+            "footstrong",
+        );
+        let light = label("●", "sampledot");
+        let mode = label("", "foot");
+        let nav = row(4);
+        let prev = button("left", "", "Previous camera  (←)");
+        let back = button("back", "All cameras", "Back to all cameras  (Esc)");
+        let next = button("right", "", "Next camera  (→)");
+        for b in [&prev, &back, &next] {
+            nav.add(b);
+        }
+        let layout_button = button(
+            "rows",
+            "Layout",
+            "Switch between feature and three-row layouts  (G)",
+        );
+        let mut tiles = Vec::new();
+        for (i, ((x, y, w, h), cam)) in layout(cfg.camera.len(), false)
+            .into_iter()
+            .zip(&cfg.camera)
+            .enumerate()
+        {
+            let shell = gtk::EventBox::new();
+            shell.set_above_child(true);
+            shell.set_visible_window(false);
+            shell.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
+            let overlay = gtk::Overlay::new();
+            class(&overlay, "tile");
+            let base = col(0);
+            class(&base, "tile");
+            overlay.add(&base);
+            let holder = col(0);
+            holder.set_hexpand(true);
+            holder.set_vexpand(true);
+            overlay.add_overlay(&holder);
+            let waiting = label(
+                &format!(
+                    "{}   /   {}",
+                    cam.name,
+                    if samples.is_empty() {
+                        "Connecting…"
+                    } else {
+                        "Loading…"
+                    }
+                ),
+                "dim",
+            );
+            waiting.set_valign(Align::Center);
+            waiting.set_halign(Align::Center);
+            overlay.add_overlay(&waiting);
+            let badge = row(6);
+            class(&badge, "pill");
+            badge.add(&label(
+                "●",
+                if samples.is_empty() {
+                    "dot"
+                } else {
+                    "sampledot"
+                },
+            ));
+            badge.set_no_show_all(true);
+            badge.children()[0].show();
+            badge.add(&label(&cam.name, "name"));
+            badge.children()[1].show();
+            badge.set_halign(Align::Start);
+            badge.set_valign(Align::End);
+            badge.set_margin_start(10);
+            badge.set_margin_bottom(10);
+            overlay.add_overlay(&badge);
+            shell.add(&overlay);
+            grid.attach(&shell, x, y, w, h);
+            tiles.push(Tile {
+                shell,
+                holder,
+                badge,
+                waiting,
+                sample: samples.get(i).cloned(),
+                feed: None,
+                retry: Instant::now(),
+                failures: 0,
+                blocked: false,
+            });
+        }
+        let app = Rc::new(Self {
+            view,
+            grid,
+            tiles: RefCell::new(tiles),
+            focus: Cell::new(None),
+            balanced: Cell::new(false),
+            cfg,
+            status,
+            light,
+            mode,
+            nav,
+            layout_button,
+            sample: !samples.is_empty(),
+            labels: Cell::new(true),
+        });
+        for (i, t) in app.tiles.borrow().iter().enumerate() {
+            let a = Rc::downgrade(&app);
+            t.shell.connect_button_press_event(move |_, e| {
+                if let Some(app) = a.upgrade() {
+                    if e.button() == 3 {
+                        app.select(None);
+                    }
+                    if e.button() == 1 && e.event_type() == gtk::gdk::EventType::DoubleButtonPress {
+                        app.select(if app.focus.get() == Some(i) {
+                            None
+                        } else {
+                            Some(i)
+                        });
+                    }
+                }
+                glib::Propagation::Stop
+            });
+        }
+        for (b, delta) in [(prev, -1), (back, 0), (next, 1)] {
+            let a = Rc::downgrade(&app);
+            b.connect_clicked(move |_| {
+                if let Some(app) = a.upgrade() {
+                    if delta == 0 {
+                        app.select(None);
+                    } else {
+                        app.step(delta);
+                    }
+                }
+            });
+        }
+        let a = Rc::downgrade(&app);
+        app.layout_button.connect_clicked(move |_| {
+            if let Some(app) = a.upgrade() {
+                app.toggle_layout();
+            }
+        });
+        app
+    }
+    pub fn select(&self, focus: Option<usize>) {
+        if focus.is_some_and(|i| i >= self.cfg.camera.len()) {
+            return;
+        }
+        self.focus.set(focus);
+        self.nav.set_visible(focus.is_some());
+        self.layout_button
+            .set_visible(focus.is_none() && self.cfg.camera.len() == 10);
+        for (i, t) in self.tiles.borrow().iter().enumerate() {
+            t.shell.set_visible(focus.is_none() || focus == Some(i));
+        }
+    }
+    pub fn toggle_labels(&self) {
+        self.labels.set(!self.labels.get());
+        for t in self.tiles.borrow().iter() {
+            t.badge
+                .set_visible(self.labels.get() && !t.waiting.is_visible());
+        }
+    }
+    pub fn restore_view(&self, path: &Path) {
+        let Ok(data) = std::fs::read_to_string(path) else {
+            return;
+        };
+        if let Ok(view) = toml::from_str::<ViewSettings>(&data) {
+            if self.balanced.get() != view.balanced {
+                self.toggle_layout();
+            }
+            if self.labels.get() != view.labels {
+                self.toggle_labels();
+            }
+        }
+    }
+    pub fn save_view(&self, path: &Path) {
+        let data = format!(
+            "balanced = {}\nlabels = {}\n",
+            self.balanced.get(),
+            self.labels.get()
+        );
+        if std::fs::read_to_string(path).as_ref().ok() == Some(&data) {
+            return;
+        }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&temp, data)
+            .and_then(|_| std::fs::rename(&temp, path))
+            .is_err()
+        {
+            eprintln!("Could not save display preferences");
+        }
+    }
+    pub fn step(&self, delta: i32) {
+        let current = self
+            .focus
+            .get()
+            .map(|i| i as i32)
+            .unwrap_or(if delta > 0 { -1 } else { 0 });
+        let i = (current + delta).rem_euclid(self.cfg.camera.len() as i32);
+        self.select(Some(i as usize));
+    }
+    pub fn toggle_layout(&self) {
+        if self.cfg.camera.len() != 10 {
+            return;
+        }
+        self.balanced.set(!self.balanced.get());
+        self.select(None);
+        self.layout_button.set_image(Some(&icon(
+            if self.balanced.get() { "tiles" } else { "rows" },
+            17,
+        )));
+        for (t, (x, y, w, h)) in self
+            .tiles
+            .borrow()
+            .iter()
+            .zip(layout(self.cfg.camera.len(), self.balanced.get()))
+        {
+            for (key, v) in [
+                ("left-attach", x),
+                ("top-attach", y),
+                ("width", w),
+                ("height", h),
+            ] {
+                self.grid.child_set_property(&t.shell, key, &v);
+            }
+        }
+    }
+    pub fn tick(&self) {
+        let mut online = 0;
+        let mut hw = 0;
+        // Yield to GTK between GL context creations so the window stays interactive.
+        let mut started = false;
+        let mut tiles = self.tiles.borrow_mut();
+        for (i, t) in tiles.iter_mut().enumerate() {
+            if t.blocked {
+                continue;
+            }
+            if t.feed.is_none() && !started && Instant::now() >= t.retry {
+                started = true;
+                let cam = &self.cfg.camera[i];
+                match Feed::new(&self.cfg, cam, t.sample.as_deref()) {
+                    Ok(mut feed) => {
+                        t.holder.pack_start(&feed.widget, true, true, 0);
+                        feed.widget.show();
+                        feed.start();
+                        t.feed = Some(feed);
+                    }
+                    Err(_) => {
+                        t.waiting
+                            .set_text(&format!("{}   /   Missing video plugin", cam.name));
+                        t.retry = Instant::now() + Duration::from_secs(60);
+                    }
+                }
+            }
+            let Some(feed) = t.feed.as_mut() else {
+                continue;
+            };
+            let mut health = feed.check();
+            if health == Health::Ended && self.sample && feed.seek(0.) {
+                health = Health::Running;
+            }
+            match health {
+                Health::Waiting => {
+                    t.badge.hide();
+                    t.waiting.show();
+                }
+                Health::Running => {
+                    t.failures = 0;
+                    online += 1;
+                    if feed.hw {
+                        hw += 1;
+                    }
+                    t.waiting.hide();
+                    t.badge.set_visible(self.labels.get());
+                }
+                Health::Unauthorized => {
+                    t.blocked = true;
+                    t.holder.remove(&feed.widget);
+                    t.feed = None;
+                    t.badge.hide();
+                    t.waiting.set_text(&format!(
+                        "{}   /   Authentication required",
+                        self.cfg.camera[i].name
+                    ));
+                    t.waiting.show();
+                }
+                Health::Ended | Health::Failed => {
+                    t.holder.remove(&feed.widget);
+                    t.feed = None;
+                    t.failures += 1;
+                    t.retry = Instant::now()
+                        + Duration::from_secs(if self.sample {
+                            10
+                        } else {
+                            (1 << t.failures.min(4)).min(15)
+                        });
+                    let detail = if self.sample {
+                        "Sample unavailable"
+                    } else {
+                        "Reconnecting…"
+                    };
+                    t.waiting
+                        .set_text(&format!("{}   /   {detail}", self.cfg.camera[i].name));
+                    t.waiting.show();
+                    t.badge.hide();
+                }
+            }
+        }
+        let status = format!(
+            "{online} / {} {}",
+            tiles.len(),
+            if self.sample { "samples" } else { "live" }
+        );
+        if self.status.text() != status {
+            self.status.set_text(&status);
+            let css = self.light.style_context();
+            css.remove_class("dot");
+            css.remove_class("sampledot");
+            css.add_class(if !self.sample && online == tiles.len() {
+                "dot"
+            } else {
+                "sampledot"
+            });
+        }
+        let mode = if tiles.iter().any(|t| t.blocked) {
+            "Check camera login"
+        } else if online == 0 {
+            if self.sample {
+                "Loading recordings"
+            } else {
+                "Connecting to cameras"
+            }
+        } else if online == hw {
+            "NVDEC   /   Main streams"
+        } else {
+            "Software decode   /   Main streams"
+        };
+        if self.mode.text() != mode {
+            self.mode.set_text(mode);
+        }
+    }
+    pub fn stop(&self) {
+        for t in self.tiles.borrow_mut().iter_mut() {
+            if let Some(f) = t.feed.take() {
+                t.holder.remove(&f.widget);
+            }
+        }
+    }
+}

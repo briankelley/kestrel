@@ -1,0 +1,23 @@
+# Credentials apply to all cameras. Enter the literal password, without URL encoding.
+# username = 'viewer'
+# password = 'your password'
+
+# Optional. Set an absolute output directory to use kestrel-record.
+# store = '/srv/kestrel'
+
+# Optional. Paths to an imported index and its media.
+# archive_db = '/srv/archive/index.db'
+# recordings = '/srv/archive/recordings'
+# thumbnails = '/srv/archive/clips/thumbs'
+
+[[camera]]
+id = 'gate'
+name = 'Gate'
+url = 'rtsp://gate.example.invalid/stream'
+codec = 'h265'
+
+[[camera]]
+id = 'garage'
+name = 'Garage'
+url = 'rtsp://garage.example.invalid/stream'
+codec = 'h264'

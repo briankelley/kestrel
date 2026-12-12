@@ -1,0 +1,44 @@
+* { font-family: "Ubuntu", "Noto Sans", sans-serif; font-size: 14px; }
+window, .base { background:#0d1015; color:#ecf0f6; }
+.top { background:#15191f; border-bottom:1px solid #292f37; padding:0 15px; }
+.brand { color:#f4f6fa; font-size:21px; font-weight:700; letter-spacing:0.3px; }
+.dot { color:#60e1ac; font-size:10px; }
+.dim { color:#9ba6b6; font-size:13px; }
+.clock { font-family:"Ubuntu Mono",monospace; font-size:17px; color:#e6eaf1; }
+button, combobox button { background:transparent; background-image:none; border:1px solid transparent; box-shadow:none; text-shadow:none; color:#b8c2cf; font-weight:500; border-radius:6px; min-height:18px; min-width:18px; padding:7px 11px; }
+button:hover { color:white; background:#2a313c; }
+button:active { background:#353e4b; }
+button.tab { padding:8px 16px; }
+button.active { color:#81ebc1; background:#193a32; border-color:#285045; }
+button.outline, combobox button { background:#1e242c; border-color:#343d49; color:#ecf0f6; }
+button.outline:hover { background:#2b3541; }
+button.square { padding:7px; }
+button.quit:hover { background:#98383f; }
+button:disabled { color:#667180; }
+button label { font-weight:500; }
+.pill {background:rgba(8,12,18,0.78); color:#fafcff; border-radius:5px; padding:4px 8px; }
+.pill label { font-size:13px; font-weight:500; }
+.pill label.dot {font-size:9px;}
+.tile {background:#06080b;}
+.tile:hover {background:#141922;}
+.blank { color:#a7b5c6; }
+.blank label {font-size:15px;}
+.blank .heading {color:#e9edf3;font-weight:500;font-size:19px;}
+.bottom { background:#15191f; padding:0 17px; border-top:1px solid #252b33; }
+.foot { color:#93a0b0; font-size:13px; }
+.footstrong {color:#e1e7ee;font-size:13px;font-weight:500;}
+separator { background-color:#313943; min-width:1px; min-height:1px;}
+.side { background:#12161c; border-right:1px solid #2a3038; }
+.sidebar-head {padding:18px 16px 11px;}
+.heading {font-weight:600;font-size:18px;}
+list, list row {background:#12161c; color:#f5f6f9;}
+list row {border-bottom:1px solid #252a32; padding:12px 13px; border-left:3px solid transparent;}
+list row:hover { background:#1e242d; }
+list row:selected {background:#1c3230; border-left-color:#64dcb0;}
+.evtitle { font-weight:500; font-size:15px; }
+.playbar {background:#15191f; padding:12px 18px;}
+scale trough {background:#414a56;min-height:5px;}
+scale highlight { background:#60e1ac;}
+scale slider {background:#e2fff4;border:1px solid #5be0aa;min-width:12px;min-height:12px;}
+.sampledot { color:#f1bd7c; font-size:10px; }
+.pager { padding:5px 12px; background:#15191f; border-top:1px solid #292f37; }
