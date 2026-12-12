@@ -50,7 +50,9 @@ impl Feed {
             .context("No pipeline")?;
         let source = pipeline.by_name("source").context("No source")?;
         if let Some(path) = file {
-            source.set_property("location", path.to_string_lossy().as_ref());
+            // Never substitute a different path after the archive checked containment.
+            let location = path.to_str().context("Video path must use UTF-8")?;
+            source.set_property("location", location);
         } else {
             kestrel_wall::stream::configure(&source, config, cam);
         }

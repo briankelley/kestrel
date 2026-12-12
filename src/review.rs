@@ -587,7 +587,25 @@ impl Review {
         let Some(f) = p.feed.as_mut() else {
             return;
         };
-        match f.check() {
+        let mut health = f.check();
+        // Short segments may already have reached EOS on the first tick.
+        // Honor the latest pending seek before advancing or finishing.
+        if matches!(health, Health::Running | Health::Ended) {
+            let paused = p.paused;
+            if let Some(target) = p.seek.take() {
+                let feed = p.feed.as_mut().unwrap();
+                if !feed.seek(target) {
+                    drop(p);
+                    self.blank("Cannot seek in this recording");
+                    return;
+                }
+                if paused {
+                    let _ = feed.pipeline.set_state(gst::State::Paused);
+                }
+                health = Health::Running;
+            }
+        }
+        match health {
             Health::Ended => {
                 let i = p.active + 1;
                 if i < p.clips.len() {
@@ -599,14 +617,6 @@ impl Review {
                 }
             }
             Health::Running => {
-                let paused = p.paused;
-                if let Some(t) = p.seek.take() {
-                    let feed = p.feed.as_mut().unwrap();
-                    feed.seek(t);
-                    if paused {
-                        let _ = feed.pipeline.set_state(gst::State::Paused);
-                    }
-                }
                 let first = p.clips[0].start;
                 let t = p.clips[p.active].start - first + p.feed.as_ref().unwrap().position();
                 self.scale.set_value(t);
