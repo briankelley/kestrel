@@ -20,8 +20,6 @@ pub fn configure(source: &gst::Element, config: &Config, cam: &Camera) {
     source.set_property("location", &cam.url);
     if !config.username.is_empty() {
         source.set_property("user-id", &config.username);
-    }
-    if !config.password.is_empty() {
         source.set_property("user-pw", &config.password);
     }
 }

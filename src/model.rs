@@ -11,6 +11,8 @@ pub struct Config {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub allow_insecure_rtsp: bool,
     pub archive_db: Option<PathBuf>,
     pub store: Option<PathBuf>,
     pub thumbnails: Option<PathBuf>,
@@ -40,6 +42,10 @@ impl Config {
         Ok(c)
     }
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.password.is_empty() || !self.username.is_empty(),
+            "A password requires a username"
+        );
         ensure!(
             !self.camera.is_empty() && self.camera.len() <= 36,
             "Choose 1 to 36 cameras"
@@ -77,6 +83,18 @@ impl Config {
                     && !c.url.contains(char::is_whitespace),
                 "Invalid RTSP URL at camera {}. Use the separate login fields.",
                 n + 1
+            );
+        }
+        Ok(())
+    }
+
+    /// Reading an archive or running --sample does not contact any camera.
+    pub fn check_transport(&self) -> Result<()> {
+        if !self.username.is_empty() && self.camera.iter().any(|c| c.url.starts_with("rtsp://")) {
+            ensure!(self.allow_insecure_rtsp,
+                "A camera uses unencrypted RTSP with credentials. Use rtsps:// or explicitly set allow_insecure_rtsp = true for a trusted network.");
+            eprintln!(
+                "Using unencrypted RTSP. Basic authentication can expose the camera password."
             );
         }
         Ok(())

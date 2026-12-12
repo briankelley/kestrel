@@ -34,3 +34,33 @@ fn unsafe_ids_and_empty_hosts_are_rejected() {
     rejection(&settings.replace("gate.example.invalid", ""));
     rejection(&settings.replace("gate.example.invalid", "bad host"));
 }
+
+#[test]
+fn plain_rtsp_with_a_login_requires_opt_in() {
+    let cfg = Config::load(std::path::Path::new("cameras.example.toml")).unwrap();
+    assert!(cfg.check_transport().is_ok());
+    let mut cfg = cfg;
+    cfg.username = "viewer".into();
+    assert!(cfg.check_transport().is_err());
+    cfg.allow_insecure_rtsp = true;
+    assert!(cfg.check_transport().is_ok());
+    cfg.allow_insecure_rtsp = false;
+    for cam in &mut cfg.camera {
+        cam.url = cam.url.replace("rtsp://", "rtsps://");
+    }
+    assert!(cfg.check_transport().is_ok());
+}
+
+#[test]
+fn username_with_empty_password_sets_both_properties() {
+    use gst::prelude::*;
+    gst::init().unwrap();
+    let mut cfg = Config::load(std::path::Path::new("cameras.example.toml")).unwrap();
+    cfg.username = "viewer".into();
+    let source = gst::ElementFactory::make("rtspsrc").build().unwrap();
+    kestrel_wall::stream::configure(&source, &cfg, &cfg.camera[0]);
+    assert_eq!(
+        source.property::<Option<String>>("user-pw").as_deref(),
+        Some("")
+    );
+}

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 bin="$HOME/.local/bin"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 desktop="$data/applications/kestrel.desktop"
-cargo build --release --locked
+cargo build --release --locked --target-dir target
 install -d "$bin" "$data/applications"
 for program in kestrel kestrel-record; do
     install -m 755 "target/release/$program" "$bin/$program.new"

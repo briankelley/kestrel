@@ -564,7 +564,9 @@ impl Review {
             (when - p.clips[i].start).clamp(0., (p.clips[i].end - p.clips[i].start - 0.1).max(0.));
         self.scale.set_value(value);
         if i == p.active && !p.finished {
-            if let Some(f) = &mut p.feed {
+            if p.seek.is_some() {
+                p.seek = Some(offset);
+            } else if let Some(f) = &mut p.feed {
                 f.seek(offset);
             }
         } else {

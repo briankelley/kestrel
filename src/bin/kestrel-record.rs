@@ -5,14 +5,16 @@ use kestrel_wall::{
     model::{Camera, Config},
     stream,
 };
+use nix::sys::stat::{umask, Mode};
+use nix::unistd::Uid;
 use rusqlite::Connection;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -21,6 +23,8 @@ use std::{
 const GIB: u64 = 1 << 30;
 const RESERVE: u64 = 10 * GIB;
 const SEGMENT_SECS: u64 = 10;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
+const STALL_TIMEOUT: Duration = Duration::from_secs(90);
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -32,7 +36,12 @@ struct Capture {
     pipeline: gst::Pipeline,
     start: Option<f64>,
     fragments: HashMap<PathBuf, (f64, f64)>,
-    last: Instant,
+    writer: gst::Element,
+    ingress: gst::Element,
+    origin: Instant,
+    last_buffer_ms: Arc<AtomicU64>,
+    drain_until: Option<Instant>,
+    eos: bool,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -52,7 +61,11 @@ impl Capture {
             "h265" => "h265parse",
             _ => bail!("Unknown codec"),
         };
-        let desc=format!("{source} ! {parse} ! queue ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux max-size-time={}",SEGMENT_SECS*1_000_000_000);
+        let desc = format!(
+            "{source} ! {parse} ! queue name=ingress ! splitmuxsink name=writer \
+             async-finalize=true muxer-factory=mp4mux max-size-time={}",
+            SEGMENT_SECS * 1_000_000_000
+        );
         let pipe = gst::parse_launch(&desc)?
             .downcast::<gst::Pipeline>()
             .ok()
@@ -62,6 +75,9 @@ impl Capture {
             cfg,
             cam,
         );
+        Self::start(pipe, cam, directory)
+    }
+    fn start(pipe: gst::Pipeline, cam: &Camera, directory: &Path) -> Result<Self> {
         let prefix = directory.to_str().context("Store path must use UTF-8")?;
         ensure!(!prefix.contains('%'), "Unsupported store path");
         let pattern = format!(
@@ -71,17 +87,48 @@ impl Capture {
                 .timestamp_nanos_opt()
                 .context("Clock outside range")?
         );
-        pipe.by_name("writer")
-            .context("Missing splitmuxsink")?
-            .set_property("location", pattern);
+        let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
+        writer.set_property("location", pattern);
+        let ingress = pipe.by_name("ingress").context("Missing queue")?;
+        let origin = Instant::now();
+        let last_buffer_ms = Arc::new(AtomicU64::new(0));
+        let activity = last_buffer_ms.clone();
+        ingress
+            .static_pad("sink")
+            .context("Missing queue input")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                activity.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            })
+            .context("Cannot monitor incoming video")?;
         let stream = Self {
             pipeline: pipe,
             start: None,
             fragments: HashMap::new(),
-            last: Instant::now(),
+            writer,
+            ingress,
+            origin,
+            last_buffer_ms,
+            drain_until: None,
+            eos: false,
         };
         stream.pipeline.set_state(gst::State::Playing)?;
         Ok(stream)
+    }
+    fn drain(&mut self) {
+        if self.drain_until.is_some() {
+            return;
+        }
+        self.drain_until = Some(Instant::now() + DRAIN_TIMEOUT);
+        // Send EOS downstream of the failed RTSP source. Neither a stalled input
+        // nor another camera's muxer should block this thread.
+        self.ingress.call_async(|queue| {
+            queue.send_event(gst::event::Eos::new());
+        });
+    }
+    fn stalled(&self) -> bool {
+        let last = Duration::from_millis(self.last_buffer_ms.load(Ordering::Relaxed));
+        self.origin.elapsed().saturating_sub(last) >= STALL_TIMEOUT
     }
     fn poll(&mut self, db: &Connection, cam: &Camera) -> Result<State> {
         let bus = self.pipeline.bus().context("Missing message bus")?;
@@ -91,14 +138,24 @@ impl Capture {
                     if e.error().matches(gst::ResourceError::NotAuthorized) {
                         return Ok(State::Denied);
                     }
-                    if e.error().matches(gst::ResourceError::NoSpaceLeft)
-                        || e.error().matches(gst::ResourceError::Write)
+                    let output = m.src().is_some_and(|s| {
+                        s == self.writer.upcast_ref::<gst::Object>()
+                            || s.has_as_ancestor(&self.writer)
+                    });
+                    if output
+                        && (e.error().matches(gst::ResourceError::NoSpaceLeft)
+                            || e.error().matches(gst::ResourceError::Write)
+                            || e.error().matches(gst::ResourceError::OpenWrite))
                     {
                         bail!("Disk write failed. Check the store.")
                     }
-                    return Ok(State::Closed);
+                    self.drain();
                 }
-                gst::MessageView::Eos(_) => return Ok(State::Closed),
+                gst::MessageView::Eos(_) => {
+                    self.eos = true;
+                    self.drain_until
+                        .get_or_insert_with(|| Instant::now() + DRAIN_TIMEOUT);
+                }
                 gst::MessageView::Element(_) => {
                     let Some(s) = m.structure() else { continue };
                     let opened = s.name() == "splitmuxsink-fragment-opened";
@@ -108,7 +165,6 @@ impl Capture {
                     let path = PathBuf::from(s.get::<String>("location")?);
                     let stamp = s.get::<u64>("running-time")? as f64 / 1e9;
                     let base = *self.start.get_or_insert_with(|| now() - stamp);
-                    self.last = Instant::now();
                     if opened {
                         self.fragments.insert(path, (stamp, base + stamp));
                     } else if let Some((start, wall)) = self.fragments.remove(&path) {
@@ -117,19 +173,42 @@ impl Capture {
                             let final_path = path.with_extension("mp4");
                             ensure!(!final_path.exists(), "File already exists");
                             fs::rename(&path, &final_path)?;
-                            db.execute("INSERT INTO recordings(camera,path,start_time,end_time,bytes) VALUES (?1,?2,?3,?4,?5)",
-                        (&cam.id,final_path.to_str().context("Invalid recording path")?,wall,wall+length,fs::metadata(&final_path)?.len()))?;
+                            db.execute(
+                                "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
+                                 VALUES (?1,?2,?3,?4,?5)",
+                                (
+                                    &cam.id,
+                                    final_path.to_str().context("Invalid recording path")?,
+                                    wall,
+                                    wall + length,
+                                    fs::metadata(&final_path)?.len(),
+                                ),
+                            )?;
                         }
                     }
                 }
                 _ => {}
             }
         }
-        Ok(if self.last.elapsed() > Duration::from_secs(90) {
-            State::Closed
-        } else {
-            State::Running
-        })
+        if self.eos && self.fragments.is_empty() {
+            return Ok(State::Closed);
+        }
+        if self.stalled() {
+            self.drain();
+        }
+        if self
+            .drain_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            if !self.fragments.is_empty() {
+                eprintln!(
+                    "{}: timed out finalizing video. Check for unfinished segments.",
+                    cam.id
+                );
+            }
+            return Ok(State::Closed);
+        }
+        Ok(State::Running)
     }
 }
 
@@ -139,12 +218,30 @@ struct Source {
     retry: Instant,
     denied: bool,
 }
+fn prepare_store(root: &Path) -> Result<PathBuf> {
+    ensure!(root.is_absolute(), "Use an absolute store path");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)?;
+    let root = root.canonicalize()?;
+    let info = root.metadata()?;
+    ensure!(
+        info.uid() == Uid::effective().as_raw() && info.mode() & 0o077 == 0,
+        "Use a dedicated store owned by the recorder user with mode 700"
+    );
+    Ok(root)
+}
+
 fn main() -> Result<()> {
+    // Set before initializing GStreamer or creating any threads and files.
+    umask(Mode::S_IRWXG | Mode::S_IRWXO);
     let Some(options) = kestrel_wall::options::Program::Recorder.options()? else {
         return Ok(());
     };
     let path = options.path;
     let cfg = Config::load(&path)?;
+    cfg.check_transport()?;
     let limit_gib: u64 = std::env::var("KESTREL_LIMIT_GIB")
         .unwrap_or_else(|_| "30".into())
         .parse()?;
@@ -155,12 +252,7 @@ fn main() -> Result<()> {
         .store
         .as_ref()
         .context("Set store to a dedicated output directory before recording")?;
-    ensure!(root.is_absolute(), "Use an absolute store path");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(root)?;
-    let root = root.canonicalize()?;
+    let root = prepare_store(root)?;
     let lock = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -204,9 +296,9 @@ fn main() -> Result<()> {
         }
         if stop.load(Ordering::Relaxed) && exit.is_none() {
             exit = Some(Instant::now() + Duration::from_secs(8));
-            for s in &sources {
-                if let Some(f) = &s.feed {
-                    f.pipeline.send_event(gst::event::Eos::new());
+            for s in &mut sources {
+                if let Some(f) = &mut s.feed {
+                    f.drain();
                 }
             }
         }
@@ -249,4 +341,71 @@ fn main() -> Result<()> {
         bail!("Some streams did not finish within eight seconds.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn existing_store_must_be_private() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path().join("media");
+        prepare_store(&store)?;
+        assert_eq!(store.metadata()?.mode() & 0o077, 0);
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755))?;
+        assert!(prepare_store(&store).is_err());
+        assert_eq!(store.metadata()?.mode() & 0o777, 0o755);
+        Ok(())
+    }
+
+    #[test]
+    fn transport_write_error_finishes_the_open_fragment() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[1];
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time,bytes);")?;
+        // Keyframes every two minutes. The first fragment stays open until EOS.
+        let pipe = gst::parse_launch(
+            "videotestsrc name=source is-live=true ! video/x-raw,width=160,height=90,framerate=10/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1200 ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let mut capture = Capture::start(pipe, cam, temp.path())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while capture.last_buffer_ms.load(Ordering::Relaxed) < 600 || capture.fragments.is_empty() {
+            assert!(Instant::now() < deadline, "Missing video input");
+            assert!(matches!(capture.poll(&db, cam)?, State::Running));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(!capture.stalled());
+        let src = capture.pipeline.by_name("source").unwrap();
+        let bus = capture.pipeline.bus().unwrap();
+        bus.post(
+            gst::message::Error::builder(gst::ResourceError::Write, "Connection dropped")
+                .src(&src)
+                .build(),
+        )?;
+        while matches!(capture.poll(&db, cam)?, State::Running) {
+            assert!(Instant::now() < deadline, "Pipeline did not drain");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let (path, size): (String, u64) =
+            db.query_row("SELECT path,bytes FROM recordings", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        assert!(size > 0 && path.ends_with(".mp4"));
+        assert_eq!(fs::metadata(path)?.len(), size);
+        assert!(capture.fragments.is_empty());
+        bus.post(
+            gst::message::Error::builder(gst::ResourceError::Write, "Storage failed")
+                .src(&capture.writer)
+                .build(),
+        )?;
+        assert!(capture.poll(&db, cam).is_err());
+        Ok(())
+    }
 }

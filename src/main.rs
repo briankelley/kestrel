@@ -15,6 +15,9 @@ fn main() -> anyhow::Result<()> {
     let samples = options.samples;
     let path = options.path;
     let cfg = Rc::new(Config::load(&path)?);
+    if !samples {
+        cfg.check_transport()?;
+    }
     gst::init()?;
     gtk::init().map_err(|_| anyhow::anyhow!("No desktop session"))?;
     let archive = Archive::open(&cfg).ok();

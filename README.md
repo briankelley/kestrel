@@ -27,6 +27,7 @@ Copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` wit
 - Give each camera a unique ID using letters, digits, hyphens or underscores. The order in the file determines the grid order.
 - Set the RTSP URL and codec (`h264` or `h265`) for each camera. Use the stream you want to see and record.
 - Set the shared username and literal password in the top-level fields. Keep credentials out of URLs. If authentication fails, correct the config and restart the affected program.
+- Prefer `rtsps://` for authenticated streams. With plain `rtsp://`, Basic authentication can expose the password to anyone who can observe the connection. If a camera only supports plain RTSP on a trusted network, explicitly set `allow_insecure_rtsp = true` above the first camera. This setting applies to the whole configuration.
 
 ```sh
 kestrel                         # Live wall with the default config
@@ -51,7 +52,7 @@ The default configuration remembers layout and label choices in `view.toml`. Eac
 
 ## Record
 
-Set `store` to a dedicated absolute directory on a disk with space for video. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
+Set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
 ```sh
 KESTREL_LIMIT_GIB=30 kestrel-record

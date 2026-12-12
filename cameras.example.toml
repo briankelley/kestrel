@@ -1,6 +1,9 @@
 # Credentials apply to all cameras. Enter the literal password, without URL encoding.
 # username = 'viewer'
 # password = 'your password'
+# Prefer rtsps://. Basic authentication over rtsp:// exposes the password to
+# anyone able to read traffic. Only opt in on a trusted camera network.
+# allow_insecure_rtsp = true
 
 # Optional. Set an absolute output directory to use kestrel-record.
 # store = '/srv/kestrel'

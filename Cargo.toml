@@ -20,6 +20,7 @@ chrono = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 anyhow = "1"
 fs2 = "0.4"
+nix = { version = "0.32", features = ["fs", "user"] }
 ctrlc = { version = "3.4", features = ["termination"] }
 
 [profile.dev]
