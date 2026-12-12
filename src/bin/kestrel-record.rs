@@ -48,10 +48,31 @@ impl Drop for Capture {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Running,
     Closed,
+    TimedOut { unfinished: bool },
     Denied,
+}
+
+impl State {
+    fn drain_status(eos: bool, unfinished: bool, expired: bool) -> Self {
+        if eos && !unfinished {
+            Self::Closed
+        } else if expired {
+            Self::TimedOut { unfinished }
+        } else {
+            Self::Running
+        }
+    }
+
+    fn lost_finalization(self, shutting_down: bool) -> bool {
+        match self {
+            Self::TimedOut { unfinished } => unfinished || shutting_down,
+            _ => false,
+        }
+    }
 }
 impl Capture {
     fn connect(cfg: &Config, cam: &Camera, directory: &Path) -> Result<Self> {
@@ -190,25 +211,15 @@ impl Capture {
                 _ => {}
             }
         }
-        if self.eos && self.fragments.is_empty() {
-            return Ok(State::Closed);
-        }
-        if self.stalled() {
+        if !self.eos && self.stalled() {
             self.drain();
         }
-        if self
-            .drain_until
-            .is_some_and(|until| Instant::now() >= until)
-        {
-            if !self.fragments.is_empty() {
-                eprintln!(
-                    "{}: timed out finalizing video. Check for unfinished segments.",
-                    cam.id
-                );
-            }
-            return Ok(State::Closed);
-        }
-        Ok(State::Running)
+        Ok(State::drain_status(
+            self.eos,
+            !self.fragments.is_empty(),
+            self.drain_until
+                .is_some_and(|until| Instant::now() >= until),
+        ))
     }
 }
 
@@ -280,7 +291,7 @@ fn main() -> Result<()> {
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
     let mut check = Instant::now();
     let mut exit = None;
-    let mut reason = None;
+    let mut reason: Option<anyhow::Error> = None;
     while exit.is_none_or(|t| Instant::now() < t) {
         if exit.is_none() && Instant::now() >= check {
             let used: u64 =
@@ -288,8 +299,9 @@ fn main() -> Result<()> {
                     r.get(0)
                 })?;
             if used >= limit || fs2::available_space(&root)? < RESERVE {
-                reason =
-                    Some("Recording limit or free-space reserve reached. No files were deleted.");
+                reason = Some(anyhow::anyhow!(
+                    "Recording limit or free-space reserve reached. No files were deleted."
+                ));
                 stop.store(true, Ordering::Relaxed);
             }
             check = Instant::now() + Duration::from_secs(3);
@@ -306,18 +318,36 @@ fn main() -> Result<()> {
             if s.denied {
                 continue;
             }
-            if s.feed.is_none() && exit.is_none() && Instant::now() >= s.retry {
+            if s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry {
                 s.feed = Some(Capture::connect(&cfg, &s.cam, &root)?);
             }
             let Some(f) = &mut s.feed else { continue };
-            match f.poll(&db, &s.cam)? {
+            let state = match f.poll(&db, &s.cam) {
+                Ok(state) => state,
+                Err(error) => {
+                    // Give the other inputs their normal shutdown path on an output failure.
+                    reason = Some(error.context(format!("{}: recording failed", s.cam.id)));
+                    s.feed = None;
+                    stop.store(true, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            if state.lost_finalization(stop.load(Ordering::Relaxed)) {
+                eprintln!("{}: video finalization timed out", s.cam.id);
+                reason.get_or_insert_with(|| {
+                    anyhow::anyhow!(
+                        "Video finalization timed out. Check the store for unfinished segments."
+                    )
+                });
+            }
+            match state {
                 State::Running => {}
                 State::Denied => {
                     eprintln!("{}: authentication refused. Stopping this input.", s.cam.id);
                     s.denied = true;
                     s.feed = None;
                 }
-                State::Closed => {
+                State::Closed | State::TimedOut { .. } => {
                     s.feed = None;
                     s.retry = Instant::now() + Duration::from_secs(10);
                     if exit.is_none() {
@@ -335,7 +365,7 @@ fn main() -> Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     if let Some(problem) = reason {
-        bail!(problem);
+        return Err(problem);
     }
     if sources.iter().any(|s| s.feed.is_some()) {
         bail!("Some streams did not finish within eight seconds.");
@@ -347,6 +377,21 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn timeout_is_not_a_clean_shutdown() {
+        for eos in [false, true] {
+            let timeout = State::drain_status(eos, true, true);
+            assert!(timeout.lost_finalization(true));
+            assert!(timeout.lost_finalization(false));
+            assert_eq!(State::drain_status(eos, true, false), State::Running);
+        }
+        let no_ack = State::drain_status(false, false, true);
+        assert!(no_ack.lost_finalization(true));
+        assert!(!no_ack.lost_finalization(false));
+        assert_eq!(State::drain_status(true, false, true), State::Closed);
+        assert!(!State::Closed.lost_finalization(true));
+    }
 
     #[test]
     fn existing_store_must_be_private() -> Result<()> {
