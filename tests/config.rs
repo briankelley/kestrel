@@ -1,0 +1,66 @@
+use kestrel_wall::model::Config;
+
+fn rejection(s: &str) -> String {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), s).unwrap();
+    let error = Config::load(tmp.path())
+        .err()
+        .expect("accepted invalid settings");
+    format!("{error:#}")
+}
+
+#[test]
+fn errors_do_not_echo_secrets_or_camera_urls() {
+    let settings = include_str!("../cameras.example.toml");
+    for input in [
+        format!("password = 'secret-token\n{settings}"),
+        settings.replace(
+            "gate.example.invalid",
+            "guest:secret-token@gate.example.invalid",
+        ),
+        settings.replace("rtsp://", "https://secret-token/"),
+    ] {
+        let message = rejection(&input);
+        assert!(!message.contains("secret-token") && !message.contains("gate.example.invalid"));
+    }
+}
+
+#[test]
+fn unsafe_ids_and_empty_hosts_are_rejected() {
+    let settings = include_str!("../cameras.example.toml");
+    for id in ["..", "/tmp", "%01d", "a/b", "", "a b", "garage"] {
+        rejection(&settings.replace("'gate'", &format!("'{id}'")));
+    }
+    rejection(&settings.replace("gate.example.invalid", ""));
+    rejection(&settings.replace("gate.example.invalid", "bad host"));
+}
+
+#[test]
+fn plain_rtsp_with_a_login_requires_opt_in() {
+    let cfg = Config::load(std::path::Path::new("cameras.example.toml")).unwrap();
+    assert!(cfg.check_transport().is_ok());
+    let mut cfg = cfg;
+    cfg.username = "viewer".into();
+    assert!(cfg.check_transport().is_err());
+    cfg.allow_insecure_rtsp = true;
+    assert!(cfg.check_transport().is_ok());
+    cfg.allow_insecure_rtsp = false;
+    for cam in &mut cfg.camera {
+        cam.url = cam.url.replace("rtsp://", "rtsps://");
+    }
+    assert!(cfg.check_transport().is_ok());
+}
+
+#[test]
+fn username_with_empty_password_sets_both_properties() {
+    use gst::prelude::*;
+    gst::init().unwrap();
+    let mut cfg = Config::load(std::path::Path::new("cameras.example.toml")).unwrap();
+    cfg.username = "viewer".into();
+    let source = gst::ElementFactory::make("rtspsrc").build().unwrap();
+    kestrel_wall::stream::configure(&source, &cfg, &cfg.camera[0]);
+    assert_eq!(
+        source.property::<Option<String>>("user-pw").as_deref(),
+        Some("")
+    );
+}
