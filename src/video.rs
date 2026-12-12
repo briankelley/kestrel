@@ -73,6 +73,9 @@ impl Feed {
             self.state = Health::Failed;
         }
     }
+    pub fn waiting(&self) -> bool {
+        self.state == Health::Waiting
+    }
     pub fn seek(&mut self, seconds: f64) -> bool {
         let accepted = self
             .pipeline

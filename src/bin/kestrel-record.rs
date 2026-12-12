@@ -40,6 +40,8 @@ struct Capture {
     ingress: gst::Element,
     origin: Instant,
     last_buffer_ms: Arc<AtomicU64>,
+    frame_duration_ns: Arc<AtomicU64>,
+    incomplete: bool,
     drain_until: Option<Instant>,
     eos: bool,
 }
@@ -114,11 +116,16 @@ impl Capture {
         let origin = Instant::now();
         let last_buffer_ms = Arc::new(AtomicU64::new(0));
         let activity = last_buffer_ms.clone();
+        let frame_duration_ns = Arc::new(AtomicU64::new(0));
+        let duration = frame_duration_ns.clone();
         ingress
             .static_pad("sink")
             .context("Missing queue input")?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 activity.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                if let Some(d) = info.buffer().and_then(|b| b.duration()) {
+                    duration.store(d.nseconds(), Ordering::Relaxed);
+                }
                 gst::PadProbeReturn::Ok
             })
             .context("Cannot monitor incoming video")?;
@@ -130,6 +137,8 @@ impl Capture {
             ingress,
             origin,
             last_buffer_ms,
+            frame_duration_ns,
+            incomplete: false,
             drain_until: None,
             eos: false,
         };
@@ -193,11 +202,19 @@ impl Capture {
                             .fragments
                             .get(&path)
                             .context("Unexpected fragment closure")?;
-                        let length = stamp - start;
-                        ensure!(
-                            length > 0. && length < 3600.,
-                            "Invalid fragment duration. Check for unfinished segments."
-                        );
+                        // With one frame the first and last timestamps coincide.
+                        // Fall back to the frame period reported by this input.
+                        let length = if stamp == start {
+                            self.frame_duration_ns.load(Ordering::Relaxed) as f64 / 1e9
+                        } else {
+                            stamp - start
+                        };
+                        if !(length > 0. && length < 3600.) {
+                            eprintln!("{}: invalid timing. Preserving unfinished segment.", cam.id);
+                            self.incomplete = true;
+                            self.fragments.remove(&path);
+                            continue;
+                        }
                         let final_path = path.with_extension("mp4");
                         ensure!(!final_path.exists(), "File already exists");
                         fs::rename(&path, &final_path)?;
@@ -352,6 +369,11 @@ fn main() -> Result<()> {
                     continue;
                 }
             };
+            if f.incomplete {
+                reason.get_or_insert_with(|| anyhow::anyhow!(
+                    "One or more segments lack usable timestamps. Check the store for unfinished files."
+                ));
+            }
             if state.lost_finalization(stop.load(Ordering::Relaxed)) {
                 eprintln!("{}: video finalization timed out", s.cam.id);
                 reason.get_or_insert_with(|| {
@@ -422,6 +444,34 @@ mod tests {
         fs::set_permissions(&store, fs::Permissions::from_mode(0o755))?;
         assert!(prepare_store(&store).is_err());
         assert_eq!(store.metadata()?.mode() & 0o777, 0o755);
+        Ok(())
+    }
+
+    #[test]
+    fn single_frame_uses_the_input_frame_period() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[1];
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time,bytes);")?;
+        let pipe = gst::parse_launch(
+            "videotestsrc num-buffers=1 ! video/x-raw,width=160,height=90,framerate=10/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let mut capture = Capture::start(pipe, cam, temp.path())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while capture.poll(&db, cam)? == State::Running {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!capture.incomplete);
+        let duration: f64 =
+            db.query_row("SELECT end_time-start_time FROM recordings", [], |r| {
+                r.get(0)
+            })?;
+        assert!((duration - 0.1).abs() < 0.001);
         Ok(())
     }
 

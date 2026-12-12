@@ -522,7 +522,9 @@ impl Review {
         f.start();
         p.active = i;
         p.finished = false;
-        p.seek = Some(offset);
+        // A fresh stream already starts at zero. An explicit scrub to zero
+        // later must be distinguishable from this initial no-op.
+        p.seek = (offset > 0. || p.paused).then_some(offset);
         p.feed = Some(f);
         self.play
             .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
@@ -564,7 +566,7 @@ impl Review {
             (when - p.clips[i].start).clamp(0., (p.clips[i].end - p.clips[i].start - 0.1).max(0.));
         self.scale.set_value(value);
         if i == p.active && !p.finished {
-            if p.seek.is_some() {
+            if p.seek.is_some() || p.feed.as_ref().is_some_and(Feed::waiting) {
                 p.seek = Some(offset);
             } else if let Some(f) = &mut p.feed {
                 f.seek(offset);
@@ -600,9 +602,7 @@ impl Review {
                 let paused = p.paused;
                 if let Some(t) = p.seek.take() {
                     let feed = p.feed.as_mut().unwrap();
-                    if t > 0. {
-                        feed.seek(t);
-                    }
+                    feed.seek(t);
                     if paused {
                         let _ = feed.pipeline.set_state(gst::State::Paused);
                     }
