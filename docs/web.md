@@ -27,7 +27,7 @@ kestrel-web --issue operator --live '*' --events gate,garage --zones gate \
 kestrel-web
 ```
 
-If your camera file is in a different location, pass it as the first argument to **every** command, including revocation. For a foreground test without installing, use `target/release/kestrel-web` after `cargo build --locked --release`.
+If your camera file is in a different location, pass it as the first argument to **every** command. Use the original absolute path without symbolic links or `..` for revocation. This prevents removing an account from a different configuration after a link changes. If the companion detects that its launch path has moved or disappeared, it refuses further access until restarted. For a foreground test without installing, use `target/release/kestrel-web` after `cargo build --locked --release`.
 
 | Option | Grants |
 | --- | --- |
@@ -37,7 +37,7 @@ If your camera file is in a different location, pass it as the first argument to
 
 An omitted permission grants nothing. A quoted `'*'` expands to the cameras in the configuration when the account is issued. Newly added cameras stay private. Each grant is tied to its camera ID and a digest of its stream URL. Revoke and reissue affected accounts when changing a URL, removing a camera or reusing an ID. The companion refuses startup with a mismatched or outdated profile.
 
-Sign in using the account name and the contents of its key file. Each key is a reusable secret. Transfer it privately and keep it out of URLs, screenshots, shell arguments and logs. Access profiles live in a private directory beside the camera configuration, such as `cameras.toml.web-access/`. Profiles store key digests. Keep the actual key separately. Use **Sign out** on shared computers. Sessions expire after eight hours and end on server restart.
+Sign in using the account name and the contents of its key file. Each key is a reusable secret. Transfer it privately and keep it out of URLs, screenshots, shell arguments and logs. Access profiles live in a private directory beside the camera configuration, such as `cameras.toml.web-access/`. Profiles store key digests. Keep the actual key separately. Use **Sign out** on shared computers. Sessions expire after eight hours and end on server restart. Each account can use two to eight sessions depending on the number of accounts. Signing in at the limit replaces that account’s oldest session. The companion allows four active video transfers in total. With multiple accounts, each can use up to two transfers at a time.
 
 Restart just the companion after adding accounts. To revoke one, use the command below. New requests from that account are rejected. Playback already in progress may have buffered data. Revocation cannot recall a downloaded clip. Remove saved copies of the retired key.
 
@@ -60,6 +60,7 @@ Leave that session open and visit [127.0.0.1:8976](http://127.0.0.1:8976/) on th
 - Click a tile to focus it. Scroll to zoom, click the magnification to reset and use **Back** or **Esc** to return. The full-screen control is available where the browser supports it.
 - On a wall taller than the screen, use **Shift + wheel**, the paging buttons or touch scrolling to reach the other cameras.
 - Open **Events** from a focused camera with event access or press **E**. The up and down arrows move between events and the left and right arrows change clips. **Live** or **Esc** returns to your camera and zoom. Exit browser full screen first if needed.
+- For an event with multiple clips, drag the timeline to any recorded moment. Amber marks show gaps. Release to seek. With the timeline focused, use the arrow keys for one second, **Page Up** and **Page Down** for ten seconds or **Home** and **End** for either end. Playback skips gaps and avoids replaying overlaps.
 - While watching or paused, scroll over the recording or use **+** and **−** to zoom. Drag the picture to pan and click the magnification or press **0** to see the full frame again. Zoom follows you between clips in the same event. Some browsers show the full picture in their native full-screen player and restore your zoom on exit. Downloads always contain the original frame.
 - Turn on **Motion** to highlight current recorder activity, then choose which cameras should light up. The choices reset when you reload the page or sign out. Continuous mode labels this control **Recorder**. It produces no external notifications.
 - With zone permission, focus a camera to edit the full frame. **Motion test** checks the draft against recent movement using the recorder’s detection threshold. Only counts and the result go to the browser. Saving affects detection on the running motion recorder. If another editor has saved a change, reload the zones and redraw the pending edits.

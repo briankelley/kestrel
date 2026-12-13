@@ -80,7 +80,7 @@ For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `fi
 
 By default the recorder continuously copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Choose **Refresh** or press **F5** to update the list while keeping your place.
 
-If video arrives but no segment closes for a minute, Kestrel drains and reconnects that camera. Other cameras continue independently. Check the camera's keyframe interval and the recording disk if this happens repeatedly. A camera that intentionally sends keyframes more than a minute apart can hit this limit.
+If video arrives but no segment closes for a minute, Kestrel drains and reconnects that camera. If the recorder cannot establish a start time or length for a segment, it also reconnects that camera. It drops the untimed motion segment or leaves an unfinished continuous file for inspection. Other cameras continue independently. Check the camera's keyframe interval and the recording disk if this happens repeatedly. A camera that intentionally sends keyframes more than a minute apart can hit this limit.
 
 ### Motion events
 
@@ -115,7 +115,7 @@ Higher sensitivity requires fewer changed pixels. **Save zones** or **Ctrl+S** a
 
 **Motion test** checks the current draft against the two most recent comparisons from the running recorder, including while you drag. **Would trigger** means both comparisons detected enough change. **Ignored** means movement fell outside the watched area. Select **Show recent movement** for green marks inside watched areas and orange marks elsewhere. These marks show the recent samples and can trail fast movement in the live picture. Testing leaves your saved zones and actual recording decisions alone. The test needs a matching motion recorder and a fresh feed.
 
-Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. An ID and a digest of the stream URL identify the camera. Changing the URL starts with a fresh mask. If a second editor changes the zones, reopen them before saving your changes. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
+The recorder and viewer follow the configuration file selected at startup, even if a symbolic link changes later. Restart both to switch configurations. Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. An ID and a digest of the stream URL identify the camera. Changing the URL starts with a fresh mask. If a second editor changes the zones, reopen them before saving your changes. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
 
 ### Check recorder health
 
@@ -127,7 +127,7 @@ Select **Alert** next to a camera to highlight its label and the bell for eight 
 
 ### Storage and recovery
 
-Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder finishes journaled writes and deletions when it starts in motion mode. In-memory footage and unfinished copies may be lost.
+Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes previously journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording never selects new clips for expiration. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
