@@ -604,7 +604,10 @@ fn opaque_clips_support_ranges_and_reject_replacement() -> Result<()> {
     assert_eq!(res.body, b"0123456789");
     assert_eq!(res.headers["accept-ranges"], "bytes");
     assert_eq!(res.headers["content-type"], "video/mp4");
-    assert!(!res.headers["content-disposition"].contains("private-a"));
+    assert_eq!(
+        res.headers["content-disposition"],
+        r#"inline; filename="kestrel-a-19700101T000140.000Z.mp4""#
+    );
     let head = server
         .request(&format!("HEAD {clip}"), &all, None, &[])?
         .expect(200);

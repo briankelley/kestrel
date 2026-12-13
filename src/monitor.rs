@@ -73,14 +73,15 @@ fn timestamp(status: Option<&CameraStatus>, now: u64) -> String {
     status
         .and_then(|s| s.last_motion)
         .filter(|&t| t <= now)
-        .and_then(|t| chrono::DateTime::from_timestamp(i64::try_from(t).ok()?, 0))
-        .map(|t| {
-            let local = t.with_timezone(&chrono::Local);
-            if chrono::Local::now().date_naive() == local.date_naive() {
-                local.format("%H:%M:%S").to_string()
-            } else {
-                local.format("%b %d").to_string()
-            }
+        .and_then(|t| glib::DateTime::from_unix_local(i64::try_from(t).ok()?).ok())
+        .and_then(|local| {
+            let today = glib::DateTime::now_local().ok()?;
+            let same_day =
+                today.year() == local.year() && today.day_of_year() == local.day_of_year();
+            local
+                .format(if same_day { "%H:%M:%S" } else { "%b %d" })
+                .ok()
+                .map(|s| s.to_string())
         })
         .unwrap_or_else(|| "—".to_owned())
 }

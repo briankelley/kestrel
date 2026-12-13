@@ -26,6 +26,7 @@ const MAX_EVENTS: usize = 50;
 pub struct Catalog {
     by_camera: Mutex<HashMap<usize, HashMap<String, Clip>>>,
     compatible: Mutex<VecDeque<Conversion>>,
+    converter: Mutex<()>,
 }
 
 struct Conversion {
@@ -41,7 +42,7 @@ impl Catalog {
         }
     }
 
-    pub fn compatible(&self, cam: &Camera, id: &str, source: File) -> Result<File> {
+    pub fn compatible(&self, cam: &Camera, id: &str, source: File) -> Result<Option<File>> {
         // Called only after access and file identity are checked, even on
         // cache hits. Serialize fallbacks off the HTTP runtime. A browser can
         // then seek with byte ranges without repeating a costly conversion.
@@ -56,27 +57,47 @@ impl Catalog {
             m.mtime(),
             m.mtime_nsec()
         );
+        self.cached_or_convert(key, || super::compat::convert(&source, cam))
+    }
+
+    // A conversion can take seconds. Keep cached seeks and original clips
+    // responsive, and leave other readers available for ordinary playback.
+    fn cached_or_convert(
+        &self,
+        key: String,
+        convert: impl FnOnce() -> Result<File>,
+    ) -> Result<Option<File>> {
         let mut cache = self
             .compatible
             .lock()
             .map_err(|_| anyhow::anyhow!("Unavailable"))?;
-        let item = if let Some(i) = cache.iter().position(|v| v.key == key) {
+        let entry = if let Some(i) = cache.iter().position(|v| v.key == key) {
             let mut hit = cache.remove(i).context("Missing entry")?;
             hit.accessed = Instant::now();
             hit
         } else {
-            let file = super::compat::convert(&source, cam)?;
+            let _guard = match self.converter.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+                Err(_) => anyhow::bail!("Conversion unavailable"),
+            };
+            drop(cache);
+            let file = convert()?;
+            cache = self
+                .compatible
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Unavailable"))?;
             Conversion {
                 key,
                 file,
                 accessed: Instant::now(),
             }
         };
-        // try_clone would share file offsets between simultaneous range reads.
-        let output = File::open(format!("/proc/self/fd/{}", item.file.as_raw_fd()))?;
-        cache.push_front(item);
+        // Reopen instead of sharing offsets between simultaneous range reads.
+        let output = File::open(format!("/proc/self/fd/{}", entry.file.as_raw_fd()))?;
+        cache.push_front(entry);
         cache.truncate(3);
-        Ok(output)
+        Ok(Some(output))
     }
 
     pub fn list(&self, cfg: &Config, camera: usize, sample: bool) -> Result<Value> {
@@ -123,7 +144,13 @@ impl Catalog {
         Ok(json!({"events":events}))
     }
 
-    pub fn file(&self, cfg: &Config, camera: usize, sample: bool, id: &str) -> Result<File> {
+    pub fn file(
+        &self,
+        cfg: &Config,
+        camera: usize,
+        sample: bool,
+        id: &str,
+    ) -> Result<(File, String)> {
         let clip = self
             .by_camera
             .lock()
@@ -135,7 +162,16 @@ impl Catalog {
         } else {
             Archive::stream_reader(cfg, camera)?
         };
-        archive.open_clip(&clip)
+        let file = archive.open_clip(&clip)?;
+        let millis = (clip.start * 1000.).round() as i64;
+        let when =
+            glib::DateTime::from_unix_utc(millis.div_euclid(1000))?.format("%Y%m%dT%H%M%S")?;
+        let name = format!(
+            "kestrel-{}-{when}.{:03}Z.mp4",
+            cfg.camera[camera].id,
+            millis.rem_euclid(1000)
+        );
+        Ok((file, name))
     }
 }
 
@@ -164,7 +200,11 @@ fn span(range: &str, len: u64) -> Option<(u64, u64)> {
     (first <= last).then_some((first, last))
 }
 
-pub async fn stream(file: File, headers: &HeaderMap) -> Result<Response, StatusCode> {
+pub async fn stream(
+    file: File,
+    filename: &str,
+    headers: &HeaderMap,
+) -> Result<Response, StatusCode> {
     let mut file = tokio::fs::File::from_std(file);
     let len = file
         .metadata()
@@ -178,7 +218,7 @@ pub async fn stream(file: File, headers: &HeaderMap) -> Result<Response, StatusC
         .header(header::CONTENT_TYPE, "video/mp4")
         .header(
             header::CONTENT_DISPOSITION,
-            "inline; filename=\"kestrel-clip.mp4\"",
+            format!("inline; filename=\"{filename}\""),
         )
         .header(header::ACCEPT_RANGES, "bytes");
     let mut size = len;
@@ -210,6 +250,36 @@ pub async fn stream(file: File, headers: &HeaderMap) -> Result<Response, StatusC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_slow_conversion_does_not_hold_cached_seeks_or_queue_other_readers() -> Result<()> {
+        use std::io::{Read, Write};
+        let catalog = Catalog::default();
+        let make = || -> Result<File> {
+            let mut f = tempfile::tempfile()?;
+            f.write_all(b"fixture")?;
+            Ok(f)
+        };
+        let mut first = catalog.cached_or_convert("first".into(), make)?.unwrap();
+        let mut b = [0; 1];
+        first.read_exact(&mut b)?;
+        assert_eq!(&b, b"f");
+        let result = catalog.cached_or_convert("second".into(), || {
+            assert!(catalog
+                .cached_or_convert("third".into(), || panic!("two concurrent conversions"))?
+                .is_none());
+            let mut seek = catalog
+                .cached_or_convert("first".into(), || panic!("lost cache"))?
+                .unwrap();
+            seek.read_exact(&mut b)?;
+            assert_eq!(&b, b"f");
+            make()
+        })?;
+        assert!(result.is_some());
+        first.read_exact(&mut b)?;
+        assert_eq!(&b, b"i");
+        Ok(())
+    }
 
     #[test]
     fn quiet_cameras_keep_their_history_and_imported_clips_can_overlap() -> Result<()> {
@@ -253,7 +323,7 @@ mod tests {
             assert_eq!(event["start"], if sample { 103 } else { 100 });
             assert_eq!(event["clips"][0]["start"], 100.0);
             let id = event["clips"][0]["id"].as_str().unwrap();
-            assert_eq!(catalog.file(&cfg, 0, sample, id)?.metadata()?.len(), 6);
+            assert_eq!(catalog.file(&cfg, 0, sample, id)?.0.metadata()?.len(), 6);
             assert!(catalog.file(&cfg, 1, sample, id).is_err());
             assert_eq!(catalog.file(&changed, 0, sample, id).is_ok(), sample);
             assert_eq!(

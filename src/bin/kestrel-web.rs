@@ -431,23 +431,25 @@ async fn clip(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let file = tokio::task::spawn_blocking(move || {
+    let (file, filename) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let source = app
+        let (source, filename) = app
             .catalog
             .file(&app.config, index, app.sample, &handle)
             .map_err(|_| StatusCode::NOT_FOUND)?;
-        if route.as_str().ends_with("/compatible") {
+        let file = if route.as_str().ends_with("/compatible") {
             app.catalog
                 .compatible(&app.config.camera[index], &handle, source)
-                .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)
+                .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?
+                .ok_or(StatusCode::TOO_MANY_REQUESTS)?
         } else {
-            Ok(source)
-        }
+            source
+        };
+        Ok::<_, StatusCode>((file, filename))
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    media::stream(file, &headers).await
+    media::stream(file, &filename, &headers).await
 }
 
 fn routes(app: Shared) -> Router {

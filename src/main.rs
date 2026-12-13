@@ -334,9 +334,10 @@ fn main() -> anyhow::Result<()> {
     let r = review.clone();
     let lib = library.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
-        let now = chrono::Local::now().format("%H:%M:%S").to_string();
-        if clock.text() != now {
-            clock.set_text(&now);
+        if let Ok(now) = glib::DateTime::now_local().and_then(|t| t.format("%H:%M:%S")) {
+            if clock.text() != now {
+                clock.set_text(&now);
+            }
         }
         wa.tick();
         if let Some(m) = &status {

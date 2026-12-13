@@ -7,7 +7,7 @@ const time = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-dig
 const date = new Intl.DateTimeFormat(undefined, {month: "short", day: "numeric"});
 const timestamp = seconds => `${date.format(seconds * 1000)} · ${time.format(seconds * 1000)}`;
 let session = null, epoch = 0, tiles = [], focusTile = null, editor = null;
-let noticeTimer, clockTimer, eventRequest, selectedEvent, activeClip;
+let noticeTimer, clockTimer, eventRequest, selectedEvent, activeClip, accessCheck;
 let activityOn = false, activityRequest, activityTimer, highlightTimer;
 
 function notice(text) {
@@ -33,7 +33,7 @@ async function api(path, {body, method = "GET", controller = new AbortController
     if (response.status === 401 && session && start === epoch) signIn("Session expired. Sign in again.");
     if (!response.ok) throw new Error(String(response.status));
     let value = null;
-    if (response.status !== 204) {
+    if (response.status !== 204 && method !== "HEAD") {
       value = jpeg ? await response.blob() : await response.json();
     }
     if (start !== epoch) throw new Error("Session changed");
@@ -462,6 +462,26 @@ document.addEventListener("keydown", event => {
 });
 
 // Event playback never creates another camera connection.
+function durationLabel(seconds) {
+  const total = Math.max(1, Math.round(seconds));
+  const hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60;
+  return [hours && hours + "h", minutes && minutes + "m", total % 60 && total % 60 + "s"]
+    .filter(Boolean).join(" ");
+}
+
+// The catalog can return just the tail of an event. Native event timestamps
+// are rounded to whole seconds and imported clips may start before a trigger.
+function coverage(event) {
+  const clips = event.clips;
+  if (clips.at(-1).end <= event.end - 1 || clips.some((c, i) => i && c.start > clips[i - 1].end + 1)) {
+    return "Partial event";
+  }
+  if (clips[0].start >= event.start + 1) {
+    return "Last " + durationLabel(event.end - clips[0].start) + " of " + durationLabel(event.end - event.start);
+  }
+  return "";
+}
+
 function resetPlayer() {
   selectedEvent = null;
   activeClip = null;
@@ -471,73 +491,145 @@ function resetPlayer() {
   $("player").hidden = $("codec-warning").hidden = true;
   $("download-clip").removeAttribute("href");
   $("clips").replaceChildren();
-  $("event-time").textContent = "";
+  $("event-time").textContent = $("event-coverage").textContent = "";
 }
 
 function stopEvents() {
   eventRequest?.abort();
   eventRequest = null;
+  accessCheck?.abort();
+  accessCheck = null;
+  $("history").classList.remove("checking");
+  $("refresh").disabled = false;
+  $("event-note").textContent = "";
   $("event-list").replaceChildren();
   resetPlayer();
+}
+
+function updateClipControls(index) {
+  const count = selectedEvent.clips.length;
+  $("clips").selectedIndex = index;
+  $("previous-clip").hidden = $("next-clip").hidden = count === 1;
+  $("previous-clip").disabled = index === 0;
+  $("next-clip").disabled = index === count - 1;
+  $("event-time").textContent = timestamp(selectedEvent.clips[index].start);
 }
 
 function playClip(index, play) {
   const clip = selectedEvent.clips[index];
   const camera = $("camera").value;
-  const path = "/api" + cameraPath(camera) + "/clips/" + segment(clip.id);
-  activeClip = {camera, path, play, tried: false};
-  $("clips").selectedIndex = index;
-  $("download-clip").href = path;
+  const route = cameraPath(camera) + "/clips/" + segment(clip.id);
+  activeClip = {camera, id: clip.id, route, play, tried: false, start: clip.start};
+  updateClipControls(index);
+  $("download-clip").href = "/api" + route;
   $("codec-warning").hidden = true;
-  player.src = path;
+  player.src = "/api" + route;
   if (play) player.play().catch(() => {});
 }
 
-function chooseEvent(event, button, play) {
+function chooseEvent(event, button, play, keep = -1) {
   const old = $("event-list").querySelector("[aria-current]");
   old?.removeAttribute("aria-current");
   button.setAttribute("aria-current", "true");
   selectedEvent = event;
   $("player-message").hidden = true;
   $("player").hidden = false;
-  $("event-time").textContent = timestamp(event.start);
-  $("clips").replaceChildren();
-  event.clips.forEach((clip, index) => {
-    $("clips").add(new Option(`Clip ${index + 1} of ${event.clips.length} · ${time.format(clip.start * 1000)}`, index));
-  });
-  playClip(0, play);
+  $("event-coverage").textContent = coverage(event);
+  $("clips").replaceChildren(...event.clips.map((clip, i) =>
+    new Option(`${i + 1}/${event.clips.length} · ${time.format(clip.start * 1000)}`, i)));
+  if (keep >= 0 && !player.error) {
+    // Preserve the media element, including the fallback source and playhead.
+    updateClipControls(keep);
+    updatePlaybackTime();
+  } else {
+    playClip(Math.max(0, keep), play);
+  }
 }
+
+function updatePlaybackTime() {
+  if (activeClip && Number.isFinite(player.currentTime)) {
+    $("event-time").textContent = timestamp(activeClip.start + player.currentTime);
+  }
+}
+player.ontimeupdate = updatePlaybackTime;
 
 function eventsMessage(text) {
   $("player-message").hidden = false;
   $("player-message").textContent = text;
 }
 
+function eventButton(row) {
+  const button = document.createElement("button");
+  button.className = "event";
+  button.textContent = timestamp(row.start);
+  const duration = document.createElement("span");
+  duration.textContent = durationLabel(row.end - row.start);
+  if (coverage(row)) {
+    const tag = document.createElement("small");
+    tag.textContent = "Partial";
+    duration.append(tag);
+  }
+  button.append(duration);
+  button.onclick = () => chooseEvent(row, button, true);
+  return button;
+}
+
 async function loadEvents() {
-  stopEvents();
+  const camera = $("camera").value;
+  const refresh = activeClip?.camera === camera;
+  if (refresh) {
+    eventRequest?.abort();
+  } else {
+    stopEvents();
+    eventsMessage("Loading events…");
+  }
   const controller = new AbortController();
   eventRequest = controller;
-  eventsMessage("Loading events…");
+  $("event-note").textContent = "";
+  $("refresh").disabled = true;
   try {
-    const data = await api(cameraPath($("camera").value) + "/events", {controller});
+    const data = await api(cameraPath(camera) + "/events", {controller});
     if (controller !== eventRequest) return;
+    const list = $("event-list");
     const rows = data.events.filter(e => e.clips.length).sort((a, b) => b.start - a.start);
-    if (!rows.length) return eventsMessage("No motion events yet.");
-    for (const row of rows) {
-      const button = document.createElement("button");
-      button.className = "event";
-      button.textContent = timestamp(row.start);
-      const duration = document.createElement("span");
-      const seconds = Math.max(1, Math.round(row.end - row.start));
-      duration.textContent = seconds < 60 ? seconds + "s" : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-      button.append(duration);
-      button.onclick = () => chooseEvent(row, button, true);
-      $("event-list").append(button);
+    if (!rows.length) {
+      list.replaceChildren();
+      resetPlayer();
+      return eventsMessage("No motion events yet.");
     }
-    $("event-list").scrollTop = 0;
-    chooseEvent(rows[0], $("event-list").firstElementChild, false);
-  } catch {
-    if (controller === eventRequest) eventsMessage("Couldn’t load events. Try refreshing.");
+    // Resolve the current selection after the request. Playback may have
+    // advanced, and two imported events may include the same clip.
+    const sameClip = clip => clip.id === activeClip?.id;
+    const sameEvent = rows.find(row => row.start === selectedEvent?.start);
+    const matches = rows.filter(row => row.clips.some(sameClip));
+    const row = matches.includes(sameEvent) ? sameEvent : matches[0] || sameEvent || rows[0];
+    const keep = row.clips.findIndex(sameClip);
+    const old = list.querySelector("[aria-current]");
+    const offset = old ? old.offsetTop - list.scrollTop : 0;
+    const buttons = rows.map(eventButton);
+    const button = buttons[rows.indexOf(row)];
+    list.replaceChildren(...buttons);
+    chooseEvent(row, button, false, keep);
+    list.scrollTop = old && keep >= 0 ? button.offsetTop - offset : 0;
+    if (refresh && keep < 0) {
+      button.scrollIntoView({block: "nearest"});
+      $("event-note").textContent = "The selected clip is no longer in the recent list.";
+    }
+  } catch (error) {
+    if (controller !== eventRequest) return;
+    if (["403", "404"].includes(error.message)) {
+      stopEvents();
+      eventsMessage("Camera access changed. Sign in again.");
+    } else if (refresh) {
+      $("event-note").textContent = "Couldn’t refresh. Showing the previous list.";
+    } else {
+      eventsMessage("Couldn’t load events. Try refreshing.");
+    }
+  } finally {
+    if (controller === eventRequest) {
+      eventRequest = null;
+      $("refresh").disabled = false;
+    }
   }
 }
 
@@ -553,6 +645,9 @@ function showEvents() {
 $("events-tab").onclick = showEvents;
 $("camera").onchange = $("refresh").onclick = loadEvents;
 $("clips").onchange = () => playClip($("clips").selectedIndex, true);
+$("previous-clip").onclick = () => playClip($("clips").selectedIndex - 1, true);
+$("next-clip").onclick = () => playClip($("clips").selectedIndex + 1, true);
+$("retry-playback").onclick = () => playClip($("clips").selectedIndex, true);
 player.onended = () => {
   const index = $("clips").selectedIndex + 1;
   if (selectedEvent && index < selectedEvent.clips.length) playClip(index, true);
@@ -562,32 +657,48 @@ player.onloadedmetadata = () => {
   $("codec-warning").hidden = true;
   if (activeClip.resume > 0 && activeClip.resume < player.duration) player.currentTime = activeClip.resume;
 };
+
+function allowedEvents(grants, camera) {
+  return grants.username === session?.username && grants.cameras.some(c => c.id === camera && c.events);
+}
+
 player.onerror = async () => {
   const clip = activeClip, error = player.error;
   if (!clip || !error || (player.currentSrc && player.currentSrc !== player.src)) return;
-  const status = $("codec-warning");
-  status.hidden = false;
-  if (!clip.tried && [MediaError.MEDIA_ERR_DECODE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED].includes(error.code)) {
+  const convert = !clip.tried && [MediaError.MEDIA_ERR_DECODE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED].includes(error.code);
+  const play = clip.play || !player.paused;
+  const message = $("codec-message");
+  $("codec-warning").hidden = false;
+  $("retry-playback").hidden = true;
+  message.textContent = convert ? "Preparing browser playback…" : "Checking clip…";
+  try {
+    // Browsers can report missing or busy media as an unsupported codec.
+    // Probe the original only. A HEAD on the fallback can start a conversion.
+    const grants = await api("/cameras");
+    if (activeClip !== clip) return;
+    if (!allowedEvents(grants, clip.camera)) return signIn("Access changed. Sign in again.");
+    await api(clip.route, {method: "HEAD"});
+    if (activeClip !== clip) return;
+    if (!convert) {
+      message.textContent = "Playback unavailable. Retry or download the original clip.";
+      $("retry-playback").hidden = false;
+      return;
+    }
     clip.tried = true;
     clip.resume = player.currentTime;
-    const play = clip.play || !player.paused;
-    status.textContent = "Preparing browser playback…";
-    try {
-      // A rejected media request can look like an unsupported codec. Recheck
-      // access before requesting a conversion, and respect any new selection.
-      const grants = await api("/cameras");
-      if (activeClip !== clip) return;
-      if (grants.username !== session.username || !grants.cameras.some(c => c.id === clip.camera && c.events)) {
-        return signIn("Access changed. Sign in again.");
-      }
-      player.src = clip.path + "/compatible";
-      if (play && !document.hidden) player.play().catch(() => {});
-      return;
-    } catch {
-      if (activeClip !== clip) return;
+    player.src = "/api" + clip.route + "/compatible";
+    if (play && !document.hidden && !accessCheck) player.play().catch(() => {});
+  } catch (error) {
+    if (activeClip !== clip) return;
+    if (["403", "404"].includes(error.message)) {
+      $("download-clip").removeAttribute("href");
+      message.textContent = "This clip is no longer available. Refresh events.";
+    } else {
+      message.textContent = error.message === "429" ? "Playback is busy. Try again shortly."
+        : "Couldn’t reach this clip. Check your connection.";
+      $("retry-playback").hidden = false;
     }
   }
-  status.textContent = "This clip couldn’t play here. Download it to try another player.";
 };
 
 // Edit an independent draft on the full source frame. Zoom is restored on exit.
@@ -745,8 +856,34 @@ $("editor").onsubmit = async event => {
   }
 };
 
+// A buffered frame needs no network request. Recheck the session before
+// revealing it after a tab switch or a screen lock.
+async function resumeEvents() {
+  const controller = new AbortController();
+  accessCheck = controller;
+  try {
+    const grants = await api("/cameras", {controller});
+    if (accessCheck !== controller) return;
+    if (!allowedEvents(grants, $("camera").value)) return signIn("Access changed. Sign in again.");
+    $("history").classList.remove("checking");
+  } catch {
+    if (accessCheck === controller) signIn("Couldn’t verify access. Sign in again.");
+  } finally {
+    if (accessCheck === controller) accessCheck = null;
+  }
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) player.pause();
+  if (session && !$("history").hidden) {
+    if (document.hidden) {
+      accessCheck?.abort();
+      accessCheck = null;
+      $("history").classList.add("checking");
+    } else {
+      resumeEvents();
+    }
+  }
   syncPreviews();
 });
 openSession();

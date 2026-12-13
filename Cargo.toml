@@ -16,7 +16,6 @@ glib = "0.18"
 gst = { package = "gstreamer", version = "0.21", features = ["v1_22"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-chrono = "0.4"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 anyhow = "1"
 fs2 = "0.4"

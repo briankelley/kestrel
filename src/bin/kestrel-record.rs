@@ -132,9 +132,10 @@ impl Capture {
         let stem = format!(
             "{}-{}",
             cam.id,
-            chrono::Utc::now()
-                .timestamp_nanos_opt()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .context("Clock outside range")?
+                .as_nanos()
         );
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
         let motion = if let Some(sink) = pipe.by_name("detector") {

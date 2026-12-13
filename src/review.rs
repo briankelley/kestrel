@@ -13,8 +13,14 @@ use preview::{Previews, Scan};
 const PAGE: usize = 50;
 
 fn local(t: i64, format: &str) -> String {
-    chrono::DateTime::from_timestamp(t, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format(format).to_string())
+    in_zone(t, format, &glib::TimeZone::local())
+}
+
+fn in_zone(t: i64, format: &str, zone: &glib::TimeZone) -> String {
+    glib::DateTime::from_unix_utc(t)
+        .and_then(|d| d.to_timezone(zone))
+        .and_then(|local| local.format(format))
+        .map(|s| s.to_string())
         .unwrap_or_default()
 }
 fn title(s: &str) -> String {
@@ -26,7 +32,11 @@ fn title(s: &str) -> String {
 }
 fn stamp(t: f64) -> String {
     let sec = t.max(0.) as i64;
-    format!("{:02}:{:02}", sec / 60, sec % 60)
+    if sec >= 3600 {
+        format!("{}:{:02}:{:02}", sec / 3600, (sec % 3600) / 60, sec % 60)
+    } else {
+        format!("{:02}:{:02}", sec / 60, sec % 60)
+    }
 }
 
 /// New results can move a selection onto a different page. A growing event
@@ -334,8 +344,9 @@ impl Review {
         self.days.append_text("All dates");
         if let Some(a) = self.archive.borrow().as_ref() {
             let mut last = String::new();
+            let zone = glib::TimeZone::local();
             for event in &a.events {
-                let id = local(event.start, "%Y-%m-%d");
+                let id = in_zone(event.start, "%Y-%m-%d", &zone);
                 if id != last {
                     self.days
                         .append(Some(&id), &local(event.start, "%b %-d, %Y"));
@@ -472,15 +483,16 @@ impl Review {
         let day = self.days.active_id();
         let hour = self.hours.active_id();
         let mut visible = vec![];
+        let zone = glib::TimeZone::local();
         for (n, e) in db.iter().flat_map(|a| &a.events).enumerate() {
             if which > 0 && e.camera + 1 != which
                 || kind.as_ref().is_some_and(|k| k.as_str() != e.label)
                 || day
                     .as_ref()
-                    .is_some_and(|d| d.as_str() != local(e.start, "%Y-%m-%d"))
+                    .is_some_and(|d| d.as_str() != in_zone(e.start, "%Y-%m-%d", &zone))
                 || hour
                     .as_ref()
-                    .is_some_and(|h| h.as_str() != local(e.start, "%H"))
+                    .is_some_and(|h| h.as_str() != in_zone(e.start, "%H", &zone))
             {
                 continue;
             }
@@ -831,6 +843,16 @@ impl Review {
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_recordings_and_local_date_filters_use_consistent_times() {
+        assert_eq!(stamp(3599.9), "59:59");
+        assert_eq!(stamp(3601.), "1:00:01");
+        assert_eq!(stamp(86460.), "24:01:00");
+        let utc = glib::TimeZone::utc();
+        assert_eq!(in_zone(0, "%Y-%m-%d %H", &utc), "1970-01-01 00");
+        assert_eq!(in_zone(-1, "%Y-%m-%d %H", &utc), "1969-12-31 23");
+        assert_eq!(in_zone(0, "%-d", &utc), "1");
+    }
     #[test]
     fn refreshing_retains_the_same_event_across_page_boundaries() {
         let selected = Event {
