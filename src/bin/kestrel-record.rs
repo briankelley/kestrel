@@ -54,6 +54,7 @@ struct MuxWatch {
     progress: Option<Instant>,
     turned_over: bool,
     timed_out: bool,
+    invalid_timing: bool,
 }
 
 impl MuxWatch {
@@ -75,12 +76,13 @@ impl MuxWatch {
     }
 
     fn retry_delay(&self, next: &mut Duration) -> Duration {
-        let delay = if self.timed_out && !self.turned_over {
+        let failed = self.timed_out || self.invalid_timing;
+        let delay = if failed && !self.turned_over {
             *next
         } else {
             RETRY
         };
-        *next = if self.timed_out {
+        *next = if failed {
             (delay * 2).min(MAX_MUX_RETRY)
         } else {
             RETRY
@@ -90,9 +92,25 @@ impl MuxWatch {
 }
 
 struct Fragment {
-    start: f64,
-    wall: f64,
+    // An untimed open still owns a file until the matching close arrives.
+    timing: Option<(f64, f64)>,
     opened: Instant,
+}
+
+impl Fragment {
+    fn span(&self, end: Option<f64>, movie: Option<f64>, frame_ns: u64) -> Option<(f64, f64, f64)> {
+        let (start, wall) = self.timing?;
+        let length = movie.or_else(|| {
+            let end = end?;
+            // A single frame has identical first and last timestamps.
+            Some(if end == start {
+                frame_ns as f64 / 1e9
+            } else {
+                end - start
+            })
+        })?;
+        (length > 0. && length < 3600. && wall + length > wall).then_some((start, wall, length))
+    }
 }
 
 struct Capture {
@@ -254,6 +272,19 @@ impl Capture {
         let last = Duration::from_millis(self.last_buffer_ms.load(Ordering::Relaxed));
         self.origin.elapsed().saturating_sub(last) >= STALL_TIMEOUT
     }
+    fn invalid_timing(&mut self, cam: &Camera) {
+        if self.mux.invalid_timing {
+            return;
+        }
+        self.mux.invalid_timing = true;
+        if self.motion.is_some() {
+            eprintln!("{}: unusable video timestamps. Discarding untimed motion fragments and draining this camera.", cam.id);
+        } else {
+            self.incomplete = true;
+            eprintln!("{}: unusable video timestamps. Preserving unfinished files and draining this camera.", cam.id);
+        }
+        self.drain();
+    }
     fn poll(&mut self, output: &Output, cam: &Camera) -> Result<State> {
         let bus = self.pipeline.bus().context("Missing message bus")?;
         while let Some(m) = bus.pop() {
@@ -291,45 +322,50 @@ impl Capture {
                         continue;
                     }
                     let path = PathBuf::from(s.get::<String>("location")?);
-                    let stamp = s.get::<u64>("running-time")? as f64 / 1e9;
-                    let base = *self.start.get_or_insert_with(|| now() - stamp);
+                    let stamp = s
+                        .get::<u64>("running-time")
+                        .ok()
+                        .filter(|&ns| ns != u64::MAX)
+                        .map(|ns| ns as f64 / 1e9);
                     if opened {
+                        let timing = stamp.map(|start| {
+                            let base = *self.start.get_or_insert_with(|| now() - start);
+                            (start, base + start)
+                        });
+                        if timing.is_none() {
+                            self.invalid_timing(cam);
+                        }
                         self.fragments.insert(
                             path,
                             Fragment {
-                                start: stamp,
-                                wall: base + stamp,
+                                timing,
                                 opened: Instant::now(),
                             },
                         );
                     } else {
-                        let &Fragment { start, wall, .. } = self
+                        let fragment = self
                             .fragments
-                            .get(&path)
+                            .remove(&path)
                             .context("Unexpected fragment closure")?;
+                        let movie = duration::read_seconds(&path)
+                            .context("Cannot read a closed recording fragment. Check storage.")?;
+                        let Some((start, wall, length)) = fragment.span(
+                            stamp,
+                            movie,
+                            self.frame_duration_ns.load(Ordering::Relaxed),
+                        ) else {
+                            if let Some(motion) = &self.motion {
+                                motion.discard_untimed(&path)?;
+                            }
+                            self.invalid_timing(cam);
+                            continue;
+                        };
                         // Forced EOS can close a stalled GOP. It does not
                         // demonstrate that the camera can split unaided.
                         if self.drain_until.is_none() {
                             self.mux.closed(Instant::now());
                         }
-                        // With one frame the first and last timestamps coincide.
-                        // Fall back to the frame period reported by this input.
-                        let length = duration::movie_seconds(&path).unwrap_or_else(|| {
-                            if stamp == start {
-                                self.frame_duration_ns.load(Ordering::Relaxed) as f64 / 1e9
-                            } else {
-                                stamp - start
-                            }
-                        });
-                        if !(length > 0. && length < 3600.) {
-                            ensure!(self.motion.is_none(), "Invalid motion segment timing");
-                            eprintln!("{}: invalid timing. Preserving unfinished segment.", cam.id);
-                            self.incomplete = true;
-                            self.fragments.remove(&path);
-                            continue;
-                        }
                         if let Some(motion) = &mut self.motion {
-                            self.fragments.remove(&path);
                             // Several close messages can arrive together after
                             // a stall. Process older candidates before admission.
                             motion.flush(output.motion()?, cam, false)?;
@@ -357,7 +393,6 @@ impl Capture {
                             wall + length,
                             fs::metadata(&final_path)?.len(),
                         )?;
-                        self.fragments.remove(&path);
                     }
                 }
                 _ => {}
@@ -750,6 +785,36 @@ mod tests {
         assert_eq!(recovered.retry_delay(&mut delay), RETRY);
         assert_eq!(MuxWatch::default().retry_delay(&mut delay), RETRY);
         assert_eq!(delay, RETRY);
+    }
+
+    #[test]
+    fn invalid_timing_backs_off_and_metadata_errors_remain_distinct() -> Result<()> {
+        let mut delay = RETRY;
+        for expected in [10, 20, 40, 60, 60] {
+            let watch = MuxWatch {
+                invalid_timing: true,
+                ..MuxWatch::default()
+            };
+            assert_eq!(watch.retry_delay(&mut delay), Duration::from_secs(expected));
+        }
+        let fragment = Fragment {
+            timing: Some((10., 110.)),
+            opened: Instant::now(),
+        };
+        assert_eq!(fragment.span(None, Some(1.25), 0), Some((10., 110., 1.25)));
+        assert_eq!(
+            fragment.span(Some(10.), None, 100_000_000),
+            Some((10., 110., 0.1))
+        );
+        assert!(fragment.span(Some(10.), None, 0).is_none());
+        assert!(fragment.span(Some(9.), None, 0).is_none());
+        assert!(fragment.span(None, None, 0).is_none());
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("file");
+        assert!(duration::read_seconds(&path).is_err());
+        fs::write(&path, [0, 0, 0, 1, 0, 0, 0, 0])?;
+        assert_eq!(duration::read_seconds(&path)?, None);
+        Ok(())
     }
 
     #[test]

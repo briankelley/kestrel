@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     os::fd::AsRawFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -241,17 +241,26 @@ impl Motion {
         (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some(d.changes)
     }
 
+    fn take_closed(&self, path: &Path) -> Result<(File, PathBuf)> {
+        self.buffers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Motion buffer failed"))?
+            .remove(path)
+            .context("Missing motion fragment")
+    }
+
+    pub fn discard_untimed(&self, path: &Path) -> Result<()> {
+        // Drop only the matching closed anonymous file. Earlier selected
+        // fragments still have to reach the publisher during this drain.
+        self.take_closed(path).map(drop)
+    }
+
     pub fn push(&mut self, start: f64, duration: f64, mut segment: Segment) -> Result<()> {
         ensure!(
             self.waiting.len() < MAX_WAITING,
             "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
         );
-        let (file, name) = self
-            .buffers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Motion buffer failed"))?
-            .remove(&segment.path)
-            .context("Missing motion fragment")?;
+        let (file, name) = self.take_closed(&segment.path)?;
         segment.path = name;
         self.waiting.push_back(Pending {
             retry_since: None,
@@ -524,6 +533,108 @@ mod tests {
             },
             file: tempfile::tempfile()?,
         })
+    }
+
+    #[test]
+    fn bad_timestamps_drain_only_that_input_and_keep_other_confirmed_motion() -> Result<()> {
+        use super::super::{events, Capture, Config, Output, State, Store};
+        use std::{
+            fs,
+            io::Write,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("store"));
+        cfg.motion_only = true;
+        let store = Arc::new(Store::open(&cfg, false)?);
+        let lock = Arc::new(store.lock()?);
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
+        )?;
+        events::init(&db)?;
+        // Fixture mode skips the host disk reserve check. Exercise the real
+        // worker and use the stop flag to detect any global writer failure.
+        let stop = Arc::new(AtomicBool::new(true));
+        let output = Output::new(db, &cfg, store.clone(), lock.clone(), 1024, stop.clone())?;
+        stop.store(false, Ordering::Relaxed);
+        let feed = |cam: &Camera, name: &str| -> Result<Capture> {
+            // The idle appsrc supplies a real asynchronous EOS path. Drive
+            // the mux notifications explicitly to model malformed clocks.
+            let pipe = gst::parse_launch(
+                "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+            )?.downcast::<gst::Pipeline>().unwrap();
+            let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
+            let mut motion = synthetic();
+            let mut clip = pending(0.)?;
+            clip.segment.path = format!("{name}.part").into();
+            clip.file.write_all(b"selected")?;
+            motion.waiting.push_back(clip);
+            motion.detector.lock().unwrap().hits.push_back(2.);
+            capture.motion = Some(motion);
+            Ok(capture)
+        };
+        let mut bad = feed(&cfg.camera[0], "earlier")?;
+        let mut peer = feed(&cfg.camera[1], "peer")?;
+        let bus = bad.pipeline.bus().unwrap();
+        for (name, start, end) in [
+            ("backwards", Some(10_000_000_000u64), Some(9_000_000_000u64)),
+            ("unknown", Some(u64::MAX), None),
+            ("later", Some(11_000_000_000), Some(12_000_000_000)),
+        ] {
+            let mut file = tempfile::tempfile_in(temp.path())?;
+            file.write_all(b"data")?; // no movie duration
+            let location = format!("/proc/self/fd/{}", file.as_raw_fd());
+            bad.motion.as_ref().unwrap().buffers.lock().unwrap().insert(
+                PathBuf::from(&location),
+                (file, format!("{name}.part").into()),
+            );
+            for (event, time) in [
+                ("splitmuxsink-fragment-opened", start),
+                ("splitmuxsink-fragment-closed", end),
+            ] {
+                let mut fields = gst::Structure::builder(event)
+                    .field("location", &location)
+                    .build();
+                if let Some(time) = time {
+                    fields.set("running-time", time);
+                }
+                bus.post(
+                    gst::message::Element::builder(fields)
+                        .src(&bad.writer)
+                        .build(),
+                )?;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bad.poll(&output, &cfg.camera[0])? == State::Running {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(bad.mux.invalid_timing && !bad.mux.turned_over);
+        assert!(!bad.motion.as_ref().unwrap().pending());
+        assert_eq!(peer.poll(&output, &cfg.camera[1])?, State::Running);
+        assert!(peer.drain_until.is_none());
+        peer.drain();
+        while peer.poll(&output, &cfg.camera[1])? == State::Running {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        output.finish()?;
+        assert!(!stop.load(Ordering::Relaxed));
+        for name in ["earlier", "peer"] {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-{name}.mp4")))?,
+                b"selected"
+            );
+        }
+        assert_eq!(fs::read(store.media.join("motion-later.mp4"))?, b"data");
+        assert!(!store.media.join("motion-backwards.mp4").exists());
+        assert!(!store.media.join("motion-unknown.mp4").exists());
+        Ok(())
     }
 
     #[test]
