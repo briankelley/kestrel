@@ -40,8 +40,33 @@ pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) 
     Ok(limit.saturating_sub(reserved))
 }
 
+// Exact sqlite_schema definitions from the original journal and the later
+// shared query. Preserve even the trailing space left by its empty filter.
+const LEGACY_MOTION_VIEWS: [&str; 2] = [
+    "CREATE VIEW motion_events AS
+         WITH cuts AS (
+            SELECT *, CASE WHEN start_time <= LAG(end_time) OVER
+                (PARTITION BY camera ORDER BY start_time) + 1.0 THEN 0 ELSE 1 END AS new_event
+            FROM motion_clips WHERE state=1
+         ), numbered AS (
+            SELECT *, SUM(new_event) OVER (PARTITION BY camera ORDER BY start_time) AS batch FROM cuts
+         )
+         SELECT camera, MIN(start_time) AS start_time, MAX(end_time) AS end_time
+         FROM numbered GROUP BY camera,batch",
+    "CREATE VIEW motion_events AS WITH cuts AS (
+            SELECT camera,start_time,end_time, CASE WHEN start_time <= LAG(end_time) OVER
+                (PARTITION BY camera ORDER BY start_time) + 1.0 THEN 0 ELSE 1 END AS new_event
+            FROM motion_clips m WHERE state=1\x20
+         ), numbered AS (
+            SELECT *, SUM(new_event) OVER (PARTITION BY camera ORDER BY start_time) AS batch FROM cuts
+         )
+         SELECT camera, MIN(start_time) AS start_time, MAX(end_time) AS end_time
+         FROM numbered GROUP BY camera,batch",
+];
+
 pub(super) fn init(db: &Connection) -> Result<()> {
-    db.execute_batch(&format!(
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS motion_clips(
             path TEXT PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
             end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
@@ -52,10 +77,28 @@ pub(super) fn init(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS motion_disputes(
             path TEXT PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
             end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
-            modified TEXT NOT NULL, state INTEGER NOT NULL);
-         CREATE VIEW IF NOT EXISTS motion_events AS {};",
+            modified TEXT NOT NULL, state INTEGER NOT NULL);",
+    )?;
+    // DROP VIEW also drops attached triggers. Upgrade only a known Kestrel
+    // definition, without custom triggers, under the same write lock.
+    let upgrade: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+             WHERE type='view' AND name='motion_events' AND sql IN (?1,?2))
+         AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
+             WHERE type='trigger' AND tbl_name='motion_events' COLLATE NOCASE)
+         AND NOT EXISTS(SELECT 1 FROM temp.sqlite_schema
+             WHERE type='trigger' AND tbl_name='motion_events' COLLATE NOCASE)",
+        LEGACY_MOTION_VIEWS,
+        |row| row.get(0),
+    )?;
+    if upgrade {
+        tx.execute_batch("DROP VIEW main.motion_events;")?;
+    }
+    tx.execute_batch(&format!(
+        "CREATE VIEW IF NOT EXISTS main.motion_events AS {};",
         kestrel_wall::model::motion_events_sql(false)
     ))?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -547,6 +590,74 @@ mod tests {
             "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
         )?;
         init(db)
+    }
+
+    #[test]
+    fn startup_upgrades_both_legacy_motion_views_once() -> Result<()> {
+        for view in LEGACY_MOTION_VIEWS {
+            let db = Connection::open_in_memory()?;
+            db.execute_batch(
+                "CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state);
+                 INSERT INTO motion_clips VALUES
+                   ('gate',0,20,1),('gate',1,2,1),('gate',4,5,1),('gate',21,22,1);",
+            )?;
+            db.execute_batch(view)?;
+            let count = || {
+                db.query_row("SELECT count(*) FROM motion_events", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            };
+            assert_eq!(count()?, 3);
+            init(&db)?;
+            assert_eq!(count()?, 1);
+            let sql: String = db.query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE name='motion_events'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                sql,
+                format!(
+                    "CREATE VIEW motion_events AS {}",
+                    kestrel_wall::model::motion_events_sql(false)
+                )
+            );
+            let version = || db.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0));
+            let before = version()?;
+            init(&db)?;
+            assert_eq!(version()?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_preserves_custom_motion_views_tables_and_attached_triggers() -> Result<()> {
+        for custom in [
+            "CREATE TABLE motion_events(value); INSERT INTO motion_events VALUES(42);",
+            "CREATE VIEW motion_events AS SELECT 42 AS value;",
+        ] {
+            let db = Connection::open_in_memory()?;
+            db.execute_batch(custom)?;
+            init(&db)?;
+            let value: i64 = db.query_row("SELECT value FROM motion_events", [], |r| r.get(0))?;
+            assert_eq!(value, 42);
+        }
+        for kind in ["", "TEMP"] {
+            let db = Connection::open_in_memory()?;
+            db.execute_batch(LEGACY_MOTION_VIEWS[1])?;
+            db.execute_batch(&format!(
+                "CREATE TABLE audit(camera);
+                 CREATE {kind} TRIGGER custom INSTEAD OF INSERT ON main.Motion_events
+                 BEGIN INSERT INTO audit VALUES(NEW.camera); END;"
+            ))?;
+            init(&db)?;
+            db.execute_batch("INSERT INTO motion_events(camera) VALUES('gate')")?;
+            assert_eq!(
+                db.query_row("SELECT camera FROM audit", [], |r| r.get::<_, String>(0))?,
+                "gate"
+            );
+        }
+        Ok(())
     }
 
     fn source(dir: &Path, i: u32) -> Result<Segment> {

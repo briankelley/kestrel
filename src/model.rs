@@ -293,13 +293,18 @@ pub fn motion_events_sql(scoped: bool) -> String {
 }
 
 fn grouped_motion_sql(filter: &str) -> String {
+    // A nested clip can end before an earlier one. Compare with the furthest
+    // prior end, then assign all peers at a tied start to the same batch.
     format!(
         "WITH cuts AS (
-            SELECT camera,start_time,end_time, CASE WHEN start_time <= LAG(end_time) OVER
-                (PARTITION BY camera ORDER BY start_time) + 1.0 THEN 0 ELSE 1 END AS new_event
+            SELECT camera,start_time,end_time, CASE WHEN start_time <= MAX(end_time) OVER
+                (PARTITION BY camera ORDER BY start_time,end_time DESC
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+                + 1.0 THEN 0 ELSE 1 END AS new_event
             FROM motion_clips m WHERE state=1 {filter}
          ), numbered AS (
-            SELECT *, SUM(new_event) OVER (PARTITION BY camera ORDER BY start_time) AS batch FROM cuts
+            SELECT *, SUM(new_event) OVER
+                (PARTITION BY camera ORDER BY start_time RANGE UNBOUNDED PRECEDING) AS batch FROM cuts
          )
          SELECT camera, MIN(start_time) AS start_time, MAX(end_time) AS end_time
          FROM numbered GROUP BY camera,batch"
@@ -485,8 +490,11 @@ impl Archive {
                         return Ok(archive);
                     }
                     format!("({})", motion_events_sql(true))
-                } else if camera.is_some() && archive.has_table("motion_clips")? {
-                    format!("({})", grouped_motion_sql("AND m.camera=?2"))
+                } else if archive.has_table("motion_clips")? {
+                    // A read-only desktop may open a journal before a newer
+                    // recorder has upgraded the stored motion_events view.
+                    let scope = if camera.is_some() { "AND m.camera=?2" } else { "" };
+                    format!("({})", grouped_motion_sql(scope))
                 } else {
                     "motion_events".to_owned()
                 };
@@ -823,6 +831,62 @@ mod tests {
         let legacy = Archive::desktop(&cfg, true, false, Some(1))?;
         assert_eq!(legacy.events.len(), 1);
         assert_eq!(legacy.events[0].camera, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_and_tied_motion_uses_the_furthest_end_per_camera_and_scope() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        // Simulate a journal opened before its stored view has been upgraded.
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera,start_time REAL,end_time REAL,state);
+             CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM motion_clips;
+             INSERT INTO motion_clips VALUES
+               ('long','gate',0.25,20.25,1),('nested','gate',1,2,1),('later','gate',4,5,1),
+               ('adjacent','gate',21.25,22.25,1),('pending','gate',20,30,0),
+               ('retiring','gate',21,27,2),('other','garage',22,26,1),
+               ('short','gate',23.5,25,1),('tied','gate',23.5,35,1),
+               ('duplicate','gate',23.5,35,1),('tail','gate',32,37,1);
+             CREATE TABLE recordings AS SELECT * FROM motion_clips;
+             CREATE TABLE motion_origins(path TEXT PRIMARY KEY, source TEXT NOT NULL);",
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,?1 FROM motion_clips",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        let bounds = |archive: Archive| {
+            archive
+                .events
+                .iter()
+                .map(|e| (e.camera, e.start, e.end))
+                .collect::<Vec<_>>()
+        };
+        let expected = [(0, 23, 37), (0, 0, 23)];
+        let web = || Archive::camera_events(&cfg, true, 0, 50).map(bounds);
+        assert_eq!(
+            bounds(Archive::motion(&cfg)?),
+            [(0, 23, 37), (1, 22, 26), (0, 0, 23)]
+        );
+        assert_eq!(
+            bounds(Archive::desktop(&cfg, true, false, Some(0))?),
+            expected
+        );
+        assert_eq!(web()?, expected);
+        // A longer enclosing clip from another source can join these events
+        // on desktop. Its end must never affect the web running maximum.
+        db.execute_batch(
+            "INSERT INTO motion_clips VALUES ('previous','gate',1,40,1);
+             INSERT INTO recordings SELECT * FROM motion_clips WHERE path='previous';
+             INSERT INTO motion_origins VALUES ('previous','old stream');",
+        )?;
+        assert_eq!(
+            bounds(Archive::desktop(&cfg, true, false, Some(0))?),
+            [(0, 0, 40)]
+        );
+        assert_eq!(web()?, expected);
         Ok(())
     }
 
