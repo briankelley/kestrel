@@ -1,5 +1,5 @@
 //! Digital zoom in displayed video coordinates, independent of tile size.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct Zoom {
     steps: f64,
     // Distance from the enlarged image's origin to the viewport, in viewport units.

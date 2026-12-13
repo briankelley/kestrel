@@ -253,7 +253,7 @@ fn main() -> anyhow::Result<()> {
                     review.leave();
                     library.enter(camera, from_recorder.is_some());
                 }
-                hints.set_text("Space  Play / pause     /     ← →  Seek 10s     /     Esc  Back");
+                hints.set_text("Click or Space  Play / pause     /     Scroll to zoom     /     ← →  Seek 10s     /     Esc  Back");
                 wall.nav.hide();
                 wall.layout_button.hide();
             } else {

@@ -42,6 +42,13 @@ struct ZoomState {
 }
 
 impl ZoomState {
+    fn restore(&mut self, filter: &gst::Element, hw: bool, zoom: Zoom) {
+        self.zoom = zoom;
+        // GL accepts normalized coordinates now. Software crop gets its
+        // dimensions from this clip's first CAPS event, before preroll.
+        self.apply(filter, hw);
+    }
+
     fn editing(&mut self, filter: &gst::Element, hw: bool, editing: bool) {
         if self.editing != editing {
             self.editing = editing;
@@ -131,10 +138,16 @@ fn watch_software_crop(filter: &gst::Element, state: Arc<Mutex<ZoomState>>) -> R
 }
 
 impl Feed {
-    pub fn playback(config: &Config, cam: &Camera, file: File) -> Result<Self> {
+    pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let mut feed = Self::new(config, cam, Some(Path::new(&path)), false)?;
+        let mut feed = Self::new(config, cam, Some(Path::new(&path)), true)?;
         feed._clip = Some(file);
+        // Keep a single sample for the review player only. A paused sink may
+        // be showing a preroll frame ahead of the pipeline's clock.
+        feed.sink.set_property("enable-last-sample", true);
+        if let (Some(filter), Ok(mut state)) = (&feed.transform, feed.zoom.lock()) {
+            state.restore(filter, feed.hw, zoom);
+        }
         Ok(feed)
     }
 
@@ -234,6 +247,10 @@ impl Feed {
         }
     }
 
+    pub fn current_zoom(&self) -> Zoom {
+        self.zoom.lock().map(|state| state.zoom).unwrap_or_default()
+    }
+
     pub fn zoom(&mut self, steps: f64, pointer: (f64, f64)) -> Option<f64> {
         let filter = self.transform.as_ref()?;
         let aspect = self.aspect()?;
@@ -262,7 +279,7 @@ impl Feed {
             .pipeline
             .seek_simple(
                 gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                gst::ClockTime::from_mseconds((seconds.max(0.) * 1000.) as u64),
+                gst::ClockTime::from_nseconds((seconds.max(0.) * 1e9).round() as u64),
             )
             .is_ok();
         if accepted {
@@ -270,11 +287,16 @@ impl Feed {
         }
         accepted
     }
-    pub fn position(&self) -> f64 {
+    pub fn displayed_time(&self) -> Option<f64> {
+        let sample = self.sink.property::<Option<gst::Sample>>("last-sample")?;
+        let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
+        let pts = segment.to_stream_time(sample.buffer()?.pts()?)?;
+        Some(pts.nseconds() as f64 / 1e9)
+    }
+    pub fn position(&self) -> Option<f64> {
         self.pipeline
             .query_position::<gst::ClockTime>()
-            .map(|p| p.mseconds() as f64 / 1000.)
-            .unwrap_or(0.)
+            .map(|p| p.nseconds() as f64 / 1e9)
     }
     pub fn check(&mut self) -> Health {
         let bus = self.pipeline.bus().unwrap();
@@ -331,6 +353,74 @@ impl Drop for Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_zoom_applies_to_the_first_paused_frame_and_seek() -> Result<()> {
+        gst::init()?;
+        let mut zoom = Zoom::default();
+        zoom.scroll(4., (0.75, 0.25));
+        // Use the same normalized viewport across two different source sizes.
+        for (width, height) in [(640, 480), (320, 180)] {
+            let pipeline = gst::parse_launch(&format!(
+                "videotestsrc num-buffers=60 ! video/x-raw,format=BGRx,width={width},height={height},framerate=10/1 ! \
+                 videocrop name=zoom ! fakesink name=output sync=false"
+            ))?.downcast::<gst::Pipeline>().unwrap();
+            let filter = pipeline.by_name("zoom").unwrap();
+            let output = pipeline.by_name("output").unwrap();
+            let state = Arc::new(Mutex::new(ZoomState::default()));
+            watch_software_crop(&filter, state.clone())?;
+            state.lock().unwrap().restore(&filter, false, zoom);
+            let check = |expected: Zoom| -> Result<()> {
+                let (result, actual, _) = pipeline.state(gst::ClockTime::from_seconds(3));
+                result?;
+                anyhow::ensure!(actual == gst::State::Paused);
+                let frame = output
+                    .property::<Option<gst::Sample>>("last-sample")
+                    .context("No preroll")?;
+                let video = frame.caps().unwrap().structure(0).unwrap();
+                let [left, right, top, bottom] = expected.crop(width, height);
+                anyhow::ensure!(video.get::<i32>("width")? == width - left - right);
+                anyhow::ensure!(video.get::<i32>("height")? == height - top - bottom);
+                anyhow::ensure!(filter.property::<i32>("left") == left);
+                anyhow::ensure!(filter.property::<i32>("top") == top);
+                Ok(())
+            };
+            let result = (|| {
+                pipeline.set_state(gst::State::Paused)?;
+                check(zoom)?;
+                // Multiple wheel changes can be rendered with one seek. The
+                // pipeline should stay paused and keep the requested time.
+                let mut adjusted = zoom;
+                adjusted.scroll(2., (0.25, 0.75));
+                adjusted.scroll(2., (0.25, 0.75));
+                state.lock().unwrap().restore(&filter, false, adjusted);
+                let at = gst::ClockTime::from_seconds(1);
+                pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, at)?;
+                check(adjusted)?;
+                anyhow::ensure!(pipeline.query_position::<gst::ClockTime>() == Some(at));
+                Ok::<_, anyhow::Error>(())
+            })();
+            pipeline.set_state(gst::State::Null)?;
+            result?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restored_gl_zoom_sets_scale_and_offsets_before_playback() -> Result<()> {
+        gst::init()?;
+        let filter = gst::ElementFactory::make("gltransformation").build()?;
+        let mut zoom = Zoom::default();
+        zoom.scroll(4., (0.75, 0.25));
+        let mut state = ZoomState::default();
+        state.restore(&filter, true, zoom);
+        assert_eq!(state.zoom, zoom);
+        assert_eq!(filter.property::<f32>("scale-x"), 2.);
+        assert_eq!(filter.property::<f32>("scale-y"), 2.);
+        assert_eq!(filter.property::<f32>("translation-x"), -0.25);
+        assert_eq!(filter.property::<f32>("translation-y"), 0.25);
+        Ok(())
+    }
 
     #[test]
     fn software_crop_survives_a_smaller_stream_while_zoomed() -> Result<()> {

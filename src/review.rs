@@ -1,6 +1,8 @@
-use crate::{model::*, video::*, widgets::*};
+use crate::{model::*, video::*, widgets::*, zoom::Zoom};
 use gst::prelude::*;
-use gtk::{prelude::*, Box as BoxUi, Button, ComboBoxText, Label, ListBox, Orientation, Scale};
+use gtk::{
+    gdk, prelude::*, Box as BoxUi, Button, ComboBoxText, Label, ListBox, Orientation, Scale,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -76,6 +78,7 @@ struct Playback {
     camera: usize,
     active: usize,
     feed: Option<Feed>,
+    zoom: Zoom,
     seek: Option<f64>,
     paused: bool,
     finished: bool,
@@ -87,6 +90,7 @@ pub struct Review {
     cfg: Rc<Config>,
     holder: BoxUi,
     play: Button,
+    reset: Button,
     name: Label,
     time: Label,
     scale: Scale,
@@ -200,7 +204,16 @@ impl Review {
         class(&base, "tile");
         overlay.add(&base);
         overlay.add_overlay(&holder);
-        stage.pack_start(&overlay, true, true, 0);
+        let surface = gtk::EventBox::new();
+        surface.set_above_child(true);
+        surface.set_visible_window(false);
+        surface.add_events(
+            gdk::EventMask::SCROLL_MASK
+                | gdk::EventMask::SMOOTH_SCROLL_MASK
+                | gdk::EventMask::BUTTON_PRESS_MASK,
+        );
+        surface.add(&overlay);
+        stage.pack_start(&surface, true, true, 0);
         let bar = col(9);
         class(&bar, "playbar");
         stage.add(&bar);
@@ -217,6 +230,10 @@ impl Review {
         let time = label("", "clock");
         name.set_xalign(0.);
         line.pack_start(&name, true, true, 0);
+        let reset = button("undo", "1×", "Reset playback zoom");
+        class(&reset, "outline");
+        reset.set_no_show_all(true);
+        line.add(&reset);
         line.add(&time);
         let scale = Scale::with_range(Orientation::Horizontal, 0., 1., 0.1);
         scale.set_draw_value(false);
@@ -230,6 +247,7 @@ impl Review {
             cfg,
             holder,
             play,
+            reset,
             name,
             time,
             scale,
@@ -259,12 +277,41 @@ impl Review {
                 camera: 0,
                 active: 0,
                 feed: None,
+                zoom: Zoom::default(),
                 seek: None,
                 paused: true,
                 finished: false,
             }),
         });
         r.update_days(None);
+        let weak = Rc::downgrade(&r);
+        surface.connect_scroll_event(move |_, event| {
+            let steps = match event.direction() {
+                gdk::ScrollDirection::Up => 1.,
+                gdk::ScrollDirection::Down => -1.,
+                gdk::ScrollDirection::Smooth => -event.delta().1,
+                _ => 0.,
+            };
+            if let Some(review) = weak.upgrade() {
+                review.zoom(steps, event.position());
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&r);
+        surface.connect_button_press_event(move |_, event| {
+            if event.button() == 1 && event.event_type() == gdk::EventType::ButtonPress {
+                if let Some(review) = weak.upgrade() {
+                    review.toggle();
+                }
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&r);
+        r.reset.connect_clicked(move |_| {
+            if let Some(review) = weak.upgrade() {
+                review.zoom(-12., (0., 0.));
+            }
+        });
         let weak = Rc::downgrade(&r);
         r.refresh.connect_clicked(move |_| {
             if let Some(r) = weak.upgrade() {
@@ -700,6 +747,7 @@ impl Review {
     }
     fn clear(&self) {
         self.player.borrow_mut().feed = None;
+        self.reset.hide();
         for w in self.holder.children() {
             self.holder.remove(&w);
         }
@@ -750,6 +798,7 @@ impl Review {
             p.clips = clips;
             p.camera = e.camera;
             p.paused = false;
+            p.zoom = Zoom::default();
         }
         self.play.set_sensitive(true);
         let (index, offset) = {
@@ -768,14 +817,16 @@ impl Review {
             .borrow()
             .as_ref()
             .and_then(|a| a.open_clip(&p.clips[i]).ok());
-        let Some(mut f) =
-            file.and_then(|file| Feed::playback(&self.cfg, &self.cfg.camera[p.camera], file).ok())
-        else {
+        let Some(mut f) = file.and_then(|file| {
+            Feed::playback(&self.cfg, &self.cfg.camera[p.camera], file, p.zoom).ok()
+        }) else {
             drop(p);
             self.blank("Cannot open video");
             return;
         };
         self.holder.pack_start(&f.widget, true, true, 0);
+        p.zoom = f.current_zoom();
+        self.show_zoom(p.zoom.scale());
         f.widget.show();
         f.start();
         p.active = i;
@@ -787,8 +838,38 @@ impl Review {
         self.play
             .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
     }
+    fn show_zoom(&self, scale: f64) {
+        self.reset.set_visible(scale > 1.);
+        if scale > 1. {
+            self.reset.set_label(&format!("{scale:.1}×"));
+        }
+    }
+    fn zoom(&self, steps: f64, pointer: (f64, f64)) {
+        let mut p = self.player.borrow_mut();
+        if p.finished {
+            return;
+        }
+        let refresh = p.paused && p.seek.is_none();
+        let Some(feed) = p.feed.as_mut() else { return };
+        let Some(scale) = feed.zoom(steps, pointer) else {
+            return;
+        };
+        let zoom = feed.current_zoom();
+        // Request one new preroll on the next tick, even if several wheel
+        // events arrive. A pending scrub will already deliver a fresh frame.
+        if refresh && !feed.waiting() {
+            p.seek = feed.displayed_time().or_else(|| feed.position()).or_else(|| {
+                Some((self.scale.value() + p.clips[0].start - p.clips[p.active].start).max(0.))
+            });
+        }
+        p.zoom = zoom;
+        self.show_zoom(scale);
+    }
     pub fn toggle(&self) {
         let mut p = self.player.borrow_mut();
+        if p.feed.is_none() {
+            return;
+        }
         if p.finished && !p.clips.is_empty() {
             p.paused = false;
             drop(p);
@@ -901,7 +982,10 @@ impl Review {
             }
             Health::Running => {
                 let first = p.clips[0].start;
-                let t = p.clips[p.active].start - first + p.feed.as_ref().unwrap().position();
+                let Some(position) = p.feed.as_ref().and_then(Feed::position) else {
+                    return;
+                };
+                let t = p.clips[p.active].start - first + position;
                 self.scale.set_value(t);
                 self.time.set_text(&format!(
                     "{}  /  {}",
