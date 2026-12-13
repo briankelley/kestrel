@@ -107,6 +107,8 @@ struct App {
     access: access::Access,
     activity: Option<activity::Address>,
     status_cache: Arc<Mutex<Option<CachedStatus>>>,
+    probe_slots: Arc<Semaphore>,
+    camera_probes: Vec<Arc<Semaphore>>,
     previews: preview::Previews,
     catalog: media::Catalog,
     readers: Arc<Semaphore>,
@@ -361,6 +363,50 @@ async fn settings(
     Ok(([(header::ETAG, etag)], Json(current)).into_response())
 }
 
+// Score only the supplied draft against this camera's latest comparison.
+// The raw change masks stay inside the server, independent of saved settings.
+async fn zone_test(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+    Path(id): Path<String>,
+    Json(draft): Json<zones::Settings>,
+) -> WebResult<Json<Value>> {
+    let index = app.authorize(&user, &id, Permission::Zones)?;
+    if !app.config.motion_only {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let address = app.activity.clone().ok_or(StatusCode::NOT_FOUND)?;
+    let camera = app.camera_probes[index]
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let slot = app
+        .probe_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    tokio::task::spawn_blocking(move || {
+        // Even a cancelled HTTP request holds its slots until the read ends.
+        let _permits = (slot, camera);
+        draft
+            .validate()
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let sample = address
+            .probe(index)
+            .and_then(|probe| probe.read())
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let score = sample.score(&draft);
+        Ok(Json(json!({
+            "changed": score.changed,
+            "ignored": score.ignored,
+            "threshold": score.threshold,
+            "triggered": score.triggered,
+        })))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
 async fn set_zones(
     State(app): State<Shared>,
     Extension(user): Extension<access::Profile>,
@@ -461,6 +507,7 @@ fn routes(app: Shared) -> Router {
         .route("/api/cameras/{id}/clips/{clip}", get(clip))
         .route("/api/cameras/{id}/clips/{clip}/compatible", get(clip))
         .route("/api/cameras/{id}/zones", get(settings).put(set_zones))
+        .route("/api/cameras/{id}/zone-test", post(zone_test))
         .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
     Router::new()
         .route(
@@ -539,6 +586,12 @@ async fn main() -> Result<()> {
             .then(|| activity::Address::new(&path, &cfg))
             .transpose()?,
         status_cache: Arc::default(),
+        probe_slots: Arc::new(Semaphore::new(4)),
+        camera_probes: cfg
+            .camera
+            .iter()
+            .map(|_| Arc::new(Semaphore::new(1)))
+            .collect(),
         zone_paths: cfg
             .camera
             .iter()

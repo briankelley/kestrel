@@ -106,8 +106,10 @@ fn main() -> anyhow::Result<()> {
     top.set_height_request(60);
     root.pack_start(&top, false, false, 0);
     top.add(&icon("logo", 31));
-    top.add(&label("Kestrel", "brand"));
-    top.add(&divider());
+    let brand = label("Kestrel", "brand");
+    let brand_rule = divider();
+    top.add(&brand);
+    top.add(&brand_rule);
     let tabs = row(4);
     let live = button(
         "wall",
@@ -144,10 +146,28 @@ fn main() -> anyhow::Result<()> {
             .connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
         Rc::new(RefCell::new(panel))
     });
-    top.add(&divider());
+    let clock_rule = divider();
+    top.add(&clock_rule);
     let clock = label("", "clock");
     top.add(&clock);
     top.add(&divider());
+    let time_label = clock.clone();
+    top.connect_size_allocate(move |bar, rect| {
+        // Reserve room for camera navigation and a visible exit at all times.
+        let compact = rect.width() < 1240;
+        for w in [&brand, &time_label] {
+            w.set_visible(!compact);
+        }
+        for w in [&brand_rule, &clock_rule] {
+            w.set_visible(!compact);
+        }
+        bar.set_spacing(if compact { 6 } else { 12 });
+        if compact {
+            class(bar, "compact")
+        } else {
+            bar.style_context().remove_class("compact")
+        }
+    });
     class(&full, "outline");
     top.add(&full);
     let window_controls = row(0);
@@ -173,6 +193,7 @@ fn main() -> anyhow::Result<()> {
     bottom.add(&wall.mode);
     spacer(&bottom);
     let hints = label(WALL_HINTS, "foot");
+    hints.set_ellipsize(gtk::pango::EllipsizeMode::End);
     {
         let hints = hints.clone();
         wall.editor.panel.connect_visible_notify(move |panel| {

@@ -1,9 +1,13 @@
 //! An editor on top of the existing wall feed. The camera continues to play at
 //! its original framing and the recorder only sees a new mask after Save.
 use crate::widgets::*;
+mod preview;
 use gtk::{cairo, gdk, prelude::*, Button, Label};
+use kestrel_wall::activity::Probe;
 use kestrel_wall::zones::{self, SaveOutcome, Settings, Zone};
+use preview::Preview;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
@@ -55,6 +59,10 @@ fn rect((x, y): Point, (u, v): Point, exclude: bool) -> Zone {
     }
 }
 
+fn usable(z: &Zone) -> bool {
+    z.w >= 1. / zones::WIDTH as f64 && z.h >= 1. / zones::HEIGHT as f64
+}
+
 #[derive(Default)]
 struct Draft {
     path: PathBuf,
@@ -95,6 +103,17 @@ impl Draft {
         Ok(outcome)
     }
 
+    fn preview(&self, exclude: bool) -> Cow<'_, Settings> {
+        let mut settings = Cow::Borrowed(&self.settings);
+        if let Some((from, to)) = self.drag {
+            let zone = rect(from, to, exclude);
+            if usable(&zone) {
+                settings.to_mut().zones.push(zone);
+            }
+        }
+        settings
+    }
+
     fn remember(&mut self) {
         if self.history.len() >= 64 {
             self.history.remove(0);
@@ -116,6 +135,8 @@ pub struct Editor {
     summary: Label,
     feedback: Label,
     sensitivity: gtk::Scale,
+    controls: gtk::ScrolledWindow,
+    test: Preview,
     draft: RefCell<Draft>,
     exclude: Cell<bool>,
     aspect: Cell<Option<f64>>,
@@ -144,7 +165,7 @@ impl Editor {
                 | gdk::EventMask::BUTTON1_MOTION_MASK
                 | gdk::EventMask::SCROLL_MASK,
         );
-        let panel = col(15);
+        let panel = col(10);
         class(&panel, "zone-panel");
         let header = row(10);
         let title = copy("", "zone-camera");
@@ -157,10 +178,15 @@ impl Editor {
         panel.add(&header);
         panel.add(&title);
         panel.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        panel.add(&copy(
-            "Drag on the picture to add a zone. Right-click a zone to remove it.",
-            "zone-copy",
-        ));
+        // Keep actions and warnings reachable even at a short window height
+        // or with large desktop fonts. Only the tools can scroll.
+        let controls = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        controls.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        controls.set_propagate_natural_width(true);
+        let body = col(10);
+        controls.add(&body);
+        panel.pack_start(&controls, true, true, 0);
+        body.add(&copy("Drag to draw. Right-click to remove.", "zone-copy"));
         let tools = row(6);
         tools.set_homogeneous(true);
         let watch = button("zones", "Watch", "Detect motion in this area");
@@ -170,43 +196,62 @@ impl Editor {
             tools.add(b);
         }
         class(&ignore, "ignore");
-        panel.add(&tools);
+        body.add(&tools);
         let summary = copy("", "footstrong");
-        panel.add(&summary);
+        body.add(&summary);
         let actions = row(8);
         let undo = button("undo", "Undo", "Undo last zone edit  (Ctrl+Z)");
         let clear = button("clear", "Clear all", "Restore full-frame detection");
         actions.add(&undo);
         spacer(&actions);
         actions.add(&clear);
-        panel.add(&actions);
-        panel.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        body.add(&actions);
+        body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let line = row(8);
         line.add(&label("Sensitivity", "evtitle"));
         spacer(&line);
         let value = label("", "zone-camera");
         line.add(&value);
-        panel.add(&line);
+        body.add(&line);
         let sensitivity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1., 100., 1.);
         sensitivity.set_draw_value(false);
         sensitivity.set_can_focus(true);
-        sensitivity.set_tooltip_text(Some("Sensitivity  (← →)"));
         sensitivity.set_round_digits(0);
-        panel.add(&sensitivity);
-        panel.add(&copy(
-            "Higher values detect smaller movements. The default is 50.",
-            "zone-copy",
+        body.add(&sensitivity);
+        let explanation = copy("Higher values detect smaller changes.", "zone-copy");
+        body.add(&explanation);
+        sensitivity.set_tooltip_text(Some(
+            "Higher values detect smaller changes. Use ← and → to adjust.",
         ));
-        panel.pack_start(&col(0), true, true, 0);
+        let test = Preview::new();
+        body.add(&test.panel);
+        body.pack_start(&col(0), true, true, 0);
         let feedback = copy("", "zone-warning");
+
+        let description = copy(
+            if sample {
+                "Sample preview only. Live settings stay unchanged."
+            } else if motion {
+                "Saves take effect in a few seconds. Clips keep the full picture."
+            } else {
+                "Saved zones apply when motion recording is enabled."
+            },
+            "zone-copy",
+        );
+        body.add(&description);
+        panel.connect_size_allocate(move |panel, rect| {
+            let small = rect.height() < 600;
+            panel.set_spacing(if small { 6 } else { 10 });
+            body.set_spacing(if small { 6 } else { 10 });
+            explanation.set_visible(!small);
+            description.set_visible(!small || sample || !motion);
+            if small {
+                class(panel, "compact")
+            } else {
+                panel.style_context().remove_class("compact")
+            }
+        });
         panel.add(&feedback);
-        panel.add(&copy(if sample {
-            "Sample preview only. Live settings stay unchanged."
-        } else if motion {
-            "Applies to Kestrel motion recording within a few seconds. Clips keep the full picture."
-        } else {
-            "Saved zones apply when motion recording is enabled."
-        }, "zone-copy"));
         let buttons = row(6);
         let cancel = button(
             "back",
@@ -240,6 +285,8 @@ impl Editor {
             summary,
             feedback,
             sensitivity,
+            controls,
+            test,
             draft: RefCell::new(Draft::default()),
             exclude: Cell::new(false),
             aspect: Cell::new(None),
@@ -278,6 +325,13 @@ impl Editor {
             value.set_text(&amount.to_string());
             if let Some(editor) = weak.upgrade() {
                 editor.draft.borrow_mut().settings.sensitivity = amount;
+                editor.update_test();
+            }
+        });
+        let weak = Rc::downgrade(&e);
+        e.test.mark.connect_toggled(move |_| {
+            if let Some(e) = weak.upgrade() {
+                e.surface.queue_draw();
             }
         });
         let weak = Rc::downgrade(&e);
@@ -317,7 +371,8 @@ impl Editor {
         e
     }
 
-    pub fn open(&self, name: &str, path: PathBuf) {
+    pub fn open(&self, name: &str, path: PathBuf, probe: Option<Probe>) {
+        self.test.start(probe);
         let draft = Draft::load(path);
         let sensitivity = draft.settings.sensitivity;
         *self.draft.borrow_mut() = draft;
@@ -329,6 +384,7 @@ impl Editor {
         }
         self.sensitivity.set_value(sensitivity as f64);
         self.aspect.set(None);
+        self.controls.vadjustment().set_value(0.);
         self.panel.show();
         self.surface.show();
         self.tool(false);
@@ -337,6 +393,7 @@ impl Editor {
     }
 
     pub fn close(&self) {
+        self.test.stop();
         self.panel.hide();
         self.surface.hide();
         self.aspect.set(None);
@@ -350,6 +407,7 @@ impl Editor {
         }
         if let Err(error) = d.settings.validate() {
             self.feedback.set_text(&error.to_string());
+            self.feedback.show();
             return false;
         }
         let result = d.save();
@@ -368,6 +426,7 @@ impl Editor {
             Err(_) => {
                 self.feedback
                     .set_text("Could not save zones. Check the settings directory.");
+                self.feedback.show();
                 false
             }
         }
@@ -377,6 +436,19 @@ impl Editor {
         if self.aspect.replace(aspect) != aspect {
             self.draft.borrow_mut().drag = None;
             self.refresh();
+        }
+        if self.test.poll() {
+            self.update_test();
+        }
+    }
+
+    fn update_test(&self) {
+        self.test.score(
+            &self.draft.borrow().preview(self.exclude.get()),
+            self.aspect.get().is_some(),
+        );
+        if self.test.mark.is_active() {
+            self.surface.queue_draw();
         }
     }
 
@@ -430,17 +502,21 @@ impl Editor {
         } else {
             warning
         });
-        self.save.set_sensitive(!self.sample && warning.is_empty());
+        self.feedback.set_visible(!self.feedback.text().is_empty());
+        self.save
+            .set_sensitive(!self.sample && d.drag.is_none() && warning.is_empty());
+        self.update_test();
         self.surface.queue_draw();
     }
 
     pub fn undo(&self) {
         {
             let mut d = self.draft.borrow_mut();
-            if let Some(zones) = d.history.pop() {
-                d.settings.zones = zones;
+            if d.drag.take().is_none() {
+                if let Some(zones) = d.history.pop() {
+                    d.settings.zones = zones;
+                }
             }
-            d.drag = None;
         }
         self.refresh();
     }
@@ -483,7 +559,7 @@ impl Editor {
             }
             d.drag = None;
             let z = rect(start, point, self.exclude.get());
-            if z.w >= 1. / zones::WIDTH as f64 && z.h >= 1. / zones::HEIGHT as f64 {
+            if usable(&z) {
                 d.remember();
                 d.settings.zones.push(z);
             }
@@ -497,6 +573,7 @@ impl Editor {
         cr.translate(f.left, f.top);
         cr.rectangle(0., 0., f.w, f.h);
         cr.clip();
+        self.test.draw(cr, f, &d.preview(self.exclude.get()));
         let draft = d.drag.map(|(a, b)| rect(a, b, self.exclude.get()));
         for z in d.settings.zones.iter().chain(draft.iter()) {
             let (r, g, b) = if z.exclude {
@@ -537,6 +614,21 @@ impl Editor {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_drag_can_be_scored_without_committing_the_zone() {
+        let mut draft = Draft {
+            drag: Some(((0., 0.), (0.5, 1.))),
+            ..Default::default()
+        };
+        let mut sample = kestrel_wall::changes::Sample::default();
+        sample.current[..10].fill(255);
+        sample.previous = sample.current;
+        assert!(sample.score(&draft.preview(false)).triggered);
+        assert!(!sample.score(&draft.preview(true)).triggered);
+        assert!(draft.settings.zones.is_empty());
+        draft.drag = Some(((0., 0.), (0.0001, 0.0001)));
+        assert!(draft.preview(false).zones.is_empty());
+    }
     #[test]
     fn old_drafts_cannot_replace_changes_from_another_editor() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -407,6 +407,10 @@ fn grants_are_checked_per_camera_and_action() -> Result<()> {
     let saved =
         json!({"sensitivity":73, "zones":[{"x":0.25,"y":0.5,"w":0.5,"h":0.5,"exclude":false}]});
     server.get(zones, &guest)?.expect(404);
+    // A continuous recorder has no motion comparisons to test.
+    server
+        .request("POST /api/cameras/a/zone-test", &op, Some(&saved), &[])?
+        .expect(404);
     let initial = server.get(zones, &op)?;
     let tag = initial.headers["etag"].clone();
     assert_eq!(initial.json()?["sensitivity"], 50);
@@ -437,6 +441,71 @@ fn grants_are_checked_per_camera_and_action() -> Result<()> {
     fs::write(&profile, toml::to_string(&grant)?)?;
     server.get(zones, &op)?.expect(401);
     server.get("/api/cameras", &guest)?.expect(200);
+    Ok(())
+}
+
+#[test]
+fn zone_test_scores_only_an_authorized_draft_and_never_publishes_it() -> Result<()> {
+    let f = Fixture::new()?;
+    let text = fs::read_to_string(&f.config)?;
+    fs::write(&f.config, format!("motion_only=true\n{text}"))?;
+    let editor = f.issue("editor", &["--live", "a,b", "--zones", "a"])?;
+    let guest = f.issue("guest", &["--live", "a", "--events", "a"])?;
+    let server = f.server(false)?;
+    let editor = server.login("editor", &editor)?;
+    let guest = server.login("guest", &guest)?;
+    let route = "POST /api/cameras/a/zone-test";
+    let test = |cookie, body: &Value| server.request(route, cookie, Some(body), &[]);
+    let full = json!({"sensitivity":50, "zones":[]});
+    test("", &full)?.expect(401);
+    test(&guest, &full)?.expect(404);
+    server
+        .request("POST /api/cameras/b/zone-test", &editor, Some(&full), &[])?
+        .expect(404);
+    server
+        .request(route, &editor, Some(&full), &[("Origin", "")])?
+        .expect(403);
+    test(&editor, &json!({"sensitivity":0, "zones":[]}))?.expect(422);
+    test(&editor, &full)?.expect(503);
+
+    let cfg = Config::load(&f.config)?;
+    let source = activity::Address::new(&f.config, &cfg)?
+        .probe(0)?
+        .listen()?;
+    let (stop, done) = mpsc::channel::<()>();
+    let publisher = thread::spawn(move || -> Result<()> {
+        let mut sample = kestrel_wall::changes::Sample::default();
+        sample.current[..5].fill(255);
+        sample.previous = sample.current;
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            done.recv_timeout(Duration::from_millis(10))
+        {
+            source.publish(|| Some(sample))?;
+        }
+        Ok(())
+    });
+    let zones = "/api/cameras/a/zones";
+    let tag = server.get(zones, &editor)?.expect(200).headers["etag"].clone();
+    assert_eq!(
+        test(&editor, &full)?.json()?,
+        json!({"changed":40,"ignored":0,"threshold":35,"triggered":true})
+    );
+    let ignore_left = json!({"sensitivity":50,"zones":[
+        {"x":0,"y":0,"w":0.5,"h":1,"exclude":true}
+    ]});
+    assert_eq!(
+        test(&editor, &ignore_left)?.json()?,
+        json!({"changed":0,"ignored":40,"threshold":35,"triggered":false})
+    );
+    assert_eq!(
+        test(&editor, &json!({"sensitivity":1,"zones":[]}))?.json()?,
+        json!({"changed":40,"ignored":0,"threshold":68,"triggered":false})
+    );
+    drop(stop);
+    publisher.join().unwrap()?;
+    test(&editor, &full)?.expect(503);
+    assert_eq!(server.get(zones, &editor)?.expect(200).headers["etag"], tag);
+    assert!(!f.zone_path("a")?.exists());
     Ok(())
 }
 
@@ -693,6 +762,9 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     assert_eq!(list["cameras"][0]["zones"], false);
     server.get("/api/activity", &session)?.expect(404);
     let data = json!({"sensitivity":70, "zones":[]});
+    server
+        .request("POST /api/cameras/a/zone-test", &session, Some(&data), &[])?
+        .expect(404);
     server
         .request("PUT /api/cameras/a/zones", &session, Some(&data), &[])?
         .expect(404);

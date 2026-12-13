@@ -442,9 +442,19 @@ fn main() -> Result<()> {
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
     let output = Output::new(db, &cfg, store.clone(), limit, stop.clone())?;
     // A status channel failure never interferes with recording.
-    let status = Address::new(&path, &cfg)
-        .and_then(|addr| addr.listen())
-        .ok();
+    let address = Address::new(&path, &cfg).ok();
+    let status = address.as_ref().and_then(|a| a.listen().ok());
+    let probes = if cfg.motion_only {
+        (0..sources.len())
+            .map(|i| {
+                address
+                    .as_ref()
+                    .and_then(|a| a.probe(i).and_then(|p| p.listen()).ok())
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     if status.is_none() {
         eprintln!("Local recorder status unavailable");
     }
@@ -533,6 +543,17 @@ fn main() -> Result<()> {
                         eprintln!("{}: stream ended. Retrying in 10 seconds.", s.cam.id);
                     }
                 }
+            }
+        }
+        for (s, probe) in sources.iter().zip(&probes) {
+            if let Some(probe) = probe {
+                let _ = probe.publish(|| {
+                    let feed = s.feed.as_ref()?;
+                    if feed.drain_until.is_some() {
+                        return None;
+                    }
+                    feed.motion.as_ref()?.sample()
+                });
             }
         }
         if let Some(server) = &status {

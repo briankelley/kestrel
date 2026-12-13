@@ -1,7 +1,11 @@
-//! Read-only recorder status. Linux abstract sockets go away with the listener.
+//! Read-only recorder status and per-camera change masks for testing zones.
+//! Linux abstract sockets go away with the listener.
 //! Each client waits for one fresh packet. The recorder never reads a request.
-use crate::model::Config;
-use anyhow::{ensure, Result};
+use crate::{
+    changes::{Sample, BYTES},
+    model::Config,
+};
+use anyhow::{ensure, Context, Result};
 use nix::{
     errno::Errno,
     fcntl::{fcntl, FcntlArg, OFlag},
@@ -26,6 +30,8 @@ use std::{
 };
 
 const MAX_PACKET: usize = 4096;
+const SAMPLE_BYTES: usize = 2 * BYTES;
+const _: () = assert!(SAMPLE_BYTES <= MAX_PACKET);
 const READERS_PER_TICK: usize = 8;
 const FLAGS: SockFlag = SockFlag::SOCK_CLOEXEC.union(SockFlag::SOCK_NONBLOCK);
 
@@ -69,6 +75,16 @@ pub struct Server {
     cameras: usize,
 }
 
+/// One camera's draft-zone data, independent of the status channel.
+#[derive(Clone)]
+pub struct Probe {
+    addr: UnixAddr,
+}
+
+pub struct ProbeServer {
+    listener: OwnedFd,
+}
+
 fn endpoint() -> Result<OwnedFd> {
     Ok(socket(
         AddressFamily::Unix,
@@ -78,11 +94,69 @@ fn endpoint() -> Result<OwnedFd> {
     )?)
 }
 
+fn bound(addr: &UnixAddr) -> Result<OwnedFd> {
+    let listener = endpoint()?;
+    bind(listener.as_raw_fd(), addr)?;
+    listen(&listener, Backlog::new(16)?)?;
+    Ok(listener)
+}
+
+fn connected(addr: &UnixAddr) -> Result<OwnedFd> {
+    let client = endpoint()?;
+    connect(client.as_raw_fd(), addr)?;
+    Ok(client)
+}
+
 fn check_peer(fd: &OwnedFd) -> Result<()> {
     ensure!(
         getsockopt(fd, PeerCredentials)?.uid() == Uid::effective().as_raw(),
         "Unexpected recorder status peer"
     );
+    Ok(())
+}
+
+fn receive_packet<'a>(client: &OwnedFd, data: &'a mut [u8]) -> Result<&'a [u8]> {
+    check_peer(client)?;
+    shutdown(client.as_raw_fd(), Shutdown::Write)?;
+    // Leave margin for kernel timer granularity within a 750 ms read budget.
+    setsockopt(client, ReceiveTimeout, &TimeVal::milliseconds(650))?;
+    fcntl(client, FcntlArg::F_SETFL(OFlag::empty()))?;
+    let n = recv(client.as_raw_fd(), data, MsgFlags::empty())?;
+    ensure!(n > 0, "Recorder data unavailable");
+    // Callers provide one extra byte to catch an oversized valid prefix.
+    ensure!(n < data.len(), "Oversized recorder packet");
+    Ok(&data[..n])
+}
+
+/// No allocation or payload work until the first verified reader. A missing
+/// sample closes all pending readers for this tick without sending a packet.
+fn send_updates(listener: &OwnedFd, encode: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<()> {
+    let mut encode = Some(encode);
+    let mut packet = Vec::new();
+    for _ in 0..READERS_PER_TICK {
+        let client = match accept4(listener, FLAGS) {
+            Ok(client) => client,
+            Err(Errno::EAGAIN) => break,
+            Err(Errno::EINTR | Errno::ECONNABORTED) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if check_peer(&client).is_err() {
+            continue;
+        }
+        if let Some(encode) = encode.take() {
+            encode(&mut packet)?;
+            ensure!(packet.len() <= MAX_PACKET, "Recorder packet too large");
+        }
+        if !packet.is_empty() {
+            // SOCK_SEQPACKET sends atomically. Disconnected or slow clients
+            // miss this update without affecting capture or other readers.
+            let _ = send(
+                client.as_raw_fd(),
+                &packet,
+                MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -126,33 +200,37 @@ impl Address {
     }
 
     pub fn listen(&self) -> Result<Server> {
-        let listener = endpoint()?;
-        bind(listener.as_raw_fd(), &self.addr)?;
-        listen(&listener, Backlog::new(16)?)?;
         Ok(Server {
-            listener,
+            listener: bound(&self.addr)?,
             cameras: self.cameras,
+        })
+    }
+
+    pub fn probe(&self, camera: usize) -> Result<Probe> {
+        ensure!(camera < self.cameras, "Invalid probe camera");
+        let mut hash = Sha256::new();
+        hash.update(
+            self.addr
+                .as_abstract()
+                .context("Missing recorder address")?,
+        );
+        hash.update((camera as u64).to_be_bytes());
+        let name = format!("kestrel-probe-v1-{:x}", hash.finalize());
+        Ok(Probe {
+            addr: UnixAddr::new_abstract(name.as_bytes())?,
         })
     }
 
     /// Call off the UI thread. A full queue fails immediately. Only the single
     /// packet receive can block, so a stalled peer cannot extend the timeout.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let client = endpoint()?;
-        connect(client.as_raw_fd(), &self.addr)?;
-        self.receive(client)
+        self.receive(connected(&self.addr)?)
     }
 
     fn receive(&self, client: OwnedFd) -> Result<Snapshot> {
-        check_peer(&client)?;
-        shutdown(client.as_raw_fd(), Shutdown::Write)?;
-        setsockopt(&client, ReceiveTimeout, &TimeVal::milliseconds(750))?;
-        fcntl(&client, FcntlArg::F_SETFL(OFlag::empty()))?;
-        // One extra byte distinguishes an oversized packet with a valid prefix.
         let mut data = [0u8; MAX_PACKET + 1];
-        let n = recv(client.as_raw_fd(), &mut data, MsgFlags::empty())?;
-        ensure!((1..=MAX_PACKET).contains(&n), "Invalid status packet size");
-        let snapshot: Snapshot = serde_json::from_slice(&data[..n])
+        let packet = receive_packet(&client, &mut data)?;
+        let snapshot: Snapshot = serde_json::from_slice(packet)
             .map_err(|_| anyhow::anyhow!("Invalid recorder status"))?;
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
         Ok(snapshot)
@@ -163,30 +241,48 @@ impl Server {
     /// Called from the capture loop. Encode at most once and only on demand.
     pub fn publish(&self, snapshot: &Snapshot) -> Result<()> {
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
-        let mut packet = Vec::new();
-        for _ in 0..READERS_PER_TICK {
-            let client = match accept4(&self.listener, FLAGS) {
-                Ok(client) => client,
-                Err(Errno::EAGAIN) => break,
-                Err(Errno::EINTR | Errno::ECONNABORTED) => continue,
-                Err(err) => return Err(err.into()),
-            };
-            if check_peer(&client).is_err() {
-                continue;
+        send_updates(&self.listener, |packet| {
+            serde_json::to_writer(packet, snapshot)?;
+            Ok(())
+        })
+    }
+}
+
+impl Probe {
+    pub fn listen(&self) -> Result<ProbeServer> {
+        Ok(ProbeServer {
+            listener: bound(&self.addr)?,
+        })
+    }
+
+    /// Call off the UI thread. The only payload is two packed change masks.
+    pub fn read(&self) -> Result<Sample> {
+        Self::receive(connected(&self.addr)?)
+    }
+
+    fn receive(client: OwnedFd) -> Result<Sample> {
+        let mut data = [0u8; SAMPLE_BYTES + 1];
+        let packet = receive_packet(&client, &mut data)?;
+        ensure!(packet.len() == SAMPLE_BYTES, "Invalid change mask length");
+        let (previous, current) = packet.split_at(BYTES);
+        Ok(Sample {
+            previous: previous.try_into()?,
+            current: current.try_into()?,
+        })
+    }
+}
+
+impl ProbeServer {
+    /// Called once per capture poll. Only fetch a sample for an active editor.
+    pub fn publish(&self, current: impl FnOnce() -> Option<Sample>) -> Result<()> {
+        send_updates(&self.listener, |packet| {
+            if let Some(sample) = current() {
+                packet.reserve_exact(SAMPLE_BYTES);
+                packet.extend_from_slice(&sample.previous);
+                packet.extend_from_slice(&sample.current);
             }
-            if packet.is_empty() {
-                serde_json::to_writer(&mut packet, snapshot)?;
-                ensure!(packet.len() <= MAX_PACKET, "Recorder status too large");
-            }
-            // SOCK_SEQPACKET sends atomically. Disconnected or slow clients
-            // miss this update without affecting capture or other readers.
-            let _ = send(
-                client.as_raw_fd(),
-                &packet,
-                MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT,
-            );
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -227,6 +323,76 @@ camera = [
             ],
             pending: usize::MAX,
         }
+    }
+
+    #[test]
+    fn probes_are_scoped_to_one_camera_and_independent_of_status() -> Result<()> {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Probe>();
+        let addr = address(&config()?)?;
+        assert!(addr.probe(2).is_err());
+        assert!(addr.probe(usize::MAX).is_err());
+        let a = addr.probe(0)?;
+        let b = addr.probe(1)?;
+        let first = a.listen()?;
+        assert!(a.listen().is_err());
+        assert!(addr.snapshot().is_err());
+        assert!(b.read().is_err());
+        let second = b.listen()?;
+        let b_reader = connected(&b.addr)?;
+        first.publish(|| panic!("No editor on this camera"))?;
+        let a_reader = connected(&a.addr)?;
+        let a_another = connected(&a.addr)?;
+        let mut moving = Sample::default();
+        moving.previous[0] = 0x20;
+        moving.current[BYTES - 1] = 0x40;
+        second.publish(|| Some(moving))?;
+        first.publish(|| Some(Sample::default()))?;
+        assert_eq!(Probe::receive(b_reader)?, moving);
+        assert_eq!(Probe::receive(a_reader)?, Sample::default());
+        assert_eq!(Probe::receive(a_another)?, Sample::default());
+
+        let status = addr.listen()?;
+        let status_reader = connected(&addr.addr)?;
+        first.publish(|| panic!("Status readers never request change masks"))?;
+        drop(first);
+        drop(second);
+        assert!(a.read().is_err());
+        status.publish(&snapshot(2))?;
+        assert_eq!(addr.receive(status_reader)?, snapshot(2));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_probe_read_succeeds_and_no_sample_never_replays_old_data() -> Result<()> {
+        let probe = address(&config()?)?.probe(1)?;
+        let server = probe.listen()?;
+        let client = probe.clone();
+        let reader = thread::spawn(move || client.read());
+        while !reader.is_finished() {
+            server.publish(|| Some(Sample::default()))?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(reader.join().unwrap()?, Sample::default());
+        let one = connected(&probe.addr)?;
+        let two = connected(&probe.addr)?;
+        server.publish(|| None)?;
+        for client in [one, two] {
+            let error = Probe::receive(client).unwrap_err();
+            assert!(error.to_string().contains("unavailable"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn change_masks_require_both_exact_length_planes_in_one_packet() -> Result<()> {
+        for len in [BYTES, SAMPLE_BYTES - 1, SAMPLE_BYTES + 1, MAX_PACKET + 20] {
+            let (sender, client) =
+                socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
+            send(sender.as_raw_fd(), &vec![0u8; len], MsgFlags::MSG_NOSIGNAL)?;
+            assert!(Probe::receive(client).is_err());
+        }
+        Ok(())
     }
 
     #[test]

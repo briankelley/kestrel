@@ -271,9 +271,17 @@ impl Wall {
         if let Some(feed) = &mut tile.feed {
             feed.editing(true);
         }
+        let probe = if self.cfg.motion_only && !self.sample {
+            kestrel_wall::activity::Address::new(&self.config_path, &self.cfg)
+                .and_then(|a| a.probe(i))
+                .ok()
+        } else {
+            None
+        };
         self.editor.open(
             &cam.name,
             kestrel_wall::zones::camera_path(&self.config_path, cam),
+            probe,
         );
     }
 

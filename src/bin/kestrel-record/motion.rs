@@ -3,7 +3,10 @@
 use super::{publish::Publisher, Camera};
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
-use kestrel_wall::zones::{self, Settings};
+use kestrel_wall::{
+    changes::{CompiledMask, Sample},
+    zones::{self, Settings},
+};
 use nix::sys::statfs::{statfs, TMPFS_MAGIC};
 
 use std::{
@@ -18,6 +21,7 @@ use std::{
 const BEFORE: f64 = 5.;
 const AFTER: f64 = 10.;
 const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
+const SAMPLE_LIFETIME: Duration = Duration::from_secs(2);
 // Bound fragments retained outside the writer, even on a burst of unusually
 // short segments. Give the writer time to drain during the six-second EOS wait.
 const MAX_WAITING: usize = 4;
@@ -25,13 +29,13 @@ const WRITER_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Detector {
     previous: Vec<u8>,
-    changed: bool,
+    changes: Sample,
+    comparisons: u8,
     hits: VecDeque<f64>,
     last_frame: Option<Instant>,
     last_motion: Option<u64>,
     settings: Settings,
-    mask: Vec<bool>,
-    threshold: usize,
+    mask: CompiledMask,
 }
 
 impl Default for Detector {
@@ -39,12 +43,12 @@ impl Default for Detector {
         let settings = Settings::default();
         Self {
             previous: Vec::new(),
-            changed: false,
+            changes: Sample::default(),
+            comparisons: 0,
             hits: VecDeque::new(),
             last_frame: None,
             last_motion: None,
-            mask: vec![true; PIXELS],
-            threshold: settings.threshold(),
+            mask: CompiledMask::new(&settings),
             settings,
         }
     }
@@ -55,15 +59,16 @@ impl Detector {
         if settings == self.settings {
             return;
         }
-        self.mask = settings.mask();
-        let active = self.mask.iter().filter(|&&on| on).count();
-        // Very small zones must be able to trigger. Keep the previous threshold
-        // for ordinary coverage and cap it at a quarter of the watched pixels.
-        self.threshold = settings.threshold().min(active.div_ceil(4).max(1));
+        self.mask = CompiledMask::new(&settings);
         self.settings = settings;
-        self.changed = false;
-        self.previous.clear();
+        self.reset_comparisons();
+    }
+
+    fn reset_comparisons(&mut self) {
         // Preserve earlier hits so editing a zone cannot truncate an event.
+        self.previous.clear();
+        self.changes = Sample::default();
+        self.comparisons = 0;
     }
 
     // Use the pipeline's running time, like splitmuxsink's fragment messages.
@@ -79,30 +84,44 @@ impl Detector {
 
     fn observe(&mut self, frame: &[u8], time: f64) {
         if frame.len() != PIXELS {
+            self.reset_comparisons();
             return;
         }
+        if self
+            .last_frame
+            .is_some_and(|at| at.elapsed() > SAMPLE_LIFETIME)
+        {
+            self.reset_comparisons();
+        }
         self.last_frame = Some(Instant::now());
-        // Ignore small per-pixel noise. Require two successive changes to
-        // reject a single exposure adjustment or isolated compression glitch.
-        let count = self
-            .previous
-            .iter()
-            .zip(frame)
-            .zip(&self.mask)
-            .filter(|((a, b), enabled)| **enabled && a.abs_diff(**b) >= 24)
-            .take(self.threshold)
-            .count();
-        let changed = count == self.threshold;
-        if changed && self.changed {
+        if self.previous.is_empty() {
+            self.previous.extend_from_slice(frame);
+            return;
+        }
+        // Keep changed bits even outside watch zones so a draft can be
+        // tested on the same two comparisons. Grayscale stays in this detector.
+        self.changes.previous = self.changes.current;
+        for ((byte, before), after) in self
+            .changes
+            .current
+            .iter_mut()
+            .zip(self.previous.as_chunks::<8>().0)
+            .zip(frame.as_chunks::<8>().0)
+        {
+            *byte = 0;
+            for bit in 0..8 {
+                *byte |= u8::from(before[bit].abs_diff(after[bit]) >= 24) << bit;
+            }
+        }
+        self.previous.copy_from_slice(frame);
+        self.comparisons = (self.comparisons + 1).min(2);
+        if self.comparisons == 2 && self.mask.score(&self.changes).triggered {
             self.hits.push_back(time);
             self.last_motion = Some(super::now() as u64);
             if self.hits.len() > 2048 {
                 self.hits.pop_front();
             }
         }
-        self.changed = changed;
-        self.previous.clear();
-        self.previous.extend_from_slice(frame);
     }
 
     fn overlaps(&self, start: f64, end: f64) -> bool {
@@ -186,7 +205,9 @@ impl Motion {
             .context("Missing detector input")?
             .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
                 if let (Some(buf), Ok(mut d)) = (info.buffer(), state.lock()) {
-                    d.observe_buffer(pad, buf);
+                    if d.observe_buffer(pad, buf).is_none() {
+                        d.reset_comparisons();
+                    }
                 }
                 gst::PadProbeReturn::Ok
             })
@@ -202,6 +223,11 @@ impl Motion {
         if let Ok(mut d) = self.detector.lock() {
             d.configure(settings.clone());
         }
+    }
+
+    pub fn sample(&self) -> Option<Sample> {
+        let d = self.detector.lock().ok()?;
+        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some(d.changes)
     }
 
     pub fn push(&mut self, start: f64, mut segment: Segment) -> Result<()> {
@@ -308,6 +334,166 @@ impl Motion {
 mod tests {
     use super::*;
 
+    fn synthetic() -> Motion {
+        Motion {
+            buffers: Buffers::default(),
+            detector: Arc::default(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn unsaved_scores_do_not_change_hits_and_reload_needs_two_new_comparisons() {
+        let motion = synthetic();
+        let excluded = Settings {
+            zones: vec![zones::Zone {
+                x: 0.,
+                y: 0.,
+                w: 0.5,
+                h: 1.,
+                exclude: true,
+            }],
+            ..Settings::default()
+        };
+        let all = Settings::default();
+        let dark = vec![10; PIXELS];
+        let mut patch = dark.clone();
+        patch[..35].fill(34); // exactly the default threshold and minimum contrast
+        patch[35..].fill(33); // just below the contrast cutoff
+        let observe = |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, time);
+        motion.configure(&excluded);
+        assert!(motion.sample().is_none());
+        observe(&dark, 0.);
+        observe(&patch, 1.);
+        assert!(motion.sample().is_none());
+        observe(&dark, 2.);
+        let sample = motion.sample().unwrap();
+        let saved = sample.score(&excluded);
+        let draft = sample.score(&all);
+        assert_eq!(
+            (saved.changed, saved.ignored, saved.triggered),
+            (0, 35, false)
+        );
+        assert_eq!(
+            (draft.changed, draft.ignored, draft.triggered),
+            (35, 0, true)
+        );
+        assert_eq!(&sample.current[..6], &[255, 255, 255, 255, 7, 0]);
+        assert_eq!(sample.current, sample.previous);
+        assert!(motion.detector.lock().unwrap().hits.is_empty());
+        motion.configure(&excluded);
+        assert_eq!(motion.sample(), Some(sample));
+        motion.configure(&all);
+        assert!(motion.sample().is_none());
+        observe(&patch, 3.);
+        observe(&dark, 4.);
+        assert!(motion.sample().is_none());
+        assert!(motion.detector.lock().unwrap().hits.is_empty());
+        observe(&patch, 5.);
+        assert!(motion.sample().unwrap().score(&all).triggered);
+        motion.configure(&excluded);
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.detector.lock().unwrap().hits, [5.]);
+    }
+
+    #[test]
+    fn stale_invalid_or_failed_detectors_have_no_sample() {
+        let motion = synthetic();
+        let observe = |value, time| {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[value; PIXELS], time)
+        };
+        observe(0, 0.);
+        observe(255, 1.);
+        observe(0, 2.);
+        assert!(motion.sample().is_some());
+        motion.detector.lock().unwrap().last_frame = Some(Instant::now() - Duration::from_secs(3));
+        assert!(motion.sample().is_none());
+        observe(255, 3.);
+        observe(0, 4.);
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.detector.lock().unwrap().hits, [2.]);
+        observe(255, 5.);
+        assert!(motion.sample().is_some());
+        motion.detector.lock().unwrap().observe(&[], 6.);
+        assert!(motion.sample().is_none());
+        let detector = motion.detector.clone();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = detector.lock().unwrap();
+            panic!("synthetic detector failure");
+        });
+        assert!(motion.detector.is_poisoned());
+        assert!(motion.sample().is_none());
+    }
+
+    #[test]
+    fn packed_scores_match_the_original_per_pixel_hit_rule() {
+        for settings in [
+            Settings::default(),
+            Settings {
+                zones: vec![],
+                sensitivity: 1,
+            },
+            Settings {
+                zones: vec![zones::Zone {
+                    x: 0.,
+                    y: 0.,
+                    w: 7. / zones::WIDTH as f64,
+                    h: 1. / zones::HEIGHT as f64,
+                    exclude: false,
+                }],
+                sensitivity: 50,
+            },
+            Settings {
+                zones: vec![zones::Zone {
+                    x: 0.75,
+                    y: 0.,
+                    w: 0.25,
+                    h: 1.,
+                    exclude: false,
+                }],
+                sensitivity: 100,
+            },
+        ] {
+            let mut detector = Detector::default();
+            detector.configure(settings.clone());
+            let watched = settings.mask();
+            let active = watched.iter().filter(|&&on| on).count();
+            let threshold = settings.threshold().min(active.div_ceil(4).max(1));
+            let mut frame = vec![80u8; PIXELS];
+            detector.observe(&frame, 0.);
+            let mut previous = false;
+            let mut hits = Vec::new();
+            for (i, count) in [0, 1, 2, 3, 34, 35, 35, 34, 68, 69, 68, PIXELS, 0]
+                .into_iter()
+                .enumerate()
+            {
+                let stamp = (i + 1) as f64;
+                for value in &mut frame[..count] {
+                    *value = 240 - *value;
+                }
+                let changed = detector
+                    .previous
+                    .iter()
+                    .zip(&frame)
+                    .zip(&watched)
+                    .filter(|((a, b), enabled)| **enabled && a.abs_diff(**b) >= 24)
+                    .take(threshold)
+                    .count()
+                    == threshold;
+                if changed && previous {
+                    hits.push(stamp);
+                }
+                previous = changed;
+                detector.observe(&frame, stamp);
+                assert_eq!(detector.hits, hits);
+            }
+        }
+    }
+
     fn pending(start: f64) -> Result<Pending> {
         Ok(Pending {
             closed: Instant::now(),
@@ -411,7 +597,7 @@ mod tests {
         d.observe(&frame, 4.);
         d.configure(Settings::default());
         assert_eq!(d.hits, [4.]);
-        assert!(!d.changed);
+        assert_eq!(d.comparisons, 0);
     }
 
     #[test]

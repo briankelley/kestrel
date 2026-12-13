@@ -47,7 +47,7 @@ Leave that session open and visit [127.0.0.1:8976](http://127.0.0.1:8976/) on th
 
 - Click a tile to focus it. Scroll to zoom, click the magnification to reset and use **Back** or **Esc** to return. The full-screen control is available where the browser supports it.
 - Turn on **Motion** to highlight current recorder activity, then choose which cameras should light up. The choices reset when you reload the page or sign out. Continuous mode labels this control **Recorder**. It produces no external notifications.
-- With zone permission, focus a camera to edit the full frame. Saving affects detection on the running motion recorder. If another editor has saved a change, reload the zones and redraw the pending edits.
+- With zone permission, focus a camera to edit the full frame. **Motion test** checks the draft against recent movement using the recorder’s detection threshold. Only counts and the result go to the browser. Saving affects detection on the running motion recorder. If another editor has saved a change, reload the zones and redraw the pending edits.
 - **Events** lists up to 50 recent events and a total of 512 clips per permitted camera. Long events show up to the most recent hour of clips. Use the desktop viewer to review earlier footage. Browser access is limited to motion clips recorded from the granted stream URL. Earlier builds did not store that association. Their clips remain available on the desktop.
 
 The browser displays JPEG previews up to 960 pixels per side, typically one update per second on the grid and four when focused. The first viewer of a camera opens a separate RTSP stream. Other web clients share it. The decoder stops after about ten idle seconds. Cameras with limited connection slots may need a smaller live grant.

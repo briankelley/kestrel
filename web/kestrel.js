@@ -9,6 +9,7 @@ const timestamp = seconds => `${date.format(seconds * 1000)} · ${time.format(se
 let session = null, epoch = 0, tiles = [], focusTile = null, editor = null;
 let noticeTimer, clockTimer, eventRequest, selectedEvent, activeClip, accessCheck;
 let activityOn = false, activityRequest, activityTimer, highlightTimer;
+let zoneTest = null;
 
 function notice(text) {
   clearTimeout(noticeTimer);
@@ -54,6 +55,7 @@ function signIn(message = "") {
   session = null;
   focusTile = null;
   editor = null;
+  syncZoneTest();
   activityOn = false;
   $("activity-dialog").close();
   $("activity-list").replaceChildren();
@@ -718,6 +720,79 @@ function setTool(exclude) {
   $("exclude").setAttribute("aria-pressed", String(exclude));
 }
 
+function usableZone(rect) {
+  return rect && rect.w >= 1 / 160 && rect.h >= 1 / 90;
+}
+
+function verdict(score) {
+  if (score.triggered) return "Would trigger";
+  if (score.changed >= score.threshold) return "Needs repeat";
+  if (score.changed) return "Below threshold";
+  return score.ignored ? "Ignored" : "Quiet";
+}
+
+function showScore(score, message = "Waiting…") {
+  $("zone-test").classList.toggle("triggered", Boolean(score?.triggered));
+  $("zone-test").classList.toggle("waiting", !score);
+  $("zone-verdict").textContent = score ? verdict(score) : message;
+  $("zone-meter").max = score?.threshold ?? 1;
+  $("zone-meter").value = score?.changed ?? 0;
+  $("zone-changed").textContent = (score?.changed ?? "—") + " changed";
+  $("zone-needed").textContent = (score?.threshold ?? "—") + " needed";
+  $("zone-ignored").textContent = (score?.ignored ?? "—") + " ignored";
+}
+
+// Sample the live draft, including an in-progress drag. No probe overlaps its
+// predecessor, and a result for a previous edit can never replace a newer one.
+async function testDraft(test) {
+  if (zoneTest !== test) return;
+  const start = performance.now();
+  const revision = test.revision;
+  let interval = 500;
+  if (!focusTile.bitmap) {
+    showScore(null, "Waiting for feed");
+    interval = 1000;
+  } else {
+    const rect = editor.drag?.rect;
+    const zones = usableZone(rect) ? [...editor.zones, rect] : editor.zones;
+    const body = {zones, sensitivity: Number($("sensitivity").value)};
+    test.request = new AbortController();
+    try {
+      const score = await api(cameraPath(focusTile.camera.id) + "/zone-test",
+        {method: "POST", body, controller: test.request, timeout: 2000});
+      if (zoneTest !== test) return;
+      if (test.revision === revision) showScore(score);
+    } catch (error) {
+      if (zoneTest !== test) return;
+      const invalid = ["400", "413", "422"].includes(error.message);
+      interval = invalid || error.message === "429" ? 1000 : 4000;
+      if (test.revision === revision) {
+        showScore(null, invalid ? "Check zones" : "Unavailable");
+      }
+    }
+  }
+  test.timer = setTimeout(() => testDraft(test), Math.max(50, interval - (performance.now() - start)));
+}
+
+function syncZoneTest() {
+  const enabled = editor?.ready && session?.motion_only && !session.sample && focusTile?.camera.zones;
+  $("zone-test").hidden = !enabled;
+  if (!enabled || editor.saving || document.hidden) {
+    clearTimeout(zoneTest?.timer);
+    zoneTest?.request?.abort();
+    if (zoneTest) showScore(null, enabled ? "Paused" : "");
+    zoneTest = null;
+    return;
+  }
+  showScore(null);
+  if (zoneTest) {
+    zoneTest.revision++;
+  } else {
+    zoneTest = {revision: 0};
+    testDraft(zoneTest);
+  }
+}
+
 function updateEditor() {
   $("tools").disabled = !editor.ready || editor.saving;
   $("save").disabled = !editor.stale && ($("tools").disabled || Boolean(editor.drag));
@@ -727,6 +802,7 @@ function updateEditor() {
   $("undo-zone").disabled = !editor.history.length;
   $("clear-zones").disabled = !editor.zones.length;
   $("level").value = $("sensitivity").value;
+  syncZoneTest();
   paint(focusTile);
 }
 
@@ -759,7 +835,7 @@ function finishZone(tile, event) {
   moveZone(tile, event);
   const rect = editor.drag.rect;
   editor.drag = null;
-  if (tile.bitmap && rect.w >= 1 / 160 && rect.h >= 1 / 90) setZones([...editor.zones, rect]);
+  if (tile.bitmap && usableZone(rect)) setZones([...editor.zones, rect]);
   else updateEditor();
 }
 
@@ -797,6 +873,7 @@ $("edit").onclick = openEditor;
 function closeEditor() {
   if (editor.saving) return;
   editor = null;
+  syncZoneTest();
   syncActivity();
   $("editor").hidden = true;
   $("wall").classList.remove("editing");
@@ -807,7 +884,10 @@ function closeEditor() {
 
 $("include").onclick = () => setTool(false);
 $("exclude").onclick = () => setTool(true);
-$("sensitivity").oninput = () => { $("level").value = $("sensitivity").value; };
+$("sensitivity").oninput = () => {
+  $("level").value = $("sensitivity").value;
+  syncZoneTest();
+};
 $("cancel").onclick = closeEditor;
 $("clear-zones").onclick = () => setZones([]);
 $("undo-zone").onclick = () => {
@@ -875,6 +955,7 @@ async function resumeEvents() {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) player.pause();
+  syncZoneTest();
   if (session && !$("history").hidden) {
     if (document.hidden) {
       accessCheck?.abort();

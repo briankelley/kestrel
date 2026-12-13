@@ -60,6 +60,16 @@ popover.activity { border:1px solid #343d49; }
 .signal, .pill.motion label { color:#ffcc83; }
 button.signal, .pill.motion { background:#58371c; box-shadow:inset 0 0 0 1px #dc9352; }
 button.attention { background:#392922; border-color:#8a5632; }
-.status-row checkbutton check { border:1px solid #506070; border-radius:4px; background:#1b232c; color:#11231d; box-shadow:none; }
-.status-row checkbutton:hover check { border-color:#86e7c4; }
-.status-row checkbutton check:checked { background:#79e1b9; border-color:#96f2cd; }
+.draft-preview checkbutton check, .status-row checkbutton check { border:1px solid #506070; border-radius:4px; background:#1b232c; color:#11231d; box-shadow:none; }
+.draft-preview checkbutton:hover check, .status-row checkbutton:hover check { border-color:#86e7c4; }
+.draft-preview checkbutton check:checked, .status-row checkbutton check:checked { background:#79e1b9; border-color:#96f2cd; }
+.draft-preview { padding:10px 12px; background:#1c232d; border:1px solid #303b49; border-radius:7px; }
+.draft-preview progressbar trough { min-height:4px; background:#35404d; border:0; }
+.draft-preview progressbar progress { min-height:4px; background:#80a3c8; border:0; }
+.draft-preview.triggered progressbar progress { background:#65e1ac; }
+.draft-preview.triggered .dim { color:#81ebc1; }
+.draft-preview checkbutton label { color:#c2ccd8; font-size:13px; }
+.zone-panel scrolledwindow, .zone-panel viewport { background:#15191f; border:none; }
+.zone-panel.compact { padding:10px 16px; }
+.top.compact { padding:0 8px; }
+.top.compact button.tab { padding:7px 9px; }

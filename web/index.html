@@ -75,17 +75,24 @@
           </div>
           <fieldset id="tools" disabled>
             <div class="button-row" role="group" aria-label="Drawing tool">
-              <button type="button" id="include" aria-pressed="true"><svg aria-hidden="true"><use href="#plus"/></svg>Include</button>
-              <button type="button" id="exclude" aria-pressed="false"><svg aria-hidden="true"><use href="#minus"/></svg>Exclude</button>
+              <button type="button" id="include" aria-pressed="true" title="Detect motion in this area"><svg aria-hidden="true"><use href="#plus"/></svg>Watch</button>
+              <button type="button" id="exclude" aria-pressed="false" title="Exclude an area from detection"><svg aria-hidden="true"><use href="#minus"/></svg>Ignore</button>
             </div>
-            <p>Drag to draw. Detection covers the full frame by default. Exclusions take priority.</p>
+            <p>Drag to draw. With no Watch zones, detection covers the full frame. Ignore zones take priority.</p>
             <div class="button-row">
               <button type="button" id="undo-zone"><svg aria-hidden="true"><use href="#undo"/></svg>Undo</button>
               <button type="button" id="clear-zones">Clear all</button>
             </div>
             <label for="sensitivity">Sensitivity <output id="level" for="sensitivity"></output></label>
-            <input id="sensitivity" type="range" min="1" max="100" step="1">
+            <input id="sensitivity" type="range" min="1" max="100" step="1" title="Higher values detect smaller changes.">
           </fieldset>
+          <section id="zone-test" aria-label="Motion test" title="Test the current draft using recent movement. Only saved settings affect recordings." hidden>
+            <div><strong>Motion test</strong><span id="zone-verdict"></span></div>
+            <progress id="zone-meter" value="0" max="1" aria-label="Changed pixels compared with the trigger threshold"></progress>
+            <div id="zone-counts">
+              <span id="zone-changed"></span><span id="zone-needed"></span><span id="zone-ignored"></span>
+            </div>
+          </section>
           <p id="editor-message" role="status"></p>
           <div class="button-row">
             <button type="button" id="cancel">Cancel</button>

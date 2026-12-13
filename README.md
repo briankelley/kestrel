@@ -89,6 +89,8 @@ Right-click a camera or choose **Motion zones** on a focused camera. The editor 
 
 Right-click a rectangle to remove it. **Ctrl+Z** undoes the last zone edit. Higher sensitivity requires fewer changed pixels. **Save zones** or **Ctrl+S** applies the settings to Kestrel's motion recorder within a few seconds. **Esc** cancels and restores the previous zoom. Sample mode lets you practice without saving. Zones only affect motion triggers. They never crop or obscure saved video or change camera settings.
 
+**Motion test** checks the current draft against the two most recent comparisons from the running recorder, including while you drag. **Would trigger** means both comparisons detected enough change. **Ignored** means movement fell outside the watched area. Select **Show recent movement** for green marks inside watched areas and orange marks elsewhere. These marks show the recent samples and can trail fast movement in the live picture. Testing leaves your saved zones and actual recording decisions alone. The test needs a matching motion recorder and a fresh feed.
+
 Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. An ID and a digest of the stream URL identify the camera. Changing the URL starts with a fresh mask. If a second editor changes the zones, reopen them before saving your changes. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
 
 ### Check recorder health
