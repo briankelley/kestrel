@@ -25,6 +25,18 @@ class Review(unittest.TestCase):
                     [dict(bot, conclusion="skipped")], [dict(bot, status="in_progress")]]:
             self.assertRaises(ValueError, gate["check_runs"], jobs + bad, "new")
 
+    def test_fork_run_requires_exact_pr_base_and_source(self):
+        request = dict(pr, number=7, head=dict(pr["head"], ref="topic"), base=dict(pr["base"], sha="base"))
+        run = dict(check_suite_id=4, conclusion="success", event="pull_request", path=".github/workflows/ci.yml",
+                   head_sha="new", head_repository={"id": 2}, head_branch="topic", pull_requests=[],
+                   display_title="Kestrel PR 7 on base")
+        gate["check_workflow"](request, [run], 4)
+        for change in (dict(display_title="Kestrel PR 7 on old"), dict(head_sha="old"),
+                       dict(head_repository={"id": 1}), dict(head_branch="different"),
+                       dict(event="push"), dict(path=".github/workflows/other.yml"),
+                       dict(pull_requests=[dict(number=8)])):
+            self.assertRaises(ValueError, gate["check_workflow"], request, [dict(run, **change)], 4)
+
     def test_approvals(self):
         ok = dict(state="APPROVED", user={"id": 1, "login": "owner"}, commit_id="new")
         gate["check_reviews"](pr, [ok])

@@ -29,7 +29,7 @@ def check_paths(pr, files):
 def check_runs(runs, sha):
     required = {**dict.fromkeys(REQUIRED, ACTIONS), "CodeRabbit": RABBIT}
     actions = set()
-    for name, app in required.items():
+    for name, app in sorted(required.items()):
         found = [r for r in runs if r["name"] == name]
         require(len(found) == 1, f"Missing or ambiguous check {name}")
         run = found[0]
@@ -40,6 +40,26 @@ def check_runs(runs, sha):
             actions.add(run["check_suite"]["id"])
     require(len(actions) == 1, "Expected all jobs from the same workflow run")
     return actions.pop()
+
+
+def check_workflow(pr, runs, suite):
+    matching = [r for r in runs if r["check_suite_id"] == suite]
+    require(len(matching) == 1, "Cannot identify one CI run for these checks")
+    run = matching[0]
+    head, base, number = pr["head"], pr["base"]["sha"], pr["number"]
+    require(run["conclusion"] == "success" and run["event"] == "pull_request"
+            and run["path"] == ".github/workflows/ci.yml" and run["head_sha"] == head["sha"]
+            and run["head_repository"]["id"] == head["repo"]["id"] and run["head_branch"] == head["ref"],
+            "CI must cover this branch and the latest commit")
+    # GitHub can omit the pull_requests association for forks. The workflow
+    # run name uses only GitHub's PR number and base SHA, never a PR title.
+    if run["pull_requests"]:
+        require(any(p["number"] == number and p["base"]["sha"] == base and p["head"]["sha"] == head["sha"]
+                    for p in run["pull_requests"]), "CI belongs to a different PR or base")
+    else:
+        require(head["repo"]["id"] != pr["base"]["repo"]["id"]
+                and run["display_title"] == f"Kestrel PR {number} on {base}",
+                "Unverified fork or stale base. Update the branch to rerun CI")
 
 
 def check_reviews(pr, reviews):
@@ -77,18 +97,15 @@ def main():
     sha, base = pr["head"]["sha"], pr["base"]["sha"]
     print(f"Checking #{opt.number} at {sha}")
     require(pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "main"
-            and pr["mergeable"] is True and pr["mergeable_state"] == "clean", "Need an open, clean PR to main")
+            and pr["mergeable"] is True, "Need an open, mergeable PR to main")
     require(not opt.merge or opt.merge == sha, "Head changed since review")
     check_paths(pr, api(path + "/files?per_page=100"))
     result = api(f"{root}/commits/{sha}/check-runs?per_page=100")
     require(result["total_count"] == len(result["check_runs"]), "Incomplete check list")
     suite = check_runs(result["check_runs"], sha)
     runs = api(f"{root}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={sha}&per_page=100")
-    matching = [r for r in runs["workflow_runs"] if r["check_suite_id"] == suite]
-    require(len(matching) == 1 and matching[0]["conclusion"] == "success"
-            and matching[0]["path"] == ".github/workflows/ci.yml"
-            and any(p["number"] == opt.number and p["base"]["sha"] == base and p["head"]["sha"] == sha
-                    for p in matching[0]["pull_requests"]), "CI must cover this PR and current base")
+    check_workflow(pr, runs["workflow_runs"], suite)
+    require(pr["mergeable_state"] == "clean", "GitHub reports pending checks or a merge restriction")
     reviews = api(path + "/reviews?per_page=100")
     require(len(reviews) < 100, "Review history needs a separate check")
     check_reviews(pr, reviews)

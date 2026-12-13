@@ -1,4 +1,8 @@
 name: Rust and video checks
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+      format('Kestrel PR {0} on {1}', github.event.pull_request.number, github.event.pull_request.base.sha)
+      || github.ref_name }}
 
 on:
   pull_request:

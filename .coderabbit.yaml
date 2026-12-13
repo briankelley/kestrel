@@ -1,10 +1,28 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 reviews:
-  profile: chill
+  profile: assertive
+  auto_approvals:
+    enabled: false
+  path_instructions:
+    - path: "src/**"
+      instructions: >-
+        Check credential handling, untrusted media paths, memory bounds, loss of the
+        recording disk, retention safety, shutdown and recovery. Flag any path that
+        can start a competing recorder or delete unrelated footage.
+    - path: ".github/**"
+      instructions: >-
+        Check fork permissions, untrusted input, action pinning, secret exposure
+        and attempts to skip or impersonate checks.
+    - path: "tools/**"
+      instructions: >-
+        Flag code that executes from a contributor checkout during privileged operations,
+        grants new trust or weakens revision and reviewer verification.
   abort_on_close: true
   collapse_walkthrough: true
   auto_review:
     enabled: true
     auto_incremental_review: true
+    base_branches:
+      - "^(feat|fix|ci)/.+"
     auto_pause_after_reviewed_commits: 0
     drafts: false
