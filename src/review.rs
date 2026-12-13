@@ -5,16 +5,18 @@ use gtk::{
 };
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::mpsc::{Receiver, TryRecvError},
 };
 
 mod copies;
 mod export;
 mod preview;
+mod reader;
 mod timeline;
 pub use copies::Copies;
 use preview::{Previews, Scan};
+use reader::{Index, Reader, Selection};
 
 const PAGE: usize = 50;
 
@@ -131,7 +133,10 @@ impl Playback {
 
 pub struct Review {
     pub view: BoxUi,
-    archive: RefCell<Option<Archive>>,
+    weak: Weak<Self>,
+    archive: RefCell<Option<Index>>,
+    reader: Reader,
+    refreshing_clips: Cell<bool>,
     footage: bool,
     cfg: Rc<Config>,
     holder: BoxUi,
@@ -305,9 +310,12 @@ impl Review {
         let timeline = timeline::Timeline::new(&scale);
         bar.add(&timeline.widget);
         bar.add(&line);
-        let r = Rc::new(Self {
+        let r = Rc::new_cyclic(|weak| Self {
             view,
-            archive: RefCell::new(archive),
+            weak: weak.clone(),
+            archive: RefCell::new(archive.map(Index::new)),
+            reader: Reader::default(),
+            refreshing_clips: Cell::new(false),
             footage,
             cfg,
             holder,
@@ -558,10 +566,7 @@ impl Review {
         if !preserve {
             self.list.set_sensitive(false);
             self.release_results();
-            self.clear();
             self.name.set_text("Reading archive…");
-            self.time.set_text("");
-            self.play.set_sensitive(false);
             self.count.set_text("");
             self.pager.hide();
         }
@@ -693,7 +698,7 @@ impl Review {
                 refreshed_position(&archive.events, &visible, previous)
             });
         let position = matched.unwrap_or(0);
-        let keep_playing = matched.is_some() && self.player.borrow().feed.is_some();
+        let keep_playing = matched.is_some() && !self.player.borrow().clips.is_empty();
         self.visible.replace(visible);
         self.show_page(position / PAGE * PAGE, position % PAGE, keep_playing);
     }
@@ -845,69 +850,104 @@ impl Review {
         }
         self.scanning.take();
         self.release_results();
-        self.clear();
     }
     fn release_results(&self) {
-        self.timeline.clear();
-        self.save.set_sensitive(false);
+        self.reset_playback();
         self.previews.replace(Previews::default());
         self.archive.take();
-        self.player.borrow_mut().clips.clear();
         self.visible.borrow_mut().clear();
         for row in self.list.children() {
             self.list.remove(&row);
         }
     }
-    fn clear(&self) {
+    fn clear_feed(&self) {
         self.player.borrow_mut().feed = None;
         self.reset.hide();
         for w in self.holder.children() {
             self.holder.remove(&w);
         }
     }
-    fn blank(&self, reason: &str) {
+    fn reset_playback(&self) {
+        self.reader.cancel();
+        self.refreshing_clips.set(false);
         self.timeline.clear();
+        self.scale.set_sensitive(false);
         self.save.set_sensitive(false);
-        self.clear();
+        self.play.set_sensitive(false);
+        self.clear_feed();
         self.player.borrow_mut().clips.clear();
-        self.name.set_text(reason);
         self.time.set_text("");
-        self.scale.set_value(0.);
+    }
+    fn blank(&self, reason: &str) {
+        self.reset_playback();
+        self.name.set_text(reason);
         let w = placeholder(reason, "Choose another result or adjust the filters");
         self.holder.pack_start(&w, true, true, 0);
         w.show_all();
-        self.play.set_sensitive(false);
     }
     fn select(&self, n: usize, refresh: bool) {
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
-        let e = &a.events[n];
-        let cam = &self.cfg.camera[e.camera];
-        let mut clips = if self.footage {
-            a.group(cam, e)
-        } else if self.source.active_id().as_deref() == Some("native") {
-            // Motion segments already include pre-roll and tail footage.
-            a.event_tail(cam, e, i64::MAX)
-        } else {
-            a.clips(
-                cam,
-                e.start.saturating_sub(5),
-                e.end.max(e.start.saturating_add(5)).saturating_add(5),
-            )
+        if !refresh {
+            self.reset_playback();
+            self.name.set_text("Opening recording…");
         }
-        .unwrap_or_default();
+        let event = a.events[n].clone();
+        let mut cam = self.cfg.camera[event.camera].clone();
+        cam.url.clear();
+        let footage = self.footage;
+        let native = self.source.active_id().as_deref() == Some("native");
+        let weak = self.weak.clone();
+        self.refreshing_clips.set(refresh);
+        self.reader.request(
+            a,
+            move |archive| Selection::read(archive, &cam, event, footage, native, refresh),
+            move |result| {
+                if let Some(review) = weak.upgrade() {
+                    review.selected_clips(result);
+                }
+            },
+        );
+    }
+    fn selected_clips(&self, result: Option<Selection>) {
+        let refresh = self.refreshing_clips.replace(false);
+        let Some(Selection {
+            event: e,
+            mut clips,
+            index,
+            offset,
+            file,
+        }) = result
+        else {
+            if refresh {
+                self.refresh.set_label("Retry");
+                self.refresh
+                    .set_tooltip_text(Some("Refresh failed. Keeping previous playback."));
+                let p = self.player.borrow();
+                if p.feed.is_none() {
+                    // The refresh superseded a pending cross-clip seek.
+                    let (i, offset) = (p.active, p.seek.unwrap_or(0.));
+                    drop(p);
+                    self.show_clip(i, offset);
+                }
+            } else {
+                self.blank("Recording unavailable");
+            }
+            return;
+        };
         if clips.is_empty() {
             self.blank("Recording unavailable");
             return;
         }
         self.name.set_text(&format!(
             "{}    /    {}    /    {}",
-            cam.name,
+            self.cfg.camera[e.camera].name,
             title(&e.label),
             local(e.start, "%b %-d, %Y   %H:%M:%S")
         ));
         self.timeline
             .set(&clips, (!self.footage).then_some(e.start));
+        self.scale.set_sensitive(true);
         self.play.set_sensitive(true);
         if refresh && self.reconcile(&mut clips) {
             return;
@@ -920,17 +960,11 @@ impl Review {
             p.paused = false;
             p.zoom = Zoom::default();
         }
-        let (index, offset) = {
-            let p = self.player.borrow();
-            let desired = if self.footage {
-                e.start
-            } else {
-                e.start.saturating_sub(3)
-            } as f64;
-            let index = p.clips.iter().position(|c| c.end > desired).unwrap_or(0);
-            (index, (desired - p.clips[index].start).max(0.))
-        };
-        self.show_clip(index, offset);
+        if refresh {
+            self.show_clip(index, offset);
+        } else {
+            self.start_clip(index, offset, file);
+        }
     }
     // Always refresh the clip list, even when the event bounds don't change.
     // A middle clip can expire, or a growing event can acquire a new tail.
@@ -961,7 +995,7 @@ impl Review {
             stamp(self.timeline.duration())
         ));
         p.clips = std::mem::take(clips);
-        if same.is_none() {
+        if same.is_none() || p.feed.is_none() {
             drop(p);
             self.show_clip(i, offset);
         } else if p.finished {
@@ -973,13 +1007,36 @@ impl Review {
         true
     }
     fn show_clip(&self, i: usize, offset: f64) {
-        self.clear();
+        self.clear_feed();
+        let db = self.archive.borrow();
+        let Some(a) = db.as_ref() else { return };
+        let clip = {
+            let mut p = self.player.borrow_mut();
+            p.active = i;
+            p.finished = false;
+            // A scrub within this clip may update the target before it opens.
+            p.seek = Some(offset);
+            // Let the pending refresh reconcile this target with the latest
+            // clips, even if a segment ends or we scrub across a boundary.
+            if self.refreshing_clips.get() {
+                return;
+            }
+            p.clips[i].clone()
+        };
+        let weak = self.weak.clone();
+        self.reader.request(
+            a,
+            move |archive| archive.open_clip(&clip),
+            move |file| {
+                if let Some(review) = weak.upgrade() {
+                    let offset = review.player.borrow().seek.unwrap_or(offset);
+                    review.start_clip(i, offset, file);
+                }
+            },
+        );
+    }
+    fn start_clip(&self, i: usize, offset: f64, file: Option<std::fs::File>) {
         let mut p = self.player.borrow_mut();
-        let file = self
-            .archive
-            .borrow()
-            .as_ref()
-            .and_then(|a| a.open_clip(&p.clips[i]).ok());
         let Some(mut f) = file.and_then(|file| {
             Feed::playback(&self.cfg, &self.cfg.camera[p.camera], file, p.zoom).ok()
         }) else {
@@ -1033,10 +1090,10 @@ impl Review {
     }
     pub fn toggle(&self) {
         let mut p = self.player.borrow_mut();
-        if p.feed.is_none() {
+        if p.clips.is_empty() {
             return;
         }
-        if p.finished && !p.clips.is_empty() {
+        if p.finished {
             p.paused = false;
             drop(p);
             self.show_clip(0, 0.);
@@ -1049,9 +1106,9 @@ impl Review {
             } else {
                 gst::State::Playing
             });
-            self.play
-                .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
         }
+        self.play
+            .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
     }
     pub fn jump(&self, delta: f64) {
         self.scrub(
@@ -1086,7 +1143,7 @@ impl Review {
         self.archive.borrow().as_ref().is_some_and(|archive| {
             self.previews
                 .borrow_mut()
-                .tick(&self.list, &self.scroll, archive)
+                .tick(&self.list, &self.scroll, &archive.events)
         })
     }
     pub fn tick(self: &Rc<Self>) {

@@ -366,10 +366,14 @@ impl Archive {
         Self::read(cfg, native, listing, Scope::Web { camera, limit })
     }
 
+    /// Compare pinned directories across scans without resolving a path again.
+    pub fn identity(&self) -> Option<(bool, u64, u64)> {
+        let dir = self.directory.metadata().ok()?;
+        Some((self.native, dir.dev(), dir.ino()))
+    }
+
     pub fn same_archive(&self, other: &Self) -> bool {
-        let id = |dir: &File| dir.metadata().map(|m| (m.dev(), m.ino()));
-        self.native == other.native
-            && matches!((id(&self.directory), id(&other.directory)), (Ok(a), Ok(b)) if a == b)
+        matches!((self.identity(), other.identity()), (Some(a), Some(b)) if a == b)
     }
 
     /// Open a read-only handle for targeted lookups without scanning all events.

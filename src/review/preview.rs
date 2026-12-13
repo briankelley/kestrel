@@ -1,5 +1,6 @@
 //! The index scan and the one-at-a-time preview decoder share a background
 //! thread. Only the visible page submits work. GTK objects stay on the UI thread.
+use super::reader::Index;
 use crate::model::{Archive, Camera, Config, Event};
 use gst::prelude::*;
 use gtk::{gdk_pixbuf::Pixbuf, prelude::*};
@@ -19,7 +20,7 @@ const CACHE: usize = 100;
 const IMPORT_SIZE: i32 = 56;
 
 pub(super) struct Scan {
-    pub archive: Option<Archive>,
+    pub archive: Option<Index>,
     pub native: bool,
     pub imported: bool,
     pub use_native: bool,
@@ -149,7 +150,7 @@ impl Scan {
                 // Reject extra requests until the worker is ready again.
                 let (requests, jobs) = mpsc::sync_channel::<Request>(0);
                 let response = Self {
-                    archive,
+                    archive: archive.map(Index::new),
                     native,
                     imported,
                     use_native,
@@ -276,7 +277,7 @@ impl Previews {
         &mut self,
         list: &gtk::ListBox,
         scroll: &gtk::Adjustment,
-        archive: &Archive,
+        events: &[Event],
     ) -> bool {
         let Some(queue) = &self.requests else {
             return false;
@@ -311,7 +312,7 @@ impl Previews {
         let slot = &self.waiting[index];
         let (reply, result) = mpsc::sync_channel(1);
         let request = Request {
-            event: archive.events[slot.key].clone(),
+            event: events[slot.key].clone(),
             reply,
         };
         match queue.try_send(request) {
