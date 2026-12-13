@@ -1,5 +1,5 @@
 //! HTTP authentication and expiring sessions for the local web companion.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use axum::http::{header, HeaderMap, StatusCode};
 pub use kestrel_wall::accounts::{directory, issue, revoke, Account as Profile};
 use kestrel_wall::{
@@ -16,6 +16,10 @@ use std::{
 use subtle::ConstantTimeEq;
 
 const TTL: Duration = Duration::from_secs(8 * 3600);
+const SESSION_LIMIT: usize = 128;
+const PER_ACCOUNT_LIMIT: usize = 8;
+const FAILURE_LIMIT: usize = 24;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 pub const DELETE_COOKIE: &str = "kestrel_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0";
 
 fn token() -> Result<String> {
@@ -41,15 +45,67 @@ struct Session {
     issued: Instant,
 }
 
+struct Grant {
+    profile: Profile,
+    proof: KeyDigest,
+}
+
 #[derive(Default)]
 struct Active {
     sessions: HashMap<String, Session>,
     failures: Vec<Instant>,
+    last_checked: String,
+}
+
+impl Active {
+    fn failed_login(&mut self) -> StatusCode {
+        // One bounded window even when every submitted name is different.
+        let now = Instant::now();
+        self.failures
+            .retain(|t| now.duration_since(*t) < FAILURE_WINDOW);
+        if self.failures.len() >= FAILURE_LIMIT {
+            return StatusCode::TOO_MANY_REQUESTS;
+        }
+        self.failures.push(now);
+        StatusCode::UNAUTHORIZED
+    }
+
+    fn admit(&mut self, id: String, username: String, accounts: usize) -> Option<String> {
+        let issued = Instant::now();
+        self.sessions
+            .retain(|_, s| issued.duration_since(s.issued) < TTL);
+        // A lost cookie must not lock out its owner for eight hours. Only
+        // replace a session belonging to the account signing in.
+        // Startup grants are fixed and capped at 64, so every account has
+        // room for at least two clients without competing for the last slot.
+        let limit = PER_ACCOUNT_LIMIT.min(SESSION_LIMIT / accounts);
+        let own = self.sessions.iter().filter(|(_, s)| s.username == username);
+        if own.clone().count() >= limit {
+            if let Some((oldest, _)) = own.min_by_key(|(_, s)| s.issued) {
+                self.sessions.remove(&oldest.clone());
+            }
+        }
+        // Sweep one other active account per sign-in, cycling through names.
+        // The caller checks its profile after releasing the session lock.
+        let other = self
+            .sessions
+            .values()
+            .map(|s| s.username.as_str())
+            .filter(|name| *name != username)
+            .min_by_key(|name| (*name <= self.last_checked.as_str(), *name))
+            .map(str::to_owned);
+        if let Some(name) = &other {
+            self.last_checked.clone_from(name);
+        }
+        self.sessions.insert(id, Session { username, issued });
+        other
+    }
 }
 
 pub struct Access {
     dir: PathBuf,
-    users: HashMap<String, Profile>,
+    users: HashMap<String, Grant>,
+    dummy: KeyDigest,
     active: Mutex<Active>,
 }
 
@@ -68,55 +124,65 @@ impl Access {
             entries.iter().all(|entry| entry.valid),
             "Web access profile or camera stream changed. Revoke and reissue web access"
         );
-        let users = entries
-            .into_iter()
-            .map(|u| (u.username.clone(), u))
-            .collect();
+        let mut users = HashMap::new();
+        for profile in entries {
+            let proof =
+                accounts::current(&dir, &profile).context("Web access changed during startup")?;
+            users.insert(profile.username.clone(), Grant { profile, proof });
+        }
         Ok(Self {
             dir,
             users,
+            dummy: KeyDigest::hash(""),
             active: Mutex::default(),
         })
     }
 
+    pub(super) fn account_names(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.users.keys()
+    }
+
     // Fresh grants take effect only at startup. Deletions, replacements and
     // edits take effect immediately, including for already signed-in clients.
-    fn current(&self, name: &str) -> Option<(&Profile, KeyDigest)> {
-        let user = self.users.get(name)?;
-        accounts::current(&self.dir, user).map(|key| (user, key))
+    fn current(&self, name: &str) -> Option<&Profile> {
+        let user = &self.users.get(name)?.profile;
+        if accounts::current(&self.dir, user).is_none() {
+            self.active
+                .lock()
+                .ok()?
+                .sessions
+                .retain(|_, s| s.username != name);
+            return None;
+        }
+        Some(user)
     }
 
     pub fn login(&self, input: Credentials) -> Result<String, StatusCode> {
-        let mut active = self
-            .active
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        active
-            .failures
-            .retain(|t| t.elapsed() < Duration::from_secs(60));
-        if active.failures.len() >= 24 {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        let user = self.current(&input.username);
-        let dummy = KeyDigest::hash("");
-        let expected = user.as_ref().map_or(&dummy, |(_, key)| key);
-        let matches = bool::from(expected.ct_eq(&KeyDigest::hash(&input.key)));
-        if !matches || input.key.len() != 64 || user.is_none() {
-            active.failures.push(Instant::now());
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        active.sessions.retain(|_, s| s.issued.elapsed() < TTL);
-        if active.sessions.len() >= 128 {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+        // Check the startup proof in memory before any filesystem access.
+        // Bad keys and unknown names take the same failure path. Only an
+        // exact match can proceed to the mandatory live revocation check.
+        let expected = self
+            .users
+            .get(&input.username)
+            .map_or(&self.dummy, |u| &u.proof);
+        let matches =
+            input.key.len() == 64 && bool::from(expected.ct_eq(&KeyDigest::hash(&input.key)));
+        if !matches || self.current(&input.username).is_none() {
+            let mut active = self
+                .active
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            return Err(active.failed_login());
         }
         let id = token().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        active.sessions.insert(
-            id.clone(),
-            Session {
-                username: input.username,
-                issued: Instant::now(),
-            },
-        );
+        let other = self
+            .active
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .admit(id.clone(), input.username, self.users.len());
+        if let Some(name) = other {
+            self.current(&name);
+        }
         Ok(format!(
             "kestrel_session={id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age={}",
             TTL.as_secs()
@@ -124,15 +190,17 @@ impl Access {
     }
 
     pub fn user(&self, headers: &HeaderMap) -> Option<&Profile> {
+        let id = session(headers)?;
         let name = {
-            let active = self.active.lock().ok()?;
-            let record = active.sessions.get(session(headers)?)?;
+            let mut active = self.active.lock().ok()?;
+            let record = active.sessions.get(id)?;
             if record.issued.elapsed() >= TTL {
+                active.sessions.remove(id);
                 return None;
             }
             record.username.clone()
         };
-        self.current(&name).map(|(profile, _)| profile)
+        self.current(&name)
     }
 
     pub fn logout(&self, headers: &HeaderMap) {
@@ -145,7 +213,6 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
     use std::{fs, os::unix::fs::symlink, path::Path};
 
     fn issue_test_account(root: &Path) -> Result<(Config, PathBuf)> {
@@ -172,6 +239,135 @@ camera = [
             &["a".into(), "b".into(), "a".into()],
         )?;
         Ok((cfg, dir))
+    }
+
+    fn two_accounts(root: &Path) -> Result<(Access, String, String)> {
+        let (cfg, dir) = issue_test_account(root)?;
+        let other = root.join("operator.key");
+        issue(
+            &cfg,
+            &dir,
+            "operator",
+            &other,
+            &["b".into(), "".into(), "".into()],
+        )?;
+        Ok((
+            Access::load(dir, &cfg)?,
+            fs::read_to_string(root.join("key"))?.trim().into(),
+            fs::read_to_string(other)?.trim().into(),
+        ))
+    }
+
+    fn credentials(username: &str, key: &str) -> Credentials {
+        Credentials {
+            username: username.into(),
+            key: key.into(),
+        }
+    }
+
+    fn sign_in(access: &Access, username: &str, key: &str) -> HeaderMap {
+        let cookie = access.login(credentials(username, key)).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            cookie.split(';').next().unwrap().parse().unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn invalid_names_share_a_bounded_limit_without_locking_out_valid_keys() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (access, reader, operator) = two_accounts(root.path())?;
+        let wrong = "!".repeat(64);
+        let invalid = |name: &str| access.login(credentials(name, &wrong)).unwrap_err();
+        assert_eq!(invalid("reader"), StatusCode::UNAUTHORIZED);
+        for i in 1..FAILURE_LIMIT {
+            assert_eq!(invalid(&format!("missing-{i}")), StatusCode::UNAUTHORIZED);
+        }
+        for name in ["unknown", "reader", "operator"] {
+            assert_eq!(invalid(name), StatusCode::TOO_MANY_REQUESTS);
+        }
+        let cookie = sign_in(&access, "operator", &operator);
+        assert_eq!(access.user(&cookie).unwrap().username, "operator");
+        assert_eq!(invalid("missing"), StatusCode::TOO_MANY_REQUESTS);
+        revoke(&access.dir, "reader")?;
+        assert_eq!(
+            access.login(credentials("reader", &reader)),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        {
+            let mut active = access.active.lock().unwrap();
+            assert_eq!(active.failures.len(), FAILURE_LIMIT);
+            active.failures[0] -= FAILURE_WINDOW;
+        }
+        assert_eq!(invalid("operator"), StatusCode::UNAUTHORIZED);
+        assert_eq!(invalid("new"), StatusCode::TOO_MANY_REQUESTS);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_sign_ins_only_displace_the_owners_oldest_cookie() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (access, reader, operator) = two_accounts(root.path())?;
+        let existing = sign_in(&access, "operator", &operator);
+        let first = sign_in(&access, "reader", &reader);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..SESSION_LIMIT / 4 {
+                        sign_in(&access, "reader", &reader);
+                    }
+                });
+            }
+        });
+        let latest = sign_in(&access, "reader", &reader);
+        assert!(access.user(&first).is_none());
+        assert!(access.user(&latest).is_some());
+        assert!(access.user(&existing).is_some());
+        let extra = sign_in(&access, "operator", &operator);
+        assert!(access.user(&extra).is_some());
+        let active = access.active.lock().unwrap();
+        assert_eq!(active.sessions.len(), PER_ACCOUNT_LIMIT + 2);
+        Ok(())
+    }
+
+    #[test]
+    fn every_account_has_capacity_at_the_global_limit() {
+        let mut active = Active::default();
+        for owner in 0..64 {
+            for client in 0..3 {
+                active.admit(format!("{owner}-{client}"), owner.to_string(), 64);
+            }
+        }
+        assert_eq!(active.sessions.len(), SESSION_LIMIT);
+        for i in 0..64 {
+            let owner = i.to_string();
+            let own = active.sessions.values().filter(|s| s.username == owner);
+            assert_eq!(own.count(), 2);
+        }
+    }
+
+    #[test]
+    fn expiry_and_revocation_retire_idle_sessions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (access, reader, operator) = two_accounts(root.path())?;
+        let expired = sign_in(&access, "reader", &reader);
+        sign_in(&access, "operator", &operator);
+        for record in access.active.lock().unwrap().sessions.values_mut() {
+            record.issued -= TTL;
+        }
+        assert!(access.user(&expired).is_none());
+        assert_eq!(access.active.lock().unwrap().sessions.len(), 1);
+        let stale = sign_in(&access, "reader", &reader);
+        assert_eq!(access.active.lock().unwrap().sessions.len(), 1);
+        sign_in(&access, "reader", &reader);
+        revoke(&access.dir, "reader")?;
+        let retained = sign_in(&access, "operator", &operator);
+        assert_eq!(access.active.lock().unwrap().sessions.len(), 1);
+        assert!(access.user(&stale).is_none());
+        assert!(access.user(&retained).is_some());
+        Ok(())
     }
 
     #[test]
@@ -234,14 +430,8 @@ camera = [
         let root = tempfile::tempdir()?;
         let (cfg, dir) = issue_test_account(root.path())?;
         let access = Access::load(dir.clone(), &cfg)?;
-        let cookie = access
-            .login(Credentials {
-                username: "reader".into(),
-                key: fs::read_to_string(root.path().join("key"))?.trim().into(),
-            })
-            .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, cookie.split(';').next().unwrap().parse()?);
+        let key = fs::read_to_string(root.path().join("key"))?;
+        let headers = sign_in(&access, "reader", key.trim());
         assert!(access.user(&headers).is_some());
         let path = dir.join("reader.toml");
         let original: toml::Value = toml::from_str(&fs::read_to_string(&path)?)?;
@@ -256,6 +446,10 @@ camera = [
         for profile in [edited, swapped, invalid] {
             fs::write(&path, toml::to_string(&profile)?)?;
             assert!(access.user(&headers).is_none());
+            assert_eq!(
+                access.login(credentials("reader", key.trim())),
+                Err(StatusCode::UNAUTHORIZED)
+            );
             assert!(Access::load(dir.clone(), &cfg).is_err());
         }
         let mut legacy = original;
@@ -287,18 +481,14 @@ camera = [
         let root = tempfile::tempdir()?;
         let (cfg, dir) = issue_test_account(root.path())?;
         let access = Access::load(dir.clone(), &cfg)?;
-        let cookie = access
-            .login(Credentials {
-                username: "reader".into(),
-                key: fs::read_to_string(root.path().join("key"))?.trim().into(),
-            })
-            .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, cookie.split(';').next().unwrap().parse()?);
+        let key = fs::read_to_string(root.path().join("key"))?;
+        let headers = sign_in(&access, "reader", key.trim());
+        sign_in(&access, "reader", key.trim());
         assert!(access.user(&headers).is_some());
         let selected = accounts::list(&cfg, &dir)?.remove(0);
         accounts::revoke_checked(&dir, &selected)?;
         assert!(access.user(&headers).is_none());
+        assert!(access.active.lock().unwrap().sessions.is_empty());
         assert!(Access::load(dir, &cfg).is_err());
         Ok(())
     }

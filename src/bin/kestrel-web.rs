@@ -112,7 +112,7 @@ struct App {
     previews: preview::Previews,
     catalog: media::Catalog,
     readers: Arc<Semaphore>,
-    downloads: Arc<Semaphore>,
+    downloads: media::Downloads,
 }
 type Shared = Arc<App>;
 type WebResult<T> = Result<T, StatusCode>;
@@ -478,11 +478,7 @@ async fn clip(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let download = app
-        .downloads
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let download = app.downloads.acquire(&user.username)?;
     let deadline = Instant::now() + compat::TIMEOUT;
     open_before(deadline, move || {
         let _permit = permit;
@@ -620,11 +616,11 @@ async fn main() -> Result<()> {
         zone_epoch,
         config: cfg,
         port,
+        downloads: media::Downloads::new(access.account_names()),
         access,
         sample: args.sample,
         catalog: media::Catalog::default(),
         readers: Arc::new(Semaphore::new(4)),
-        downloads: Arc::new(Semaphore::new(4)),
     });
     let cache = Arc::downgrade(&app);
     tokio::spawn(async move {

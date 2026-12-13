@@ -14,10 +14,52 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+// A slow client must leave room for another account to seek and download.
+// Grants are immutable until restart. Never key the map by client input.
+const DOWNLOADS: usize = 4;
+pub(super) struct Downloads {
+    shared: Arc<Semaphore>,
+    accounts: HashMap<String, Arc<Semaphore>>,
+}
+
+pub(super) struct Lease {
+    _shared: OwnedSemaphorePermit,
+    _account: OwnedSemaphorePermit,
+}
+
+impl Downloads {
+    pub(super) fn new<'a>(names: impl ExactSizeIterator<Item = &'a String>) -> Self {
+        let limit = if names.len() == 1 {
+            DOWNLOADS
+        } else {
+            DOWNLOADS / 2
+        };
+        Self {
+            shared: Arc::new(Semaphore::new(DOWNLOADS)),
+            accounts: names
+                .map(|name| (name.clone(), Arc::new(Semaphore::new(limit))))
+                .collect(),
+        }
+    }
+
+    pub(super) fn acquire(&self, name: &str) -> Result<Lease, StatusCode> {
+        let take = |slots: &Arc<Semaphore>| {
+            slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| StatusCode::TOO_MANY_REQUESTS)
+        };
+        Ok(Lease {
+            _account: take(self.accounts.get(name).ok_or(StatusCode::UNAUTHORIZED)?)?,
+            _shared: take(&self.shared)?,
+        })
+    }
+}
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
@@ -251,11 +293,7 @@ fn span(range: &str, len: u64) -> Option<(u64, u64)> {
 /// Read only on demand. Each blocking read owns the file and the slot together.
 /// If the client disconnects mid-read, the task keeps both until the I/O
 /// finishes. An idle or never-polled response releases them immediately.
-fn download_body<R: Read + Send + 'static>(
-    file: R,
-    bytes: u64,
-    permit: OwnedSemaphorePermit,
-) -> Body {
+fn download_body<R: Read + Send + 'static>(file: R, bytes: u64, permit: Lease) -> Body {
     let state = (file, bytes, permit);
     Body::from_stream(futures_util::stream::try_unfold(
         state,
@@ -278,7 +316,7 @@ pub fn stream(
     mut file: File,
     filename: &str,
     headers: &HeaderMap,
-    permit: OwnedSemaphorePermit,
+    permit: Lease,
 ) -> Result<Response, StatusCode> {
     let len = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?.len();
     if len == 0 {
@@ -316,11 +354,38 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    fn solo() -> Downloads {
+        Downloads::new(["reader".to_owned()].iter())
+    }
+
+    #[test]
+    fn one_account_cannot_exhaust_a_shared_server() {
+        let slots = Downloads::new(["first".into(), "second".into(), "third".into()].iter());
+        let one = slots.acquire("first").unwrap();
+        let _two = slots.acquire("first").unwrap();
+        assert!(matches!(
+            slots.acquire("first"),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        ));
+        let _three = slots.acquire("second").unwrap();
+        let _four = slots.acquire("second").unwrap();
+        assert!(matches!(
+            slots.acquire("third"),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        ));
+        assert!(matches!(
+            slots.acquire("unknown"),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        drop(one);
+        let _next = slots.acquire("third").unwrap();
+        assert_eq!(slots.shared.available_permits(), 0);
+        assert_eq!(slots.accounts["third"].available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn downloads_hold_a_slot_until_eof_or_disconnect() -> Result<()> {
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slots = solo();
         let file = tempfile::NamedTempFile::new()?;
         std::fs::write(file.path(), b"bytes")?;
         let open = |headers: &HeaderMap| {
@@ -328,25 +393,30 @@ mod tests {
                 file.reopen().unwrap(),
                 "clip.mp4",
                 headers,
-                slots.clone().try_acquire_owned().unwrap(),
+                slots.acquire("reader").unwrap(),
             )
             .unwrap()
         };
         let response = open(&HeaderMap::new());
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(slots.shared.available_permits(), DOWNLOADS - 1);
+        assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS - 1);
         drop(response);
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(slots.shared.available_permits(), DOWNLOADS);
+        assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS);
 
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, "bytes=2-".parse()?);
         let body = open(&headers).into_body();
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(slots.shared.available_permits(), DOWNLOADS - 1);
+        assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS - 1);
         assert_eq!(axum::body::to_bytes(body, 16).await?.as_ref(), b"tes");
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(slots.shared.available_permits(), DOWNLOADS);
+        assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS);
         headers.insert(header::RANGE, "bytes=99-".parse()?);
         let response = open(&headers);
         assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(slots.shared.available_permits(), DOWNLOADS);
+        assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS);
         Ok(())
     }
 
@@ -365,7 +435,7 @@ mod tests {
             }
         }
 
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slots = solo();
         let (started, wait) = tokio::sync::oneshot::channel();
         let (release, block) = std::sync::mpsc::channel();
         let body = download_body(
@@ -374,27 +444,32 @@ mod tests {
                 release: block,
             },
             256_000,
-            slots.clone().try_acquire_owned()?,
+            slots.acquire("reader").unwrap(),
         );
         let client = tokio::spawn(axum::body::to_bytes(body, 256_000));
         tokio::time::timeout(Duration::from_secs(2), wait).await??;
         client.abort();
         assert!(client.await.unwrap_err().is_cancelled());
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(slots.shared.available_permits(), DOWNLOADS - 1);
+        assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS - 1);
         release.send(())?;
-        let _slot = tokio::time::timeout(Duration::from_secs(2), slots.acquire()).await??;
+        for pool in [&slots.shared, &slots.accounts["reader"]] {
+            let _all =
+                tokio::time::timeout(Duration::from_secs(2), pool.acquire_many(DOWNLOADS as u32))
+                    .await??;
+        }
         Ok(())
     }
 
     #[tokio::test]
     async fn downloads_stop_at_the_requested_size_and_report_premature_eof() -> Result<()> {
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slots = solo();
         let full = vec![123; 150_000];
         for length in [110_000, 150_001] {
             let body = download_body(
                 io::Cursor::new(full.clone()),
                 length,
-                slots.clone().try_acquire_owned()?,
+                slots.acquire("reader").unwrap(),
             );
             let bytes = axum::body::to_bytes(body, 160_000).await;
             if length <= full.len() as u64 {
@@ -402,7 +477,8 @@ mod tests {
             } else {
                 assert!(bytes.is_err());
             }
-            assert_eq!(slots.available_permits(), 1);
+            assert_eq!(slots.shared.available_permits(), DOWNLOADS);
+            assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS);
         }
         Ok(())
     }
