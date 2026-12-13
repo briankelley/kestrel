@@ -29,7 +29,10 @@ use sha2::{Digest, Sha256};
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, Semaphore};
@@ -40,6 +43,7 @@ const HELP: &str = "Usage: kestrel-web [CONFIG] [--port 8976] [--sample]
 
 Use comma-separated camera IDs or '*' for all currently configured cameras.
 Grant --live to an account before granting --zones on the same camera.
+For --revoke, specify the original configuration file without symlinks or '..'.
 Restart the web companion to load new grants. Revocations apply on the next request.
 The server listens on 127.0.0.1 only. Sample mode reads the imported archive and never writes zones.";
 
@@ -98,7 +102,35 @@ impl Args {
     }
 }
 
+/// A launcher may point at a different configuration after startup. Never
+/// serve the old grants under the new name. Once detected, require a restart
+/// even if the operator switches the link back.
+struct Location {
+    launch: PathBuf,
+    resolved: PathBuf,
+    changed: AtomicBool,
+}
+
+impl Location {
+    fn check(&self) -> WebResult<()> {
+        if !self.changed.load(Ordering::Acquire)
+            && !self
+                .launch
+                .canonicalize()
+                .is_ok_and(|path| path == self.resolved)
+            && !self.changed.swap(true, Ordering::AcqRel)
+        {
+            eprintln!("Camera configuration moved or unavailable. Restart the web companion.");
+        }
+        if self.changed.load(Ordering::Acquire) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+}
+
 struct App {
+    location: Location,
     config: Arc<Config>,
     zone_paths: Vec<PathBuf>,
     zone_epoch: [u8; 16],
@@ -235,10 +267,13 @@ async fn authenticate(
     next: Next,
 ) -> WebResult<Response> {
     let headers = req.headers().clone();
-    let profile = tokio::task::spawn_blocking(move || app.access.user(&headers).cloned())
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let profile = tokio::task::spawn_blocking(move || {
+        let profile = app.access.user(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+        app.location.check()?;
+        Ok::<_, StatusCode>(profile.clone())
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     req.extensions_mut().insert(profile);
     Ok(next.run(req).await)
 }
@@ -247,9 +282,13 @@ async fn login(
     State(app): State<Shared>,
     Json(data): Json<access::Credentials>,
 ) -> WebResult<Response> {
-    let cookie = tokio::task::spawn_blocking(move || app.access.login(data))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    let cookie = tokio::task::spawn_blocking(move || {
+        let cookie = app.access.login(data)?;
+        app.location.check()?;
+        Ok::<_, StatusCode>(cookie)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
@@ -562,11 +601,16 @@ async fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
-    let path = args
+    let launch = args
         .path
         .unwrap_or_else(|| glib::user_config_dir().join("kestrel/cameras.toml"));
+    let path = Config::resolve(&launch)?;
     let dir = access::directory(&path);
     if let Some(name) = args.revoke {
+        ensure!(
+            std::path::absolute(&launch)? == path,
+            "To revoke access, pass the concrete configuration path used at startup, without symlinks or '..'"
+        );
         access::revoke(&dir, &name)?;
         println!("Web access revoked. Delete any saved copy of the old key.");
         return Ok(());
@@ -614,6 +658,11 @@ async fn main() -> Result<()> {
             .map(|cam| zones::camera_path(&path, cam))
             .collect(),
         zone_epoch,
+        location: Location {
+            launch,
+            resolved: path,
+            changed: AtomicBool::new(false),
+        },
         config: cfg,
         port,
         downloads: media::Downloads::new(access.account_names()),

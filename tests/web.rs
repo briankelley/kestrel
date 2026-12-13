@@ -277,6 +277,52 @@ impl Server {
 }
 
 #[test]
+fn switching_a_launch_link_cannot_revoke_another_site_or_restore_sessions() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let mut first = Fixture::new()?;
+    let second = Fixture::new()?;
+    let concrete = first.config.clone();
+    let key = first.issue("reader", &["--events", "a"])?;
+    let other_key = second.issue("reader", &["--events", "b"])?;
+    first.config = first.dir.path().join("current.toml");
+    let link = |dest: &std::path::Path| -> Result<()> {
+        let next = first.dir.path().join("new.toml");
+        symlink(dest, &next)?;
+        fs::rename(next, &first.config)?;
+        Ok(())
+    };
+    link(&concrete)?;
+    let server = first.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    server.get("/api/cameras", &cookie)?.expect(200);
+    link(&second.config)?;
+    let revoke = first.cli().args(["--revoke", "reader"]).output()?;
+    assert!(!revoke.status.success());
+    assert!(String::from_utf8_lossy(&revoke.stderr).contains("concrete configuration"));
+    let other = second.server(false)?;
+    let other_cookie = other.login("reader", &other_key)?;
+    server.get("/api/cameras", &cookie)?.expect(401);
+    link(&concrete)?;
+    server.get("/api/cameras", &cookie)?.expect(401);
+    let login = json!({"username":"reader","key":key});
+    server
+        .request("POST /api/login", "", Some(&login), &[])?
+        .expect(401);
+    drop(server);
+    let server = first.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    assert!(Command::new(BIN)
+        .arg(concrete)
+        .args(["--revoke", "reader"])
+        .output()?
+        .status
+        .success());
+    server.get("/api/cameras", &cookie)?.expect(401);
+    other.get("/api/cameras", &other_cookie)?.expect(200);
+    Ok(())
+}
+
+#[test]
 fn account_lifecycle_and_request_boundaries() -> Result<()> {
     let f = Fixture::new()?;
     let dest = f.store.join("key");
