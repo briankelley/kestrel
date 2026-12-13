@@ -107,6 +107,9 @@ fn main() -> anyhow::Result<()> {
     root.pack_start(&top, false, false, 0);
     top.add(&icon("logo", 31));
     let brand = label("Kestrel", "brand");
+    // Allow the window manager to shrink past the compact-layout breakpoint
+    // before GTK allocates the header and hides its optional labels.
+    brand.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let brand_rule = divider();
     top.add(&brand);
     top.add(&brand_rule);
@@ -137,6 +140,7 @@ fn main() -> anyhow::Result<()> {
     spacer(&top);
     top.add(&wall.nav);
     top.add(&wall.layout_button);
+    top.add(&wall.arrange.button);
     let recording = !samples && cfg.store.is_some();
     let monitor = {
         let panel = monitor::Monitor::new(&path, &cfg, samples);
@@ -150,6 +154,7 @@ fn main() -> anyhow::Result<()> {
     let clock_rule = divider();
     top.add(&clock_rule);
     let clock = label("", "clock");
+    clock.set_ellipsize(gtk::pango::EllipsizeMode::End);
     top.add(&clock);
     top.add(&divider());
     let time_label = clock.clone();
@@ -199,6 +204,18 @@ fn main() -> anyhow::Result<()> {
     hints.set_ellipsize(gtk::pango::EllipsizeMode::End);
     {
         let hints = hints.clone();
+        {
+            let hints = hints.clone();
+            let tabs = tabs.clone();
+            let panel_button = monitor.borrow().button.clone();
+            wall.arrange.bar.connect_visible_notify(move |bar| {
+                tabs.set_sensitive(!bar.is_visible());
+                panel_button.set_sensitive(!bar.is_visible());
+                hints.set_text(if bar.is_visible() {
+                    "1–9, 0  Select camera     /     Ctrl+Z  Undo     /     Enter  Done     /     Esc  Cancel"
+                } else { WALL_HINTS });
+            });
+        }
         wall.editor.panel.connect_visible_notify(move |panel| {
             tabs.set_sensitive(!panel.is_visible());
             hints.set_text(if panel.is_visible() {
@@ -259,6 +276,7 @@ fn main() -> anyhow::Result<()> {
                 hints.set_text("Click or Space  Play / pause     /     Scroll to zoom     /     ← →  Seek 10s     /     Esc  Back");
                 wall.nav.hide();
                 wall.layout_button.hide();
+                wall.arrange.button.hide();
             } else {
                 review.leave();
                 library.leave();
@@ -300,6 +318,27 @@ fn main() -> anyhow::Result<()> {
     window.connect_key_press_event(move |win, e| {
         use gdk::keys::constants as key;
         let k = e.keyval();
+        let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
+        if ctrl && matches!(k, key::q | key::Q) {
+            win.close();
+            return glib::Propagation::Stop;
+        }
+        if wa.arranging() {
+            match k {
+                key::Escape => wa.finish_arrange(false),
+                key::Return | key::KP_Enter => wa.finish_arrange(true),
+                key::z | key::Z if ctrl => wa.undo_arrange(),
+                key::F11 => toggle(),
+                _ => {
+                    if let Some(d) = k.to_unicode().and_then(|v| v.to_digit(10)) {
+                        wa.pick_tile(((d + 9) % 10) as usize);
+                    } else {
+                        return glib::Propagation::Proceed;
+                    }
+                }
+            }
+            return glib::Propagation::Stop;
+        }
         {
             let m = status.borrow();
             if !wa.editing() && matches!(k, key::a | key::A | key::i | key::I) {
@@ -316,13 +355,11 @@ fn main() -> anyhow::Result<()> {
         }
         let rev = if lib.open.get() { &lib } else { &rev };
         if wa.editing() {
-            let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
             match k {
                 key::Escape if wa.editor.escape() => (),
                 key::Escape => wa.finish_edit(false),
                 key::s | key::S if ctrl => wa.finish_edit(true),
                 key::z | key::Z if ctrl => wa.editor.undo(),
-                key::q | key::Q if ctrl => win.close(),
                 key::F11 => toggle(),
                 _ => return glib::Propagation::Proceed,
             }
@@ -340,6 +377,7 @@ fn main() -> anyhow::Result<()> {
                 set_page("live");
                 wa.toggle_layout();
             }
+            key::m | key::M if !rev.open.get() => wa.begin_arrange(),
             key::h | key::H => wa.toggle_labels(),
             key::z | key::Z if !rev.open.get() => wa.edit(wa.focus.get().unwrap_or(0)),
             key::F5 if rev.open.get() => rev.refresh(),
@@ -353,7 +391,6 @@ fn main() -> anyhow::Result<()> {
             key::Right if rev.open.get() => rev.jump(10.),
             key::Left => wa.step(-1),
             key::Right => wa.step(1),
-            key::q if e.state().contains(gdk::ModifierType::CONTROL_MASK) => win.close(),
             _ => {
                 if let Some(d) = k.to_unicode().and_then(|v| v.to_digit(10)) {
                     set_page("live");

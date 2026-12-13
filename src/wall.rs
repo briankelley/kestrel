@@ -9,16 +9,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod arrange;
+
 #[derive(serde::Deserialize, serde::Serialize, PartialEq)]
 struct ViewSettings {
     balanced: bool,
     labels: bool,
     #[serde(default)]
     alerts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    order: Vec<String>,
 }
 
 struct Tile {
     shell: gtk::EventBox,
+    selection: BoxUi,
     holder: BoxUi,
     badge: BoxUi,
     name: Label,
@@ -35,6 +40,7 @@ pub struct Wall {
     pub light: Label,
     pub mode: Label,
     pub layout_button: Button,
+    pub arrange: arrange::Arrange,
     pub nav: BoxUi,
     pub focus: Cell<Option<usize>>,
     pub editor: Rc<Editor>,
@@ -55,7 +61,11 @@ impl Wall {
         screen: Rc<Screen>,
         config_path: PathBuf,
     ) -> Rc<Self> {
-        let view = row(0);
+        let view = col(0);
+        let arrange = arrange::Arrange::new(cfg.camera.len());
+        view.add(&arrange.bar);
+        let content = row(0);
+        view.pack_start(&content, true, true, 0);
         let editor = Editor::new(!samples.is_empty(), cfg.motion_only);
         let preview = gtk::Overlay::new();
         let grid = gtk::Grid::new();
@@ -65,8 +75,8 @@ impl Wall {
         grid.set_row_spacing(3);
         preview.add(&grid);
         preview.add_overlay(&editor.surface);
-        view.pack_start(&preview, true, true, 0);
-        view.pack_start(&editor.panel, false, false, 0);
+        content.pack_start(&preview, true, true, 0);
+        content.pack_start(&editor.panel, false, false, 0);
         let status = label(
             if samples.is_empty() {
                 "Connecting"
@@ -148,10 +158,16 @@ impl Wall {
             badge.set_margin_start(10);
             badge.set_margin_bottom(10);
             overlay.add_overlay(&badge);
+            let selection = col(0);
+            class(&selection, "swap-target");
+            selection.set_no_show_all(true);
+            overlay.add_overlay(&selection);
+            overlay.set_overlay_pass_through(&selection, true);
             shell.add(&overlay);
             grid.attach(&shell, x, y, w, h);
             tiles.push(Tile {
                 shell,
+                selection,
                 holder,
                 badge,
                 name,
@@ -179,9 +195,11 @@ impl Wall {
             mode,
             nav,
             layout_button,
+            arrange,
             sample: !samples.is_empty(),
             labels: Cell::new(true),
         });
+        app.arrange.connect(&app);
         for (i, t) in app.tiles.borrow().iter().enumerate() {
             let a = Rc::downgrade(&app);
             t.shell.connect_button_press_event(move |_, e| {
@@ -190,6 +208,12 @@ impl Wall {
                     return glib::Propagation::Stop;
                 }
                 if let Some(app) = a.upgrade() {
+                    if app.arranging() {
+                        if e.button() == 1 {
+                            app.pick_tile(i);
+                        }
+                        return glib::Propagation::Stop;
+                    }
                     match e.button() {
                         1 if app.screen.mode.get() == ScreenMode::Window => {
                             app.select(Some(i));
@@ -259,7 +283,7 @@ impl Wall {
     }
 
     pub fn edit(&self, i: usize) {
-        if self.editing() || i >= self.cfg.camera.len() {
+        if self.editing() || self.arranging() || i >= self.cfg.camera.len() {
             return;
         }
         self.previous.set(self.focus.get());
@@ -313,7 +337,7 @@ impl Wall {
         }
     }
     pub fn select(&self, focus: Option<usize>) {
-        if self.editing() || focus.is_some_and(|i| i >= self.cfg.camera.len()) {
+        if self.editing() || self.arranging() || focus.is_some_and(|i| i >= self.cfg.camera.len()) {
             return;
         }
         self.focus.set(focus);
@@ -321,6 +345,9 @@ impl Wall {
             self.screen.set(ScreenMode::Window);
         }
         self.nav.set_visible(focus.is_some());
+        self.arrange
+            .button
+            .set_visible(focus.is_none() && self.cfg.camera.len() > 1);
         self.layout_button
             .set_visible(focus.is_none() && self.cfg.camera.len() == 10);
         for (i, t) in self.tiles.borrow().iter().enumerate() {
@@ -349,6 +376,7 @@ impl Wall {
             return;
         };
         if let Ok(view) = toml::from_str::<ViewSettings>(&data) {
+            self.restore_order(&view.order);
             if let Some(m) = monitor {
                 m.restore(&view.alerts);
             }
@@ -375,6 +403,7 @@ impl Wall {
             balanced: self.balanced.get(),
             labels: self.labels.get(),
             alerts,
+            order: self.saved_order(),
         };
         if previous.as_ref() == Some(&view) {
             return;
@@ -390,17 +419,8 @@ impl Wall {
             eprintln!("Could not save display preferences");
         }
     }
-    pub fn step(&self, delta: i32) {
-        let current = self
-            .focus
-            .get()
-            .map(|i| i as i32)
-            .unwrap_or(if delta > 0 { -1 } else { 0 });
-        let i = (current + delta).rem_euclid(self.cfg.camera.len() as i32);
-        self.select(Some(i as usize));
-    }
     pub fn toggle_layout(&self) {
-        if self.cfg.camera.len() != 10 {
+        if self.arranging() || self.cfg.camera.len() != 10 {
             return;
         }
         self.balanced.set(!self.balanced.get());
@@ -409,21 +429,7 @@ impl Wall {
             if self.balanced.get() { "tiles" } else { "rows" },
             17,
         )));
-        for (t, (x, y, w, h)) in self
-            .tiles
-            .borrow()
-            .iter()
-            .zip(layout(self.cfg.camera.len(), self.balanced.get()))
-        {
-            for (key, v) in [
-                ("left-attach", x),
-                ("top-attach", y),
-                ("width", w),
-                ("height", h),
-            ] {
-                self.grid.child_set_property(&t.shell, key, &v);
-            }
-        }
+        self.redraw_order();
     }
     pub fn observations(&self) -> Vec<Result<Observation, &'static str>> {
         self.tiles
@@ -453,6 +459,7 @@ impl Wall {
         let mut hw = 0;
         // Yield to GTK between GL context creations so the window stays interactive.
         let mut started = false;
+        let labels = self.labels.get() || self.arranging();
         let editing = self.editing().then(|| self.focus.get()).flatten();
         let mut aspect = None;
         let mut tiles = self.tiles.borrow_mut();
@@ -517,7 +524,7 @@ impl Wall {
                     if editing == Some(i) {
                         aspect = feed.aspect();
                     }
-                    t.badge.set_visible(self.labels.get() && editing != Some(i));
+                    t.badge.set_visible(labels && editing != Some(i));
                 }
                 Health::Unauthorized => {
                     t.blocked = true;

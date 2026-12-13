@@ -46,6 +46,7 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | Right-click a tile, or Z | Draw motion zones on that camera (Z uses the focused or first camera) |
 | 1–9, 0 | Focus cameras 1–10 |
 | G | Switch between two ten-camera layouts |
+| M | Arrange the camera wall |
 | H | Show or hide camera labels |
 | L, R, E | Wall, Recordings, Events |
 | A | Open recorder status and choose motion alerts |
@@ -58,7 +59,9 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | F11, Esc | Toggle full screen, exit full screen or go back |
 | Ctrl+Q | Close the viewer |
 
-The default configuration remembers layout and label choices in `view.toml`. Each launch starts on the wall with the desktop accessible.
+To put a camera in a large tile, choose **Arrange** or press **M** on the wall. Click the camera, then click the tile you want it to occupy. You can swap any pair, including cameras that are offline. **Undo** or **Ctrl+Z** reverses a change. **Restore order** returns to the camera file order. Choose **Done** or press **Enter** to keep the arrangement. **Cancel** or **Esc** discards the changes.
+
+The arrow keys follow the visible order. Number shortcuts stay with the cameras in the configuration file. With the default configuration, Kestrel remembers the layout, camera order and label choices in `view.toml` when you close the viewer. Each launch starts on the wall with the desktop accessible.
 
 ## Record
 
