@@ -222,6 +222,14 @@ footer, .media-bar {
 #editor-camera { color: var(--mint); display: block; font-weight: 500; }
 #tools { min-height: 0; overflow-y: auto; }
 #editor .button-row > button { flex: 1; }
+#tools .button-row { gap: 4px; }
+#editor #tools button { padding-inline: 4px; gap: 4px; }
+#zone-number { font-size: 12px; font-variant-numeric: tabular-nums; }
+#zone-number:empty { display: none; }
+#delete-zone:enabled { color: var(--warn); }
+@media (pointer: coarse) {
+  #zone-edit-hint span { display: none; }
+}
 #editor fieldset p { margin: 13px 0; color: #bbc5d2; }
 #exclude[aria-pressed=true] { color: var(--warn); background: #452b22; border-color: #955a45; }
 #editor label { display: flex; justify-content: space-between; margin: 24px 0 6px; }
@@ -320,6 +328,7 @@ video.magnified:active { cursor: grabbing; }
   #logout, #edit, #focus-events { width: 38px; padding: 0; }
   #focus-bar { gap: 7px; }
   #editor { flex-basis: 260px; padding: 14px; }
+  #editor button { font-size: 13px; padding-inline: 6px; }
   aside { flex-basis: 235px; }
 }
 @media (max-width: 720px), (pointer: coarse) {
@@ -384,17 +393,17 @@ video.magnified:active { cursor: grabbing; }
   #sensitivity { min-height: 26px; }
 }
 @media (max-height: 690px) {
-  #editor:has(#zone-test:not([hidden])) { padding-block: 8px; gap: 8px; }
-  #editor:has(#zone-test:not([hidden])) .editor-title {
+  #editor { padding-block: 8px; gap: 8px; }
+  #editor .editor-title {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  #editor:has(#zone-test:not([hidden])) h2 { font-size: 16px; flex: none; margin: 0; }
-  #editor:has(#zone-test:not([hidden])) fieldset p { display: none; }
-  #editor:has(#zone-test:not([hidden])) fieldset .button-row + p + .button-row { margin-top: 6px; }
+  #editor h2 { font-size: 16px; flex: none; margin: 0; }
+  #editor fieldset p { display: none; }
+  #editor fieldset .button-row + p + .button-row { margin-top: 6px; }
 }
 @media (max-height: 350px) and (orientation: landscape) {
   #tools { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 3px 8px; }
   #tools .button-row, #tools p { grid-column: 1 / -1; }
   #editor label { gap: 6px; font-size: 13px; margin: 0; }
-  #editor:has(#zone-test:not([hidden])) { padding-block: 5px; gap: 5px; }
+  #editor { padding-block: 5px; gap: 5px; }
 }

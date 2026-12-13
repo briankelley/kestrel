@@ -78,10 +78,15 @@
             <div class="button-row" role="group" aria-label="Drawing tool">
               <button type="button" id="include" aria-pressed="true" title="Detect motion in this area"><svg aria-hidden="true"><use href="#plus"/></svg>Watch</button>
               <button type="button" id="exclude" aria-pressed="false" title="Exclude an area from detection"><svg aria-hidden="true"><use href="#minus"/></svg>Ignore</button>
+              <button type="button" id="zone-edit" aria-pressed="false" title="Select a zone to edit (Page Up / Page Down)" aria-keyshortcuts="PageUp PageDown">Edit<span id="zone-number"></span></button>
             </div>
-            <p>Drag to draw. With no Watch zones, detection covers the full frame. Ignore zones take priority.</p>
+            <p>
+              <span id="zone-draw-hint">Drag to draw. Tap a zone to edit it. With no Watch zones, detection covers the full frame. Ignore zones take priority.</span>
+              <span id="zone-edit-hint" hidden>Drag to move. Pull a corner to resize. Choose Edit again to switch zones.<span> Arrows move. Shift + arrows resize. Right-click to delete.</span></span>
+            </p>
             <div class="button-row">
-              <button type="button" id="undo-zone"><svg aria-hidden="true"><use href="#undo"/></svg>Undo</button>
+              <button type="button" id="undo-zone" title="Undo a zone change (Ctrl + Z)" aria-keyshortcuts="Control+Z Meta+Z"><svg aria-hidden="true"><use href="#undo"/></svg>Undo</button>
+              <button type="button" id="delete-zone" title="Delete selected zone" aria-keyshortcuts="Delete">Delete</button>
               <button type="button" id="clear-zones">Clear all</button>
             </div>
             <label for="sensitivity">Sensitivity <output id="level" for="sensitivity"></output></label>

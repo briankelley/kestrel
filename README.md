@@ -78,6 +78,8 @@ For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `fi
 
 By default the recorder continuously copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Choose **Refresh** or press **F5** to update the list while keeping your place.
 
+If video arrives but no segment closes for a minute, Kestrel drains and reconnects that camera. Other cameras continue independently. Check the camera's keyframe interval and the recording disk if this happens repeatedly. A camera that intentionally sends keyframes more than a minute apart can hit this limit.
+
 ### Motion events
 
 To keep only motion clips, put these settings before the first camera.
@@ -161,5 +163,7 @@ cargo build --locked
 The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop. The motion check uses eight moving and two still sources and verifies that the still sources leave no recordings. The zone check isolates moving pixels to one half of each frame and verifies that saved settings take effect without reconnecting.
 
 The restart check kills its own test recorder after the first motion clips are published. It restarts against the same temporary store and verifies the original checksums, new recordings, SQLite integrity and cleanup of the in-memory buffer.
+
+For an optional desktop check, run `/usr/bin/python3 tools/check_viewer.py` after a debug build. It creates a disposable Xvfb display and a two-clip sample archive. It checks timeline hover, seeking over a gap and cancelling a copy. See the script for the additional test packages.
 
 [MIT license](LICENSE)

@@ -221,12 +221,10 @@ function makeTile(camera) {
   button.onpointerdown = event => beginZone(tile, event);
   button.onpointermove = event => moveZone(tile, event);
   button.onpointerup = event => finishZone(tile, event);
-  button.onpointercancel = button.onlostpointercapture = () => {
-    if (editor?.drag) {
-      editor.drag = null;
-      updateEditor();
-    }
+  button.onpointercancel = button.onlostpointercapture = event => {
+    if (editor?.drag?.id === event.pointerId) cancelZoneDrag();
   };
+  button.oncontextmenu = event => { if (editor) event.preventDefault(); };
   $("wall").append(button);
   return tile;
 }
@@ -435,6 +433,8 @@ async function poll(tile) {
   }
   tile.bitmap?.close();
   tile.bitmap = frame;
+  if (tile === focusTile && editor?.drag && (!frame || frame.width !== tile.canvas.width ||
+      frame.height !== tile.canvas.height)) cancelZoneDrag();
   if (tile === focusTile) $("edit").disabled = !frame;
   tile.button.classList.toggle("ready", Boolean(frame));
   tile.button.querySelector(".placeholder").textContent = message;
@@ -449,15 +449,17 @@ async function poll(tile) {
   tile.timer = setTimeout(() => poll(tile), Math.max(0, interval - (performance.now() - start)));
 }
 
-function point(frame, event) {
+function picture(frame) {
   const rect = frame.getBoundingClientRect();
   const w = frame.videoWidth || frame.width, h = frame.videoHeight || frame.height;
   const scale = Math.min(rect.width / w, rect.height / h);
   const width = w * scale, height = h * scale;
-  return {
-    x: (event.clientX - rect.left - (rect.width - width) / 2) / width,
-    y: (event.clientY - rect.top - (rect.height - height) / 2) / height
-  };
+  return {width, height, left: rect.left + (rect.width - width) / 2, top: rect.top + (rect.height - height) / 2};
+}
+
+function point(frame, event) {
+  const {width, height, left, top} = picture(frame);
+  return {x: (event.clientX - left) / width, y: (event.clientY - top) / height, width, height};
 }
 
 function paint(tile) {
@@ -471,8 +473,14 @@ function paint(tile) {
   if (canvas.height !== height) canvas.height = height;
   if (editor && tile === focusTile) {
     ctx.drawImage(bitmap, 0, 0);
-    for (const zone of editor.zones) drawZone(ctx, zone, width, height);
-    if (editor.drag) drawZone(ctx, editor.drag.rect, width, height);
+    const frame = picture(canvas);
+    if (!frame.width || !frame.height) return;
+    const zones = previewZones();
+    ctx.save();
+    ctx.scale(width / frame.width, height / frame.height);
+    for (const zone of zones) drawZone(ctx, zone, frame);
+    if (editor.selected !== null) drawHandles(ctx, zones[editor.selected], frame);
+    ctx.restore();
   } else {
     ctx.drawImage(bitmap, tile.x * width, tile.y * height, width / tile.zoom, height / tile.zoom,
                   0, 0, width, height);
@@ -551,7 +559,9 @@ function reviewKey(event) {
 
 document.addEventListener("keydown", event => {
   if (!session || document.hidden || event.defaultPrevented || event.isComposing ||
-      event.altKey || event.ctrlKey || event.metaKey || $("activity-dialog").open) return;
+      event.altKey || $("activity-dialog").open) return;
+  if (editor?.ready && !editor.saving && zoneKey(event)) return;
+  if (event.ctrlKey || event.metaKey) return;
   const reviewing = !$("history").hidden;
   if (event.key === "Escape") {
     if (event.repeat) return;
@@ -905,7 +915,6 @@ async function playbackError(grants) {
   };
   if (suspended()) return;
   const convert = !clip.tried && [MediaError.MEDIA_ERR_DECODE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED].includes(error.code);
-  const play = clip.play || !player.paused;
   const message = $("codec-message");
   $("codec-warning").hidden = false;
   $("retry-playback").hidden = true;
@@ -923,6 +932,9 @@ async function playbackError(grants) {
       $("retry-playback").hidden = false;
       return;
     }
+    // A complete tab suspension and access check may have paused playback
+    // while HEAD was in flight. Read the intent just before switching sources.
+    const play = clip.play || !player.paused;
     clip.tried = true;
     clip.resume = player.currentTime;
     player.src = "/api" + clip.route + "/compatible";
@@ -942,24 +954,101 @@ async function playbackError(grants) {
 player.onerror = () => playbackError();
 
 // Edit an independent draft on the full source frame. Zoom is restored on exit.
-function drawZone(ctx, zone, width, height) {
+function drawZone(ctx, zone, {width, height}) {
   const rect = [zone.x * width, zone.y * height, zone.w * width, zone.h * height];
   ctx.fillStyle = zone.exclude ? "#ff784340" : "#43ecc139";
-  ctx.strokeStyle = zone.exclude ? "#ff956a" : "#6dffcd";
-  ctx.lineWidth = Math.max(1.5, width / 360);
-  ctx.setLineDash(zone.exclude ? [ctx.lineWidth * 4, ctx.lineWidth * 2] : []);
   ctx.fillRect(...rect);
+  ctx.strokeStyle = "#0009";
+  ctx.lineWidth = 4;
+  ctx.setLineDash([]);
   ctx.strokeRect(...rect);
+  ctx.fillStyle = ctx.strokeStyle = zone.exclude ? "#ff956a" : "#6dffcd";
+  ctx.lineWidth = 2;
+  if (zone.exclude) ctx.setLineDash([7, 4]);
+  ctx.strokeRect(...rect);
+  if (rect[2] > 64 && rect[3] > 26) {
+    ctx.fillRect(rect[0], rect[1], 60, 22);
+    ctx.font = "bold 12px system-ui";
+    ctx.fillStyle = "#0a1717";
+    ctx.fillText(zone.exclude ? "Ignore" : "Watch", rect[0] + 7, rect[1] + 15);
+  }
 }
 
-function setTool(exclude) {
-  editor.exclude = exclude;
-  $("include").setAttribute("aria-pressed", String(!exclude));
-  $("exclude").setAttribute("aria-pressed", String(exclude));
+// Both drawing and hit testing use displayed picture pixels, including at
+// letterboxed edges. Keep the center of even a tiny zone available for moving.
+function handles(zone, {width, height}) {
+  const half = clamp(0.2 * Math.min(zone.w * width, zone.h * height), 1.5, 4);
+  const margin = half + 1;
+  return [[true, true], [false, true], [true, false], [false, false]].map(([left, top]) => ({
+    left, top, half,
+    x: clamp((zone.x + (left ? 0 : zone.w)) * width, margin, width - margin),
+    y: clamp((zone.y + (top ? 0 : zone.h)) * height, margin, height - margin)
+  }));
 }
 
-function usableZone(rect) {
-  return rect && rect.w >= 1 / 160 && rect.h >= 1 / 90;
+function drawHandles(ctx, zone, frame) {
+  ctx.setLineDash([]);
+  ctx.fillStyle = "white";
+  ctx.strokeStyle = "#081014";
+  ctx.lineWidth = 1.5;
+  for (const {x, y, half} of handles(zone, frame)) {
+    ctx.fillRect(x - half, y - half, half * 2, half * 2);
+    ctx.strokeRect(x - half, y - half, half * 2, half * 2);
+  }
+}
+
+function cornerAt(zone, p, touch) {
+  const x = (p.x - zone.x) / zone.w, y = (p.y - zone.y) / zone.h;
+  if (x >= 0.25 && x <= 0.75 && y >= 0.25 && y <= 0.75) return null;
+  let hit = null, radius = touch ? 18 : 10;
+  for (const corner of handles(zone, p)) {
+    const distance = Math.hypot(corner.x - p.x * p.width, corner.y - p.y * p.height);
+    if (distance <= radius) {
+      hit = corner;
+      radius = distance;
+    }
+  }
+  return hit;
+}
+
+function zoneAt({x, y}) {
+  for (let i = editor.zones.length - 1; i >= 0; i--) {
+    const z = editor.zones[i];
+    if (x >= z.x && x <= z.x + z.w && y >= z.y && y <= z.y + z.h) return i;
+  }
+  return null;
+}
+
+function sameZone(a, b) {
+  if (!a || !b) return a === b;
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h && a.exclude === b.exclude;
+}
+
+// A resize keeps the opposite corner fixed. Each axis can shrink to one
+// motion sample, or to its original size if an imported zone is smaller.
+function adjustedZones(dx, dy, corner) {
+  const zones = editor.zones, original = zones[editor.selected];
+  const zone = {...original};
+  for (const [axis, size, delta, near, step] of [
+    ["x", "w", dx, corner?.left, 1 / 160], ["y", "h", dy, corner?.top, 1 / 90]
+  ]) {
+    if (!delta) continue;
+    const min = Math.min(step, zone[size]);
+    if (!corner) zone[axis] = clamp(zone[axis] + delta, 0, 1 - zone[size]);
+    else if (near) {
+      const far = zone[axis] + zone[size];
+      zone[axis] = clamp(zone[axis] + delta, 0, far - min);
+      zone[size] = far - zone[axis];
+    } else zone[size] = clamp(zone[size] + delta, min, 1 - zone[axis]);
+  }
+  if (sameZone(zone, original)) return zones;
+  const changed = zones.slice();
+  changed[editor.selected] = zone;
+  return changed;
+}
+
+function previewZones() {
+  return editor.drag?.preview ?? editor.zones;
 }
 
 function verdict(score) {
@@ -991,9 +1080,7 @@ async function testDraft(test) {
     showScore(null, "Waiting for feed");
     interval = 1000;
   } else {
-    const rect = editor.drag?.rect;
-    const zones = usableZone(rect) ? [...editor.zones, rect] : editor.zones;
-    const body = {zones, sensitivity: Number($("sensitivity").value)};
+    const body = {zones: previewZones(), sensitivity: Number($("sensitivity").value)};
     test.request = new AbortController();
     try {
       const score = await api(cameraPath(focusTile.camera.id) + "/zone-test",
@@ -1031,66 +1118,184 @@ function syncZoneTest() {
   }
 }
 
-function updateEditor() {
+function updateEditor(retest = true) {
+  const {zones, selected, drag, exclude} = editor;
+  const editing = selected !== null;
   $("tools").disabled = !editor.ready || editor.saving;
-  $("save").disabled = !editor.stale && ($("tools").disabled || Boolean(editor.drag));
+  $("save").disabled = !editor.stale && ($("tools").disabled || Boolean(drag));
   $("save").textContent = editor.stale ? "Reload zones" : "Save zones";
   $("cancel").disabled = editor.saving;
   $("cancel").textContent = editor.ready ? "Cancel" : "Close";
-  $("undo-zone").disabled = !editor.history.length;
-  $("clear-zones").disabled = !editor.zones.length;
+  $("include").setAttribute("aria-pressed", String(!editing && !exclude));
+  $("exclude").setAttribute("aria-pressed", String(!editing && exclude));
+  $("zone-edit").setAttribute("aria-pressed", String(editing));
+  $("zone-number").textContent = editing ? (selected + 1) + "/" + zones.length : "";
+  $("zone-draw-hint").hidden = editing;
+  $("zone-edit-hint").hidden = !editing;
+  $("zone-edit").disabled = !zones.length || Boolean(drag);
+  $("undo-zone").disabled = !drag && !editor.history.length;
+  $("delete-zone").disabled = !editing || Boolean(drag);
+  $("clear-zones").disabled = !zones.length || Boolean(drag);
+  focusTile.button.setAttribute("aria-label", editing
+    ? (zones[selected].exclude ? "Ignore" : "Watch") + " zone " + (selected + 1) + " of " + zones.length
+    : "Motion zones, " + zones.length + " drawn");
+  if (!drag) focusTile.button.style.cursor = editing ? "default" : "";
   $("level").value = $("sensitivity").value;
-  syncZoneTest();
+  if (retest) syncZoneTest();
   paint(focusTile);
 }
 
-function setZones(zones) {
-  editor.history.push(editor.zones);
+function setZones(zones, selected = editor.selected) {
+  if (zones === editor.zones) return;
+  if (editor.history.length >= 64) editor.history.shift();
+  editor.history.push({zones: editor.zones, selected: editor.selected});
   editor.zones = zones;
+  editor.selected = selected;
   $("editor-message").textContent = "";
   updateEditor();
 }
 
-function beginZone(tile, event) {
-  if (!editor?.ready || editor.saving || editor.drag || !tile.bitmap || event.button !== 0) return;
-  const {x, y} = point(tile.canvas, event);
-  if (x < 0 || y < 0 || x > 1 || y > 1) return;
-  tile.button.setPointerCapture(event.pointerId);
-  editor.drag = {id: event.pointerId, x, y, rect: {x, y, w: 0, h: 0, exclude: editor.exclude}};
+function cancelZoneDrag() {
+  editor.drag = null;
   updateEditor();
 }
-function moveZone(tile, event) {
-  const drag = editor?.drag;
-  if (!drag || event.pointerId !== drag.id) return;
+
+function undoZone() {
+  if (editor.drag) return cancelZoneDrag();
+  if (!editor.history.length) return;
+  Object.assign(editor, editor.history.pop());
+  $("editor-message").textContent = "";
+  updateEditor();
+}
+
+function deleteZone(index) {
+  if (index !== null && !editor.drag) setZones(editor.zones.filter((_, i) => i !== index), null);
+}
+
+function cycleZone(direction) {
+  const count = editor.zones.length;
+  if (!count || editor.drag) return;
+  editor.selected = ((editor.selected ?? (direction > 0 ? -1 : 0)) + direction + count) % count;
+  updateEditor(false);
+}
+
+function setTool(exclude) {
+  editor.exclude = exclude;
+  editor.selected = null;
+  const changed = Boolean(editor.drag);
+  editor.drag = null;
+  updateEditor(changed);
+}
+
+function zoneKey(event) {
+  const key = event.key;
+  if (key === "Escape" && !event.ctrlKey && !event.metaKey) {
+    if (event.repeat) return true;
+    if (editor.drag) cancelZoneDrag();
+    else if (editor.selected !== null) setTool(editor.exclude);
+    else return false;
+    return true;
+  }
+  if (!(event.target instanceof Element) || !event.target.matches("body, #tools button, .tile")) return false;
+  if (event.ctrlKey || event.metaKey) {
+    if (event.shiftKey || key !== "z") return false;
+    if (!event.repeat) undoZone();
+  } else if (key === "PageUp" || key === "PageDown") {
+    cycleZone(key === "PageDown" ? 1 : -1);
+  } else if (editor.selected !== null && !editor.drag) {
+    const delta = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[key];
+    if (key === "Delete") deleteZone(editor.selected);
+    else if (delta) setZones(adjustedZones(delta[0] / 160, delta[1] / 90,
+      event.shiftKey ? {left: false, top: false} : null));
+    else return false;
+  } else return false;
+  event.preventDefault();
+  return true;
+}
+
+function inPicture(p) {
+  return p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
+}
+
+function beginZone(tile, event) {
+  if (!editor?.ready || editor.saving || editor.drag || !tile.bitmap || !event.isPrimary) return;
   const p = point(tile.canvas, event);
-  const x = clamp(p.x), y = clamp(p.y);
-  drag.rect = {x: Math.min(x, drag.x), y: Math.min(y, drag.y),
-               w: Math.abs(x - drag.x), h: Math.abs(y - drag.y), exclude: editor.exclude};
+  if (!inPicture(p)) return;
+  if (event.button === 2) return deleteZone(zoneAt(p));
+  if (event.button !== 0) return;
+  let corner = null;
+  if (editor.selected !== null) {
+    corner = cornerAt(editor.zones[editor.selected], p, event.pointerType === "touch");
+    if (!corner) editor.selected = zoneAt(p);
+    if (editor.selected === null) return updateEditor(false);
+  }
+  tile.button.setPointerCapture(event.pointerId);
+  editor.drag = {id: event.pointerId, start: p, corner};
+  updateEditor(false);
+}
+
+function moveZone(tile, event) {
+  if (!editor?.ready || editor.saving || !tile.bitmap) return;
+  const {drag, selected, zones} = editor;
+  if (!drag && selected === null) return;
+  const p = point(tile.canvas, event);
+  if (!drag) {
+    const corner = cornerAt(zones[selected], p, false);
+    tile.button.style.cursor = !inPicture(p) ? "default"
+      : corner ? corner.left === corner.top ? "nwse-resize" : "nesw-resize"
+      : zoneAt(p) !== null ? "move" : "default";
+    return;
+  }
+  if (event.pointerId !== drag.id) return;
+  const {x, y, width, height} = drag.start;
+  if (width !== p.width || height !== p.height) return cancelZoneDrag();
+  const dx = clamp(p.x) - x, dy = clamp(p.y) - y;
+  if (!drag.moved && Math.max(Math.abs(dx * width), Math.abs(dy * height)) < 3) return;
+  drag.moved = true;
+  const index = selected ?? zones.length;
+  const previous = previewZones()[index];
+  if (selected !== null) drag.preview = adjustedZones(dx, dy, drag.corner);
+  else {
+    const rect = {x: Math.min(x, clamp(p.x)), y: Math.min(y, clamp(p.y)),
+                  w: Math.abs(dx), h: Math.abs(dy), exclude: editor.exclude};
+    drag.preview = rect.w >= 1 / 160 && rect.h >= 1 / 90 ? [...zones, rect] : zones;
+  }
+  if (sameZone(previous, drag.preview[index])) return;
+  if (zoneTest) {
+    zoneTest.revision++;
+    if (!$("zone-test").classList.contains("waiting")) showScore(null);
+  }
   paint(tile);
 }
+
 function finishZone(tile, event) {
-  if (editor?.drag?.id !== event.pointerId) return;
+  const drag = editor?.drag;
+  if (!drag || event.pointerId !== drag.id) return;
   moveZone(tile, event);
-  const rect = editor.drag.rect;
+  if (editor.drag !== drag) return;
+  const preview = previewZones();
   editor.drag = null;
-  if (tile.bitmap && usableZone(rect)) setZones([...editor.zones, rect]);
-  else updateEditor();
+  // A tap selects. A drag with Watch or Ignore always adds a rectangle,
+  // even when it starts inside another one.
+  if (!drag.moved && editor.selected === null) editor.selected = zoneAt(drag.start);
+  if (tile.bitmap && preview !== editor.zones) setZones(preview);
+  else updateEditor(Boolean(drag.moved));
 }
 
 async function openEditor() {
   if (!focusTile?.camera.zones || !focusTile.bitmap) return notice("Wait for a camera preview.");
   leaveFullscreen();
   $("notice").hidden = true;
-  const draft = {zones: [], history: [], ready: false, saving: false};
+  const draft = {zones: [], history: [], selected: null, exclude: false, ready: false, saving: false};
   editor = draft;
   syncActivity();
   $("editor-camera").textContent = focusTile.camera.name;
   $("editor").hidden = false;
   $("wall").classList.add("editing");
+  focusTile.button.title = "";
   $("focus-bar").hidden = $("events-tab").disabled = $("live-tab").disabled = true;
   $("editor-message").textContent = "Loading zones…";
   $("sensitivity").value = 50;
-  setTool(false);
   updateEditor();
   try {
     const {value, etag} = await api(cameraPath(focusTile.camera.id) + "/zones", {tagged: true});
@@ -1115,6 +1320,9 @@ function closeEditor() {
   syncActivity();
   $("editor").hidden = true;
   $("wall").classList.remove("editing");
+  focusTile.button.style.cursor = "";
+  focusTile.button.title = "Back to all cameras";
+  focusTile.button.setAttribute("aria-label", focusTile.button.title);
   $("focus-bar").hidden = $("events-tab").disabled = $("live-tab").disabled = false;
   paint(focusTile);
   $("edit").focus();
@@ -1122,16 +1330,15 @@ function closeEditor() {
 
 $("include").onclick = () => setTool(false);
 $("exclude").onclick = () => setTool(true);
+$("zone-edit").onclick = () => cycleZone(editor.selected === null ? -1 : 1);
+$("delete-zone").onclick = () => deleteZone(editor.selected);
 $("sensitivity").oninput = () => {
   $("level").value = $("sensitivity").value;
   syncZoneTest();
 };
 $("cancel").onclick = closeEditor;
-$("clear-zones").onclick = () => setZones([]);
-$("undo-zone").onclick = () => {
-  editor.zones = editor.history.pop();
-  updateEditor();
-};
+$("clear-zones").onclick = () => setZones([], null);
+$("undo-zone").onclick = undoZone;
 $("editor").onsubmit = async event => {
   event.preventDefault();
   if ($("save").disabled) return;
@@ -1194,6 +1401,7 @@ async function resumeEvents() {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    if (editor?.drag) cancelZoneDrag();
     player.pause();
     if (activeClip) activeClip.play = false;
     updateInspection();

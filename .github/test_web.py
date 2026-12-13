@@ -14,6 +14,16 @@ from urllib.parse import urlsplit
 WEB = Path(__file__).resolve().parents[1] / "web"
 
 
+def synthetic_clip():
+    if not shutil.which("ffmpeg"):
+        raise unittest.SkipTest("requires FFmpeg for the synthetic clip")
+    return subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
+        "color=blue:size=320x180:rate=8:duration=8,drawbox=0:0:80:180:red:fill",
+        "-threads", "1", "-c:v", "libvpx", "-f", "webm", "pipe:1",
+    ], timeout=10)
+
+
 class Markup(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -80,6 +90,10 @@ class WebInteractions(unittest.TestCase):
         self.calls = Counter()
         self.events = []
         self.video = None
+        self.zones = None
+        self.saved_zones = []
+        self.hold_probe = None
+        self.pending_probe = None
         self.cameras = [
             dict(id=str(i), name=f"Camera {i}", live=True, events=i % 2 == 0, zones=False)
             for i in range(16)
@@ -101,7 +115,8 @@ class WebInteractions(unittest.TestCase):
         if path in ("/", "/kestrel.js", "/kestrel.css"):
             route.fulfill(path=WEB / (path[1:] or "index.html"))
         elif path == "/api/cameras":
-            route.fulfill(json=dict(cameras=self.cameras, username="sample", sample=True))
+            route.fulfill(json=dict(cameras=self.cameras, username="sample",
+                                    sample=self.zones is None, motion_only=True))
         elif path == "/api/logout":
             self.assertEqual(route.request.method, "POST")
             if self.calls[path] == 1:
@@ -110,6 +125,20 @@ class WebInteractions(unittest.TestCase):
                 route.fulfill(status=204)
         elif path.endswith("/preview.jpg"):
             route.fulfill(content_type="image/jpeg", body=self.preview)
+        elif path == "/api/cameras/0/zones" and self.zones is not None:
+            if route.request.method == "GET":
+                route.fulfill(headers={"ETag": '"original"'}, json=dict(sensitivity=50, zones=self.zones))
+            else:
+                self.assertEqual(route.request.method, "PUT")
+                self.assertEqual(route.request.headers["if-match"], '"original"')
+                self.saved_zones.append(route.request.post_data_json["zones"])
+                route.fulfill(status=412)
+        elif path == "/api/cameras/0/zone-test":
+            if self.hold_probe and self.hold_probe(route.request):
+                self.assertIsNone(self.pending_probe)
+                self.pending_probe = route
+            else:
+                route.fulfill(json=dict(changed=0, ignored=0, threshold=35, triggered=False))
         elif path.endswith("/events"):
             route.fulfill(json={"events": self.events})
         elif path == "/api/cameras/0/clips/test" and self.video:
@@ -182,15 +211,116 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(page.inner_text(".event[aria-current] span"), "1m 40s")
         self.assertEqual(page.locator("#clips option").count(), 3)
 
-    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg for the synthetic clip")
+    def test_edit_live_zone_preview_undo_keyboard_and_conflict(self):
+        self.zones = [dict(x=.125, y=.125, w=.375, h=.5, exclude=True)]
+        self.cameras[0]["zones"] = True
+        page = self.page
+        page.set_viewport_size({"width": 1080, "height": 720})
+        page.reload()
+        page.click(".tile.ready:first-child")
+        page.click("#edit")
+        page.wait_for_selector("#zone-edit:enabled")
+        canvas = page.locator(".tile:visible canvas")
+        box = canvas.bounding_box()
+        # The test canvas is a black 300×150 JPEG, letterboxed vertically.
+        width = box["width"]
+        height = width / 2
+
+        def point(x, y):
+            return box["x"] + width * x, box["y"] + box["height"] / 2 + height * (y - .5)
+
+        def corner():
+            return canvas.evaluate("e => e.getContext('2d').getImageData(37, 18, 1, 1).data[2]")
+
+        page.mouse.click(*point(.25, .25))
+        self.assertGreater(corner(), 200)  # White selection handle.
+        page.wait_for_selector("#zone-changed:text('0 changed')")
+        def moved(request):
+            return request.url.endswith("/zone-test") and request.post_data_json["zones"][0]["x"] > .2
+
+        self.hold_probe = moved
+        page.mouse.down()
+        with page.expect_request(moved) as probe:
+            page.mouse.move(*point(.375, .375))
+        self.assertTrue(page.is_disabled("#save"))
+        self.assertLess(corner(), 30)
+        drafts = probe.value.post_data_json["zones"]
+        self.assertEqual(len(drafts), 1)
+        self.assertAlmostEqual(drafts[0]["x"], .25, places=4)
+        self.assertTrue(drafts[0]["exclude"])
+        # Move again with a probe pending. No response for the old rectangle
+        # should be displayed, even before the next poll arrives.
+        page.mouse.move(*point(.5, .5))
+        self.assertEqual(page.inner_text("#zone-changed"), "— changed")
+        self.hold_probe = None
+        self.pending_probe.fulfill(json=dict(changed=70, ignored=0, threshold=35, triggered=True))
+        page.wait_for_selector("#zone-changed:not(:text('— changed'))")
+        self.assertEqual(page.inner_text("#zone-changed"), "0 changed")
+        page.mouse.up()
+        page.keyboard.press("Control+z")
+        self.assertGreater(corner(), 200)
+        page.mouse.move(*point(.5, .625))
+        page.mouse.down()
+        page.mouse.move(*point(.625, .75))
+        page.mouse.up()
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("Shift+ArrowDown")
+        page.keyboard.press("Delete")
+        self.assertTrue(page.is_disabled("#zone-edit"))
+        page.keyboard.press("Control+z")
+        self.assertTrue(page.is_enabled("#delete-zone"))
+        self.assertEqual(self.saved_zones, [])
+        page.click("#save")
+        page.wait_for_selector("#save:text('Reload zones')")
+        zone, = self.saved_zones[0]
+        self.assertAlmostEqual(zone["x"], .125 + 1 / 160, places=4)
+        self.assertAlmostEqual(zone["w"], .5, places=4)
+        self.assertAlmostEqual(zone["h"], .625 + 1 / 90, places=4)
+        self.assertTrue(zone["exclude"])
+        self.assertTrue(page.is_disabled("#delete-zone"))
+        page.click("#save")
+        page.wait_for_selector("#zone-edit:enabled")
+        self.assertEqual(len(self.saved_zones), 1)
+
+    def test_suspension_while_checking_clip_prevents_fallback_autoplay(self):
+        self.video = synthetic_clip()
+        clips = [dict(id="test", start=0, end=8), dict(id="broken", start=8, end=16)]
+        self.events = [dict(id=None, start=0, end=16, duration=16, clips=clips)]
+        pending = []
+
+        def original(route):
+            if route.request.method == "HEAD":
+                pending.append(route)
+            else:
+                route.fulfill(body=b"unplayable", content_type="video/mp4")
+
+        page = self.page
+        page.route("**/clips/broken", original)
+        page.route("**/clips/broken/compatible",
+                   lambda route: route.fulfill(body=self.video, content_type="video/webm"))
+        page.click("#events-tab")
+        page.wait_for_selector("#inspect-in:enabled")
+        with page.expect_request(lambda r: r.method == "HEAD" and r.url.endswith("/clips/broken")):
+            page.click("#next-clip")
+        page.evaluate("""() => {
+            Object.defineProperty(document, "hidden", {configurable: true, value: true});
+            document.dispatchEvent(new Event("visibilitychange"));
+            delete document.hidden;
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+        page.wait_for_selector("#history")
+        self.assertEqual(len(pending), 1)
+        pending[0].fulfill(status=200)
+        page.wait_for_function("""() => {
+            const v = document.querySelector('video');
+            return v.currentSrc.endsWith('/compatible') && v.readyState >= 2;
+        }""")
+        self.assertTrue(page.locator("video").evaluate("v => v.paused"))
+
     def test_playback_zoom_preserves_native_controls_and_media(self):
         # A red stripe covers the left quarter. Zooming towards it should
         # change the pixel at 30% from blue to red, including on pause.
-        self.video = subprocess.check_output([
-            "ffmpeg", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
-            "color=blue:size=320x180:rate=8:duration=8,drawbox=0:0:80:180:red:fill",
-            "-threads", "1", "-c:v", "libvpx", "-f", "webm", "pipe:1",
-        ], timeout=10)
+        self.video = synthetic_clip()
         clip = dict(id="test", start=0, end=8)
         self.events = [dict(id=None, start=0, end=8, duration=8, clips=[clip])]
         page = self.page
