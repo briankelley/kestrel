@@ -189,6 +189,7 @@ def restart(binary, cfg):
                     else:
                         raise TimeoutError("Missing committed motion clips from test recorder")
                     if crash:
+                        committed = fingerprints(store, rows)
                         child.kill()
                     else:
                         child.terminate()
@@ -198,6 +199,7 @@ def restart(binary, cfg):
                     if crash:
                         # Include commits that completed between readiness and SIGKILL.
                         before = fingerprints(store, published(store))
+                        assert committed.items() <= before.items(), "Committed rows or clip bytes lost at forced exit"
                 finally:
                     if child.poll() is None:
                         child.kill()
