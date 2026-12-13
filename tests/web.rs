@@ -769,6 +769,8 @@ fn another_viewers_refresh_preserves_displaced_handles_but_rejects_replacements(
         .as_str()
         .context("Missing clip")?;
     let path = format!("/api/cameras/a/clips/{id}");
+    // A separate sign-in for the same account has its own lookup history.
+    server.get(&path, &second)?.expect(404);
     let db = Connection::open(f.store.join("index.db"))?;
     for n in 0..50 {
         let start = 200 + 20 * n;
@@ -1034,6 +1036,12 @@ fn timed_lookup_reaches_the_interior_of_a_long_motion_event() -> Result<()> {
     let cookie = server.login("reader", &key)?;
     let latest = server.get("/api/cameras/a/events", &cookie)?.json()?;
     assert_eq!(latest["events"][0]["clips"][0]["start"], 8800.);
+    // Moving between disjoint pages must not evict a different browser's
+    // playing clip even when this account fills two complete pages.
+    let observer = server.login("reader", &key)?;
+    let initial = server.get("/api/cameras/a/events", &observer)?.json()?;
+    let initial_id = initial["events"][1]["clips"][0]["id"].as_str().unwrap();
+    let path = format!("/api/cameras/a/clips/{initial_id}");
     let result = server
         .request(
             "POST /api/cameras/a/events",
@@ -1049,6 +1057,15 @@ fn timed_lookup_reaches_the_interior_of_a_long_motion_event() -> Result<()> {
     let clips = rows[0]["clips"].as_array().unwrap();
     assert_eq!(clips.len(), 512);
     assert!(clips.iter().any(|c| c["start"] == 7500.));
+    server
+        .request(
+            "POST /api/cameras/a/events",
+            &cookie,
+            Some(&json!({"at":20000})),
+            &[],
+        )?
+        .expect(200);
+    server.get(&path, &observer)?.expect(200);
     assert!(clips
         .windows(2)
         .all(|pair| pair[0]["end"] == pair[1]["start"]));

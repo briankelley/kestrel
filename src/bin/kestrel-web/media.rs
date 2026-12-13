@@ -63,23 +63,34 @@ impl Downloads {
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
+/// One bounded catalog per active browser session, across all its cameras.
+/// Looking up different days in another session cannot evict this page.
 #[derive(Default)]
 pub struct Catalog {
-    by_camera: Mutex<HashMap<usize, Handles>>,
+    handles: Mutex<Handles>,
+}
+
+#[derive(Default)]
+pub struct Conversions {
     compatible: Mutex<VecDeque<Conversion>>,
     converter: Mutex<()>,
 }
 
+struct Handle {
+    camera: usize,
+    clip: Clip,
+}
+
 #[derive(Default)]
 struct Handles {
-    current: HashMap<String, Clip>,
-    recent: VecDeque<(String, Clip)>,
+    current: HashMap<String, Handle>,
+    recent: VecDeque<(String, Handle)>,
 }
 
 impl Handles {
-    // Retain one more page's worth of displaced handles. Repeated refreshes
-    // of the same page must not evict another viewer's in-progress playback.
-    fn publish(&mut self, index: HashMap<String, Clip>) {
+    // Retain one more page's worth of displaced handles for in-progress
+    // playback while a refresh or a second tab replaces this page.
+    fn publish(&mut self, index: HashMap<String, Handle>) {
         self.recent.retain(|(id, _)| !index.contains_key(id));
         self.recent.extend(
             self.current
@@ -91,13 +102,14 @@ impl Handles {
         self.current = index;
     }
 
-    fn get(&self, id: &str) -> Option<&Clip> {
-        self.current.get(id).or_else(|| {
+    fn get(&self, camera: usize, id: &str) -> Option<&Clip> {
+        let entry = self.current.get(id).or_else(|| {
             self.recent
                 .iter()
                 .find(|(key, _)| key == id)
-                .map(|(_, clip)| clip)
-        })
+                .map(|(_, entry)| entry)
+        })?;
+        (entry.camera == camera).then_some(&entry.clip)
     }
 }
 
@@ -107,7 +119,7 @@ struct Conversion {
     accessed: Instant,
 }
 
-impl Catalog {
+impl Conversions {
     pub fn reap(&self) {
         if let Ok(mut cache) = self.compatible.try_lock() {
             cache.retain(|entry| entry.accessed.elapsed() < Duration::from_secs(90));
@@ -177,7 +189,9 @@ impl Catalog {
         cache.truncate(3);
         Ok(Some(output))
     }
+}
 
+impl Catalog {
     pub fn list(
         &self,
         cfg: &Config,
@@ -231,7 +245,7 @@ impl Catalog {
                 hash.update(clip.path.as_os_str().as_encoded_bytes());
                 let id = format!("{:x}", hash.finalize());
                 clips.push(json!({"id":id,"start":clip.start,"end":clip.end}));
-                index.insert(id, clip);
+                index.insert(id, Handle { camera, clip });
                 remaining -= 1;
             }
             if !clips.is_empty() {
@@ -246,11 +260,9 @@ impl Catalog {
             // Retain the wall's usual newest-first presentation.
             events.sort_by_key(|event| std::cmp::Reverse(event["start"].as_i64()));
         }
-        self.by_camera
+        self.handles
             .lock()
             .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
-            .entry(camera)
-            .or_default()
             .publish(index);
         Ok(json!({"events":events}))
     }
@@ -263,10 +275,10 @@ impl Catalog {
         id: &str,
     ) -> Result<(File, String)> {
         let clip = self
-            .by_camera
+            .handles
             .lock()
             .ok()
-            .and_then(|idx| idx.get(&camera)?.get(id).cloned())
+            .and_then(|idx| idx.get(camera, id).cloned())
             .context("Unknown clip")?;
         let archive = if sample {
             Archive::imported_reader(cfg)?
@@ -538,7 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_conversion_expires_the_request_but_keeps_its_slot() -> Result<()> {
-        let catalog = Arc::new(Catalog::default());
+        let catalog = Arc::new(Conversions::default());
         let worker = catalog.clone();
         let (started, start) = tokio::sync::oneshot::channel();
         let (release, resume) = std::sync::mpsc::channel();
@@ -569,7 +581,7 @@ mod tests {
     #[test]
     fn one_slow_conversion_does_not_hold_cached_seeks_or_queue_other_readers() -> Result<()> {
         use std::io::{Read, Write};
-        let catalog = Catalog::default();
+        let catalog = Conversions::default();
         let make = || -> Result<File> {
             let mut f = tempfile::tempfile()?;
             f.write_all(b"fixture")?;

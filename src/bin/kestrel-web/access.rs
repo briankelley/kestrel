@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -41,6 +41,7 @@ pub struct Credentials {
 }
 
 struct Session {
+    catalog: Arc<super::media::Catalog>,
     username: String,
     issued: Instant,
 }
@@ -97,7 +98,14 @@ impl Active {
         if let Some(name) = &other {
             self.last_checked.clone_from(name);
         }
-        self.sessions.insert(id, Session { username, issued });
+        self.sessions.insert(
+            id,
+            Session {
+                username,
+                issued,
+                catalog: Arc::default(),
+            },
+        );
         other
     }
 }
@@ -189,18 +197,18 @@ impl Access {
         ))
     }
 
-    pub fn user(&self, headers: &HeaderMap) -> Option<&Profile> {
+    pub fn user(&self, headers: &HeaderMap) -> Option<(&Profile, Arc<super::media::Catalog>)> {
         let id = session(headers)?;
-        let name = {
+        let (name, catalog) = {
             let mut active = self.active.lock().ok()?;
             let record = active.sessions.get(id)?;
             if record.issued.elapsed() >= TTL {
                 active.sessions.remove(id);
                 return None;
             }
-            record.username.clone()
+            (record.username.clone(), record.catalog.clone())
         };
-        self.current(&name)
+        Some((self.current(&name)?, catalog))
     }
 
     pub fn logout(&self, headers: &HeaderMap) {
@@ -289,7 +297,7 @@ camera = [
             assert_eq!(invalid(name), StatusCode::TOO_MANY_REQUESTS);
         }
         let cookie = sign_in(&access, "operator", &operator);
-        assert_eq!(access.user(&cookie).unwrap().username, "operator");
+        assert_eq!(access.user(&cookie).unwrap().0.username, "operator");
         assert_eq!(invalid("missing"), StatusCode::TOO_MANY_REQUESTS);
         revoke(&access.dir, "reader")?;
         assert_eq!(

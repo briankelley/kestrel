@@ -142,7 +142,7 @@ struct App {
     probe_slots: Arc<Semaphore>,
     camera_probes: Vec<Arc<Semaphore>>,
     previews: preview::Previews,
-    catalog: media::Catalog,
+    conversions: media::Conversions,
     readers: Arc<Semaphore>,
     downloads: media::Downloads,
 }
@@ -267,14 +267,15 @@ async fn authenticate(
     next: Next,
 ) -> WebResult<Response> {
     let headers = req.headers().clone();
-    let profile = tokio::task::spawn_blocking(move || {
-        let profile = app.access.user(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let (profile, catalog) = tokio::task::spawn_blocking(move || {
+        let (profile, catalog) = app.access.user(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
         app.location.check()?;
-        Ok::<_, StatusCode>(profile.clone())
+        Ok::<_, StatusCode>((profile.clone(), catalog))
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     req.extensions_mut().insert(profile);
+    req.extensions_mut().insert(catalog);
     Ok(next.run(req).await)
 }
 
@@ -485,10 +486,11 @@ async fn set_zones(
 
 async fn events(
     State(app): State<Shared>,
+    Extension(catalog): Extension<Arc<media::Catalog>>,
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
 ) -> WebResult<Json<Value>> {
-    list_events(app, user, id, None).await
+    list_events(app, catalog, user, id, None).await
 }
 
 #[derive(serde::Deserialize)]
@@ -499,16 +501,18 @@ struct Search {
 
 async fn find_events(
     State(app): State<Shared>,
+    Extension(catalog): Extension<Arc<media::Catalog>>,
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
     Json(Search { at }): Json<Search>,
 ) -> WebResult<Json<Value>> {
     let at = Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    list_events(app, user, id, Some(at)).await
+    list_events(app, catalog, user, id, Some(at)).await
 }
 
 async fn list_events(
     app: Shared,
+    catalog: Arc<media::Catalog>,
     user: access::Profile,
     id: String,
     at: Option<Moment>,
@@ -521,7 +525,7 @@ async fn list_events(
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     open_before(Instant::now() + Duration::from_secs(10), move || {
         let _permit = permit;
-        app.catalog
+        catalog
             .list(&app.config, index, app.sample, at)
             .map(Json)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
@@ -531,6 +535,7 @@ async fn list_events(
 
 async fn clip(
     State(app): State<Shared>,
+    Extension(catalog): Extension<Arc<media::Catalog>>,
     Extension(user): Extension<access::Profile>,
     Path((id, handle)): Path<(String, String)>,
     route: MatchedPath,
@@ -546,12 +551,11 @@ async fn clip(
     let deadline = Instant::now() + compat::TIMEOUT;
     open_before(deadline, move || {
         let _permit = permit;
-        let (source, filename) = app
-            .catalog
+        let (source, filename) = catalog
             .file(&app.config, index, app.sample, &handle)
             .map_err(|_| StatusCode::NOT_FOUND)?;
         let file = if route.as_str().ends_with("/compatible") {
-            app.catalog
+            app.conversions
                 .compatible(&app.config.camera[index], &handle, source, deadline)
                 .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?
                 .ok_or(StatusCode::TOO_MANY_REQUESTS)?
@@ -693,7 +697,7 @@ async fn main() -> Result<()> {
         downloads: media::Downloads::new(access.account_names()),
         access,
         sample: args.sample,
-        catalog: media::Catalog::default(),
+        conversions: media::Conversions::default(),
         readers: Arc::new(Semaphore::new(4)),
     });
     let cache = Arc::downgrade(&app);
@@ -703,7 +707,7 @@ async fn main() -> Result<()> {
             let Some(app) = cache.upgrade() else {
                 break;
             };
-            app.catalog.reap();
+            app.conversions.reap();
         }
     });
     println!("Kestrel web companion on http://127.0.0.1:{port}/");
