@@ -579,7 +579,7 @@ fn main() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    output.finish(exit.unwrap_or_else(Instant::now))?;
+    output.finish()?;
     if let Some(problem) = reason {
         return Err(problem);
     }

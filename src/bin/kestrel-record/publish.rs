@@ -17,6 +17,7 @@ use std::{
 // One simultaneous clip per supported input, plus a dedicated maintenance
 // slot. Count work in progress as well as queued files against this limit.
 const MAX_CLIPS: usize = 36;
+const WRITER_DRAIN: Duration = Duration::from_secs(5);
 
 struct Slot(Arc<AtomicUsize>);
 
@@ -103,12 +104,14 @@ impl Publisher {
         let worker = thread::Builder::new()
             .name("motion-writer".into())
             .spawn(move || {
+                let mut failure = None;
+                let mut failures = 0;
                 for job in jobs {
-                    match job {
+                    let result = match job {
                         Job::Save {
                             camera,
                             segment,
-                            file,
+                            mut file,
                             slot: _slot,
                         } => {
                             events::save_from(
@@ -117,16 +120,28 @@ impl Publisher {
                                 &store.root,
                                 &camera,
                                 &segment,
-                                file,
+                                &mut file,
                             )
                             .with_context(|| {
                                 format!("{}: cannot publish motion clip", camera.id)
-                            })?;
+                            })
                         }
-                        Job::Maintain(_slot) => maintain(&db, &cfg, &store, limit, &stop)?,
+                        Job::Maintain(_slot) => maintain(&db, &cfg, &store, limit, &stop),
+                    };
+                    if let Err(error) = result {
+                        // Signal shutdown immediately. Keep the receiver alive
+                        // for already accepted files and final camera drains.
+                        stop.store(true, Ordering::Relaxed);
+                        failures += 1;
+                        failure.get_or_insert(error);
                     }
                 }
-                Ok(())
+                match failure {
+                    Some(error) => Err(error.context(format!(
+                        "Motion writer recorded {failures} failed operation(s). Some clips may be missing."
+                    ))),
+                    None => Ok(()),
+                }
             })?;
         Ok(Self {
             pending,
@@ -228,6 +243,7 @@ impl Output {
                 Ok(())
             }
             Self::Motion(p) => {
+                store.check_mount(cfg)?;
                 ensure!(
                     fs2::available_space(glib::user_runtime_dir())? > 256 * 1024 * 1024,
                     "Low motion buffer space"
@@ -248,9 +264,10 @@ impl Output {
         matches!(self, Self::Motion(p) if p.worker.is_finished())
     }
 
-    pub fn finish(self, deadline: Instant) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
         if let Self::Motion(p) = self {
-            p.finish(deadline)?;
+            // The last selected clip may arrive at the capture deadline.
+            p.finish(Instant::now() + WRITER_DRAIN)?;
         }
         Ok(())
     }
@@ -319,6 +336,29 @@ mod tests {
     }
 
     #[test]
+    fn refresh_detects_replacement_while_writer_is_busy_and_allows_a_final_drain() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("store"));
+        let store = Store::open(&cfg, false)?;
+        let (p, _jobs, release) = held_queue(MAX_CLIPS + 1);
+        p.request_maintenance()?;
+        std::fs::rename(&store.root, temp.path().join("old"))?;
+        std::fs::create_dir(&store.root)?;
+        let output = Output::Motion(p);
+        let error = output.refresh(&cfg, &store, 100).unwrap_err();
+        assert!(error.to_string().contains("mount changed"));
+        // The capture deadline may already have passed when finish starts.
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            release.send(()).unwrap();
+        });
+        output.finish()?;
+        sender.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn shutdown_drains_accepted_saves_and_reports_origin_commit_failure() -> Result<()> {
         use std::{fs, io::Write};
 
@@ -335,14 +375,14 @@ mod tests {
         events::init(&db)?;
         db.execute_batch(
             "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON motion_origins
-             WHEN EXISTS(SELECT 1 FROM motion_origins)
+             WHEN NEW.path LIKE '%/motion-clip-1.mp4'
              BEGIN SELECT RAISE(ABORT,'origin insert interrupted'); END;",
         )?;
         // During shutdown skip maintenance, but still finish camera fragments.
         let stop = Arc::new(AtomicBool::new(true));
         let p = Publisher::spawn(db, cfg.clone(), store.clone(), 1024, stop)?;
         let pending = p.clips.clone();
-        for i in 0..2 {
+        for i in 0..3 {
             if i == 1 {
                 p.request_maintenance()?;
             }
@@ -364,13 +404,14 @@ mod tests {
         assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
         assert_eq!(fs::read(store.media.join("motion-clip-1.part"))?, b"motion");
         assert!(!store.media.join("motion-clip-1.mp4").exists());
+        assert_eq!(fs::read(store.media.join("motion-clip-2.mp4"))?, b"motion");
         let counts: (u32, u32, u32) = db.query_row(
             "SELECT (SELECT COUNT(*) FROM recordings),(SELECT COUNT(*) FROM motion_clips),
                     (SELECT COUNT(*) FROM motion_origins)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        assert_eq!(counts, (1, 1, 1));
+        assert_eq!(counts, (2, 2, 2));
         Ok(())
     }
 

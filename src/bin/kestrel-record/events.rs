@@ -3,11 +3,19 @@
 use super::{motion::Segment, Camera, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::model::stream_identity;
+use nix::{
+    errno::Errno,
+    fcntl::{renameat2, OFlag, RenameFlags, AT_FDCWD},
+    unistd::Uid,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
     fs,
     io::{self, Seek},
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::Path,
 };
 
@@ -42,7 +50,34 @@ pub(super) fn save(
     cam: &Camera,
     seg: &Segment,
 ) -> Result<()> {
-    save_from(db, output, root, cam, seg, fs::File::open(&seg.path)?)
+    save_from(db, output, root, cam, seg, &mut fs::File::open(&seg.path)?)
+}
+
+// Retry only while the source and private temporary output are the whole
+// operation. Once a named stage exists, recovery must follow the journal.
+fn copy_source(
+    output: &Path,
+    src: &mut (impl io::Read + Seek),
+    size: u64,
+) -> Result<tempfile::NamedTempFile> {
+    ensure!(size > 0, "Empty motion clip");
+    let mut attempt = || -> Result<_> {
+        src.rewind()?;
+        let mut out = tempfile::Builder::new()
+            .prefix("motion-")
+            .suffix(".part")
+            .tempfile_in(output)?;
+        ensure!(io::copy(src, &mut out)? == size, "Incomplete motion clip");
+        out.as_file().sync_all()?;
+        Ok(out)
+    };
+    for delay in [20, 40] {
+        if let Ok(out) = attempt() {
+            return Ok(out);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+    attempt().context("Motion copy failed after three attempts")
 }
 
 /// The source may already be unlinked when the writer handles it.
@@ -53,7 +88,7 @@ pub(super) fn save_from(
     root: &Path,
     camera: &Camera,
     seg: &Segment,
-    mut src: fs::File,
+    src: &mut fs::File,
 ) -> Result<()> {
     let stem = seg
         .path
@@ -63,19 +98,11 @@ pub(super) fn save_from(
     let name = format!("motion-{stem}.mp4");
     let destination = root.join(&name);
     let stage = output.join(&name).with_extension("part");
-    src.rewind()?;
     // A failed copy drops its private temporary file. A crash can still
     // leave a .part file, which recover() counts against the next budget.
-    let mut out = tempfile::Builder::new()
-        .prefix("motion-")
-        .suffix(".part")
-        .tempfile_in(output)?;
-    let size = io::copy(&mut src, &mut out)?;
-    ensure!(
-        size > 0 && size == src.metadata()?.len(),
-        "Incomplete motion clip"
-    );
-    out.as_file().sync_all()?;
+    let size = src.metadata()?.len();
+    let out = copy_source(output, src, size)?;
+    ensure!(size == src.metadata()?.len(), "Motion source size changed");
     let m = out.persist_noclobber(stage)?.metadata()?;
     // The journal must never promise a staged file before its directory
     // entry is durable. Syncing the contents alone is not sufficient.
@@ -102,8 +129,8 @@ pub(super) fn save_from(
         (path, stream_identity(camera)),
     )?;
     tx.commit()?;
-    // Only a published, indexed clip lets the caller discard its RAM copy.
-    // Recovery and retention can instead move past a recorded dispute.
+    // From here an interruption leaves a recoverable entry. A disputed
+    // publication is still a failure even if recovery can safely skip it.
     ensure!(
         matches!(finish(db, output, root, path)?, Outcome::Published),
         "Could not publish motion clip. Inspect staged files and motion_disputes"
@@ -124,6 +151,71 @@ enum Identity {
     Changed,
 }
 
+const RETIRING: &str = ".kestrel-expiring";
+
+fn move_exclusive(from: &Path, to: &Path) -> Result<bool> {
+    match renameat2(AT_FDCWD, from, AT_FDCWD, to, RenameFlags::RENAME_NOREPLACE) {
+        Ok(()) => Ok(true),
+        Err(Errno::EEXIST | Errno::ENOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Move a candidate out of the public store namespace before the decisive
+/// identity check. On restart the journal and basename identify either side
+/// of the move. Never unlink a path in the public directory.
+fn retire(
+    path: &Path,
+    observed: Identity,
+    authorized: bool,
+    identify: impl Fn(&Path) -> Result<Identity>,
+) -> Result<bool> {
+    let parent = path.parent().context("Missing motion directory")?;
+    let root = fs::File::open(parent)?;
+    let private = parent.join(RETIRING);
+    match fs::DirBuilder::new().mode(0o700).create(&private) {
+        Ok(()) => root.sync_all()?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    let dir = fs::File::options()
+        .read(true)
+        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
+        .open(&private)?;
+    let m = dir.metadata()?;
+    ensure!(
+        m.uid() == Uid::effective().as_raw()
+            && m.mode() & 0o777 == 0o700
+            && m.dev() == root.metadata()?.dev(),
+        "Invalid private motion expiry directory"
+    );
+    let held = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .join(path.file_name().context("Missing motion filename")?);
+    let moved = match (observed, identify(&held)?) {
+        (Identity::Missing, Identity::Missing) => return Ok(true),
+        (Identity::Missing, Identity::Owned) if authorized => false, // interrupted move
+        (Identity::Owned, Identity::Missing) if authorized => {
+            if !move_exclusive(path, &held)? {
+                return Ok(false);
+            }
+            true
+        }
+        _ => return Ok(false),
+    };
+    let owned = identify(&held)? == Identity::Owned;
+    let remove = owned && identify(path)? == Identity::Missing;
+    if remove {
+        fs::remove_file(&held)?;
+    } else if moved && !owned {
+        // Someone replaced the entry before our move. Restore it only if
+        // the original name remains free. Otherwise preserve both for review.
+        move_exclusive(&held, path)?;
+    }
+    dir.sync_all()?;
+    root.sync_all()?;
+    Ok(remove)
+}
+
 /// Keep a disputed file in place without presenting it as a verified clip
 /// or allowing the same pending operation to block every future startup.
 fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
@@ -142,7 +234,7 @@ fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     tx.execute("DELETE FROM motion_origins WHERE path=?1", [path])?;
     tx.execute("DELETE FROM motion_clips WHERE path=?1", [path])?;
     tx.commit()?;
-    eprintln!("Motion file or index conflict. Preserving remaining files. See motion_disputes in the recording index.");
+    eprintln!("Motion file or index conflict. Preserving remaining files. Inspect the {RETIRING} directory and the motion_disputes table.");
     Ok(Outcome::Disputed)
 }
 
@@ -197,19 +289,22 @@ fn finish(db: &Connection, output: &Path, root: &Path, path: &str) -> Result<Out
     if state == 0 {
         let stage = target.with_extension("part");
         if identity == Identity::Missing {
-            if identify(&stage)? != Identity::Owned {
+            if identify(&stage)? != Identity::Owned
+                || !move_exclusive(&stage, &target)?
+                || identify(&target)? != Identity::Owned
+            {
                 return dispute(tx, path);
             }
-            fs::hard_link(&stage, &target)?;
-            if identify(&target)? != Identity::Owned {
-                return dispute(tx, path);
+        } else {
+            // Old writers could leave both hard links after a crash. A
+            // replacement .part is unrelated to the already verified target.
+            let staged = identify(&stage)?;
+            if staged != Identity::Changed {
+                retire(&stage, staged, true, identify)?;
             }
         }
-        if identify(&stage)? == Identity::Owned {
-            fs::remove_file(&stage)?;
-        }
-    } else if identity == Identity::Owned {
-        fs::remove_file(&target)?;
+    } else if !retire(&target, identity, indexed == Some(true), identify)? {
+        return dispute(tx, path);
     }
     fs::File::open(output)?.sync_all()?;
     if state == 0 {
@@ -319,6 +414,43 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_copy_rewinds_the_same_source_and_bounds_failures() -> Result<()> {
+        struct Flaky {
+            data: io::Cursor<Vec<u8>>,
+            failures: usize,
+        }
+        impl Seek for Flaky {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                self.data.seek(pos)
+            }
+        }
+        impl io::Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.data.position() > 0 && self.failures != 0 {
+                    self.failures -= 1;
+                    return Err(io::Error::other("simulated I/O failure"));
+                }
+                let count = buf.len().min(2);
+                self.data.read(&mut buf[..count])
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let mut source = Flaky {
+            data: io::Cursor::new(b"motion".to_vec()),
+            failures: 2,
+        };
+        let copy = copy_source(dir.path(), &mut source, 6)?;
+        assert_eq!(fs::read(copy.path())?, b"motion");
+        drop(copy);
+        source.failures = 20;
+        assert!(copy_source(dir.path(), &mut source, 6).is_err());
+        assert_eq!(source.failures, 17);
+        assert_eq!(source.data.into_inner(), b"motion");
+        assert_eq!(dir.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn publication_uses_the_anonymous_source_even_if_the_old_path_is_reused() -> Result<()> {
         use std::io::Write;
 
@@ -331,7 +463,14 @@ mod tests {
         let mut src = tempfile::tempfile_in(temp.path())?;
         src.write_all(b"queued motion")?;
         fs::write(&seg.path, b"different segment")?;
-        save_from(&db, &store.media, &store.root, &cfg.camera[0], &seg, src)?;
+        save_from(
+            &db,
+            &store.media,
+            &store.root,
+            &cfg.camera[0],
+            &seg,
+            &mut src,
+        )?;
         assert_eq!(
             fs::read(store.media.join("motion-clip.mp4"))?,
             b"queued motion"
@@ -575,6 +714,103 @@ mod tests {
                 .get::<_, i32>(0))?,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_between_initial_check_and_move_is_never_unlinked() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("motion-test.mp4");
+        let held = dir.path().join(RETIRING).join("motion-test.mp4");
+        fs::write(&target, b"motion")?;
+        let original = target.metadata()?.ino();
+        let identify = |p: &Path| -> Result<Identity> {
+            if !p.try_exists()? {
+                return Ok(Identity::Missing);
+            }
+            Ok(if p.metadata()?.ino() == original {
+                Identity::Owned
+            } else {
+                Identity::Changed
+            })
+        };
+        let checked = identify(&target)?;
+        fs::rename(&target, dir.path().join("original"))?;
+        fs::write(&target, b"replacement")?;
+        assert!(!retire(&target, checked, true, identify)?);
+        assert_eq!(fs::read(&target)?, b"replacement");
+        assert!(!held.exists());
+
+        // Another file arrives after the move. Restoring the first
+        // replacement must not clobber the second one.
+        let raced = |p: &Path| -> Result<Identity> {
+            let state = identify(p)?;
+            if state == Identity::Changed && !target.try_exists()? {
+                fs::write(&target, b"second")?;
+            }
+            Ok(state)
+        };
+        assert!(!retire(&target, Identity::Owned, true, raced)?);
+        assert_eq!(fs::read(held)?, b"replacement");
+        assert_eq!(fs::read(target)?, b"second");
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_expiry_resumes_only_an_uncontested_private_move() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        let private = store.media.join(RETIRING);
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let clip = |i| store.media.join(format!("motion-clip-{i}.mp4"));
+        let held = |i| private.join(format!("motion-clip-{i}.mp4"));
+        for i in 0..4 {
+            save(
+                &db,
+                &store.media,
+                &store.root,
+                &cfg.camera[0],
+                &source(temp.path(), i)?,
+            )?;
+        }
+        db.execute("UPDATE motion_clips SET state=2", [])?;
+        fs::rename(clip(0), held(0))?;
+        fs::write(held(1), b"already here")?;
+        fs::rename(clip(2), held(2))?;
+        fs::write(clip(2), b"replacement")?;
+        fs::rename(clip(3), held(3))?;
+        fs::write(held(3), b"changed")?;
+        recover(&db, &store)?;
+        recover(&db, &store)?;
+        assert!(!held(0).exists());
+        assert_eq!(fs::read(clip(1))?, b"motion");
+        assert_eq!(fs::read(held(1))?, b"already here");
+        assert_eq!(fs::read(clip(2))?, b"replacement");
+        assert_eq!(fs::read(held(2))?, b"motion");
+        assert_eq!(fs::read(held(3))?, b"changed");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM motion_disputes", [], |r| r
+                .get::<_, u32>(0))?,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_rejects_a_redirected_private_directory() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        save(
+            &db,
+            &store.media,
+            &store.root,
+            &cfg.camera[0],
+            &source(temp.path(), 0)?,
+        )?;
+        let other = tempfile::tempdir()?;
+        symlink(other.path(), store.media.join(RETIRING))?;
+        assert!(expire(&db, &store, 10.).is_err());
+        assert!(recover(&db, &store).is_err());
+        assert_eq!(other.path().read_dir()?.count(), 0);
+        assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
         Ok(())
     }
 

@@ -23,6 +23,11 @@ pub(super) struct Store {
     pub media: PathBuf,
 }
 
+pub(super) struct StoreLock {
+    _directory: File,
+    _legacy: File,
+}
+
 impl Store {
     pub fn open(cfg: &Config, check_only: bool) -> Result<Self> {
         let path = cfg.store.as_deref().context("Set store before recording")?;
@@ -54,10 +59,17 @@ impl Store {
         Ok(store)
     }
 
-    pub fn verify(&self, cfg: &Config) -> Result<()> {
+    // The capture loop must be able to notice a detached mount even if
+    // the writer is stuck. Leave filesystem statistics and SQLite to it.
+    pub fn check_mount(&self, cfg: &Config) -> Result<fs::Metadata> {
         let info = self.directory.metadata()?;
         cfg.check_store_device(info.dev())?;
         self.check_directory(&info)?;
+        Ok(info)
+    }
+
+    pub fn verify(&self, cfg: &Config) -> Result<()> {
+        let info = self.check_mount(cfg)?;
         ensure!(
             info.uid() == Uid::effective().as_raw() && info.mode() & 0o777 == 0o700,
             "Use a dedicated store owned by the recorder user with mode 700"
@@ -146,16 +158,41 @@ impl Store {
         Ok(db)
     }
 
-    pub fn lock(&self) -> Result<File> {
+    pub fn lock(&self) -> Result<StoreLock> {
+        // Reopening the pinned descriptor gives each lock attempt its own
+        // open file description. Removing the legacy file cannot unlock it.
+        let directory = File::open(&self.media)?;
+        directory
+            .try_lock()
+            .context("A recorder is already active in this directory")?;
+        // Older recorders only know about recorder.lock. Keep both locks.
+        let path = self.media.join("recorder.lock");
         let lock = File::options()
             .write(true)
             .create(true)
             .truncate(false)
-            .custom_flags(OFlag::O_NOFOLLOW.bits())
-            .open(self.media.join("recorder.lock"))?;
+            .mode(0o600)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(&path)?;
+        let info = lock.metadata()?;
+        ensure!(
+            info.is_file()
+                && info.nlink() == 1
+                && info.uid() == Uid::effective().as_raw()
+                && info.dev() == directory.metadata()?.dev(),
+            "Invalid recorder lock file"
+        );
         lock.try_lock()
             .context("A recorder is already active in this directory")?;
-        Ok(lock)
+        let current = path.symlink_metadata()?;
+        ensure!(
+            (current.dev(), current.ino()) == (info.dev(), info.ino()),
+            "Recorder lock changed"
+        );
+        Ok(StoreLock {
+            _directory: directory,
+            _legacy: lock,
+        })
     }
 }
 
@@ -274,6 +311,29 @@ mod tests {
             reader.query_row("SELECT id FROM sentinel", [], |r| r.get::<_, i64>(0))?,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_lock_survives_replaced_legacy_lock_and_excludes_old_recorders() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config()?;
+        cfg.store = Some(dir.path().join("store"));
+        let store = Store::open(&cfg, false)?;
+        let other = Store::open(&cfg, false)?;
+        let path = store.root.join("recorder.lock");
+        let old = File::create(&path)?;
+        old.try_lock()?;
+        assert!(store.lock().is_err());
+        drop(old);
+        let active = store.lock()?;
+        assert!(File::open(&path)?.try_lock().is_err());
+        fs::remove_file(&path)?;
+        fs::write(&path, b"replacement")?;
+        assert!(other.lock().is_err());
+        drop(active);
+        let _next = other.lock()?;
+        assert_eq!(fs::read(&path)?, b"replacement");
         Ok(())
     }
 
