@@ -164,6 +164,14 @@
             <canvas id="clip-fallback" aria-hidden="true" hidden></canvas>
             <video controls muted playsinline preload="metadata" aria-label="Event playback"></video>
           </div>
+          <div id="timeline" role="slider" tabindex="0" aria-label="Event timeline" aria-valuemin="0"
+               aria-describedby="timeline-help" hidden>
+            <div id="track-labels" aria-hidden="true">
+              <span id="track-start"></span><span id="track-caption"></span><span id="track-end"></span>
+            </div>
+            <div id="track" aria-hidden="true"><div id="track-gaps"></div></div>
+          </div>
+          <span id="timeline-help" hidden>Use arrows to seek one second, Page Up or Page Down for ten seconds, Home or End for the first or last frame. Stripes mark gaps. Drag and release to jump to the next available frame.</span>
           <div class="media-bar">
             <div id="clip-info">
               <span id="event-time" title="Recorded time"></span>

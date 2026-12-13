@@ -5,7 +5,12 @@ const player = document.querySelector("video");
 const clamp = (n, min = 0, max = 1) => Math.min(max, Math.max(min, n));
 const time = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-digit", second: "2-digit"});
 const date = new Intl.DateTimeFormat(undefined, {month: "short", day: "numeric"});
-const timestamp = seconds => `${date.format(seconds * 1000)} · ${time.format(seconds * 1000)}`;
+const timestamp = seconds => `${date.format(Math.round(seconds * 1000))} · ${time.format(Math.round(seconds * 1000))}`;
+const preciseTime = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3
+});
+const slider = $("timeline");
+let timeline, scrub;
 let session = null, epoch = 0, tiles = [], focusTile = null, editor = null;
 let noticeTimer, clockTimer, eventRequest, selectedEvent, activeClip, accessCheck;
 let activityOn = false, activityRequest, activityTimer, highlightTimer;
@@ -566,6 +571,7 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
     if (event.repeat) return;
     if (document.fullscreenElement) leaveFullscreen();
+    else if (scrub) cancelScrub(true);
     else if (editor) closeEditor();
     else if (reviewing && tiles.length) showWall(focusTile);
     else if (focusTile) showWall();
@@ -693,25 +699,190 @@ function eventDuration(event) {
   return durationLabel(event.duration ?? event.end - event.start);
 }
 
-// The catalog can return just the tail of an event. Native event timestamps
-// are rounded to whole seconds and imported clips may start before a trigger.
-function coverage(event) {
-  const clips = event.clips;
-  let end = clips[0].end;
+// Merge overlaps before marking gaps. The track spans the returned clips,
+// including pre-trigger footage, and never invents a missing event prefix.
+function clipRange(clips) {
+  const start = clips[0].start, gaps = [];
+  let end = start, covered = start;
   for (const clip of clips) {
-    if (clip.start > end + 1) return "Partial event";
     end = Math.max(end, clip.end);
+    if (clip.expired) continue;
+    if (clip.start >= covered + 0.001) gaps.push([covered, clip.start]);
+    covered = Math.max(covered, clip.end);
   }
-  if (end <= event.end - 1) return "Partial event";
-  if (clips[0].start >= event.start + 1) {
-    const tail = event.end - clips[0].start;
+  if (end >= covered + 0.001) gaps.push([covered, end]);
+  return {start, end, span: end - start, gaps};
+}
+
+function coverage(event, range = clipRange(event.clips)) {
+  if (range.gaps.length || range.end <= event.end - 1) return "Partial event";
+  if (range.start >= event.start + 1) {
+    const tail = event.end - range.start;
     if (tail >= Math.round(event.duration)) return "Partial event";
     return "Last " + durationLabel(tail) + " of " + eventDuration(event);
   }
   return "";
 }
 
+function trackPosition(when) {
+  return 100 * clamp((when - timeline.start) / timeline.span) + "%";
+}
+
+function buildTimeline() {
+  const clips = selectedEvent.clips;
+  const range = clipRange(clips);
+  $("event-coverage").textContent = coverage(selectedEvent, range);
+  timeline = clips.length > 1 && range.span > 0 && clips.some(c => !c.expired) ? range : null;
+  slider.hidden = !timeline;
+  slider.classList.remove("preview");
+  $("track-gaps").replaceChildren();
+  if (!timeline) return;
+  const count = timeline.gaps.length;
+  timeline.caption = clips.length + " clips" + (count ? " · " + count + (count === 1 ? " gap" : " gaps") : "");
+  $("track-start").textContent = time.format(timeline.start * 1000);
+  $("track-end").textContent = time.format(timeline.end * 1000);
+  slider.setAttribute("aria-valuemax", timeline.span.toFixed(3));
+  for (const [from, to] of timeline.gaps) {
+    const gap = document.createElement("span");
+    gap.style.left = trackPosition(from);
+    gap.style.width = 100 * (to - from) / timeline.span + "%";
+    $("track-gaps").append(gap);
+  }
+  clearPreview();
+}
+
+function trackValue(when, label) {
+  slider.setAttribute("aria-valuenow", clamp(when - timeline.start, 0, timeline.span).toFixed(3));
+  slider.setAttribute("aria-valuetext", label);
+}
+
+function previewTime(when) {
+  const gap = timeline.gaps.some(([from, to]) => when >= from && when < to);
+  const ms = Math.round(when * 1000);
+  const label = date.format(ms) + " · " + preciseTime.format(ms) + (gap ? " · No recording" : "");
+  slider.classList.add("preview");
+  slider.classList.toggle("gap", gap);
+  slider.style.setProperty("--preview", trackPosition(when));
+  $("track-caption").textContent = label;
+  if (scrub) {
+    scrub.when = when;
+    trackValue(when, label);
+  }
+}
+
+function clearPreview() {
+  slider.classList.remove("preview");
+  slider.classList.toggle("gap", Boolean(timeline?.gaps.length));
+  $("track-caption").textContent = timeline?.caption || "";
+}
+
+function playbackPosition() {
+  return activeClip.start + (activeClip.seek ?? player.currentTime);
+}
+
+function beginScrub(control) {
+  const play = !player.paused || (activeClip.play && player.readyState === 0);
+  scrub = {control, play, when: playbackPosition()};
+  activeClip.play = false;
+  player.pause();
+}
+
+function resumeClip(play) {
+  activeClip.play = play;
+  if (activeClip.pendingError) playbackError();
+  else {
+    applySeek();
+    if (play && player.paused && !player.error) player.play().catch(() => {});
+  }
+}
+
+function cancelScrub(resume) {
+  const old = scrub;
+  scrub = null;
+  clearPreview();
+  if (!old || !activeClip) return;
+  if (resume && !document.hidden && !accessCheck) resumeClip(old.play);
+  updatePlaybackTime();
+}
+
+// Forward seeks into a gap land on the next frame. Backward keyboard
+// jumps land just before the gap so repeated presses always make progress.
+function seekTarget(clips, when, backwards) {
+  let previous = -1;
+  for (let i = 0; i < clips.length; i++) {
+    const clip = clips[i];
+    if (clip.expired) continue;
+    if (clip.end > when) return backwards && clip.start > when && previous >= 0 ? previous : i;
+    if (previous < 0 || clip.end > clips[previous].end) previous = i;
+  }
+  return previous;
+}
+
+function commitScrub() {
+  const {when, play, backwards} = scrub;
+  cancelScrub(false);
+  if (!selectedEvent || document.hidden || accessCheck) return;
+  const {clips} = selectedEvent;
+  const index = seekTarget(clips, when, backwards);
+  if (index < 0) return;
+  const clip = clips[index];
+  const offset = clamp(when - clip.start, 0, Math.max(0, clip.end - clip.start - 0.1));
+  if (clip.id !== activeClip.id || (player.error && !activeClip.pendingError && !activeClip.checking)) {
+    playClip(index, play, offset);
+  } else {
+    activeClip.seek = offset;
+    resumeClip(play);
+    updatePlaybackTime();
+  }
+}
+
+function pointerTime(event) {
+  const rect = $("track").getBoundingClientRect();
+  return timeline.start + timeline.span * clamp((event.clientX - rect.left) / rect.width);
+}
+slider.onpointerdown = event => {
+  if (!timeline || scrub || accessCheck || event.button || !event.isPrimary) return;
+  slider.focus({preventScroll: true});
+  slider.setPointerCapture(event.pointerId);
+  beginScrub(event.pointerId);
+  previewTime(pointerTime(event));
+};
+slider.onpointermove = event => {
+  if (timeline && (!scrub || scrub.control === event.pointerId)) previewTime(pointerTime(event));
+};
+slider.onpointerleave = () => { if (!scrub) clearPreview(); };
+slider.onpointerup = event => {
+  if (scrub?.control !== event.pointerId) return;
+  previewTime(pointerTime(event));
+  commitScrub();
+};
+slider.onlostpointercapture = slider.onpointercancel = event => {
+  if (scrub?.control === event.pointerId) cancelScrub(true);
+};
+slider.onblur = () => { if (scrub) cancelScrub(true); };
+slider.onkeydown = event => {
+  if (!timeline || accessCheck || event.ctrlKey || event.altKey || event.metaKey ||
+      (scrub && scrub.control !== event.key)) return;
+  const delta = {ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1,
+    PageDown: -10, PageUp: 10, Home: -timeline.span, End: timeline.span}[event.key];
+  if (typeof delta !== "number") return;
+  event.preventDefault();
+  if (!scrub) beginScrub(event.key);
+  scrub.backwards = delta < 0;
+  const target = event.key === "Home" ? timeline.start : event.key === "End" ? timeline.end : scrub.when + delta;
+  previewTime(clamp(target, timeline.start, timeline.end));
+};
+slider.onkeyup = event => { if (scrub?.control === event.key) commitScrub(); };
+
 function resetPlayer() {
+  timeline = scrub = null;
+  slider.hidden = true;
+  $("track-gaps").replaceChildren();
+  $("track-start").textContent = $("track-end").textContent = "";
+  slider.removeAttribute("aria-valuetext");
+  slider.removeAttribute("aria-valuenow");
+  slider.removeAttribute("aria-valuemax");
+  clearPreview();
   selectedEvent = null;
   activeClip = null;
   inspect(1);
@@ -736,20 +907,29 @@ function stopEvents() {
   resetPlayer();
 }
 
+function adjacentClip(step) {
+  const {clips} = selectedEvent;
+  let index = $("clips").selectedIndex + step;
+  while (clips[index]?.expired) index += step;
+  return clips[index] ? index : -1;
+}
+
 function updateClipControls(index) {
   const count = selectedEvent.clips.length;
   $("clips").selectedIndex = index;
   $("previous-clip").hidden = $("next-clip").hidden = count === 1;
-  $("previous-clip").disabled = index === 0;
-  $("next-clip").disabled = index === count - 1;
-  $("event-time").textContent = timestamp(selectedEvent.clips[index].start);
+  $("previous-clip").disabled = adjacentClip(-1) < 0;
+  $("next-clip").disabled = adjacentClip(1) < 0;
+  updatePlaybackTime();
 }
 
-function playClip(index, play) {
+function playClip(index, play, offset = 0) {
   const clip = selectedEvent.clips[index];
+  if (!clip || clip.expired) return;
+  cancelScrub(false);
   const camera = $("camera").value;
   const route = cameraPath(camera) + "/clips/" + segment(clip.id);
-  activeClip = {camera, id: clip.id, route, play, tried: false, start: clip.start};
+  activeClip = {camera, id: clip.id, route, play, tried: false, start: clip.start, seek: offset};
   updateClipControls(index);
   $("download-clip").href = "/api" + route;
   $("codec-warning").hidden = true;
@@ -758,28 +938,37 @@ function playClip(index, play) {
 }
 
 function chooseEvent(event, button, play, keep = -1) {
+  if (scrub) cancelScrub(keep >= 0);
   const old = $("event-list").querySelector("[aria-current]");
   old?.removeAttribute("aria-current");
   button.setAttribute("aria-current", "true");
   if (keep < 0 && event !== selectedEvent) inspect(1);
+  // Retry the original catalog when explicitly reopening an event. The
+  // transient missing-clip markers apply to this review session only.
+  if (keep < 0) for (const clip of event.clips) delete clip.expired;
   selectedEvent = event;
   $("player-message").hidden = true;
   $("player").hidden = false;
-  $("event-coverage").textContent = coverage(event);
+  buildTimeline();
   $("clips").replaceChildren(...event.clips.map((clip, i) =>
     new Option(`${i + 1}/${event.clips.length} · ${time.format(clip.start * 1000)}`, i)));
-  if (keep >= 0 && !player.error) {
+  if (keep >= 0 && (!player.error || activeClip.checking || activeClip.pendingError)) {
     // Preserve the media element, including the fallback source and playhead.
     updateClipControls(keep);
-    updatePlaybackTime();
   } else {
-    playClip(Math.max(0, keep), play);
+    playClip(Math.max(keep, 0), play, keep >= 0 ? activeClip.seek ?? player.currentTime : 0);
   }
 }
 
 function updatePlaybackTime() {
-  if (activeClip && Number.isFinite(player.currentTime)) {
-    $("event-time").textContent = timestamp(activeClip.start + player.currentTime);
+  if (!activeClip) return;
+  const when = playbackPosition();
+  if (!Number.isFinite(when)) return;
+  const label = timestamp(when);
+  $("event-time").textContent = label;
+  if (timeline) {
+    slider.style.setProperty("--position", trackPosition(when));
+    if (!scrub) trackValue(when, label + " · Clip " + ($("clips").selectedIndex + 1) + " of " + selectedEvent.clips.length);
   }
 }
 player.ontimeupdate = updatePlaybackTime;
@@ -881,18 +1070,35 @@ function showEvents() {
 $("events-tab").onclick = $("focus-events").onclick = showEvents;
 $("camera").onchange = $("refresh").onclick = loadEvents;
 $("clips").onchange = () => playClip($("clips").selectedIndex, true);
-$("previous-clip").onclick = () => playClip($("clips").selectedIndex - 1, true);
-$("next-clip").onclick = () => playClip($("clips").selectedIndex + 1, true);
-$("retry-playback").onclick = () => playClip($("clips").selectedIndex, true);
+$("previous-clip").onclick = () => playClip(adjacentClip(-1), true);
+$("next-clip").onclick = () => playClip(adjacentClip(1), true);
+$("retry-playback").onclick = () => playClip($("clips").selectedIndex, activeClip.play, activeClip.seek ?? player.currentTime);
 player.onended = () => {
-  if (document.hidden || accessCheck) return;
-  const index = $("clips").selectedIndex + 1;
-  if (selectedEvent && index < selectedEvent.clips.length) playClip(index, true);
+  if (!selectedEvent || document.hidden || accessCheck || scrub || !player.ended) return;
+  const {clips} = selectedEvent, index = $("clips").selectedIndex;
+  const end = clips[index].end;
+  const next = clips.findIndex((c, i) => i > index && !c.expired && c.end > end);
+  if (next >= 0) playClip(next, true, Math.max(0, end - clips[next].start));
+};
+
+// Keep the intended offset through source changes and decode failures.
+// The compatible rendition can finish a little earlier than the original.
+function applySeek() {
+  if (activeClip?.seek == null || player.error || player.readyState < 1 || player.currentSrc !== player.src ||
+      document.hidden || accessCheck || scrub) return;
+  const target = clamp(activeClip.seek, 0, Math.max(0, player.duration - 0.1));
+  if (Math.abs(player.currentTime - target) < 0.001) activeClip.seek = null;
+  else player.currentTime = target;
+}
+player.onseeked = () => {
+  if (activeClip && !player.seeking && !player.error && player.currentSrc === player.src) activeClip.seek = null;
+  updatePlaybackTime();
 };
 player.onloadedmetadata = () => {
-  if (!activeClip?.tried || !player.currentSrc.endsWith("/compatible")) return;
-  $("codec-warning").hidden = true;
-  if (activeClip.resume > 0 && activeClip.resume < player.duration) player.currentTime = activeClip.resume;
+  if (!activeClip || player.currentSrc !== player.src) return;
+  if (activeClip.tried) $("codec-warning").hidden = true;
+  applySeek();
+  updatePlaybackTime();
 };
 
 function allowedEvents(grants, camera) {
@@ -910,7 +1116,7 @@ async function playbackError(grants) {
   // additional requests or conversion until the session has been checked.
   const suspended = () => {
     if (activeClip !== clip) return true;
-    clip.pendingError = document.hidden || Boolean(accessCheck);
+    clip.pendingError = document.hidden || Boolean(accessCheck || scrub);
     return clip.pendingError;
   };
   if (suspended()) return;
@@ -919,6 +1125,7 @@ async function playbackError(grants) {
   $("codec-warning").hidden = false;
   $("retry-playback").hidden = true;
   message.textContent = convert ? "Preparing browser playback…" : "Checking clip…";
+  clip.checking = true;
   try {
     // Browsers can report missing or busy media as an unsupported codec.
     // Probe the original only. A HEAD on the fallback can start a conversion.
@@ -936,19 +1143,27 @@ async function playbackError(grants) {
     // while HEAD was in flight. Read the intent just before switching sources.
     const play = clip.play || !player.paused;
     clip.tried = true;
-    clip.resume = player.currentTime;
+    clip.seek ??= player.currentTime;
     player.src = "/api" + clip.route + "/compatible";
     if (play) player.play().catch(() => {});
   } catch (error) {
-    if (activeClip !== clip) return;
+    if (suspended()) return;
     if (["403", "404"].includes(error.message)) {
       $("download-clip").removeAttribute("href");
       message.textContent = "This clip is no longer available. Refresh events.";
+      clip.play = false;
+      const index = $("clips").selectedIndex;
+      selectedEvent.clips[index].expired = true;
+      $("clips").options[index].disabled = true;
+      buildTimeline();
+      updateClipControls(index);
     } else {
       message.textContent = error.message === "429" ? "Playback is busy. Try again shortly."
         : "Couldn’t reach this clip. Check your connection.";
       $("retry-playback").hidden = false;
     }
+  } finally {
+    clip.checking = false;
   }
 }
 player.onerror = () => playbackError();
@@ -1392,6 +1607,7 @@ async function resumeEvents() {
     if (!allowedEvents(grants, $("camera").value)) return signIn("Access changed. Sign in again.");
     accessCheck = null;
     $("history").classList.remove("checking");
+    applySeek();
     updateInspection();
     if (activeClip?.pendingError) playbackError(grants);
   } catch {
@@ -1402,6 +1618,7 @@ async function resumeEvents() {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     if (editor?.drag) cancelZoneDrag();
+    cancelScrub(false);
     player.pause();
     if (activeClip) activeClip.play = false;
     updateInspection();

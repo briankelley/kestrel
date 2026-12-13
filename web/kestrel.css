@@ -287,6 +287,35 @@ aside { flex: 0 0 285px; background: #12161c; border-right: 1px solid var(--line
 }
 video.magnified { cursor: grab; touch-action: none; }
 video.magnified:active { cursor: grabbing; }
+#timeline {
+  flex: none; padding: 7px var(--gutter) 10px;
+  background: var(--panel); border-top: 1px solid var(--line);
+  cursor: pointer; touch-action: none; user-select: none;
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+#timeline:focus-visible { outline: 2px solid var(--mint); outline-offset: -2px; }
+#track-labels { display: flex; justify-content: space-between; gap: 5px; line-height: 17px; }
+#track-labels span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#track-caption { color: var(--text); }
+#timeline.preview #track-start, #timeline.preview #track-end { display: none; }
+#timeline.preview #track-caption { margin-inline: auto; }
+#timeline.gap #track-caption { color: var(--warn); }
+#track {
+  position: relative; margin-top: 6px; height: 6px; border-radius: 4px;
+  background: linear-gradient(to right, var(--mint) var(--position), #48576b var(--position));
+}
+#track-gaps span {
+  position: absolute; height: 100%; min-width: 2px;
+  background: repeating-linear-gradient(120deg, #78472b 0 3px, var(--warn) 3px 5px);
+}
+#track::before, #track::after {
+  content: ""; position: absolute; top: 50%; transform: translate(-50%, -50%); z-index: 1;
+}
+#track::before {
+  left: var(--position); width: 10px; height: 10px; border-radius: 50%;
+  border: 1px solid #0b2b21; background: var(--mint);
+}
+#timeline.preview #track::after { left: var(--preview); width: 2px; height: 16px; background: white; }
 #inspect { flex: none; gap: 4px; }
 #inspect-reset { gap: 4px; width: 85px; padding: 0; font-variant-numeric: tabular-nums; }
 #inspect-reset:enabled { color: var(--mint); }
@@ -348,6 +377,7 @@ video.magnified:active { cursor: grabbing; }
   #history { flex-direction: column-reverse; }
   aside { flex: 1; border-right: 0; }
   #playback { flex: 0 0 auto; max-height: 58%; }
+  #playback:has(#timeline:not([hidden])) { max-height: 67%; }
   #player { flex: auto; }
   #clip-frame { aspect-ratio: 16 / 9; flex: auto; }
   .filter { padding: 10px; }
@@ -385,6 +415,7 @@ video.magnified:active { cursor: grabbing; }
 }
 @media (max-height: 480px) and (orientation: landscape) {
   header, footer, .media-bar { padding-block: 4px; }
+  #timeline { padding-block: 4px 7px; }
   #activity-dialog[open] { gap: 6px; padding: 10px; max-height: 95dvh; }
   #wall:not(.focused) { grid-auto-rows: minmax(74px, 1fr); }
   #editor { padding-block: 8px; gap: 8px; }

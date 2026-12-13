@@ -3,6 +3,7 @@ import base64
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from collections import Counter
 from html.parser import HTMLParser
@@ -17,11 +18,16 @@ WEB = Path(__file__).resolve().parents[1] / "web"
 def synthetic_clip():
     if not shutil.which("ffmpeg"):
         raise unittest.SkipTest("requires FFmpeg for the synthetic clip")
-    return subprocess.check_output([
-        "ffmpeg", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
-        "color=blue:size=320x180:rate=8:duration=8,drawbox=0:0:80:180:red:fill",
-        "-threads", "1", "-c:v", "libvpx", "-f", "webm", "pipe:1",
-    ], timeout=10)
+    # Give the muxer a seekable output so the duration and index are present.
+    with tempfile.TemporaryFile() as video:
+        subprocess.run([
+            "ffmpeg", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
+            "color=blue:size=320x180:rate=8:duration=8,drawbox=0:0:80:180:red:fill,"
+            "drawbox=140:80:40:20:lime:fill:enable='gte(t,4)'",
+            "-threads", "1", "-c:v", "libvpx", "-f", "webm", "-y", "/dev/stdout",
+        ], stdout=video, check=True, timeout=10)
+        video.seek(0)
+        return video.read()
 
 
 class Markup(HTMLParser):
@@ -107,6 +113,14 @@ class WebInteractions(unittest.TestCase):
     def tearDown(self):
         self.assertFalse(self.errors)
 
+    def serve_video(self, route):
+        size = len(self.video)
+        headers = {"Accept-Ranges": "bytes"}
+        if route.request.headers.get("range") == "bytes=0-":
+            headers["Content-Range"] = f"bytes 0-{size - 1}/{size}"
+        route.fulfill(status=206 if "Content-Range" in headers else 200,
+                      headers=headers, body=self.video, content_type="video/webm")
+
     def route(self, route):
         url = urlsplit(route.request.url)
         self.assertEqual(url.hostname, "kestrel.invalid")
@@ -142,7 +156,7 @@ class WebInteractions(unittest.TestCase):
         elif path.endswith("/events"):
             route.fulfill(json={"events": self.events})
         elif path == "/api/cameras/0/clips/test" and self.video:
-            route.fulfill(body=self.video, content_type="video/webm")
+            self.serve_video(route)
         else:
             route.fulfill(status=404)
 
@@ -296,8 +310,7 @@ class WebInteractions(unittest.TestCase):
 
         page = self.page
         page.route("**/clips/broken", original)
-        page.route("**/clips/broken/compatible",
-                   lambda route: route.fulfill(body=self.video, content_type="video/webm"))
+        page.route("**/clips/broken/compatible", self.serve_video)
         page.click("#events-tab")
         page.wait_for_selector("#inspect-in:enabled")
         with page.expect_request(lambda r: r.method == "HEAD" and r.url.endswith("/clips/broken")):
@@ -316,6 +329,79 @@ class WebInteractions(unittest.TestCase):
             return v.currentSrc.endsWith('/compatible') && v.readyState >= 2;
         }""")
         self.assertTrue(page.locator("video").evaluate("v => v.paused"))
+
+    def test_event_timeline_seeks_across_gaps_and_compatible_clips_on_release(self):
+        page = self.page
+        self.video = synthetic_clip()
+        clips = [dict(id="test", start=0, end=8), dict(id="broken", start=10, end=18),
+                 dict(id="expired", start=18, end=26)]
+        self.events = [dict(id=None, start=0, end=26, duration=26, clips=clips)]
+        requests = []
+        page.on("request", lambda r: requests.append(r.url) if "/clips/" in r.url else None)
+        page.route("**/clips/broken", lambda r: r.fulfill(body=b"unsupported", content_type="video/mp4"))
+        page.route("**/clips/broken/compatible", self.serve_video)
+        page.click("#events-tab")
+        page.click("#inspect-in:enabled")
+        video = page.locator("video")
+        slider = page.get_by_role("slider", name="Event timeline")
+        rail = page.locator("#track").bounding_box()
+
+        def at(seconds):
+            return rail["x"] + rail["width"] * seconds / 26, rail["y"] + 3
+
+        def paused(suffix, seconds):
+            page.wait_for_function("""([suffix, seconds]) => {
+                const v = document.querySelector("video");
+                return v.currentSrc.endsWith(suffix) && v.readyState >= 2 && !v.seeking &&
+                    v.paused && Math.abs(v.currentTime - seconds) < 0.05;
+            }""", arg=[suffix, seconds])
+            self.assertEqual(page.inner_text("#inspect-level"), "1.25×")
+            # The synthetic frame turns green at its centre after four seconds.
+            green = video.evaluate("""v => {
+                const ctx = document.createElement("canvas").getContext("2d");
+                ctx.drawImage(v, 160, 90, 1, 1, 0, 0, 1, 1);
+                return ctx.getImageData(0, 0, 1, 1).data[1];
+            }""")
+            self.assertEqual(green > 200, seconds >= 4)
+
+        paused("/test", 0)
+        page.mouse.click(*at(5))
+        paused("/test", 5)
+        count = len(requests)
+        page.mouse.move(*at(9))
+        self.assertIn("No recording", page.inner_text("#track-caption"))
+        page.mouse.down()
+        page.mouse.move(*at(15), steps=6)
+        self.assertAlmostEqual(float(slider.get_attribute("aria-valuenow")), 15, delta=.05)
+        paused("/test", 5)
+        self.assertEqual(len(requests), count)
+        page.mouse.up()
+        paused("/compatible", 5)
+        self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/0/clips/broken")
+        count = len(requests)
+        page.click("#refresh")
+        page.wait_for_selector("#refresh:enabled")
+        paused("/compatible", 5)
+        page.mouse.click(*at(9))
+        paused("/compatible", 0)
+        page.keyboard.down("ArrowLeft")
+        self.assertIn("No recording", slider.get_attribute("aria-valuetext"))
+        self.assertEqual(len(requests), count)
+        page.keyboard.up("ArrowLeft")
+        paused("/test", 7.9)
+        slider.press("End")
+        page.wait_for_selector("#clips option:disabled", state="attached")
+        self.assertIsNone(page.get_attribute("#download-clip", "href"))
+        self.assertEqual(page.locator("#track-gaps span").count(), 2)
+        slider.press("Home")
+        paused("/test", 0)
+        video.evaluate("v => v.play()")
+        slider.press("PageUp")
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/compatible") && !v.paused && v.currentTime > 0.1;
+        }""")
+        self.assertTrue(page.is_disabled("#next-clip"))
 
     def test_playback_zoom_preserves_native_controls_and_media(self):
         # A red stripe covers the left quarter. Zooming towards it should
@@ -345,6 +431,7 @@ class WebInteractions(unittest.TestCase):
                 page.reload()
             page.click("#events-tab")
             page.wait_for_selector("#inspect-in:enabled")
+            self.assertFalse(page.is_visible("#timeline"))
             count = self.calls["/api/cameras/0/clips/test"]
             video = page.locator("video")
             bounds = video.bounding_box()
