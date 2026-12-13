@@ -36,7 +36,7 @@ jobs:
             gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav \
             gstreamer1.0-gtk3 gstreamer1.0-gl gir1.2-gst-rtsp-server-1.0 \
             python3-gi ffmpeg gstreamer1.0-tools pkg-config \
-            xvfb xauth x11-utils xdotool fonts-dejavu-core
+            xvfb xauth x11-utils xdotool fonts-dejavu-core librsvg2-common
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - name: Formatting

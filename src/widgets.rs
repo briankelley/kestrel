@@ -66,10 +66,37 @@ pub fn icon(name: &str, size: i32) -> Image {
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">{body}</svg>"#
     );
-    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
-    loader.write(svg.as_bytes()).unwrap();
-    loader.close().unwrap();
-    Image::from_pixbuf(loader.pixbuf().as_ref())
+    if let Ok(loader) = gtk::gdk_pixbuf::PixbufLoader::with_type("svg") {
+        let read = loader.write(svg.as_bytes());
+        if loader.close().is_ok() && read.is_ok() {
+            if let Some(pixbuf) = loader.pixbuf() {
+                return Image::from_pixbuf(Some(&pixbuf));
+            }
+        }
+    }
+    // Minimal desktops may omit the SVG loader. Retain the native controls
+    // and fall back to the desktop's standard icon theme.
+    let symbol = match name {
+        "close" => "window-close",
+        "min" => "window-minimize",
+        "pause" => "media-playback-pause",
+        "play" => "media-playback-start",
+        "camera" => "camera-video",
+        "bell" => "dialog-information",
+        "expand" => "view-fullscreen",
+        "shrink" => "view-restore",
+        "left" | "back" => "go-previous",
+        "right" => "go-next",
+        "undo" => "edit-undo",
+        "clear" => "edit-delete",
+        "save" => "document-save",
+        "minus" => "list-remove",
+        "plus" => "list-add",
+        _ => "applications-multimedia",
+    };
+    let image = Image::from_icon_name(Some(symbol), gtk::IconSize::Button);
+    image.set_pixel_size(size);
+    image
 }
 pub fn button(name: &str, text: &str, tip: &str) -> Button {
     let b = Button::new();

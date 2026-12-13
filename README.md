@@ -12,7 +12,7 @@ Use a current stable Rust toolchain. On Ubuntu 24.04 or Linux Mint 22, install t
 sudo apt install build-essential pkg-config libgtk-3-dev libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-tools webp-pixbuf-loader \
+  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-tools librsvg2-common webp-pixbuf-loader \
   python3-gi gir1.2-gst-rtsp-server-1.0 ffmpeg
 cargo build --locked
 /usr/bin/python3 tools/demo.py
@@ -24,7 +24,7 @@ The demo connects ten tiles to two local test sources. It binds only to loopback
 
 Copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` with file mode 600. Edit it before opening Kestrel.
 
-- Give each camera a unique ID using letters, digits, hyphens or underscores. The order in the file determines the grid order.
+- Give each camera a unique ID using letters, digits, hyphens or underscores. The file sets the initial grid order and number shortcuts.
 - Set the RTSP URL and codec (`h264` or `h265`) for each camera. Use the stream you want to see and record.
 - If a camera reports the wrong pixel shape and its picture looks squeezed or stretched, set `force_square_pixels = true` in that camera's section. This uses the frame's width and height for live viewing and playback. Recordings keep their original video.
 - Set the shared username and literal password in the top-level fields. Keep credentials out of URLs. If authentication fails, correct the config and restart the affected program.
