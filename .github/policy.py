@@ -2,9 +2,11 @@
 import json
 import os
 import runpy
+import subprocess
 from pathlib import Path
 
 gate = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/review.py"))
+AUTHORIZATION = "Kestrel owner authorization"
 
 
 def inspect(event, repo, trusted_sha, api):
@@ -19,16 +21,27 @@ def inspect(event, repo, trusted_sha, api):
             or gate["revisions"](event["pull_request"]) != (base, head)):
         raise ValueError("Stale or mismatched PR event")
 
+    description = gate["policy_description"](pr)
+
     def post(state):
         api(f"{root}/statuses/{head}", "-X", "POST", "-f", "state=" + state,
-            "-f", "context=" + gate["POLICY"], "-f", "description=" + gate["policy_description"](pr))
+            "-f", "context=" + gate["POLICY"], "-f", "description=" + description)
 
     post("pending")
     try:
-        gate["check_comparison"](pr, api(f"{root}/compare/{base}...{head}"))
-    except (ValueError, KeyError, TypeError):
+        # GitHub shares this status across every PR with the same head. Never
+        # use PR authorship, head repository or branch name to grant access.
+        files = gate["comparison_files"](pr, api(f"{root}/compare/{base}...{head}"))
+        if not gate["ordinary_paths"](files):
+            statuses = api(f"{root}/commits/{head}/statuses?per_page=100")
+            approval = gate["latest_status"](statuses, AUTHORIZATION)
+            owner = event["repository"]["owner"]["id"]
+            if not (type(owner) is int and owner > 0 and approval and approval["state"] == "success"
+                    and approval["creator"]["id"] == owner and approval["description"] == description):
+                raise ValueError("Missing owner authorization for sensitive changes")
+    except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
         post("failure")
-        raise SystemExit("Change policy failed. Check the base, size and permitted paths.") from None
+        raise SystemExit("Change policy failed. Check the base, size, paths and owner authorization.") from None
     post("success")
 
 

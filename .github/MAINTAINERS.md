@@ -8,6 +8,24 @@ An outside contribution needs the owner's approval on the current revision and a
 
 Use `--merge FULL_HEAD_SHA` only for a deliberate squash merge. The tool repeats its checks and supplies that exact SHA to GitHub. It cannot prevent a direct push or a merge in the web interface. GitHub enforces the minimum approval count at merge time. With multiple trusted reviewers, any eligible approval can satisfy that count. The helper additionally checks the owner's approval just before requesting a merge.
 
+## Sensitive changes
+
+GitHub shares a commit status across all PRs with the same head. The server applies the same path policy to every author, branch and fork. A change touching a sensitive path, including either side of a rename, needs explicit authorization from the personal repository owner. This applies to owner-authored PRs too. The local helper still rejects outside contributions that touch those paths.
+
+Review the full comparison against current main first. Only the owner should run the following command, from a trusted shell, with the two full hashes they reviewed. Never give the owner's token to a workflow or a PR checkout.
+
+```sh
+base=FULL_REVIEWED_MAIN_SHA
+head=FULL_REVIEWED_HEAD_SHA
+gh api -X POST "repos/OWNER/REPO/statuses/$head" \
+  -f state=success -f context="Kestrel owner authorization" \
+  -f description="base=$base head=$head"
+```
+
+Rerun **Trusted change policy** on that exact revision. The workflow verifies the latest authorization status, its creator's numeric ID and both hashes. Authorization covers every PR for this exact comparison. A new base or head needs fresh authorization. If the status has fallen outside the most recent 100 statuses, repeat the review and authorization. Organization repositories need a different owner policy.
+
+To withdraw authorization, post the same status with `state=failure` and rerun the policy. GitHub retains the previous policy result until a new run posts its status. Dismiss any existing PR approvals and verify the required policy has failed before relying on withdrawal.
+
 ## Repository settings
 
 Keep build jobs read-only, pin allowed actions by full commit and deny fork secrets and write tokens. Review new checkout revisions before updating both the allowlist and workflows. Keep auto-merge off. Enable Dependabot alerts.

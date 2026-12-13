@@ -1,7 +1,12 @@
 use anyhow::{ensure, Context, Result};
+use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{File, Metadata},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -113,7 +118,7 @@ impl Config {
     /// Compare the mounted filesystem with the block device resolved by udev.
     /// A directory left behind on the OS disk must never count as a match.
     pub fn check_store_device(&self, device: u64) -> Result<()> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        use std::os::unix::fs::FileTypeExt;
         if let Some(uuid) = &self.store_uuid {
             let disk = Path::new("/dev/disk/by-uuid")
                 .join(uuid)
@@ -128,7 +133,6 @@ impl Config {
     }
 
     pub fn native_store(&self) -> Result<&Path> {
-        use std::os::unix::fs::MetadataExt;
         let root = self.store.as_deref().context("No store")?;
         self.check_store_device(root.metadata()?.dev())?;
         Ok(root)
@@ -190,11 +194,14 @@ pub struct Clip {
     pub path: PathBuf,
     pub start: f64,
     pub end: f64,
+    identity: Metadata,
 }
 
 pub struct Archive {
     db: Connection,
     root: PathBuf,
+    directory: File,
+    native: bool,
     pub events: Vec<Event>,
 }
 
@@ -205,35 +212,65 @@ enum Listing {
 }
 
 impl Archive {
+    fn native_index(cfg: &Config) -> Result<(PathBuf, File, Connection)> {
+        let root = cfg.native_store()?.canonicalize()?;
+        let directory = File::open(&root)?;
+        let pinned = directory.metadata()?;
+        cfg.check_store_device(pinned.dev())?;
+        let index = root.join("index.db");
+        let info = index.symlink_metadata()?;
+        ensure!(
+            info.is_file() && info.dev() == pinned.dev(),
+            "Invalid recording index"
+        );
+        let db = Connection::open_with_flags(
+            index,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let current = root.metadata()?;
+        ensure!(
+            (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
+            "Recording store changed while opening the index"
+        );
+        Ok((root, directory, db))
+    }
+
+    /// A store may retain playable motion events after switching to continuous recording.
+    pub fn has_motion_index(cfg: &Config) -> bool {
+        Self::native_index(cfg).is_ok_and(|(_, _, db)| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='motion_events' AND type IN ('view','table'))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        })
+    }
+
     pub fn motion(cfg: &Config) -> Result<Self> {
-        let root = cfg.native_store()?;
-        Self::read(cfg, root, &root.join("index.db"), Listing::Motion)
+        Self::read(cfg, true, Listing::Motion)
     }
 
     pub fn open(cfg: &Config) -> Result<Self> {
-        let root = cfg.recordings.as_ref().context("No media directory")?;
-        Self::read(
-            cfg,
-            root,
-            cfg.archive_db.as_ref().context("No archive")?,
-            Listing::Imported,
-        )
+        Self::read(cfg, false, Listing::Imported)
     }
     pub fn footage(cfg: &Config, native: bool) -> Result<Self> {
-        if native {
-            let root = cfg.native_store()?;
-            return Self::read(cfg, root, &root.join("index.db"), Listing::Footage);
-        }
-        Self::read(
-            cfg,
-            cfg.recordings.as_ref().context("No media directory")?,
-            cfg.archive_db.as_ref().context("No archive")?,
-            Listing::Footage,
-        )
+        Self::read(cfg, native, Listing::Footage)
     }
-    fn read(cfg: &Config, root: &Path, index: &Path, listing: Listing) -> Result<Self> {
-        let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let root = root.canonicalize()?;
+    fn read(cfg: &Config, native: bool, listing: Listing) -> Result<Self> {
+        let (root, directory, db) = if native {
+            Self::native_index(cfg)?
+        } else {
+            let root = cfg
+                .recordings
+                .as_ref()
+                .context("No media directory")?
+                .canonicalize()?;
+            let directory = File::open(&root)?;
+            let index = cfg.archive_db.as_ref().context("No archive")?;
+            let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            (root, directory, db)
+        };
         let thumbs = cfg.thumbnails.as_ref().and_then(|p| p.canonicalize().ok());
         let sql = match listing {
             Listing::Motion => "SELECT camera,'motion', CAST(start_time AS INTEGER), CAST(end_time + 0.999 AS INTEGER),NULL
@@ -271,7 +308,41 @@ impl Archive {
                 }
             }
         }
-        Ok(Self { db, root, events })
+        Ok(Self {
+            db,
+            root,
+            directory,
+            native,
+            events,
+        })
+    }
+    /// Use the same pinned directory for listing, playback and later seeks.
+    fn open_media(&self, path: &Path, flags: OFlag) -> Result<File> {
+        let relative = path.strip_prefix(&self.root)?;
+        let mut resolve = ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS;
+        if self.native {
+            resolve |= ResolveFlag::RESOLVE_NO_XDEV;
+        }
+        let how = OpenHow::new()
+            .flags(flags | OFlag::O_CLOEXEC)
+            .resolve(resolve);
+        Ok(File::from(openat2(&self.directory, relative, how)?))
+    }
+
+    /// A later mount or file replacement cannot redirect a cached result.
+    pub fn open_clip(&self, clip: &Clip) -> Result<File> {
+        let file = self.open_media(&clip.path, OFlag::O_RDONLY | OFlag::O_NONBLOCK)?;
+        let now = file.metadata()?;
+        let original = &clip.identity;
+        ensure!(
+            now.is_file()
+                && now.dev() == original.dev()
+                && now.ino() == original.ino()
+                && now.len() == original.len()
+                && now.modified()? == original.modified()?,
+            "Recording changed after lookup"
+        );
+        Ok(file)
     }
     pub fn clips(&self, cam: &Camera, from: i64, to: i64) -> Result<Vec<Clip>> {
         self.query_clips(cam, from, to, false)
@@ -298,19 +369,33 @@ impl Archive {
             let rel = Path::new(&path)
                 .strip_prefix("/media/frigate/recordings")
                 .unwrap_or(Path::new(&path));
-            let Ok(path) = self.root.join(rel).canonicalize() else {
-                continue;
-            };
+            let mut path = self.root.join(rel);
+            if !self.native {
+                let Ok(resolved) = path.canonicalize() else {
+                    continue;
+                };
+                path = resolved;
+            }
             let start: f64 = row.get(1)?;
             let end: f64 = row.get(2)?;
-            if start.is_finite()
-                && end.is_finite()
-                && start < end
-                && path.starts_with(&self.root)
-                && path.extension().is_some_and(|e| e == "mp4")
-                && path.is_file()
+            if !start.is_finite()
+                || !end.is_finite()
+                || start >= end
+                || !path.extension().is_some_and(|e| e == "mp4")
             {
-                clips.push(Clip { path, start, end });
+                continue;
+            }
+            let Ok(file) = self.open_media(&path, OFlag::O_PATH) else {
+                continue;
+            };
+            let identity = file.metadata()?;
+            if identity.is_file() {
+                clips.push(Clip {
+                    path,
+                    start,
+                    end,
+                    identity,
+                });
             }
         }
         Ok(clips)
@@ -333,6 +418,55 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io, os::unix::fs::symlink};
+
+    #[test]
+    fn retained_motion_survives_switching_to_continuous_recording() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("store");
+        fs::create_dir(&root)?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(root.clone());
+        cfg.motion_only = false;
+        let index = root.join("index.db");
+        assert!(!Archive::has_motion_index(&cfg));
+        assert!(!index.exists());
+        let db = Connection::open(&index)?;
+        db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time)")?;
+        assert!(!Archive::has_motion_index(&cfg));
+        db.execute_batch(
+            "CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM recordings;
+             INSERT INTO recordings VALUES ('gate','motion-a.mp4',100,110);",
+        )?;
+        drop(db);
+        fs::write(root.join("motion-a.mp4"), "first")?;
+        assert!(Archive::has_motion_index(&cfg));
+        let archive = Archive::motion(&cfg)?;
+        assert_eq!(archive.events.len(), 1);
+        let clip = &archive.clips(&cfg.camera[0], 100, 110)?[0];
+        let pinned = archive.open_clip(clip)?;
+
+        // Replace the entire path between results lookup and playback.
+        let original = temp.path().join("original");
+        fs::rename(&root, &original)?;
+        fs::create_dir(&root)?;
+        fs::write(root.join("motion-a.mp4"), "wrong")?;
+        assert_eq!(io::read_to_string(archive.open_clip(clip)?)?, "first");
+        let fresh = &archive.clips(&cfg.camera[0], 100, 110)?[0];
+        assert_eq!(io::read_to_string(archive.open_clip(fresh)?)?, "first");
+
+        // Replacing a single clip under the verified root is also unsafe.
+        let path = original.join("motion-a.mp4");
+        fs::rename(&path, original.join("retained.mp4"))?;
+        fs::write(&path, "wrong")?;
+        assert!(archive.open_clip(clip).is_err());
+        fs::remove_file(&path)?;
+        symlink("retained.mp4", &path)?;
+        assert!(archive.open_clip(clip).is_err());
+        assert!(archive.clips(&cfg.camera[0], 100, 110)?.is_empty());
+        assert_eq!(io::read_to_string(pinned)?, "first");
+        Ok(())
+    }
     #[test]
     fn wall_fills_without_overlap() {
         for compact in [false, true] {

@@ -6,7 +6,7 @@ use kestrel_wall::{
     stream,
 };
 use nix::sys::stat::{umask, Mode};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 #[path = "kestrel-record/duration.rs"]
 mod duration;
 #[path = "kestrel-record/events.rs"]
@@ -243,11 +243,14 @@ impl Capture {
                         }
                         if let Some(motion) = &mut self.motion {
                             self.fragments.remove(&path);
-                            motion.push(motion::Segment {
-                                path,
-                                start: wall,
-                                end: wall + length,
-                            });
+                            motion.push(
+                                start,
+                                motion::Segment {
+                                    path,
+                                    start: wall,
+                                    end: wall + length,
+                                },
+                            );
                             continue;
                         }
                         let final_path = path.with_extension("mp4");
@@ -349,19 +352,17 @@ fn main() -> Result<()> {
     let store = Store::open(&cfg, false)?;
     let _lock = store.lock()?;
     store.verify(&cfg)?;
-    let db = Connection::open_with_flags(
-        store.root.join("index.db"),
-        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let db = store.open_index()?;
     gst::init()?;
-    db.execute_batch("PRAGMA journal_mode=WAL;
- CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
+    db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS camera_time ON recordings(camera,start_time);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
-    if cfg.motion_only {
+    let limit = if cfg.motion_only {
         events::init(&db)?;
-        events::recover(&db, &store)?;
-    }
+        limit.saturating_sub(events::recover(&db, &store)?)
+    } else {
+        limit
+    };
     let mut sources = cfg
         .camera
         .iter()

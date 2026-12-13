@@ -436,14 +436,17 @@ impl Review {
         if self.open.replace(true) {
             return;
         }
-        if self.footage || self.cfg.motion_only {
+        if self.footage || self.cfg.store.is_some() {
             self.updating.set(true);
             let chosen = self.source.active_id();
             self.source.remove_all();
-            let native = self
-                .cfg
-                .native_store()
-                .is_ok_and(|p| p.join("index.db").is_file());
+            let native = if self.footage {
+                self.cfg
+                    .native_store()
+                    .is_ok_and(|p| p.join("index.db").is_file())
+            } else {
+                Archive::has_motion_index(&self.cfg)
+            };
             let imported = self.cfg.archive_db.is_some() && self.cfg.recordings.is_some();
             if native {
                 self.source.append(
@@ -540,12 +543,14 @@ impl Review {
     fn show_clip(&self, i: usize, offset: f64) {
         self.clear();
         let mut p = self.player.borrow_mut();
-        let Ok(mut f) = Feed::new(
-            &self.cfg,
-            &self.cfg.camera[p.camera],
-            Some(&p.clips[i].path),
-            false,
-        ) else {
+        let file = self
+            .archive
+            .borrow()
+            .as_ref()
+            .and_then(|a| a.open_clip(&p.clips[i]).ok());
+        let Some(mut f) =
+            file.and_then(|file| Feed::playback(&self.cfg, &self.cfg.camera[p.camera], file).ok())
+        else {
             drop(p);
             self.blank("Cannot open video");
             return;

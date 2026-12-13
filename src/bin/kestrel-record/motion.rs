@@ -1,6 +1,6 @@
 //! Motion analysis runs on a low-resolution branch of the same camera stream.
 //! Unselected, compressed fragments live in a private, memory-backed directory.
-use super::{now, Camera};
+use super::Camera;
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use nix::sys::statfs::{statfs, TMPFS_MAGIC};
@@ -26,6 +26,17 @@ struct Detector {
 }
 
 impl Detector {
+    // Use the pipeline's running time, like splitmuxsink's fragment messages.
+    // Wall-clock jumps and decode latency must not shift hits to a different clip.
+    fn observe_buffer(&mut self, pad: &gst::Pad, buf: &gst::BufferRef) -> Option<()> {
+        let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+        let segment = segment.segment().downcast_ref::<gst::ClockTime>()?;
+        let stamp = segment.to_running_time(buf.pts()?)?;
+        let data = buf.map_readable().ok()?;
+        self.observe(&data, stamp.nseconds() as f64 / 1e9);
+        Some(())
+    }
+
     fn observe(&mut self, frame: &[u8], time: f64) {
         if frame.len() != PIXELS {
             return;
@@ -82,7 +93,7 @@ pub(super) struct Motion {
     pub buffer: tempfile::TempDir,
     output: PathBuf,
     detector: Arc<Mutex<Detector>>,
-    waiting: VecDeque<(Instant, Segment)>,
+    waiting: VecDeque<(Instant, f64, Segment)>,
 }
 
 impl Motion {
@@ -99,13 +110,9 @@ impl Motion {
         let state = detector.clone();
         sink.static_pad("sink")
             .context("Missing detector input")?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if let Some(buf) = info.buffer() {
-                    if let Ok(data) = buf.map_readable() {
-                        if let Ok(mut d) = state.lock() {
-                            d.observe(&data, now());
-                        }
-                    }
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                if let (Some(buf), Ok(mut d)) = (info.buffer(), state.lock()) {
+                    d.observe_buffer(pad, buf);
                 }
                 gst::PadProbeReturn::Ok
             })
@@ -118,17 +125,17 @@ impl Motion {
         })
     }
 
-    pub fn push(&mut self, segment: Segment) {
-        self.waiting.push_back((Instant::now(), segment));
+    pub fn push(&mut self, start: f64, segment: Segment) {
+        self.waiting.push_back((Instant::now(), start, segment));
     }
 
     pub fn flush(&mut self, db: &Connection, cam: &Camera, root: &Path, drain: bool) -> Result<()> {
-        while let Some((closed, seg)) = self.waiting.front() {
+        while let Some((closed, start, seg)) = self.waiting.front() {
             let hit = self
                 .detector
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Motion detector failed"))?
-                .overlaps(seg.start, seg.end);
+                .overlaps(*start, start + (seg.end - seg.start));
             if !hit && !drain && closed.elapsed().as_secs_f64() < BEFORE {
                 break;
             }
@@ -151,6 +158,30 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movement_uses_running_time_even_with_a_nonzero_pts_origin() {
+        gst::init().unwrap();
+        let pad = gst::Pad::builder(gst::PadDirection::Sink).build();
+        pad.set_active(true).unwrap();
+        assert!(pad.send_event(gst::event::StreamStart::new("test")));
+        let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        segment.set_start(gst::ClockTime::from_seconds(400));
+        assert!(pad.send_event(gst::event::Segment::new(&segment)));
+        let mut detector = Detector::default();
+        for (second, value) in [(400, 10), (401, 150), (402, 10)] {
+            let mut buf = gst::Buffer::from_slice(vec![value as u8; PIXELS]);
+            buf.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_seconds(second));
+            detector.observe_buffer(&pad, &buf).unwrap();
+        }
+        assert_eq!(detector.hits, [2.0]);
+        assert!(detector.overlaps(0., 10.));
+        assert!(!detector.overlaps(400., 410.));
+        pad.set_active(false).unwrap();
+    }
+
     #[test]
     fn noise_is_ignored_and_a_moving_patch_keeps_pre_and_post_roll() {
         let mut d = Detector::default();

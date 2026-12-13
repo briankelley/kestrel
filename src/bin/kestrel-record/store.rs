@@ -6,8 +6,10 @@ use nix::{
     sys::statvfs::{fstatvfs, FsFlags},
     unistd::Uid,
 };
+use rusqlite::{Connection, FileControl, OpenFlags, MAIN_DB};
 use std::{
     fs::{self, File},
+    io,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         io::AsRawFd,
@@ -55,14 +57,7 @@ impl Store {
     pub fn verify(&self, cfg: &Config) -> Result<()> {
         let info = self.directory.metadata()?;
         cfg.check_store_device(info.dev())?;
-        let current = self
-            .root
-            .metadata()
-            .context("Recording directory disappeared")?;
-        ensure!(
-            (current.dev(), current.ino()) == (info.dev(), info.ino()),
-            "Recording directory or mount changed"
-        );
+        self.check_directory(&info)?;
         ensure!(
             info.uid() == Uid::effective().as_raw() && info.mode() & 0o777 == 0o700,
             "Use a dedicated store owned by the recorder user with mode 700"
@@ -74,6 +69,81 @@ impl Store {
             "Recording filesystem is read-only"
         );
         Ok(())
+    }
+
+    fn check_directory(&self, info: &fs::Metadata) -> Result<()> {
+        let current = self
+            .root
+            .symlink_metadata()
+            .context("Recording directory disappeared")?;
+        ensure!(
+            (current.dev(), current.ino()) == (info.dev(), info.ino()),
+            "Recording directory or mount changed"
+        );
+        Ok(())
+    }
+
+    pub fn open_index(&self) -> Result<Connection> {
+        let parent = self.directory.metadata()?;
+        self.check_directory(&parent)?;
+        let index = self.media.join("index.db");
+        // SQLite canonicalizes /proc/self/fd paths. Create an empty index only
+        // through the pinned directory and never grant SQLite CREATE itself.
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&index)
+        {
+            Ok(_) => self.directory.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        let identity = |m: &fs::Metadata| (m.dev(), m.ino());
+        let expected = index.symlink_metadata()?;
+        ensure!(
+            expected.is_file() && expected.nlink() == 1 && expected.dev() == parent.dev(),
+            "Index must be a regular file on the recording disk"
+        );
+        for name in ["index.db-shm", "index.db-wal", "index.db-journal"] {
+            match self.media.join(name).symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                result => {
+                    let m = result?;
+                    ensure!(
+                        m.is_file() && m.nlink() == 1 && m.dev() == parent.dev(),
+                        "Invalid SQLite sidecar file"
+                    );
+                }
+            }
+        }
+        let db = Connection::open_with_flags(
+            self.root.join("index.db"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let verify = || -> Result<()> {
+            self.check_directory(&parent)?;
+            let resolved = db.path().context("Missing SQLite index path")?;
+            let mut moved = 1;
+            db.file_control(Some(MAIN_DB), FileControl::HasMoved(&mut moved))?;
+            ensure!(
+                moved == 0
+                    && identity(&fs::symlink_metadata(resolved)?) == identity(&expected)
+                    && identity(&index.symlink_metadata()?) == identity(&expected),
+                "Index changed while opening the recording store"
+            );
+            Ok(())
+        };
+        verify()?;
+        ensure!(!db.is_readonly(MAIN_DB)?, "Recording index is read-only");
+        // Open WAL and SHM before recovery. Preserve their names on close:
+        // unlinking by pathname could target a replacement mount during drain.
+        db.file_control(Some(MAIN_DB), FileControl::PersistWal(&mut 1))?;
+        let journal: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        ensure!(journal == "wal", "Recording index requires WAL support");
+        db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE; ROLLBACK;")?;
+        verify()?;
+        Ok(db)
     }
 
     pub fn lock(&self) -> Result<File> {
@@ -144,9 +214,66 @@ mod tests {
         fs::rename(&path, &pinned)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         assert!(store.verify(&cfg).is_err());
+        assert!(store.open_index().is_err());
         fs::write(store.media.join("test.part"), b"data")?;
         assert!(pinned.join("test.part").exists());
         assert_eq!(path.read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn index_rejects_linked_database_and_sidecars() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config()?;
+        cfg.store = Some(dir.path().join("store"));
+        let store = Store::open(&cfg, false)?;
+        let other = dir.path().join("other");
+        fs::write(&other, b"keep")?;
+        for name in [
+            "index.db",
+            "index.db-shm",
+            "index.db-journal",
+            "index.db-wal",
+        ] {
+            let path = store.root.join(name);
+            symlink(&other, &path)?;
+            assert!(store.open_index().is_err());
+            fs::remove_file(&path)?;
+            fs::hard_link(&other, &path)?;
+            assert!(store.open_index().is_err());
+            fs::remove_file(path)?;
+        }
+        assert_eq!(fs::read(other)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_the_store_leaves_foreign_journals_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config()?;
+        cfg.store = Some(dir.path().join("store"));
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        let pinned = dir.path().join("pinned");
+        fs::rename(&store.root, &pinned)?;
+        fs::DirBuilder::new().mode(0o700).create(&store.root)?;
+        let names = ["index.db", "index.db-wal", "index.db-shm"];
+        for name in names {
+            fs::write(store.root.join(name), b"keep")?;
+        }
+        assert!(store.open_index().is_err());
+        // Drain I/O to the original file descriptors after replacement.
+        db.execute_batch("CREATE TABLE sentinel(id INTEGER); INSERT INTO sentinel VALUES(1)")?;
+        drop(db);
+        for name in names {
+            assert_eq!(fs::read(store.root.join(name))?, b"keep");
+        }
+        let reader =
+            Connection::open_with_flags(pinned.join("index.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(
+            reader.query_row("SELECT id FROM sentinel", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
         Ok(())
     }
 

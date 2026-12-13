@@ -3,7 +3,10 @@ use crate::zoom::{anchor, Zoom};
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gtk::prelude::WidgetExt;
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -20,9 +23,10 @@ pub struct Feed {
     pub widget: gtk::Widget,
     sink: gst::Element,
     transform: Option<gst::Element>,
-    zoom: Zoom,
+    zoom: Arc<Mutex<ZoomState>>,
     square_pixels: bool,
-    crop_size: Option<(i32, i32)>,
+    // filesrc can open or reopen its location after the initial state change.
+    _clip: Option<File>,
     pub hw: bool,
     live: bool,
     frames: u64,
@@ -30,7 +34,97 @@ pub struct Feed {
     state: Health,
 }
 
+#[derive(Default)]
+struct ZoomState {
+    zoom: Zoom,
+    input: Option<(i32, i32)>,
+}
+
+impl ZoomState {
+    fn apply(&self, filter: &gst::Element, hw: bool) {
+        let zoom = &self.zoom;
+        if hw {
+            let scale = zoom.scale() as f32;
+            let (x, y) = zoom.translation();
+            filter.set_properties(&[
+                ("scale-x", &scale),
+                ("scale-y", &scale),
+                ("translation-x", &x),
+                ("translation-y", &y),
+            ]);
+            return;
+        }
+        let Some((w, h)) = self.input else { return };
+        let [left, right, top, bottom] = zoom.crop(w, h);
+        filter.set_properties(&[
+            ("left", &left),
+            ("right", &right),
+            ("top", &top),
+            ("bottom", &bottom),
+        ]);
+    }
+}
+
+fn watch_software_crop(filter: &gst::Element, state: Arc<Mutex<ZoomState>>) -> Result<()> {
+    // videocrop includes its current pixel offsets in caps queries. A smaller
+    // input can therefore be rejected before the CAPS event even arrives.
+    // gtksink accepts any frame size, so advertise the common raw formats
+    // independently of the previous offsets. Only actual events change zoom.
+    let pad = filter.static_pad("sink").context("Missing crop input")?;
+    let output = filter.static_pad("src").context("Missing crop output")?;
+    pad.add_probe(
+        gst::PadProbeType::QUERY_DOWNSTREAM | gst::PadProbeType::PUSH,
+        move |pad, info| {
+            let formats = || {
+                pad.pad_template_caps()
+                    .intersect(&output.peer_query_caps(None))
+            };
+            match info.query_mut().map(|q| q.view_mut()) {
+                Some(gst::QueryViewMut::Caps(q)) => {
+                    let mut caps = formats();
+                    if let Some(request) = q.filter() {
+                        caps = request.intersect(&caps);
+                    }
+                    q.set_result(&caps);
+                }
+                Some(gst::QueryViewMut::AcceptCaps(q)) => {
+                    q.set_result(q.caps().is_subset(&formats()));
+                }
+                _ => return gst::PadProbeReturn::Ok,
+            }
+            gst::PadProbeReturn::Handled
+        },
+    )
+    .context("Cannot monitor crop negotiation")?;
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
+        if let Some(gst::EventView::Caps(caps)) = info.event().map(|e| e.view()) {
+            if let (Some(video), Some(filter), Ok(mut state)) =
+                (caps.caps().structure(0), pad.parent_element(), state.lock())
+            {
+                if let (Ok(w), Ok(h)) = (video.get::<i32>("width"), video.get::<i32>("height")) {
+                    if state.input != Some((w, h)) {
+                        state.input = Some((w, h));
+                        if state.zoom.scale() > 1. {
+                            state.apply(&filter, false);
+                        }
+                    }
+                }
+            }
+        }
+        gst::PadProbeReturn::Ok
+    })
+    .context("Cannot monitor crop resolution")?;
+    Ok(())
+}
+
 impl Feed {
+    pub fn playback(config: &Config, cam: &Camera, file: File) -> Result<Self> {
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let mut feed = Self::new(config, cam, Some(Path::new(&path)), false)?;
+        feed._clip = Some(file);
+        Ok(feed)
+    }
+
     pub fn new(config: &Config, cam: &Camera, file: Option<&Path>, zoomable: bool) -> Result<Self> {
         let codec = &cam.codec;
         let hw = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
@@ -79,11 +173,16 @@ impl Feed {
             sink.set_property("video-aspect-ratio-override", gst::Fraction::new(1, 1));
         }
         let widget = sink.property::<gtk::Widget>("widget");
+        let transform = pipeline.by_name("zoom");
+        let zoom = Arc::new(Mutex::new(ZoomState::default()));
+        if let Some(filter) = transform.as_ref().filter(|_| !hw) {
+            watch_software_crop(filter, zoom.clone())?;
+        }
         Ok(Self {
-            transform: pipeline.by_name("zoom"),
-            zoom: Zoom::default(),
+            transform,
+            zoom,
             square_pixels: cam.force_square_pixels,
-            crop_size: None,
+            _clip: None,
             pipeline,
             widget,
             sink,
@@ -94,9 +193,9 @@ impl Feed {
             state: Health::Waiting,
         })
     }
-    pub fn zoom(&mut self, steps: f64, pointer: (f64, f64)) -> Option<f64> {
-        let filter = self.transform.as_ref()?;
+    pub fn aspect(&self) -> Option<f64> {
         // Use the unmodified source dimensions even after a software crop.
+        let filter = self.transform.as_ref().unwrap_or(&self.sink);
         let caps = filter.static_pad("sink")?.current_caps()?;
         let video = caps.structure(0)?;
         let w = video.get::<i32>("width").ok()?;
@@ -109,49 +208,22 @@ impl Feed {
                 }
             }
         }
+        Some(aspect)
+    }
+
+    pub fn zoom(&mut self, steps: f64, pointer: (f64, f64)) -> Option<f64> {
+        let filter = self.transform.as_ref()?;
+        let aspect = self.aspect()?;
         let size = (
             self.widget.allocated_width(),
             self.widget.allocated_height(),
         );
-        if !self.zoom.scroll(steps, anchor(pointer, size, aspect)) {
+        let mut state = self.zoom.lock().ok()?;
+        if !state.zoom.scroll(steps, anchor(pointer, size, aspect)) {
             return None;
         }
-        if self.hw {
-            let scale = self.zoom.scale() as f32;
-            let (x, y) = self.zoom.translation();
-            filter.set_properties(&[
-                ("scale-x", &scale),
-                ("scale-y", &scale),
-                ("translation-x", &x),
-                ("translation-y", &y),
-            ]);
-        } else {
-            self.crop_size = (self.zoom.scale() > 1.).then_some((w, h));
-            self.apply_crop(filter, w, h);
-        }
-        Some(self.zoom.scale())
-    }
-    fn apply_crop(&self, filter: &gst::Element, w: i32, h: i32) {
-        let [left, right, top, bottom] = self.zoom.crop(w, h);
-        filter.set_properties(&[
-            ("left", &left),
-            ("right", &right),
-            ("top", &top),
-            ("bottom", &bottom),
-        ]);
-    }
-    fn refresh_crop(&mut self) -> Option<()> {
-        let previous = self.crop_size?;
-        let filter = self.transform.as_ref()?;
-        let caps = filter.static_pad("sink")?.current_caps()?;
-        let video = caps.structure(0)?;
-        let w = video.get::<i32>("width").ok()?;
-        let h = video.get::<i32>("height").ok()?;
-        if previous != (w, h) {
-            self.apply_crop(filter, w, h);
-            self.crop_size = Some((w, h));
-        }
-        Some(())
+        state.apply(filter, self.hw);
+        Some(state.zoom.scale())
     }
     pub fn start(&mut self) {
         self.last = Instant::now();
@@ -182,7 +254,6 @@ impl Feed {
             .unwrap_or(0.)
     }
     pub fn check(&mut self) -> Health {
-        self.refresh_crop();
         let bus = self.pipeline.bus().unwrap();
         while let Some(msg) = bus.pop() {
             match msg.view() {
@@ -231,5 +302,60 @@ impl Feed {
 impl Drop for Feed {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_crop_survives_a_smaller_stream_while_zoomed() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch(
+            "videotestsrc is-live=true ! capsfilter name=size caps=video/x-raw,width=640,height=480 ! \
+             videoconvert ! videocrop name=zoom ! video/x-raw,format=BGRx ! fakesink sync=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let filter = pipeline.by_name("zoom").unwrap();
+        let size = pipeline.by_name("size").unwrap();
+        let output = filter.static_pad("src").unwrap();
+        let state = Arc::new(Mutex::new(ZoomState::default()));
+        state.lock().unwrap().zoom.scroll(8., (0.5, 0.5));
+        watch_software_crop(&filter, state.clone())?;
+        pipeline.set_state(gst::State::Playing)?;
+        let bus = pipeline.bus().unwrap();
+        let check = |dimensions| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if bus.pop_filtered(&[gst::MessageType::Error]).is_some() {
+                    anyhow::bail!("GStreamer rejected the stream");
+                }
+                if let Some(caps) = output.current_caps() {
+                    let video = caps.structure(0).unwrap();
+                    if (video.get::<i32>("width")?, video.get::<i32>("height")?) == dimensions {
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("Timed out waiting for the new crop")
+        };
+        let resize = |w: i32, h: i32| {
+            size.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", w)
+                    .field("height", h)
+                    .build(),
+            );
+        };
+        let result = check((160, 120)).and_then(|()| {
+            resize(128, 96);
+            check((32, 24))
+        });
+        pipeline.set_state(gst::State::Null)?;
+        result
     }
 }

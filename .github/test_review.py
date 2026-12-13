@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import unittest
 
 gate = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/review.py"))
@@ -19,6 +20,12 @@ class Review(unittest.TestCase):
         self.diff = dict(base_commit={"sha": self.base}, merge_base_commit={"sha": self.base},
                          commits=[{"sha": self.head}], status="ahead", total_commits=1,
                          files=[{"filename": "src/zoom.rs"}])
+        self.owner_pr = dict(self.request, number=18, user={"id": 1},
+                             head=dict(self.request["head"], repo={"id": 1}, ref="owner-branch"))
+        self.description = f"base={self.base} head={self.head}"
+        self.auth = dict(context=policy["AUTHORIZATION"], state="success", creator={"id": 1},
+                         description=self.description)
+        self.statuses = []
 
     def test_revision_binding(self):
         gate["check_comparison"](self.request, self.diff)
@@ -28,32 +35,64 @@ class Review(unittest.TestCase):
             self.assertRaises(ValueError, gate["check_comparison"], self.request, dict(self.diff, **change))
         for sha in ("main", self.head[:8], "../ref"):
             self.assertRaises(ValueError, gate["revisions"], dict(self.request, head={"sha": sha}))
-        self.assertRaises(ValueError, gate["check_paths"], dict(pr, changed_files=101), self.diff["files"] * 101)
+        self.assertRaises(ValueError, gate["check_comparison"], dict(self.request, changed_files=101),
+                          dict(self.diff, files=self.diff["files"] * 101))
 
-    def test_metadata_only_policy(self):
-        event = dict(number=7, repository={"full_name": "org/test"}, pull_request=self.request)
-        statuses = []
+    def inspect(self, request, approvals=None, trusted=None, event_request=None):
+        event = dict(number=request["number"], repository={"full_name": "org/test", "owner": {"id": 1}},
+                     pull_request=event_request or request)
 
         def api(path, *args):
-            if path == "repos/org/test/pulls/7":
-                return self.request
+            if path == f"repos/org/test/pulls/{request['number']}":
+                return request
             if path == f"repos/org/test/compare/{self.base}...{self.head}":
                 return self.diff
+            if path == f"repos/org/test/commits/{self.head}/statuses?per_page=100":
+                self.assertIsNotNone(approvals, "Ordinary changes must not need owner authorization")
+                if isinstance(approvals, Exception):
+                    raise approvals
+                return approvals
             self.assertEqual(path, "repos/org/test/statuses/" + self.head)
             self.assertIn("context=" + gate["POLICY"], args)
-            self.assertIn("description=PR 7 on " + self.base, args)
-            statuses.append(args[3])
+            self.assertIn("description=" + self.description, args)
+            self.statuses.append(args[3])
 
-        inspect = policy["inspect"]
-        self.assertRaises(ValueError, inspect, event, "org/test", self.head, api)
-        stale = dict(event, pull_request=dict(self.request, head={"sha": "c" * 40}))
-        self.assertRaises(ValueError, inspect, stale, "org/test", self.base, api)
-        self.assertEqual(statuses, [])
-        inspect(event, "org/test", self.base, api)
-        self.assertEqual(statuses, ["state=pending", "state=success"])
+        policy["inspect"](event, "org/test", trusted or self.base, api)
+
+    def test_metadata_only_policy(self):
+        self.assertRaises(ValueError, self.inspect, self.request, trusted=self.head)
+        stale = dict(self.request, head={"sha": "c" * 40})
+        self.assertRaises(ValueError, self.inspect, self.request, event_request=stale)
+        self.assertEqual(self.statuses, [])
+        self.inspect(self.request)
+        self.assertEqual(self.statuses, ["state=pending", "state=success"])
+
+    def test_shared_head_never_inherits_author_privileges(self):
         self.diff["files"][0]["previous_filename"] = ".github/workflows/ci.yml"
-        self.assertRaises(SystemExit, inspect, event, "org/test", self.base, api)
-        self.assertEqual(statuses[-2:], ["state=pending", "state=failure"])
+        for request in (self.owner_pr, self.request):
+            self.assertRaises(SystemExit, self.inspect, request, [])
+            self.assertEqual(self.statuses[-2:], ["state=pending", "state=failure"])
+            self.inspect(request, [self.auth])
+            self.assertEqual(self.statuses[-2:], ["state=pending", "state=success"])
+        # Even with a shared approval the local helper requires a maintainer PR.
+        gate["check_comparison"](self.owner_pr, self.diff)
+        self.assertRaises(ValueError, gate["check_comparison"], self.request, self.diff)
+
+    def test_sensitive_changes_need_exact_current_owner_authorization(self):
+        self.diff["files"] = [{"filename": "Cargo.toml"}]
+        for change in (dict(creator={"id": 2}), dict(creator=None), dict(state="pending"),
+                       dict(state="failure", context=policy["AUTHORIZATION"].lower()),
+                       dict(description=self.description.replace(self.head, self.base)),
+                       dict(description=self.description.replace(self.base, self.head))):
+            self.assertRaises(SystemExit, self.inspect, self.owner_pr, [dict(self.auth, **change), self.auth])
+            self.assertEqual(self.statuses[-1], "state=failure")
+        for missing in ([dict(self.auth, context=gate["POLICY"])], subprocess.CalledProcessError(1, "gh")):
+            self.assertRaises(SystemExit, self.inspect, self.owner_pr, missing)
+            self.assertEqual(self.statuses[-1], "state=failure")
+        # No approval can override incomplete comparisons.
+        self.diff["files"] = [{"filename": "src/x.rs", "status": "renamed"}]
+        self.assertRaises(SystemExit, self.inspect, self.owner_pr, [self.auth])
+        self.assertEqual(self.statuses[-1], "state=failure")
 
     def test_active_rules_required(self):
         rules = json.loads(Path(__file__).with_name("main-ruleset.json").read_text())["rules"]
@@ -77,11 +116,10 @@ class Review(unittest.TestCase):
             self.assertRaises(ValueError, gate["check_policy"], self.request, [dict(ok, **change), ok])
 
     def test_forks(self):
-        gate["check_paths"](pr, [{"filename": "src/zoom.rs"}])
+        gate["check_comparison"](self.request, self.diff)
         for name in ("Cargo.lock", ".github/workflows/ci.yml", "build.rs", "tools/demo.py", ".cargo/config.toml"):
             for file in ({"filename": name}, {"filename": "src/zoom.rs", "previous_filename": name}):
-                self.assertRaises(ValueError, gate["check_paths"], pr, [file])
-        self.assertRaises(ValueError, gate["check_paths"], pr, [])
+                self.assertRaises(ValueError, gate["check_comparison"], self.request, dict(self.diff, files=[file]))
 
     def test_checks(self):
         jobs = [dict(name=n, head_sha="new", app={"id": gate["ACTIONS"]}, check_suite={"id": 1},
@@ -112,6 +150,14 @@ class Review(unittest.TestCase):
                         [ok, dict(ok, user={"id": 3, "login": "coderabbitai[bot]"},
                                   state="COMMENTED", body="actionable-architecture-row:start")]]:
             self.assertRaises(ValueError, gate["check_reviews"], pr, reviews)
+
+    def test_review_summaries(self):
+        bot = dict(user={"id": 3, "login": "coderabbitai[bot]"}, state="COMMENTED", commit_id=self.head)
+        for body in ("**4 actionable comments inline**", "**1 actionable comment inline**",
+                     "**Actionable comments posted: 12**"):
+            self.assertRaises(ValueError, gate["check_reviews"], self.owner_pr, [dict(bot, body=body)])
+            gate["check_reviews"](self.owner_pr, [dict(bot, body=body, commit_id=self.base)])
+        gate["check_reviews"](self.owner_pr, [dict(bot, body="**0 actionable comments inline**")])
 
 
 if __name__ == "__main__":

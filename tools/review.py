@@ -29,24 +29,33 @@ def revisions(pr):
     return pair
 
 
-def check_comparison(pr, diff):
+def comparison_files(pr, diff):
     base, head = revisions(pr)
     commits = diff["commits"]
     require(diff["base_commit"]["sha"] == diff["merge_base_commit"]["sha"] == base
             and diff["status"] == "ahead", "Update the branch to include the latest main")
     require(0 < len(commits) == diff["total_commits"] and commits[-1]["sha"] == head,
             "Incomplete comparison or wrong head")
-    check_paths(pr, diff["files"])
-
-
-def check_paths(pr, files):
+    files = diff["files"]
     require(0 < len(files) == pr["changed_files"] <= 100, "Incomplete or large change set")
-    if not outside(pr):
-        return
-    for f in files:
-        for name in {f["filename"], f.get("previous_filename", f["filename"])}:
-            require(re.fullmatch(r"(?:src|tests)/[a-zA-Z0-9_/-]+\.(?:rs|css)|README\.md|docs/[a-zA-Z0-9_/-]+\.md", name),
-                    "Separate maintainer review needed for build, dependency, policy or other sensitive paths")
+    for file in files:
+        require(file.get("status") != "renamed" or file.get("previous_filename"),
+                "Incomplete rename information")
+    return files
+
+
+def ordinary_paths(files):
+    allowed = r"(?:src|tests)/[a-zA-Z0-9_/-]+\.(?:rs|css)|README\.md|docs/[a-zA-Z0-9_/-]+\.md"
+    return all(re.fullmatch(allowed, name) for file in files
+               for name in (file["filename"], file.get("previous_filename", file["filename"])))
+
+
+def check_comparison(pr, diff):
+    # This extra PR-specific restriction belongs only to the local merge tool.
+    files = comparison_files(pr, diff)
+    if outside(pr):
+        require(ordinary_paths(files),
+                "Separate maintainer review needed for build, dependency, policy or other sensitive paths")
 
 
 def check_protection(rules):
@@ -62,15 +71,20 @@ def check_protection(rules):
 
 
 def policy_description(pr):
-    return f"PR {pr['number']} on {pr['base']['sha']}"
+    base, head = revisions(pr)
+    return f"base={base} head={head}"
+
+
+def latest_status(statuses, context):
+    # The statuses endpoint returns newest first, including superseded results.
+    return next((s for s in statuses if s["context"].casefold() == context.casefold()), None)
 
 
 def check_policy(pr, statuses):
-    # The statuses endpoint returns newest first, including superseded results.
-    result = next((s for s in statuses if s["context"] == POLICY), None)
+    result = latest_status(statuses, POLICY)
     require(result and result["creator"]["login"] == "github-actions[bot]"
             and result["state"] == "success" and result["description"] == policy_description(pr),
-            "Missing or unsuccessful change policy for this PR and base")
+            "Missing or unsuccessful change policy for this base and head")
 
 
 def check_runs(runs, sha):
@@ -116,7 +130,8 @@ def check_reviews(pr, reviews):
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             decisions[r["user"]["id"]] = (r["state"], r["commit_id"])
         if r["user"]["login"] == "coderabbitai[bot]" and r["commit_id"] == sha:
-            require(not re.search(r"actionable-architecture-row:start|actionable comments posted:\D*[1-9]", r["body"] or "", re.I),
+            require(not re.search(r"actionable-architecture-row:start|actionable comments posted:\D*[1-9]"
+                                  r"|\b[1-9]\d*\s+actionable comments?\s+inline\b", r["body"] or "", re.I),
                     "CodeRabbit reported findings on this revision. Review or fix before merging")
     require(all(state != "CHANGES_REQUESTED" for state, _ in decisions.values()), "Changes requested")
     if outside(pr):
