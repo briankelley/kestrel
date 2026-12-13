@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -I
+"""Review GitHub metadata from a trusted copy. Never check out a pull request."""
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+
+REQUIRED = {"test", "repository", "rustsec"}
+ACTIONS = 15368
+RABBIT = 347564
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def check_paths(pr, files):
+    require(0 < len(files) == pr["changed_files"] <= 100, "Incomplete or large change set")
+    if pr["user"]["id"] == pr["base"]["repo"]["owner"]["id"] and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"]:
+        return
+    for f in files:
+        for name in {f["filename"], f.get("previous_filename", f["filename"])}:
+            require(re.fullmatch(r"(?:src|tests)/[a-zA-Z0-9_/-]+\.(?:rs|css)|README\.md|docs/[a-zA-Z0-9_/-]+\.md", name),
+                    "Separate maintainer review needed for build, dependency, policy or other sensitive paths")
+
+
+def check_runs(runs, sha):
+    required = {**dict.fromkeys(REQUIRED, ACTIONS), "CodeRabbit": RABBIT}
+    actions = set()
+    for name, app in required.items():
+        found = [r for r in runs if r["name"] == name]
+        require(len(found) == 1, f"Missing or ambiguous check {name}")
+        run = found[0]
+        require(run["head_sha"] == sha and run["app"]["id"] == app
+                and run["status"] == "completed" and run["conclusion"] == "success",
+                f"Unverified, pending, skipped or unsuccessful check {name}")
+        if app == ACTIONS:
+            actions.add(run["check_suite"]["id"])
+    require(len(actions) == 1, "Expected all jobs from the same workflow run")
+    return actions.pop()
+
+
+def check_reviews(pr, reviews):
+    owner = pr["base"]["repo"]["owner"]["id"]
+    sha = pr["head"]["sha"]
+    decisions = {}
+    for r in reviews:
+        if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            decisions[r["user"]["id"]] = (r["state"], r["commit_id"])
+        if r["user"]["login"] == "coderabbitai[bot]" and r["commit_id"] == sha:
+            require(not re.search(r"actionable-architecture-row:start|actionable comments posted:\D*[1-9]", r["body"] or "", re.I),
+                    "CodeRabbit reported findings on this revision. Review or fix before merging")
+    require(all(state != "CHANGES_REQUESTED" for state, _ in decisions.values()), "Changes requested")
+    if pr["user"]["id"] != owner:
+        require(decisions.get(owner) == ("APPROVED", sha), "Owner approval required on the latest commit")
+
+
+def api(endpoint, *args):
+    out = subprocess.check_output(["/usr/bin/gh", "api", "--hostname", "github.com", endpoint, *args],
+                                  cwd=Path.home(), timeout=40)
+    return json.loads(out)
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("repo", help="OWNER/REPO")
+    args.add_argument("number", type=int)
+    args.add_argument("--merge", metavar="EXPECTED_SHA", help="Squash this exact revision after all checks pass")
+    opt = args.parse_args()
+    require(re.fullmatch(r"[\w.-]+/[\w.-]+", opt.repo) and opt.number > 0, "Invalid repository or PR")
+    owner, name = opt.repo.split("/")
+    root = "repos/" + opt.repo
+    path = f"{root}/pulls/{opt.number}"
+    pr = api(path)
+    sha, base = pr["head"]["sha"], pr["base"]["sha"]
+    print(f"Checking #{opt.number} at {sha}")
+    require(pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "main"
+            and pr["mergeable"] is True and pr["mergeable_state"] == "clean", "Need an open, clean PR to main")
+    require(not opt.merge or opt.merge == sha, "Head changed since review")
+    check_paths(pr, api(path + "/files?per_page=100"))
+    result = api(f"{root}/commits/{sha}/check-runs?per_page=100")
+    require(result["total_count"] == len(result["check_runs"]), "Incomplete check list")
+    suite = check_runs(result["check_runs"], sha)
+    runs = api(f"{root}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={sha}&per_page=100")
+    matching = [r for r in runs["workflow_runs"] if r["check_suite_id"] == suite]
+    require(len(matching) == 1 and matching[0]["conclusion"] == "success"
+            and matching[0]["path"] == ".github/workflows/ci.yml"
+            and any(p["number"] == opt.number and p["base"]["sha"] == base and p["head"]["sha"] == sha
+                    for p in matching[0]["pull_requests"]), "CI must cover this PR and current base")
+    reviews = api(path + "/reviews?per_page=100")
+    require(len(reviews) < 100, "Review history needs a separate check")
+    check_reviews(pr, reviews)
+    query = """query($owner:String!, $name:String!, $n:Int!) {
+        repository(owner:$owner,name:$name) { pullRequest(number:$n) {
+            reviewThreads(first:100) { nodes { isResolved } pageInfo { hasNextPage } }
+        } } }"""
+    reply = api("graphql", "-f", "query=" + query, "-f", "name=" + name, "-f", "owner=" + owner, "-F", f"n={opt.number}")
+    threads = reply["data"]["repository"]["pullRequest"]["reviewThreads"]
+    require(not threads["pageInfo"]["hasNextPage"] and all(t["isResolved"] for t in threads["nodes"]),
+            "Unresolved or incomplete review threads")
+    require(api(root + "/commits/main")["sha"] == base, "Base moved. Recheck after updating")
+    print("Review checks passed")
+    if opt.merge:
+        result = api(path + "/merge", "-X", "PUT", "-f", "sha=" + sha, "-f", "merge_method=squash")
+        require(result["merged"], "Merge did not complete")
+        print("Merged", result["sha"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as problem:
+        raise SystemExit(f"Stopped. {problem}") from None
