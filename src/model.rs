@@ -188,11 +188,15 @@ pub fn layout(n: usize, balanced: bool) -> Vec<(i32, i32, i32, i32)> {
 
 #[derive(Clone)]
 pub struct Event {
+    /// Imported detections can share the same camera, label and second.
+    pub id: Option<String>,
     pub camera: usize,
     pub label: String,
     pub thumbnail: Option<PathBuf>,
     pub start: i64,
     pub end: i64,
+    /// Exact span before expanding the integer bounds for clip lookup.
+    pub duration: f64,
 }
 
 #[derive(Clone)]
@@ -202,6 +206,23 @@ pub struct Clip {
     pub end: f64,
     identity: Metadata,
     journal: Option<MotionKey>,
+}
+
+impl Clip {
+    pub fn metadata(&self) -> &Metadata {
+        &self.identity
+    }
+
+    pub fn same_recording(&self, other: &Self) -> bool {
+        let a = self.metadata();
+        let b = other.metadata();
+        self.path == other.path
+            && self.start == other.start
+            && a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.len() == b.len()
+            && matches!((a.modified(), b.modified()), (Ok(x), Ok(y)) if x == y)
+    }
 }
 
 #[derive(Clone)]
@@ -457,15 +478,15 @@ impl Archive {
                 } else {
                     "motion_events".to_owned()
                 };
-                format!("SELECT camera,'motion', CAST(start_time AS INTEGER), CAST(end_time + 0.999 AS INTEGER),NULL
+                format!("SELECT camera,'motion', CAST(start_time AS INTEGER), CAST(end_time + 0.999 AS INTEGER),NULL,end_time-start_time
                  FROM {source} {filter} ORDER BY start_time DESC LIMIT ?1")
             }
             Listing::Footage =>
-            format!("SELECT camera,'footage',CAST(MIN(start_time) AS INTEGER),CAST(MAX(end_time) AS INTEGER),NULL
+            format!("SELECT camera,'footage',CAST(MIN(start_time) AS INTEGER),CAST(MAX(end_time) AS INTEGER),NULL,MAX(end_time)-MIN(start_time)
              FROM recordings {filter} GROUP BY camera, CAST(start_time/300 AS INTEGER)
              ORDER BY MIN(start_time) DESC LIMIT ?1"),
-            Listing::Imported => format!("SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id
-             FROM event {filter} ORDER BY start_time DESC LIMIT ?1")
+            Listing::Imported => format!("SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id,COALESCE(end_time-start_time,10)
+             FROM event {filter} ORDER BY start_time DESC, id DESC LIMIT ?1")
         };
         {
             let mut stmt = archive.db.prepare(&sql)?;
@@ -478,7 +499,7 @@ impl Archive {
                 let key: String = r.get(0)?;
                 if let Some(camera) = cfg.camera.iter().position(|c| c.id == key) {
                     let id: Option<String> = r.get(4)?;
-                    let thumbnail = thumbs.as_ref().zip(id).and_then(|(base, id)| {
+                    let thumbnail = thumbs.as_ref().zip(id.as_ref()).and_then(|(base, id)| {
                         let path = base
                             .join(&key)
                             .join(format!("{id}.webp"))
@@ -487,10 +508,12 @@ impl Archive {
                         path.starts_with(base).then_some(path)
                     });
                     archive.events.push(Event {
+                        id,
                         camera,
                         label: r.get(1)?,
                         start: r.get(2)?,
                         end: r.get(3)?,
+                        duration: r.get(5)?,
                         thumbnail,
                     });
                 }
@@ -508,7 +531,23 @@ impl Archive {
         let how = OpenHow::new()
             .flags(flags | OFlag::O_CLOEXEC)
             .resolve(resolve);
-        let file = File::from(openat2(&self.directory, relative, how)?);
+        let file = match openat2(&self.directory, relative, how) {
+            Ok(fd) => File::from(fd),
+            Err(nix::errno::Errno::EXDEV) if !self.native => {
+                // BENEATH rejects even a contained absolute symlink. Read the
+                // final link without following it, then resolve its suffix from
+                // the same pinned directory with all original checks in force.
+                let fd = openat2(
+                    &self.directory,
+                    relative,
+                    how.flags(OFlag::O_CLOEXEC | OFlag::O_PATH | OFlag::O_NOFOLLOW),
+                )?;
+                let link = nix::fcntl::readlinkat(fd, "")?;
+                let target = Path::new(&link).strip_prefix(&self.root)?;
+                File::from(openat2(&self.directory, target, how)?)
+            }
+            Err(err) => return Err(err.into()),
+        };
         if !self.native {
             // Relative links may point to another MP4 below the pinned directory.
             // Check the resolved descriptor, never the configured directory name.
@@ -693,17 +732,21 @@ impl Archive {
         Ok(clips)
     }
     pub fn sample(&self, cam: &Camera) -> Result<PathBuf> {
+        Ok(self.sample_clip(cam)?.path)
+    }
+    pub fn sample_file(&self, cam: &Camera) -> Result<File> {
+        self.open_clip(&self.sample_clip(cam)?)
+    }
+    fn sample_clip(&self, cam: &Camera) -> Result<Clip> {
         let t: i64 = self.db.query_row(
             "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings
              WHERE camera=? AND end_time-start_time>8",
             [&cam.id],
             |r| r.get(0),
         )?;
-        Ok(self
-            .clips(cam, t, t + 2)?
+        self.clips(cam, t, t.saturating_add(2))?
             .pop()
-            .context("Sample missing")?
-            .path)
+            .context("Sample missing")
     }
 }
 
@@ -995,6 +1038,10 @@ mod tests {
         fs::write(root.join("other.txt"), b"private")?;
         symlink("first.mp4", root.join("alias.mp4"))?;
         symlink("other.txt", root.join("invalid.mp4"))?;
+        symlink(root.join("first.mp4"), root.join("absolute.mp4"))?;
+        fs::write(temp.path().join("outside.mp4"), b"outside")?;
+        symlink(temp.path().join("outside.mp4"), root.join("outside.mp4"))?;
+        symlink(root.join("../outside.mp4"), root.join("up.mp4"))?;
         let index = temp.path().join("import.db");
         Connection::open(&index)?.execute_batch(
             "CREATE TABLE recordings(camera,path,start_time,end_time);
@@ -1003,12 +1050,24 @@ mod tests {
              INSERT INTO recordings VALUES
                  ('gate','/media/frigate/recordings/first.mp4',100,110),
                  ('gate','alias.mp4',110,120),
-                 ('gate','invalid.mp4',120,130);",
+                 ('gate','invalid.mp4',120,130),
+                 ('gate','absolute.mp4',130,140),
+                 ('gate','outside.mp4',140,150),
+                 ('gate','up.mp4',150,160);",
         )?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
         cfg.recordings = Some(root.clone());
         cfg.archive_db = Some(index);
         let archive = Archive::open(&cfg)?;
+        let aliases = archive.clips(&cfg.camera[0], 130, 160)?;
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(
+            io::read_to_string(archive.open_clip(&aliases[0])?)?,
+            "first"
+        );
+        fs::remove_file(root.join("absolute.mp4"))?;
+        symlink(root.join("second.mp4"), root.join("absolute.mp4"))?;
+        assert!(archive.open_clip(&aliases[0]).is_err());
         fs::rename(&root, temp.path().join("original"))?;
         fs::create_dir(&root)?;
         symlink("second.mp4", root.join("first.mp4"))?;

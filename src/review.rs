@@ -50,11 +50,13 @@ fn refreshed_position(
 ) -> Option<(usize, bool)> {
     visible.iter().enumerate().find_map(|(row, &id)| {
         let event = &events[id];
-        (event.start == selected.start
-            && event.camera == selected.camera
-            && event.label == selected.label
-            && event.thumbnail == selected.thumbnail)
-            .then_some((row, event.end == selected.end))
+        (event.camera == selected.camera
+            && match (&event.id, &selected.id) {
+                (Some(id), Some(wanted)) => id == wanted,
+                (None, None) => event.start == selected.start && event.label == selected.label,
+                _ => false,
+            })
+        .then_some((row, event.end == selected.end))
     })
 }
 
@@ -667,9 +669,9 @@ impl Review {
             item.add(&top);
             let sub = row(6);
             let subtitle = if native_events {
-                format!("Motion  ·  {}", stamp((e.end - e.start) as f64))
+                format!("Motion  ·  {}", stamp(e.duration))
             } else if self.footage {
-                stamp((e.end - e.start) as f64)
+                stamp(e.duration)
             } else {
                 self.cfg.camera[e.camera].name.clone()
             };
@@ -858,9 +860,12 @@ impl Review {
         // Request one new preroll on the next tick, even if several wheel
         // events arrive. A pending scrub will already deliver a fresh frame.
         if refresh && !feed.waiting() {
-            p.seek = feed.displayed_time().or_else(|| feed.position()).or_else(|| {
-                Some((self.scale.value() + p.clips[0].start - p.clips[p.active].start).max(0.))
-            });
+            p.seek = feed
+                .displayed_time()
+                .or_else(|| feed.position())
+                .or_else(|| {
+                    Some((self.scale.value() + p.clips[0].start - p.clips[p.active].start).max(0.))
+                });
         }
         p.zoom = zoom;
         self.show_zoom(scale);
@@ -1019,10 +1024,12 @@ mod tests {
     #[test]
     fn refreshing_retains_the_same_event_across_page_boundaries() {
         let selected = Event {
+            id: None,
             camera: 2,
             label: "motion".into(),
             start: 1234,
             end: 1255,
+            duration: 21.,
             thumbnail: None,
         };
         let mut events = vec![
