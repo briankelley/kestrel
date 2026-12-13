@@ -22,6 +22,7 @@ use std::{
 const MAX_CLIPS: usize = 36;
 const WRITER_DRAIN: Duration = Duration::from_secs(5);
 const STALE_AFTER: Duration = Duration::from_secs(10);
+const RESCAN_AFTER: Duration = Duration::from_secs(300);
 
 fn indexed_bytes(db: &Connection) -> Result<u64> {
     Ok(
@@ -87,6 +88,95 @@ impl Continuous {
     }
 }
 
+struct Total {
+    bytes: u64,
+    version: i64,
+    local_changes: u64,
+    scanned: Instant,
+}
+
+/// Private to the single motion writer. The seed includes continuous and
+/// held recordings too. A saved file or a disputed clip can change the total
+/// only by its committed effect on the shared recordings index.
+#[derive(Default)]
+struct MotionBudget {
+    total: Option<Total>,
+    retention: events::Retention,
+}
+
+impl MotionBudget {
+    // Take the previous observation before a fallible operation. Even a
+    // partly committed expiry batch then forces a fresh count on failure.
+    fn take(&mut self, db: &Connection) -> Option<Total> {
+        self.total
+            .take()
+            .filter(|t| t.local_changes == db.total_changes())
+    }
+
+    fn publish(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        camera: &Camera,
+        segment: &Segment,
+        file: &mut File,
+    ) -> Result<()> {
+        let previous = self.take(db);
+        let added = events::save_from(db, &store.media, &store.root, camera, segment, file)?;
+        self.retention.published(segment.end);
+        self.total = previous.and_then(|mut total| {
+            total.bytes = total
+                .bytes
+                .checked_add(added)
+                .filter(|v| *v <= i64::MAX as u64)?;
+            total.local_changes = db.total_changes();
+            Some(total)
+        });
+        Ok(())
+    }
+
+    fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
+        let previous = self.take(db);
+        let batch = self.retention.expire(db, store, cutoff)?;
+        self.total = previous.and_then(|mut total| {
+            total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
+            total.local_changes = db.total_changes();
+            Some(total)
+        });
+        Ok(batch.processed)
+    }
+
+    fn used(&mut self, db: &Connection) -> Result<u64> {
+        let previous = self.take(db);
+        let version = db.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+        // RETURNING excludes side effects of custom triggers. Fall back to
+        // exact scans for modified schemas instead of guessing their effects.
+        let triggers: bool = db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger')
+                 OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger')",
+            )?
+            .query_row([], |row| row.get(0))?;
+        if let Some(total) = previous
+            .filter(|t| !triggers && t.version == version && t.scanned.elapsed() < RESCAN_AFTER)
+        {
+            let bytes = total.bytes;
+            self.total = Some(total);
+            return Ok(bytes);
+        }
+        let bytes = indexed_bytes(db)?;
+        if !triggers {
+            self.total = Some(Total {
+                bytes,
+                version,
+                local_changes: db.total_changes(),
+                scanned: Instant::now(),
+            });
+        }
+        Ok(bytes)
+    }
+}
+
 struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
@@ -140,7 +230,7 @@ fn maintain(
     limit: u64,
     stop: &AtomicBool,
     storage: &StorageCache,
-    retention: &mut events::Retention,
+    budget: &mut MotionBudget,
 ) -> Result<()> {
     let cutoff = cfg
         .retention_hours
@@ -148,10 +238,17 @@ fn maintain(
     while !stop.load(Ordering::Relaxed) {
         store.verify_catalog(cfg, db)?;
         let expired = match cutoff {
-            Some(t) => retention.expire(db, store, t)?,
+            Some(t) => budget.expire(db, store, t)?,
             None => 0,
         };
-        if storage.check(&store.media, indexed_bytes(db)?, limit)? {
+        let mut used = budget.used(db)?;
+        if expired == 0 && used >= limit {
+            // Confirm the full index before reporting a budget stop. Avoid
+            // rescanning between productive backlog batches.
+            budget.total = None;
+            used = budget.used(db)?;
+        }
+        if storage.check(&store.media, used, limit)? {
             return Ok(());
         }
         ensure!(
@@ -172,8 +269,8 @@ impl Publisher {
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         let storage = Arc::new(StorageCache::default());
-        let mut retention = events::Retention::default();
-        maintain(&db, &cfg, &store, limit, &stop, &storage, &mut retention)?;
+        let mut budget = MotionBudget::default();
+        maintain(&db, &cfg, &store, limit, &stop, &storage, &mut budget)?;
         let checks = storage.clone();
         let (pending, jobs) = mpsc::sync_channel(MAX_CLIPS + 1);
         let worker = thread::Builder::new()
@@ -193,20 +290,12 @@ impl Publisher {
                             mut file,
                             slot: _slot,
                         } => {
-                            events::save_from(
-                                &index,
-                                &store.media,
-                                &store.root,
-                                &camera,
-                                &segment,
-                                &mut file,
-                            )
-                            .inspect(|()| retention.published(segment.end))
+                            budget.publish(&index, &store, &camera, &segment, &mut file)
                             .with_context(|| {
                                 format!("{}: cannot publish motion clip", camera.id)
                             })
                         }
-                        Job::Maintain(_slot) => maintain(&index, &cfg, &store, limit, &stop, &checks, &mut retention),
+                        Job::Maintain(_slot) => maintain(&index, &cfg, &store, limit, &stop, &checks, &mut budget),
                     };
                     if let Err(error) = result {
                         // Signal shutdown immediately. Keep the receiver alive
@@ -453,6 +542,156 @@ mod tests {
         Ok(())
     }
 
+    fn accounting_store() -> Result<(tempfile::TempDir, Config, Store, Connection)> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("store"));
+        cfg.motion_only = true;
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes);
+             INSERT INTO recordings VALUES('old','continuous.mp4',0,1,20);
+             INSERT INTO recordings VALUES('other','/former/motion-held.mp4',0,1,30);",
+        )?;
+        events::init(&db)?;
+        db.execute_batch(
+            "INSERT INTO motion_clips VALUES('/former/motion-held.mp4','other',0,1,30,1,'held',1);",
+        )?;
+        Ok((temp, cfg, store, db))
+    }
+
+    fn insert(
+        budget: &mut MotionBudget,
+        db: &Connection,
+        cfg: &Config,
+        store: &Store,
+        n: u32,
+    ) -> Result<()> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile_in(&store.media)?;
+        file.write_all(&vec![1; n as usize])?;
+        let segment = Segment {
+            path: format!("segment-{n}.part").into(),
+            start: f64::from(n),
+            end: f64::from(n + 1),
+        };
+        budget.publish(db, store, &cfg.camera[0], &segment, &mut file)
+    }
+
+    #[test]
+    fn motion_total_tracks_only_rows_inserted_and_removed_including_disputes() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = MotionBudget::default();
+        assert_eq!(budget.used(&db)?, 50);
+        let seed = budget.total.as_ref().unwrap().scanned;
+        for n in 1..=5 {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+            assert_eq!(budget.used(&db)?, indexed_bytes(&db)?);
+        }
+        assert_eq!(budget.total.as_ref().unwrap().scanned, seed);
+        // A missing file, a disputed file, a mismatched row, an absent row,
+        // and normal expiry each have different effects on the index.
+        std::fs::remove_file(store.media.join("motion-segment-1.mp4"))?;
+        std::fs::write(store.media.join("motion-segment-2.mp4"), b"edited")?;
+        db.execute_batch(
+            "UPDATE recordings SET bytes=80 WHERE start_time=3;
+             DELETE FROM recordings WHERE start_time=4;",
+        )?;
+        assert_eq!(budget.used(&db)?, 138);
+        let seed = budget.total.as_ref().unwrap().scanned;
+        assert_eq!(budget.expire(&db, &store, 100.)?, 5);
+        assert_eq!(budget.used(&db)?, 130);
+        assert_eq!(budget.total.as_ref().unwrap().scanned, seed);
+        assert_eq!(budget.used(&db)?, indexed_bytes(&db)?);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM motion_disputes", [], |r| r
+                .get::<_, u64>(0))?,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_expiry_and_publication_failure_discard_the_previous_count() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = MotionBudget::default();
+        insert(&mut budget, &db, &cfg, &store, 1)?;
+        insert(&mut budget, &db, &cfg, &store, 2)?;
+        assert_eq!(budget.used(&db)?, 53);
+        db.execute_batch(
+            "CREATE TEMP TRIGGER abort_second AFTER DELETE ON recordings
+             WHEN OLD.start_time=2 BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )?;
+        assert!(budget.expire(&db, &store, 10.).is_err());
+        assert!(budget.total.is_none());
+        db.execute_batch("DROP TRIGGER temp.abort_second")?;
+        assert_eq!(budget.used(&db)?, 52);
+        events::recover(&db, &store)?;
+        assert_eq!(budget.used(&db)?, 50);
+        std::fs::write(store.media.join("motion-segment-3.mp4"), b"unrelated")?;
+        assert!(insert(&mut budget, &db, &cfg, &store, 3).is_err());
+        assert!(budget.total.is_none());
+        assert_eq!(budget.used(&db)?, 50);
+        Ok(())
+    }
+
+    #[test]
+    fn motion_total_rechecks_external_commits_periodically_and_before_budget_stop() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = MotionBudget::default();
+        assert_eq!(budget.used(&db)?, 50);
+        let other = Connection::open(store.root.join("index.db"))?;
+        other.execute("UPDATE recordings SET bytes=1 WHERE camera='old'", [])?;
+        insert(&mut budget, &db, &cfg, &store, 3)?;
+        assert_eq!(budget.used(&db)?, 34);
+        let stale = budget.total.as_mut().unwrap();
+        stale.bytes = 0;
+        stale.scanned -= RESCAN_AFTER;
+        assert_eq!(budget.used(&db)?, 34);
+        budget.total.as_mut().unwrap().bytes = u64::MAX;
+        let storage = StorageCache::default();
+        let stop = AtomicBool::new(false);
+        let result = maintain(&db, &cfg, &store, 35, &stop, &storage, &mut budget);
+        let reading = storage.snapshot().unwrap();
+        assert_eq!(result.is_ok(), reading.available_bytes >= RESERVE);
+        assert_eq!(reading.used_bytes, 34);
+        assert!(maintain(&db, &cfg, &store, 34, &stop, &storage, &mut budget).is_err());
+        assert_eq!(storage.snapshot().unwrap().used_bytes, 34);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_arithmetic_discards_the_estimate_instead_of_clamping() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = MotionBudget::default();
+        assert_eq!(budget.used(&db)?, 50);
+        budget.total.as_mut().unwrap().bytes = i64::MAX as u64;
+        insert(&mut budget, &db, &cfg, &store, 2)?;
+        assert!(budget.total.is_none());
+        assert_eq!(budget.used(&db)?, 52);
+        budget.total.as_mut().unwrap().bytes = 1;
+        assert_eq!(budget.expire(&db, &store, 10.)?, 1);
+        assert!(budget.total.is_none());
+        assert_eq!(budget.used(&db)?, 50);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_trigger_side_effects_use_full_accounting() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = MotionBudget::default();
+        assert_eq!(budget.used(&db)?, 50);
+        db.execute_batch(
+            "CREATE TEMP TRIGGER other_bytes AFTER INSERT ON recordings BEGIN
+             UPDATE recordings SET bytes=bytes+7 WHERE camera='old'; END;",
+        )?;
+        insert(&mut budget, &db, &cfg, &store, 2)?;
+        assert_eq!(budget.used(&db)?, 59);
+        assert!(budget.total.is_none());
+        Ok(())
+    }
+
     #[test]
     fn backlog_can_require_multiple_batches_before_cameras_start() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -483,13 +722,13 @@ mod tests {
         }
         let stop = AtomicBool::new(false);
         let storage = StorageCache::default();
-        let mut retention = events::Retention::default();
+        let mut budget = MotionBudget::default();
         // tmpfs on small runners can be smaller than the free-space reserve.
         if fs2::available_space(&store.media)? >= super::super::RESERVE {
-            maintain(&db, &cfg, &store, 2, &stop, &storage, &mut retention)?;
+            maintain(&db, &cfg, &store, 2, &stop, &storage, &mut budget)?;
             assert!(storage.snapshot().unwrap().used_bytes < 2);
         }
-        let failure = maintain(&db, &cfg, &store, 1, &stop, &storage, &mut retention).unwrap_err();
+        let failure = maintain(&db, &cfg, &store, 1, &stop, &storage, &mut budget).unwrap_err();
         assert!(failure.to_string().contains("Recording budget"));
         assert_eq!(storage.snapshot().unwrap().used_bytes, 1);
         assert_eq!(

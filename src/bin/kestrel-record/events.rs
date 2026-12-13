@@ -8,7 +8,7 @@ use nix::{
     fcntl::{renameat2, OFlag, RenameFlags, AT_FDCWD},
     unistd::Uid,
 };
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
     fs,
     io::{self, Seek},
@@ -50,7 +50,7 @@ pub(super) fn save(
     cam: &Camera,
     seg: &Segment,
 ) -> Result<()> {
-    save_from(db, output, root, cam, seg, &mut fs::File::open(&seg.path)?)
+    save_from(db, output, root, cam, seg, &mut fs::File::open(&seg.path)?).map(|_| ())
 }
 
 // Retry only while the source and private temporary output are the whole
@@ -82,6 +82,7 @@ fn copy_source(
 
 /// The source may already be unlinked when the writer handles it.
 /// Only use the fragment path to construct the final filename.
+/// Return the bytes actually indexed, and only after the commit succeeds.
 pub(super) fn save_from(
     db: &Connection,
     output: &Path,
@@ -89,7 +90,7 @@ pub(super) fn save_from(
     camera: &Camera,
     seg: &Segment,
     src: &mut fs::File,
-) -> Result<()> {
+) -> Result<u64> {
     let stem = seg
         .path
         .file_stem()
@@ -131,17 +132,18 @@ pub(super) fn save_from(
     tx.commit()?;
     // From here an interruption leaves a recoverable entry. A disputed
     // publication is still a failure even if recovery can safely skip it.
-    ensure!(
-        matches!(finish(db, output, root, path)?, Outcome::Published),
-        "Could not publish motion clip. Inspect staged files and motion_disputes"
-    );
-    Ok(())
+    match finish(db, output, root, path)? {
+        Outcome::Published(bytes) => Ok(bytes),
+        _ => {
+            anyhow::bail!("Could not publish motion clip. Inspect staged files and motion_disputes")
+        }
+    }
 }
 
 enum Outcome {
-    Published,
-    Expired,
-    Disputed,
+    Published(u64),
+    Expired(u64),
+    Disputed(u64),
 }
 
 #[derive(PartialEq)]
@@ -221,6 +223,23 @@ fn retire(
     Ok(remove)
 }
 
+// A missing clip can still have an indexed size. A dispute can leave an
+// unrelated recording untouched. Count the row removed, never the file size.
+fn remove_indexed(tx: &Transaction<'_>, path: &str) -> Result<u64> {
+    let removed = tx
+        .query_row(
+            "DELETE FROM recordings WHERE path=?1 AND EXISTS(
+                SELECT 1 FROM motion_clips m WHERE m.path=?1 AND m.state=2
+                AND m.camera=recordings.camera AND m.start_time=recordings.start_time
+                AND m.end_time=recordings.end_time AND m.bytes=recordings.bytes)
+             RETURNING bytes",
+            [path],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(removed.unwrap_or(0))
+}
+
 /// Keep a disputed file in place without presenting it as a verified clip
 /// or allowing the same pending operation to block every future startup.
 fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
@@ -229,18 +248,12 @@ fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
          SELECT path,camera,start_time,end_time,bytes,inode,modified,state FROM motion_clips WHERE path=?1",
         [path],
     )?;
-    tx.execute(
-        "DELETE FROM recordings WHERE path=?1 AND EXISTS(
-            SELECT 1 FROM motion_clips m WHERE m.path=?1 AND m.state=2
-            AND m.camera=recordings.camera AND m.start_time=recordings.start_time
-            AND m.end_time=recordings.end_time AND m.bytes=recordings.bytes)",
-        [path],
-    )?;
+    let removed = remove_indexed(&tx, path)?;
     tx.execute("DELETE FROM motion_origins WHERE path=?1", [path])?;
     tx.execute("DELETE FROM motion_clips WHERE path=?1", [path])?;
     tx.commit()?;
     eprintln!("Motion file or index conflict. Preserving remaining files. Inspect the {RETIRING} directory and the motion_disputes table.");
-    Ok(Outcome::Disputed)
+    Ok(Outcome::Disputed(removed))
 }
 
 /// A catalog moved together with its files can still name the old directory.
@@ -329,24 +342,24 @@ fn finish(db: &Connection, output: &Path, root: &Path, path: &str) -> Result<Out
         return dispute(tx, path);
     }
     fs::File::open(output)?.sync_all()?;
-    if state == 0 {
-        tx.execute(
+    let outcome = if state == 0 {
+        let added = tx.query_row(
             "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
-            SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
+             SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1
+             RETURNING bytes",
             [path],
+            |row| row.get(0),
         )?;
         tx.execute("UPDATE motion_clips SET state=1 WHERE path=?1", [path])?;
+        Outcome::Published(added)
     } else {
-        tx.execute("DELETE FROM recordings WHERE path=?1", [path])?;
+        let removed = remove_indexed(&tx, path)?;
         tx.execute("DELETE FROM motion_origins WHERE path=?1", [path])?;
         tx.execute("DELETE FROM motion_clips WHERE path=?1", [path])?;
-    }
+        Outcome::Expired(removed)
+    };
     tx.commit()?;
-    Ok(if state == 0 {
-        Outcome::Published
-    } else {
-        Outcome::Expired
-    })
+    Ok(outcome)
 }
 
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
@@ -405,6 +418,11 @@ pub(super) struct Retention {
     skipped: Option<(i64, f64)>,
 }
 
+pub(super) struct Batch {
+    pub processed: usize,
+    pub removed_bytes: u64,
+}
+
 impl Retention {
     pub fn published(&mut self, end: f64) {
         // A clock correction or delayed publication can insert an older clip.
@@ -415,7 +433,7 @@ impl Retention {
 
     /// Count only processed entries, including disputes and missing files.
     /// Held rows are never progress towards the free-space requirement.
-    pub fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
+    pub fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<Batch> {
         const BATCH: usize = 32;
         let version = db.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))?;
         let from = self
@@ -440,6 +458,7 @@ impl Retention {
                 batch.push((path.to_owned(), row.get::<_, f64>(1)?));
             }
         }
+        let mut removed_bytes = 0_u64;
         for (path, end) in &batch {
             ensure!(
                 db.execute(
@@ -448,7 +467,13 @@ impl Retention {
                 )? == 1,
                 "Motion journal changed during expiry"
             );
-            finish(db, &store.media, &store.root, path)?;
+            let removed = match finish(db, &store.media, &store.root, path)? {
+                Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
+                Outcome::Published(_) => anyhow::bail!("Unexpected publication during retention"),
+            };
+            removed_bytes = removed_bytes
+                .checked_add(removed)
+                .context("Invalid expiry byte count")?;
         }
         if held || self.skipped.is_some() {
             // Keep equal timestamps eligible across a batch boundary.
@@ -459,7 +484,10 @@ impl Retention {
             };
             self.skipped = Some((version, next));
         }
-        Ok(batch.len())
+        Ok(Batch {
+            processed: batch.len(),
+            removed_bytes,
+        })
     }
 }
 
@@ -470,7 +498,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn expire(db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
-        Retention::default().expire(db, store, cutoff)
+        Ok(Retention::default().expire(db, store, cutoff)?.processed)
     }
 
     fn setup() -> Result<(tempfile::TempDir, Config, Store, Connection)> {
@@ -609,16 +637,17 @@ mod tests {
             add(&db, &store.root.join(format!("motion-{i}.mp4")), 5)?;
         }
         let mut sweep = Retention::default();
-        assert_eq!(sweep.expire(&db, &store, 20.)?, 32);
-        assert_eq!(sweep.expire(&db, &store, 20.)?, 4);
-        assert_eq!(sweep.expire(&db, &store, 20.)?, 0);
+        assert_eq!(sweep.expire(&db, &store, 20.)?.processed, 32);
+        assert_eq!(sweep.expire(&db, &store, 20.)?.processed, 4);
+        assert_eq!(sweep.expire(&db, &store, 20.)?.processed, 0);
         let late = source(temp.path(), 2)?;
         save(&db, &store.media, &store.root, &cfg.camera[0], &late)?;
         sweep.published(late.end);
-        assert_eq!(sweep.expire(&db, &store, 20.)?, 1);
+        let expired = sweep.expire(&db, &store, 20.)?;
+        assert_eq!((expired.processed, expired.removed_bytes), (1, 6));
         let external = Connection::open(store.root.join("index.db"))?;
         add(&external, &store.root.join("motion-external.mp4"), 2)?;
-        assert_eq!(sweep.expire(&db, &store, 20.)?, 1);
+        assert_eq!(sweep.expire(&db, &store, 20.)?.processed, 1);
         assert_eq!(
             db.query_row("SELECT count(*) FROM motion_clips WHERE state=1", [], |r| r
                 .get::<_, i32>(0))?,
