@@ -101,9 +101,9 @@ Hover over the timeline to see the local date and time. The green marker shows t
 
 ### Keep a recording
 
-Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local destination outside the recording and configuration directories. Kestrel saves the entire selection as original MP4 clips in a new private folder, including any lead-in and tail footage. Zoom and playback position have no effect on the copy. The accompanying `index.txt` lists the camera ID, UTC times, gaps, overlaps and SHA-256 checksums.
+Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local folder you own outside the recording and configuration directories. Other users must not be able to rename your files there. Saving on the recording disk leaves the recorder’s 10 GiB reserve in place. Kestrel saves the entire selection as original MP4 clips in a new private folder, including any lead-in and tail footage. Zoom and playback position have no effect on the copy. The accompanying `index.txt` lists the camera ID, UTC times, gaps, overlaps and SHA-256 checksums.
 
-The copy runs in the background. You can return to the wall and watch progress or cancel at the bottom of the window. If the folder already exists, choose another destination. Save to a filesystem with Linux permissions and atomic rename support. Keep these copies private and remove them yourself when you no longer need them. Recorder retention only applies to the originals.
+The copy runs in the background. You can return to the wall and watch progress or cancel at the bottom of the window. Quitting cancels unfinished copies. If a disk is slow, you can hide the cleanup window while Kestrel removes the incomplete copy. If the folder already exists, choose another destination. Save to a filesystem with Linux permissions and atomic rename support. Keep these copies private and remove them yourself when you no longer need them. Recorder retention only applies to the originals.
 
 ### Draw motion zones
 

@@ -422,7 +422,9 @@ fn main() -> anyhow::Result<()> {
         }
         glib::Propagation::Stop
     });
-    window.connect_delete_event(|_, _| {
+    let on_close = copies.clone();
+    window.connect_delete_event(move |_, _| {
+        on_close.cancel();
         gtk::main_quit();
         glib::Propagation::Stop
     });
@@ -439,7 +441,7 @@ fn main() -> anyhow::Result<()> {
     let r = review.clone();
     let lib = library.clone();
     let progress = copies.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
+    let heartbeat = glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
         if let Ok(now) = glib::DateTime::now_local().and_then(|t| t.format("%H:%M:%S")) {
             if clock.text() != now {
                 clock.set_text(&now);
@@ -453,6 +455,7 @@ fn main() -> anyhow::Result<()> {
         glib::ControlFlow::Continue
     });
     gtk::main();
+    heartbeat.remove();
     window.hide();
     if options.path == default_path {
         wall.save_view(&preferences, recording.then(|| monitor.borrow()).as_deref());

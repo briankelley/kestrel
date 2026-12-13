@@ -210,17 +210,75 @@ impl Copies {
         }
     }
 
+    pub fn cancel(&self) {
+        if let Some(job) = self.job.borrow().as_ref() {
+            job.cancel();
+        }
+    }
+
     pub fn shutdown(&self) {
         let Some(job) = self.job.take() else { return };
         job.cancel();
-        // The window and its video feeds have closed. Give normal cancellation
-        // a chance to remove the private staging directory, even on a large copy.
-        for _ in 0..75 {
-            if !matches!(job.status(), Status::Copying { .. }) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        if !matches!(job.status(), Status::Copying { .. }) {
+            return;
         }
+        // A blocking read or sync cannot be interrupted by the cancellation
+        // flag. Keep the worker alive until it has cleaned up its own stage.
+        // The viewer has released its feeds and its main timer at this point.
+        let cleanup = Window::new(gtk::WindowType::Toplevel);
+        cleanup.set_title("Kestrel · Cancelling copy");
+        cleanup.set_position(gtk::WindowPosition::Center);
+        cleanup.set_resizable(false);
+        let body = col(12);
+        body.set_border_width(20);
+        let heading = row(10);
+        let spinner = gtk::Spinner::new();
+        spinner.start();
+        heading.add(&spinner);
+        heading.add(&label("Cancelling the recording copy…", "heading"));
+        body.add(&heading);
+        body.add(&label("Cleanup will finish once the disk responds.", "dim"));
+        let hide = Button::with_label("Hide and finish in background");
+        let weak = cleanup.downgrade();
+        hide.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.hide();
+            }
+        });
+        body.add(&hide);
+        cleanup.add(&body);
+        cleanup.connect_delete_event(|window, _| {
+            window.hide();
+            glib::Propagation::Stop
+        });
+        cleanup.connect_key_press_event(|window, event| {
+            use gtk::gdk::{keys::constants as key, ModifierType};
+            if event.keyval() == key::Escape
+                || (event.state().contains(ModifierType::CONTROL_MASK)
+                    && matches!(event.keyval(), key::q | key::Q))
+            {
+                window.hide();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        let wait = glib::MainLoop::new(None, false);
+        let done = wait.clone();
+        let start = std::time::Instant::now();
+        let mut announced = false;
+        glib::timeout_add_local(Duration::from_millis(75), move || {
+            if !matches!(job.status(), Status::Copying { .. }) {
+                cleanup.hide();
+                done.quit();
+                return glib::ControlFlow::Break;
+            }
+            if !announced && start.elapsed() >= Duration::from_millis(300) {
+                announced = true;
+                cleanup.show_all();
+            }
+            glib::ControlFlow::Continue
+        });
+        wait.run();
     }
 }
 
