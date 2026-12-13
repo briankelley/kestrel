@@ -21,7 +21,7 @@ use axum::{
 };
 use kestrel_wall::{
     activity,
-    model::{Archive, Config},
+    model::{Archive, Config, Moment},
     zones,
 };
 use serde_json::{json, Value};
@@ -488,20 +488,45 @@ async fn events(
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
 ) -> WebResult<Json<Value>> {
+    list_events(app, user, id, None).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    at: i64,
+}
+
+async fn find_events(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+    Path(id): Path<String>,
+    Json(Search { at }): Json<Search>,
+) -> WebResult<Json<Value>> {
+    let at = Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    list_events(app, user, id, Some(at)).await
+}
+
+async fn list_events(
+    app: Shared,
+    user: access::Profile,
+    id: String,
+    at: Option<Moment>,
+) -> WebResult<Json<Value>> {
     let index = app.authorize(&user, &id, Permission::Events)?;
     let permit = app
         .readers
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    tokio::task::spawn_blocking(move || {
+    open_before(Instant::now() + Duration::from_secs(10), move || {
         let _permit = permit;
-        app.catalog.list(&app.config, index, app.sample)
+        app.catalog
+            .list(&app.config, index, app.sample, at)
+            .map(Json)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     })
     .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    .map(Json)
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn clip(
@@ -558,7 +583,7 @@ fn routes(app: Shared) -> Router {
         .route("/api/cameras", get(cameras))
         .route("/api/activity", get(activity))
         .route("/api/cameras/{id}/preview.jpg", get(jpeg))
-        .route("/api/cameras/{id}/events", get(events))
+        .route("/api/cameras/{id}/events", get(events).post(find_events))
         .route("/api/cameras/{id}/clips/{clip}", get(clip))
         .route("/api/cameras/{id}/clips/{clip}/compatible", get(clip))
         .route("/api/cameras/{id}/zones", get(settings).put(set_zones))

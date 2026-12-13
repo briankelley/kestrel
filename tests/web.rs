@@ -913,3 +913,144 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn timed_lookup_filters_authorized_streams_before_the_event_limit() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    // The nearest event falls off the latest page, despite being in the
+    // same half-hour as all sixty newer entries.
+    db.execute_batch("BEGIN")?;
+    for i in 0..60 {
+        let path = f.store.join(format!("later-{i}.mp4"));
+        fs::write(&path, b"more")?;
+        let info = path.metadata()?;
+        let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+        let file = path.to_str().unwrap();
+        let start = 200 + i * 20;
+        db.execute(
+            "INSERT INTO recordings VALUES('a',?1,?2,?2+10,4)",
+            (file, start),
+        )?;
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'a',?2,?2+10,4,?3,?4,1)",
+            (file, start, info.ino(), stamp),
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT ?1,source FROM motion_origins WHERE path=?2",
+            (file, f.store.join("private-a.mp4").to_str().unwrap()),
+        )?;
+    }
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a", "--live", "b"])?;
+    for sample in [true, false] {
+        let server = f.server(sample)?;
+        let cookie = server.login("reader", &key)?;
+        let path = "/api/cameras/a/events";
+        let latest = server.get(path, &cookie)?.json()?;
+        assert_eq!(latest["events"][0]["start"], 1380);
+        assert_eq!(latest["events"][49]["start"], 400);
+        let route = "POST /api/cameras/a/events";
+        let query = |data: Value| server.request(route, &cookie, Some(&data), &[]);
+        let at = json!({"at":105});
+        server.request(route, "", Some(&at), &[])?.expect(401);
+        server
+            .request("POST /api/cameras/b/events", &cookie, Some(&at), &[])?
+            .expect(404);
+        server
+            .request(route, &cookie, Some(&at), &[("Origin", "")])?
+            .expect(403);
+        for data in [
+            json!({"at":-1}),
+            json!({"at":253402300800_i64}),
+            json!({"at":1.2}),
+            json!({"at":5, "camera":"b"}),
+        ] {
+            query(data)?.expect(422);
+        }
+        let around = query(at.clone())?.json()?;
+        let rows = around["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 50);
+        assert_eq!(rows[0]["start"], 1160);
+        assert_eq!(rows[49]["start"], 100);
+        let clip = rows[49]["clips"][0]["id"]
+            .as_str()
+            .context("Missing clip")?;
+        let media = format!("/api/cameras/a/clips/{clip}");
+        assert_eq!(server.get(&media, &cookie)?.expect(200).body, b"0123456789");
+        // A clip ending precisely at the left edge has no coverage inside it.
+        assert_eq!(query(json!({"at":3190}))?.json()?["events"], json!([]));
+        assert_eq!(
+            query(json!({"at":3189}))?.json()?["events"][0]["start"],
+            1380
+        );
+        if !sample {
+            db.execute(
+                "DELETE FROM motion_origins WHERE path=?1",
+                [f.store.join("private-a.mp4").to_str().unwrap()],
+            )?;
+            server.get(&media, &cookie)?.expect(404);
+            assert_eq!(query(at)?.json()?["events"][49]["start"], 200);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn timed_lookup_reaches_the_interior_of_a_long_motion_event() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    // Six hundred short segments and two long overlapping fragments beyond
+    // either edge of the search window. Force both the tail and count limits.
+    db.execute_batch("BEGIN")?;
+    let original = f.store.join("private-a.mp4");
+    for i in -1..=600 {
+        let path = f.store.join(format!("slice-{i}.mp4"));
+        fs::write(&path, b"clip")?;
+        let info = path.metadata()?;
+        let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+        let file = path.to_str().unwrap();
+        let start = if i == -1 { 2800 } else { 6000 + i * 5 };
+        let end = match i {
+            -1 => 6000,
+            600 => 12400,
+            _ => start + 5,
+        };
+        db.execute(
+            "INSERT INTO recordings VALUES('a',?1,?2,?3,4)",
+            (file, start, end),
+        )?;
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'a',?2,?3,4,?4,?5,1)",
+            (file, start, end, info.ino(), stamp),
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT ?1,source FROM motion_origins WHERE path=?2",
+            (file, original.to_str().unwrap()),
+        )?;
+    }
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let latest = server.get("/api/cameras/a/events", &cookie)?.json()?;
+    assert_eq!(latest["events"][0]["clips"][0]["start"], 8800.);
+    let result = server
+        .request(
+            "POST /api/cameras/a/events",
+            &cookie,
+            Some(&json!({"at":7501})),
+            &[],
+        )?
+        .json()?;
+    let rows = result["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["start"], 2800);
+    assert_eq!(rows[0]["end"], 12400);
+    let clips = rows[0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 512);
+    assert!(clips.iter().any(|c| c["start"] == 7500.));
+    assert!(clips
+        .windows(2)
+        .all(|pair| pair[0]["end"] == pair[1]["start"]));
+    Ok(())
+}

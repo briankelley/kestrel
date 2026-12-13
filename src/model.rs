@@ -273,7 +273,31 @@ enum Listing {
 
 enum Scope {
     Desktop(Option<usize>),
-    Web { camera: usize, limit: usize },
+    Web {
+        camera: usize,
+        limit: usize,
+        at: Option<Moment>,
+    },
+}
+
+/// One browser-local time converted to an absolute instant by the caller.
+/// Bound the search window independently of the length of a motion event.
+#[derive(Clone, Copy)]
+pub struct Moment(i64);
+
+impl Moment {
+    const RADIUS: i64 = 1800;
+
+    pub fn new(seconds: i64) -> Option<Self> {
+        (0..=253_402_300_799)
+            .contains(&seconds)
+            .then_some(Self(seconds))
+    }
+
+    pub fn distance(self, clip: &Clip) -> f64 {
+        let when = self.0 as f64;
+        (clip.start - when).max(when - clip.end).max(0.)
+    }
 }
 
 /// Group adjacent published clips exactly as in the recorder's motion view.
@@ -370,12 +394,22 @@ impl Archive {
     /// Apply the camera restriction before the result limit. Busy cameras
     /// must not push a quieter camera's history out of its own event list.
     pub fn camera_events(cfg: &Config, native: bool, camera: usize, limit: usize) -> Result<Self> {
+        Self::camera_events_near(cfg, native, camera, limit, None)
+    }
+
+    pub fn camera_events_near(
+        cfg: &Config,
+        native: bool,
+        camera: usize,
+        limit: usize,
+        at: Option<Moment>,
+    ) -> Result<Self> {
         let listing = if native {
             Listing::Motion
         } else {
             Listing::Imported
         };
-        Self::read(cfg, native, listing, Scope::Web { camera, limit })
+        Self::read(cfg, native, listing, Scope::Web { camera, limit, at })
     }
 
     /// Compare pinned directories across scans without resolving a path again.
@@ -457,9 +491,9 @@ impl Archive {
         Self::read(cfg, native, Listing::Footage, Scope::Desktop(None))
     }
     fn read(cfg: &Config, native: bool, listing: Listing, scope: Scope) -> Result<Self> {
-        let (selected, limit) = match scope {
-            Scope::Desktop(camera) => (camera, 5000),
-            Scope::Web { camera, limit } => (Some(camera), limit),
+        let (selected, limit, at) = match scope {
+            Scope::Desktop(camera) => (camera, 5000, None),
+            Scope::Web { camera, limit, at } => (Some(camera), limit, at),
         };
         let camera = selected
             .map(|i| cfg.camera.get(i).context("Missing camera"))
@@ -483,6 +517,22 @@ impl Archive {
         } else {
             ""
         };
+        // Apply the time boundary *after* grouping by stream but *before*
+        // LIMIT. Trimming input rows would invent new event start times.
+        // :at follows the camera (and native source) parameters.
+        let (window, priority) = if at.is_some() {
+            let end = match listing {
+                Listing::Imported => "COALESCE(end_time,start_time+10)",
+                _ => "end_time",
+            };
+            let radius = Moment::RADIUS;
+            (
+                format!("AND start_time < :at + {radius} AND {end} > :at - {radius}"),
+                format!("MAX(0,start_time - :at,:at - {end}) ASC,"),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         let sql = match listing {
             Listing::Motion => {
                 let source = if archive.stream.is_some() {
@@ -499,22 +549,28 @@ impl Archive {
                     "motion_events".to_owned()
                 };
                 format!("SELECT camera,'motion', CAST(start_time AS INTEGER), CAST(end_time + 0.999 AS INTEGER),NULL,end_time-start_time
-                 FROM {source} {filter} ORDER BY start_time DESC LIMIT ?1")
+                 FROM {source} {filter} {window} ORDER BY {priority} start_time DESC LIMIT ?1")
             }
             Listing::Footage =>
             format!("SELECT camera,'footage',CAST(MIN(start_time) AS INTEGER),CAST(MAX(end_time) AS INTEGER),NULL,MAX(end_time)-MIN(start_time)
              FROM recordings {filter} GROUP BY camera, CAST(start_time/300 AS INTEGER)
              ORDER BY MIN(start_time) DESC LIMIT ?1"),
             Listing::Imported => format!("SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id,COALESCE(end_time-start_time,10)
-             FROM event {filter} ORDER BY start_time DESC, id DESC LIMIT ?1")
+             FROM event {filter} {window} ORDER BY {priority} start_time DESC, id DESC LIMIT ?1")
         };
         {
             let mut stmt = archive.db.prepare(&sql)?;
-            let mut rows = match (camera, &archive.stream) {
-                (Some(_), Some(stream)) => stmt.query((limit, &stream.camera, &stream.source))?,
-                (Some(cam), None) => stmt.query((limit, &cam.id))?,
-                (None, _) => stmt.query([limit])?,
-            };
+            let mut args: Vec<&dyn rusqlite::ToSql> = vec![&limit];
+            if let Some(cam) = camera {
+                args.push(&cam.id);
+            }
+            if let Some(stream) = &archive.stream {
+                args.push(&stream.source);
+            }
+            if let Some(when) = &at {
+                args.push(&when.0);
+            }
+            let mut rows = stmt.query(args.as_slice())?;
             while let Some(r) = rows.next()? {
                 let key: String = r.get(0)?;
                 if let Some(camera) = cfg.camera.iter().position(|c| c.id == key) {
@@ -669,6 +725,13 @@ impl Archive {
         let grouped = self.motion_listing && from == event.start;
         self.query_clips(cam, from, event.end, grouped, self.motion_listing)
     }
+    pub fn event_near(&self, cam: &Camera, event: &Event, at: Moment) -> Result<Vec<Clip>> {
+        let from = event.start.max(at.0 - Moment::RADIUS);
+        let to = event.end.min(at.0 + Moment::RADIUS);
+        let grouped = self.motion_listing && from == event.start;
+        self.query_clips(cam, from, to, grouped, self.motion_listing)
+    }
+
     pub fn group(&self, cam: &Camera, event: &Event) -> Result<Vec<Clip>> {
         let from = event.start.div_euclid(300) * 300;
         self.query_clips(cam, from, from + 300, true, false)

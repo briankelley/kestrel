@@ -6,7 +6,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use kestrel_wall::model::{stream_identity, Archive, Camera, Clip, Config};
+use kestrel_wall::model::{stream_identity, Archive, Camera, Clip, Config, Moment};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -178,9 +178,15 @@ impl Catalog {
         Ok(Some(output))
     }
 
-    pub fn list(&self, cfg: &Config, camera: usize, sample: bool) -> Result<Value> {
+    pub fn list(
+        &self,
+        cfg: &Config,
+        camera: usize,
+        sample: bool,
+        at: Option<Moment>,
+    ) -> Result<Value> {
         let cam = cfg.camera.get(camera).context("Missing camera")?;
-        let archive = Archive::camera_events(cfg, !sample, camera, MAX_EVENTS)?;
+        let archive = Archive::camera_events_near(cfg, !sample, camera, MAX_EVENTS, at)?;
         let mut events = Vec::new();
         let mut index = HashMap::new();
         let mut remaining = MAX_CLIPS;
@@ -195,12 +201,23 @@ impl Catalog {
             }
             let mut clips = Vec::new();
             // Bound the amount of work for a continuously moving camera.
-            for clip in archive
-                .event_tail(cam, event, 3600)?
-                .into_iter()
-                .rev()
-                .take(remaining)
-            {
+            let mut selected = if let Some(at) = at {
+                let mut nearby = archive.event_near(cam, event, at)?;
+                if nearby.len() > remaining {
+                    nearby.sort_by(|a, b| {
+                        at.distance(a)
+                            .total_cmp(&at.distance(b))
+                            .then_with(|| b.start.total_cmp(&a.start))
+                    });
+                    nearby.truncate(remaining);
+                    nearby.sort_by(|a, b| a.start.total_cmp(&b.start));
+                }
+                nearby
+            } else {
+                archive.event_tail(cam, event, 3600)?
+            };
+            let skip = selected.len().saturating_sub(remaining);
+            for clip in selected.drain(skip..) {
                 let mut hash = Sha256::new();
                 hash.update(cam.id.as_bytes());
                 hash.update(clip.start.to_be_bytes());
@@ -218,12 +235,16 @@ impl Catalog {
                 remaining -= 1;
             }
             if !clips.is_empty() {
-                clips.reverse();
                 events.push(json!({
                     "id": event.id, "duration": event.duration,
                     "start": event.start, "end": event.end, "clips": clips,
                 }));
             }
+        }
+        if at.is_some() {
+            // The index prioritized proximity before applying the limit.
+            // Retain the wall's usual newest-first presentation.
+            events.sort_by_key(|event| std::cmp::Reverse(event["start"].as_i64()));
         }
         self.by_camera
             .lock()
@@ -580,7 +601,7 @@ mod tests {
         let mut changed = cfg.clone();
         changed.camera[0].url.push_str("?other");
         for sample in [false, true] {
-            let list = catalog.list(&cfg, 0, sample)?;
+            let list = catalog.list(&cfg, 0, sample, None)?;
             let event = &list["events"][0];
             assert_eq!(
                 event.get("id"),
@@ -594,7 +615,7 @@ mod tests {
             assert!(catalog.file(&cfg, 1, sample, id).is_err());
             assert_eq!(catalog.file(&changed, 0, sample, id).is_ok(), sample);
             assert_eq!(
-                catalog.list(&changed, 0, sample)?["events"]
+                catalog.list(&changed, 0, sample, None)?["events"]
                     .as_array()
                     .unwrap()
                     .len(),
