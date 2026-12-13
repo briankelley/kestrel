@@ -31,6 +31,7 @@
       <rect x="8" y="8" width="8" height="8" rx="1"/>
     </symbol>
     <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6m2-12v6h-6"/></symbol>
+    <symbol id="clock-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
     <symbol id="undo" viewBox="0 0 24 24"><path d="M9 4 4 9l5 5M5 9h10a5 5 0 0 1 0 10h-4"/></symbol>
     <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></symbol>
@@ -147,7 +148,14 @@
       <aside>
         <div class="filter">
           <select id="camera" aria-label="Event camera"></select>
+          <button id="jump" class="icon" title="Jump to time" aria-label="Jump to time" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#clock-icon"/></svg></button>
           <button id="refresh" class="icon" title="Refresh events" aria-label="Refresh events"><svg aria-hidden="true"><use href="#refresh-icon"/></svg></button>
+        </div>
+        <div id="event-range" class="button-row" hidden>
+          <button id="event-at" title="Change search time" aria-haspopup="dialog">
+            <span id="event-target"></span><span id="event-gap" role="status"></span>
+          </button>
+          <button id="latest" title="Return to latest events">Latest</button>
         </div>
         <p id="event-note" role="status"></p>
         <div id="event-list" aria-label="Recent events" aria-keyshortcuts="ArrowUp ArrowDown"></div>
@@ -197,6 +205,26 @@
       </div>
     </section>
     <p id="notice" role="status" hidden></p>
+    <dialog id="jump-dialog" aria-labelledby="jump-title">
+      <form id="jump-form" method="dialog" autocomplete="off">
+        <h2 id="jump-title">Jump to time</h2>
+        <p>Search 30 minutes before and after this local time.</p>
+        <div class="button-row">
+          <button type="button" id="jump-today">Today</button>
+          <button type="button" id="jump-yesterday">Yesterday</button>
+        </div>
+        <div id="jump-fields">
+          <label>Date<input id="jump-date" type="date" min="1969-12-31" max="9999-12-31" required></label>
+          <label>Local time<input id="jump-time" type="time" step="1" required></label>
+        </div>
+        <p id="jump-zone" role="status"></p>
+        <select id="jump-offset" aria-label="Repeated time" hidden></select>
+        <div class="button-row">
+          <button type="button" id="jump-cancel">Cancel</button>
+          <button type="submit" id="jump-go" class="primary">Go</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="activity-dialog" aria-labelledby="activity-title">
       <h2 id="activity-title">Motion highlights</h2>
       <p id="activity-help">Check recorder status and choose which cameras to highlight for eight seconds after motion. Choices reset on refresh or sign-out.</p>

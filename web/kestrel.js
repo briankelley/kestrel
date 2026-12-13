@@ -13,6 +13,7 @@ const slider = $("timeline");
 let timeline, scrub;
 let session = null, epoch = 0, tiles = [], focusTile = null, editor = null;
 let noticeTimer, clockTimer, eventRequest, selectedEvent, activeClip, accessCheck;
+let eventAt = null;
 let activityOn = false, activityRequest, activityTimer, highlightTimer;
 let zoneTest = null;
 
@@ -63,6 +64,8 @@ function signIn(message = "") {
   syncZoneTest();
   activityOn = false;
   $("activity-dialog").close();
+  clearJump();
+  setEventAt(null);
   $("activity-list").replaceChildren();
   syncActivity();
   clearTimeout(clockTimer);
@@ -564,7 +567,7 @@ function reviewKey(event) {
 
 document.addEventListener("keydown", event => {
   if (!session || document.hidden || event.defaultPrevented || event.isComposing ||
-      event.altKey || $("activity-dialog").open) return;
+      event.altKey || $("activity-dialog").open || $("jump-dialog").open) return;
   if (editor?.ready && !editor.saving && zoneKey(event)) return;
   if (event.ctrlKey || event.metaKey) return;
   const reviewing = !$("history").hidden;
@@ -697,6 +700,122 @@ function durationLabel(seconds) {
 
 function eventDuration(event) {
   return durationLabel(event.duration ?? event.end - event.start);
+}
+
+// Only the applied instant follows the user between cameras. The dialog is
+// local to the browser until Go, including validation of clock changes.
+function setEventAt(at) {
+  eventAt = at;
+  const label = at === null ? "" : timestamp(at);
+  $("event-range").hidden = at === null;
+  $("event-target").textContent = label;
+  $("event-at").title = at === null ? "" : "Change search time · " + offsetText(at * 1000);
+  $("event-gap").textContent = "";
+  $("event-list").setAttribute("aria-label", at === null ? "Recent events" : "Events near " + label);
+}
+
+function clearJump() {
+  $("jump-dialog").close();
+  $("jump-form").reset();
+  $("jump-zone").textContent = "";
+  $("jump-offset").replaceChildren();
+}
+
+const twoDigits = n => String(n).padStart(2, "0");
+function offsetText(ms) {
+  const minutes = -new Date(ms).getTimezoneOffset();
+  return "UTC" + (minutes < 0 ? "−" : "+") + twoDigits(Math.floor(Math.abs(minutes) / 60)) +
+    ":" + twoDigits(Math.abs(minutes) % 60);
+}
+
+function readJump() {
+  const day = $("jump-date"), clock = $("jump-time"), offset = $("jump-offset");
+  const wall = day.valueAsNumber + clock.valueAsNumber;
+  const zone = $("jump-zone");
+  offset.hidden = true;
+  zone.classList.add("invalid");
+  if (!day.validity.valid || !clock.validity.valid || !Number.isFinite(wall)) {
+    zone.textContent = "Enter a valid date and time.";
+    return null;
+  }
+  // HTML's date and time controls encode wall time without an offset.
+  // Try offsets either side of a transition and require a round trip.
+  const offsets = new Set([wall - 86400000, wall + 86400000].map(ms => new Date(ms).getTimezoneOffset()));
+  const choices = [...offsets].map(minutes => wall + minutes * 60000)
+    .filter(ms => ms - new Date(ms).getTimezoneOffset() * 60000 === wall);
+  if (!choices.length) {
+    zone.textContent = "Clocks skip this time. Choose another time.";
+    return null;
+  }
+  let ms = choices[0];
+  if (choices.length > 1) {
+    const selected = offset.options.length ? offset.selectedIndex : choices.indexOf(eventAt * 1000);
+    offset.replaceChildren(...choices.map((value, i) =>
+      new Option((i ? "Second" : "First") + " · " + offsetText(value), value)));
+    offset.selectedIndex = Math.max(0, selected);
+    ms = Number(offset.value);
+    offset.hidden = false;
+  }
+  if (ms < 0 || ms > 253402300799000) {
+    zone.textContent = "Choose a date from 1970 to 9999.";
+    return null;
+  }
+  zone.classList.remove("invalid");
+  zone.textContent = choices.length > 1 ? "This time occurs twice. Choose one." :
+    "Device time · " + offsetText(ms);
+  return ms / 1000;
+}
+
+function setJumpDate(day) {
+  $("jump-date").value = [day.getFullYear(), twoDigits(day.getMonth() + 1), twoDigits(day.getDate())].join("-");
+  readJump();
+}
+$("jump").onclick = $("event-at").onclick = () => {
+  const when = eventAt === null ? new Date() : new Date(eventAt * 1000);
+  $("jump-time").value = [when.getHours(), when.getMinutes(), eventAt === null ? 0 : when.getSeconds()]
+    .map(twoDigits).join(":");
+  setJumpDate(when);
+  $("jump-dialog").showModal();
+};
+$("jump-today").onclick = () => setJumpDate(new Date());
+$("jump-yesterday").onclick = () => {
+  const day = new Date();
+  setJumpDate(new Date(day.getFullYear(), day.getMonth(), day.getDate() - 1, 12));
+};
+$("jump-date").oninput = $("jump-time").oninput = readJump;
+$("jump-cancel").onclick = $("jump-dialog").oncancel = clearJump;
+$("jump-form").onsubmit = event => {
+  event.preventDefault();
+  const at = readJump();
+  if (at === null) return;
+  clearJump();
+  setEventAt(at);
+  loadEvents(true);
+};
+$("latest").onclick = () => {
+  setEventAt(null);
+  $("jump").focus();
+  loadEvents(true);
+};
+
+function nearestClip(rows, at) {
+  let best;
+  for (const row of rows) {
+    for (const [index, clip] of row.clips.entries()) {
+      const covered = clip.start <= at && at < clip.end;
+      const offset = clamp(at - clip.start, 0, Math.max(0, clip.end - clip.start - 0.1));
+      // Intervals are half-open. The final usable seek point lies before
+      // the clip end, so a contiguous next clip wins at their boundary.
+      const distance = covered ? 0 : Math.abs(at - (clip.start + offset));
+      // Imported events can share clips. Prefer the trigger that spans the
+      // request over another trigger with overlapping pre-roll.
+      const contains = row.start <= at && at < row.end;
+      if (best && (distance > best.distance || (distance === best.distance && (!contains || best.contains)))) continue;
+      const gap = covered ? "" : "No match · " + durationLabel(distance) + (at < clip.start ? " later" : " earlier");
+      best = {row, index, offset, distance, contains, gap};
+    }
+  }
+  return best;
 }
 
 // Merge overlaps before marking gaps. The track spans the returned clips,
@@ -902,6 +1021,7 @@ function stopEvents() {
   accessCheck = null;
   $("history").classList.remove("checking");
   $("refresh").disabled = false;
+  $("player-message").textContent = "";
   $("event-note").textContent = "";
   $("event-list").replaceChildren();
   resetPlayer();
@@ -933,11 +1053,18 @@ function playClip(index, play, offset = 0) {
   updateClipControls(index);
   $("download-clip").href = "/api" + route;
   $("codec-warning").hidden = true;
+  // A delayed search result can arrive while locked. Never start a media
+  // fetch or conversion until the account is checked on return.
+  if (document.hidden || accessCheck) {
+    activeClip.waiting = true;
+    activeClip.play = false;
+    return;
+  }
   player.src = "/api" + route;
   if (play) player.play().catch(() => {});
 }
 
-function chooseEvent(event, button, play, keep = -1) {
+function chooseEvent(event, button, play, keep = -1, jump = null) {
   if (scrub) cancelScrub(keep >= 0);
   const old = $("event-list").querySelector("[aria-current]");
   old?.removeAttribute("aria-current");
@@ -955,8 +1082,10 @@ function chooseEvent(event, button, play, keep = -1) {
   if (keep >= 0 && (!player.error || activeClip.checking || activeClip.pendingError)) {
     // Preserve the media element, including the fallback source and playhead.
     updateClipControls(keep);
+  } else if (keep >= 0) {
+    playClip(keep, play, activeClip.seek ?? player.currentTime);
   } else {
-    playClip(Math.max(keep, 0), play, keep >= 0 ? activeClip.seek ?? player.currentTime : 0);
+    playClip(jump?.index ?? 0, play, jump?.offset ?? 0);
   }
 }
 
@@ -994,13 +1123,15 @@ function eventButton(row) {
   return button;
 }
 
-async function loadEvents() {
+async function loadEvents(jump = false) {
   const camera = $("camera").value;
-  const refresh = activeClip?.camera === camera;
+  const at = eventAt;
+  const refresh = !jump && activeClip?.camera === camera;
   if (refresh) {
     eventRequest?.abort();
   } else {
     stopEvents();
+    $("event-gap").textContent = "";
     eventsMessage("Loading events…");
   }
   const controller = new AbortController();
@@ -1008,14 +1139,17 @@ async function loadEvents() {
   $("event-note").textContent = "";
   $("refresh").disabled = true;
   try {
-    const data = await api(cameraPath(camera) + "/events", {controller});
+    const request = at === null ? {controller} : {controller, method: "POST", body: {at}};
+    const data = await api(cameraPath(camera) + "/events", request);
     if (controller !== eventRequest) return;
     const list = $("event-list");
     const rows = data.events.filter(e => e.clips.length).sort((a, b) => b.start - a.start);
     if (!rows.length) {
       list.replaceChildren();
       resetPlayer();
-      return eventsMessage("No motion events yet.");
+      $("event-gap").textContent = "";
+      return eventsMessage(at === null ? "No motion events yet." :
+        "No motion recordings within 30 minutes of " + timestamp(at) + ".");
     }
     // Resolve the current selection after the request. Playback may have
     // advanced, and two imported events may include the same clip.
@@ -1023,20 +1157,23 @@ async function loadEvents() {
     const sameEvent = selectedEvent && rows.find(row => selectedEvent.id != null
       ? row.id === selectedEvent.id
       : row.id == null && row.start === selectedEvent.start);
-    const row = sameEvent || rows.find(row => row.clips.some(sameClip)) || rows[0];
+    const nearest = at === null ? null : nearestClip(rows, at);
+    $("event-gap").textContent = nearest?.gap ?? "";
+    const row = sameEvent || rows.find(row => row.clips.some(sameClip)) || nearest?.row || rows[0];
     const keep = row.clips.findIndex(sameClip);
     const old = list.querySelector("[aria-current]");
     const offset = old ? old.offsetTop - list.scrollTop : 0;
     const buttons = rows.map(eventButton);
     const button = buttons[rows.indexOf(row)];
     list.replaceChildren(...buttons);
-    chooseEvent(row, button, false, keep);
+    chooseEvent(row, button, false, keep, nearest?.row === row ? nearest : null);
     list.scrollTop = old && keep >= 0 ? button.offsetTop - offset : 0;
+    if (at !== null && keep < 0) button.scrollIntoView({block: "center"});
     if (refresh && keep < 0) {
       button.scrollIntoView({block: "nearest"});
       $("event-note").textContent = sameEvent
         ? "The selected clip is no longer listed for this event."
-        : "The selected clip is no longer in the recent list.";
+        : "The selected clip is no longer listed.";
     }
   } catch (error) {
     if (controller !== eventRequest) return;
@@ -1068,7 +1205,7 @@ function showEvents() {
   loadEvents();
 }
 $("events-tab").onclick = $("focus-events").onclick = showEvents;
-$("camera").onchange = $("refresh").onclick = loadEvents;
+$("camera").onchange = $("refresh").onclick = () => loadEvents();
 $("clips").onchange = () => playClip($("clips").selectedIndex, true);
 $("previous-clip").onclick = () => playClip(adjacentClip(-1), true);
 $("next-clip").onclick = () => playClip(adjacentClip(1), true);
@@ -1111,7 +1248,7 @@ function allowedEvents(grants, camera) {
 
 async function playbackError(grants) {
   const clip = activeClip, error = player.error;
-  if (!clip || !error || (player.currentSrc && player.currentSrc !== player.src)) return;
+  if (!clip || clip.waiting || !error || (player.currentSrc && player.currentSrc !== player.src)) return;
   // A pending media failure can arrive after the tab was hidden. Delay any
   // additional requests or conversion until the session has been checked.
   const suspended = () => {
@@ -1607,6 +1744,7 @@ async function resumeEvents() {
     if (!allowedEvents(grants, $("camera").value)) return signIn("Access changed. Sign in again.");
     accessCheck = null;
     $("history").classList.remove("checking");
+    if (activeClip?.waiting) return playClip($("clips").selectedIndex, false, activeClip.seek);
     applySeek();
     updateInspection();
     if (activeClip?.pendingError) playbackError(grants);
@@ -1617,6 +1755,7 @@ async function resumeEvents() {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    if ($("jump-dialog").open) clearJump();
     if (editor?.drag) cancelZoneDrag();
     cancelScrub(false);
     player.pause();

@@ -225,6 +225,104 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(page.inner_text(".event[aria-current] span"), "1m 40s")
         self.assertEqual(page.locator("#clips option").count(), 3)
 
+    def test_jump_uses_local_clock_and_keeps_the_instant_across_cameras(self):
+        page = self.page
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Emulation.setTimezoneOverride", {"timezoneId": "America/New_York"})
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.reload()
+        self.video = synthetic_clip()
+        page.route("**/2/clips/test", self.serve_video)
+        searches = []
+
+        def record(request):
+            if "/events" in request.url and request.method == "POST":
+                searches.append((request.url, request.post_data_json))
+
+        page.on("request", record)
+        page.click("#events-tab")
+        page.click("#jump")
+        page.fill("#jump-date", "2026-03-08")
+        page.fill("#jump-time", "02:30:05")
+        page.click("#jump-go")
+        self.assertIn("skip", page.inner_text("#jump-zone"))
+        page.fill("#jump-date", "2026-11-01")
+        page.fill("#jump-time", "01:30:05")
+        page.select_option("#jump-offset", index=1)
+        self.assertFalse(searches)
+        at = 1793514605  # Second 01:30:05, five hours behind UTC.
+        shared = dict(id="test", start=at - 5, end=at + 3)
+        self.events = [
+            dict(id="later", start=at + 1, end=at + 3, duration=2, clips=[shared]),
+            dict(id="match", start=at - 13, end=at + 3, duration=16,
+                 clips=[dict(id="early", start=at - 13, end=at - 5), shared]),
+        ]
+        page.click("#jump-go")
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.readyState >= 2 && !v.seeking && v.paused && v.currentTime === 5;
+        }""")
+        self.assertEqual(page.input_value("#clips"), "1")
+        self.assertEqual(self.calls["/api/cameras/0/clips/early"], 0)
+        self.assertEqual(page.inner_text("#event-gap"), "")
+        page.click("#inspect-in")
+        page.click("#refresh")
+        page.wait_for_selector("#refresh:enabled")
+        self.assertEqual(page.inner_text("#inspect-level"), "1.25×")
+        self.assertEqual(self.calls["/api/cameras/0/clips/test"], 1)
+        self.events = [dict(id=None, start=at - 10, end=at + 14, duration=24, clips=[
+            dict(id="test", start=at - 10, end=at - 2), dict(id="late", start=at + 6, end=at + 14)])]
+        page.select_option("#camera", "2")
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/2/clips/test") && !v.seeking && v.paused && v.currentTime > 7.8;
+        }""")
+        self.assertIn("2s earlier", page.inner_text("#event-gap"))
+        self.events = []
+        page.select_option("#camera", "4")
+        page.wait_for_selector("#refresh:enabled")
+        self.assertIn("30 minutes", page.inner_text("#player-message"))
+        page.click("#event-at")
+        self.assertEqual(page.input_value("#jump-offset"), str(at * 1000))
+        page.keyboard.press("Escape")
+        page.click("#latest")
+        page.wait_for_selector("#refresh:enabled")
+        self.assertFalse(page.is_visible("#event-range"))
+        self.assertEqual(page.inner_text("#player-message"), "No motion events yet.")
+        self.assertEqual(searches, [
+            (f"http://kestrel.invalid/api/cameras/{i}/events", {"at": at}) for i in (0, 0, 2, 4)
+        ])
+
+    def test_search_finishing_while_hidden_waits_for_access_before_loading_media(self):
+        page = self.page
+        self.video = synthetic_clip()
+        page.click("#events-tab")
+        page.wait_for_selector("#refresh:enabled")
+        waiting = []
+        page.route("**/0/events", waiting.append)
+        page.click("#jump")
+        with page.expect_request("**/0/events"):
+            page.click("#jump-go")
+        page.evaluate("""() => {
+            Object.defineProperty(document, "hidden", {configurable: true, value: true});
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+        route, = waiting
+        at = route.request.post_data_json["at"]
+        clip = dict(id="test", start=at - 3, end=at + 5)
+        event = dict(id=None, start=at - 3, end=at + 5, duration=8, clips=[clip])
+        route.fulfill(json={"events": [event]})
+        page.wait_for_selector("#refresh:enabled", state="attached")
+        self.assertFalse(page.locator("video").evaluate("v => v.src"))
+        page.evaluate("""() => {
+            delete document.hidden;
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.readyState >= 2 && !v.seeking && v.currentTime === 3 && v.paused;
+        }""")
+
     def test_edit_live_zone_preview_undo_keyboard_and_conflict(self):
         self.zones = [dict(x=.125, y=.125, w=.375, h=.5, exclude=True)]
         self.cameras[0]["zones"] = True
