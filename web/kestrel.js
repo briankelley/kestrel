@@ -798,12 +798,16 @@ $("latest").onclick = () => {
   loadEvents(true);
 };
 
+function clipOffset(clip, at) {
+  return at < clip.end ? Math.max(0, at - clip.start) : Math.max(0, clip.end - clip.start - 0.1);
+}
+
 function nearestClip(rows, at) {
   let best;
   for (const row of rows) {
     for (const [index, clip] of row.clips.entries()) {
       const covered = clip.start <= at && at < clip.end;
-      const offset = clamp(at - clip.start, 0, Math.max(0, clip.end - clip.start - 0.1));
+      const offset = clipOffset(clip, at);
       // Intervals are half-open. The final usable seek point lies before
       // the clip end, so a contiguous next clip wins at their boundary.
       const distance = covered ? 0 : Math.abs(at - (clip.start + offset));
@@ -945,7 +949,7 @@ function commitScrub() {
   const index = seekTarget(clips, when, backwards);
   if (index < 0) return;
   const clip = clips[index];
-  const offset = clamp(when - clip.start, 0, Math.max(0, clip.end - clip.start - 0.1));
+  const offset = clipOffset(clip, when);
   if (clip.id !== activeClip.id || (player.error && !activeClip.pendingError && !activeClip.checking)) {
     playClip(index, play, offset);
   } else {
@@ -1223,7 +1227,7 @@ player.onended = () => {
 function applySeek() {
   if (activeClip?.seek == null || player.error || player.readyState < 1 || player.currentSrc !== player.src ||
       document.hidden || accessCheck || scrub) return;
-  const target = clamp(activeClip.seek, 0, Math.max(0, player.duration - 0.1));
+  const target = activeClip.seek >= player.duration ? Math.max(0, player.duration - 0.1) : activeClip.seek;
   if (Math.abs(player.currentTime - target) < 0.001) activeClip.seek = null;
   else player.currentTime = target;
 }

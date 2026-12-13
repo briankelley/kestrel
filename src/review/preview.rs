@@ -15,6 +15,7 @@ use std::{
         Arc,
     },
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const WIDTH: i32 = 80;
 const HEIGHT: i32 = 45;
@@ -33,6 +34,25 @@ pub(super) struct Scan {
 struct Request {
     event: Event,
     reply: SyncSender<Thumbnail>,
+    slot: OwnedSemaphorePermit,
+}
+
+impl Request {
+    // The previous worker can still be in a file read after Leave or Refresh.
+    // Hold this view's only decode slot until it finishes, independently of
+    // the index scan slot so a pending thumbnail never delays a fresh list.
+    fn reserve(event: &Event, gate: &Arc<Semaphore>) -> Option<(Self, Receiver<Thumbnail>)> {
+        let slot = gate.clone().try_acquire_owned().ok()?;
+        let (reply, result) = mpsc::sync_channel(1);
+        Some((
+            Self {
+                event: event.clone(),
+                reply,
+                slot,
+            },
+            result,
+        ))
+    }
 }
 
 // Only immutable pixel storage crosses threads. Imported images can have
@@ -100,7 +120,7 @@ impl Scan {
         footage: bool,
         selected: Option<bool>,
         camera: Option<usize>,
-        gate: Arc<tokio::sync::Semaphore>,
+        gate: Arc<Semaphore>,
     ) -> Option<Self> {
         // A dismissed result can still be inside SQLite. Do not accumulate
         // extra archive threads if the operator switches pages repeatedly.
@@ -122,7 +142,10 @@ impl Scan {
                     Archive::has_motion_index(&cfg)
                 };
                 let imported = cfg.archive_db.is_some() && cfg.recordings.is_some();
-                let mut use_native = native && (selected != Some(false) || !imported);
+                // A recorder jump explicitly asks for this machine's clips.
+                // A missing native mount must not silently switch the source.
+                let mut use_native =
+                    selected == Some(true) || (native && (selected.is_none() || !imported));
                 let mut thumbnails = None;
                 let mut open = |native: bool| {
                     if !native && !footage {
@@ -130,7 +153,11 @@ impl Scan {
                     }
                     Archive::desktop(&cfg, native, footage, camera)
                 };
-                let mut archive = open(use_native).ok();
+                let mut archive = if use_native && !native {
+                    None
+                } else {
+                    open(use_native).ok()
+                };
                 // A switch to continuous recording can leave an empty motion
                 // index. Prefer existing imported events on first entry only.
                 if !footage
@@ -182,6 +209,7 @@ impl Scan {
                             .zip(job.event.thumbnail.as_deref())
                             .and_then(|(root, path)| root.load(path))
                     };
+                    drop(job.slot);
                     if let Some(thumbnail) = thumbnail {
                         let _ = job.reply.send(thumbnail);
                     }
@@ -288,6 +316,7 @@ impl Previews {
         list: &gtk::ListBox,
         scroll: &gtk::Adjustment,
         events: &[Event],
+        gate: &Arc<Semaphore>,
     ) -> bool {
         let Some(queue) = &self.requests else {
             return false;
@@ -320,10 +349,9 @@ impl Previews {
             return false;
         };
         let slot = &self.waiting[index];
-        let (reply, result) = mpsc::sync_channel(1);
-        let request = Request {
-            event: events[slot.key].clone(),
-            reply,
+        let Some((request, result)) = Request::reserve(&events[slot.key], gate) else {
+            // The regular health tick retries. Do not fast-poll a slow disk.
+            return false;
         };
         match queue.try_send(request) {
             Ok(()) => self.pending = Some((self.waiting.remove(index), result)),
@@ -349,7 +377,7 @@ mod tests {
         selected: Option<bool>,
         camera: Option<usize>,
     ) -> Result<Scan> {
-        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let gate = Arc::new(Semaphore::new(1));
         let scan = Scan::start(cfg, footage, selected, camera, gate);
         glib::MainContext::new()
             .block_on(glib::future_with_timeout(Duration::from_secs(5), scan))?
@@ -358,7 +386,7 @@ mod tests {
 
     #[test]
     fn dismissing_a_queued_scan_does_not_block_the_next_visit() -> Result<()> {
-        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let gate = Arc::new(Semaphore::new(1));
         let busy = gate.clone().try_acquire_owned()?;
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
         glib::MainContext::new().block_on(async {
@@ -391,14 +419,14 @@ mod tests {
         let scan = wait_for_scan(&cfg, false, None, Some(0))?;
         let event = scan.archive.unwrap().events.remove(0);
         let queue = scan.requests.unwrap();
+        let gate = Arc::new(Semaphore::new(1));
+        let (in_flight, dismissed) = Request::reserve(&event, &gate).unwrap();
+        drop(dismissed);
+        assert!(Request::reserve(&event, &gate).is_none());
+        drop(in_flight);
         let request = || {
-            let (reply, result) = mpsc::sync_channel(1);
-            queue
-                .send(Request {
-                    event: event.clone(),
-                    reply,
-                })
-                .unwrap();
+            let (job, result) = Request::reserve(&event, &gate).unwrap();
+            queue.send(job).unwrap();
             result.recv_timeout(Duration::from_secs(5))
         };
         assert!(matches!(
@@ -420,6 +448,30 @@ mod tests {
             request(),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_jump_never_falls_back_to_a_different_archive() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("missing"));
+        cfg.recordings = Some(temp.path().to_owned());
+        cfg.archive_db = Some(temp.path().join("import.db"));
+        rusqlite::Connection::open(temp.path().join("import.db"))?.execute_batch(
+            "CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES ('abc','gate','person',10,20);
+             CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','abc.mp4',10,20);",
+        )?;
+        for footage in [false, true] {
+            let request = |selected| wait_for_scan(&cfg, footage, selected, Some(0));
+            let explicit = request(Some(true))?;
+            assert!(explicit.use_native && !explicit.native && explicit.imported);
+            assert!(explicit.archive.is_none() && explicit.requests.is_none());
+            let initial = request(None)?;
+            assert!(!initial.use_native && initial.archive.unwrap().events.len() == 1);
+        }
         Ok(())
     }
 
@@ -543,9 +595,10 @@ mod tests {
         let archive = scan.archive.unwrap();
         let worker = scan.requests.unwrap();
         assert_eq!(archive.events.len(), 2);
+        let gate = Arc::new(Semaphore::new(1));
         for event in archive.events {
-            let (reply, result) = mpsc::sync_channel(1);
-            worker.send(Request { event, reply }).unwrap();
+            let (job, result) = Request::reserve(&event, &gate).unwrap();
+            worker.send(job).unwrap();
             let rgb = result.recv_timeout(Duration::from_secs(5))?.pixels;
             assert_eq!(rgb.len(), (HEIGHT * STRIDE) as usize);
             // The 4:3 source is fully visible with black bars beside it.

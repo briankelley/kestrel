@@ -1,9 +1,9 @@
 //! Keep clip queries, filesystem access and publication checks off GTK and
 //! independent of the thumbnail decoder. A slow archive must not block Leave.
-use crate::model::{Archive, Camera, Clip, Event};
+use crate::model::{Archive, ArchiveIdentity, Camera, Clip, Event};
 use anyhow::Result;
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::RefCell,
     fs::File,
     sync::{Arc, Mutex},
 };
@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Index {
     pub events: Vec<Event>,
-    identity: Option<(bool, u64, u64)>,
+    identity: ArchiveIdentity,
     // Reuse the exact directory and database pinned by the scan. Only the
     // reader thread locks this, including when the UI is changing archives.
     archive: Arc<Mutex<Archive>>,
@@ -27,7 +27,7 @@ impl Index {
     }
 
     pub fn same_archive(&self, other: &Self) -> bool {
-        self.identity.is_some() && self.identity == other.identity
+        self.identity == other.identity
     }
 }
 
@@ -35,21 +35,34 @@ type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub(super) struct Reader {
-    jobs: OnceCell<mpsc::Sender<Job>>,
+    jobs: RefCell<Option<mpsc::Sender<Job>>>,
     pending: RefCell<Option<glib::JoinHandle<()>>>,
 }
 
 impl Reader {
-    fn spawn() -> mpsc::Sender<Job> {
+    fn spawn() -> std::io::Result<mpsc::Sender<Job>> {
         let (jobs, mut work) = mpsc::channel::<Job>(1);
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("playback-reader".into())
             .spawn(move || {
                 while let Some(job) = work.blocking_recv() {
                     job();
                 }
-            });
-        jobs
+            })?;
+        Ok(jobs)
+    }
+
+    // Thread creation can fail transiently. Keep only a live worker so a
+    // later selection can recover without closing the viewer.
+    fn sender(
+        &self,
+        start: impl FnOnce() -> std::io::Result<mpsc::Sender<Job>>,
+    ) -> Option<mpsc::Sender<Job>> {
+        let mut jobs = self.jobs.borrow_mut();
+        if jobs.as_ref().is_none_or(mpsc::Sender::is_closed) {
+            *jobs = start().ok();
+        }
+        jobs.clone()
     }
 
     pub fn cancel(&self) {
@@ -76,8 +89,9 @@ impl Reader {
                 }
             }
         });
-        let jobs = self.jobs.get_or_init(Self::spawn).clone();
+        let jobs = self.sender(Self::spawn);
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
+            let Some(jobs) = jobs else { return done(None) };
             if jobs.send(job).await.is_err() {
                 done(None);
             } else {
@@ -207,6 +221,21 @@ mod tests {
         let index = Index::new(archive);
         assert!(!index.same_archive(&Index::new(Archive::open(&cfg)?)));
         Ok(())
+    }
+
+    #[test]
+    fn reader_retries_after_startup_failure_or_worker_exit() {
+        let reader = Reader::default();
+        assert!(reader
+            .sender(|| Err(std::io::ErrorKind::WouldBlock.into()))
+            .is_none());
+        let (sender, receiver) = mpsc::channel(1);
+        let original = reader.sender(|| Ok(sender)).unwrap();
+        let reused = reader.sender(|| panic!("Worker already running")).unwrap();
+        assert!(reused.same_channel(&original));
+        drop(receiver);
+        let recovered = reader.sender(Reader::spawn).unwrap();
+        assert!(!recovered.is_closed() && !recovered.same_channel(&original));
     }
 
     #[test]

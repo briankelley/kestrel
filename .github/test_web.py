@@ -309,8 +309,8 @@ class WebInteractions(unittest.TestCase):
         }""")
         route, = waiting
         at = route.request.post_data_json["at"]
-        clip = dict(id="test", start=at - 3, end=at + 5)
-        event = dict(id=None, start=at - 3, end=at + 5, duration=8, clips=[clip])
+        clip = dict(id="test", start=at - 7.95, end=at + .05)
+        event = dict(id=None, start=at - 8, end=at + 1, duration=8, clips=[clip])
         route.fulfill(json={"events": [event]})
         page.wait_for_selector("#refresh:enabled", state="attached")
         self.assertFalse(page.locator("video").evaluate("v => v.src"))
@@ -320,7 +320,7 @@ class WebInteractions(unittest.TestCase):
         }""")
         page.wait_for_function("""() => {
             const v = document.querySelector("video");
-            return v.readyState >= 2 && !v.seeking && v.currentTime === 3 && v.paused;
+            return v.readyState >= 2 && !v.seeking && Math.abs(v.currentTime - 7.95) < .01 && v.paused;
         }""")
 
     def test_edit_live_zone_preview_undo_keyboard_and_conflict(self):
@@ -463,6 +463,10 @@ class WebInteractions(unittest.TestCase):
             self.assertEqual(green > 200, seconds >= 4)
 
         paused("/test", 0)
+        # Covered timestamps in the last 100 ms must not snap backwards.
+        page.mouse.click(*at(7.95))
+        paused("/test", 7.95)
+        self.assertAlmostEqual(video.evaluate("v => v.currentTime"), 7.95, delta=.01)
         page.mouse.click(*at(5))
         paused("/test", 5)
         count = len(requests)

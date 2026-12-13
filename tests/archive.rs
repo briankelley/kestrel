@@ -94,6 +94,40 @@ fn media_must_stay_under_its_root() {
 }
 
 #[test]
+fn archive_identity_pins_the_catalog_across_replacement() {
+    let (_temp, cfg) = fixture();
+    let index = cfg.archive_db.as_ref().unwrap();
+    let native = Archive::motion_reader(&cfg).unwrap();
+    let imported = Archive::imported_reader(&cfg).unwrap();
+    let same = Archive::imported_reader(&cfg).unwrap();
+    assert!(!native.same_archive(&imported));
+    fs::rename(index, index.with_extension("old")).unwrap();
+    Connection::open(index)
+        .unwrap()
+        .execute_batch("CREATE TABLE replacement(i)")
+        .unwrap();
+    assert!(imported.same_archive(&same));
+    assert!(!native.same_archive(&Archive::motion_reader(&cfg).unwrap()));
+    assert!(!imported.same_archive(&Archive::imported_reader(&cfg).unwrap()));
+}
+
+#[test]
+fn wal_commits_do_not_change_archive_identity() {
+    let (_temp, cfg) = fixture();
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap()).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let before = Archive::open(&cfg).unwrap();
+    db.execute(
+        "INSERT INTO event VALUES ('extra','gate','person',310,314)",
+        [],
+    )
+    .unwrap();
+    let after = Archive::open(&cfg).unwrap();
+    assert!(before.same_archive(&after));
+    assert_eq!(after.events.len(), before.events.len() + 1);
+}
+
+#[test]
 fn opening_a_missing_index_does_not_create_one() {
     let (temp, mut cfg) = fixture();
     let absent = temp.path().join("missing.db");

@@ -1,6 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, FileControl, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -255,11 +255,20 @@ impl StreamScope {
     }
 }
 
+/// Identity of both handles pinned by one scan. Normal commits, including
+/// WAL writes, can change the index contents without replacing the catalog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveIdentity {
+    native: bool,
+    directory: (u64, u64),
+    catalog: (u64, u64),
+}
+
 pub struct Archive {
     db: Connection,
     root: PathBuf,
     directory: File,
-    native: bool,
+    identity: ArchiveIdentity,
     motion_listing: bool,
     stream: Option<StreamScope>,
     pub events: Vec<Event>,
@@ -336,33 +345,67 @@ fn grouped_motion_sql(filter: &str) -> String {
 }
 
 impl Archive {
-    fn native_index(cfg: &Config) -> Result<(PathBuf, File, Connection)> {
-        let root = cfg.native_store()?.canonicalize()?;
+    fn reader(cfg: &Config, native: bool) -> Result<Self> {
+        let root = if native {
+            cfg.native_store()?
+        } else {
+            cfg.recordings.as_deref().context("No media directory")?
+        }
+        .canonicalize()?;
         let directory = File::open(&root)?;
         let pinned = directory.metadata()?;
-        cfg.check_store_device(pinned.dev())?;
-        let index = root.join("index.db");
+        let index = if native {
+            cfg.check_store_device(pinned.dev())?;
+            root.join("index.db")
+        } else {
+            // Existing imports may use a symlink to an external catalog.
+            cfg.archive_db
+                .as_ref()
+                .context("No archive")?
+                .canonicalize()?
+        };
         let info = index.symlink_metadata()?;
         ensure!(
-            info.is_file() && info.dev() == pinned.dev(),
+            info.is_file() && (!native || info.dev() == pinned.dev()),
             "Invalid recording index"
         );
         let db = Connection::open_with_flags(
-            index,
+            &index,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        // Ask SQLite to check its actual open file. Stat alone could miss a
+        // swap during open. Capture the identity now, never on a later lookup.
+        let mut moved = 1;
+        db.file_control(rusqlite::DEFAULT_NAME, FileControl::HasMoved(&mut moved))?;
+        let catalog = index.symlink_metadata()?;
+        ensure!(
+            moved == 0 && (catalog.dev(), catalog.ino()) == (info.dev(), info.ino()),
+            "Recording index changed while opening"
+        );
         let current = root.metadata()?;
         ensure!(
             (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
             "Recording store changed while opening the index"
         );
-        Ok((root, directory, db))
+        Ok(Self {
+            db,
+            root,
+            directory,
+            identity: ArchiveIdentity {
+                native,
+                directory: (pinned.dev(), pinned.ino()),
+                catalog: (info.dev(), info.ino()),
+            },
+            motion_listing: native,
+            stream: None,
+            events: Vec::new(),
+        })
     }
 
     /// A store may retain playable motion events after switching to continuous recording.
     pub fn has_motion_index(cfg: &Config) -> bool {
-        Self::native_index(cfg).is_ok_and(|(_, _, db)| {
-            db.query_row(
+        Self::motion_reader(cfg).is_ok_and(|reader| {
+            reader.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='motion_events' AND type IN ('view','table'))",
                 [],
                 |row| row.get::<_, bool>(0),
@@ -412,28 +455,17 @@ impl Archive {
         Self::read(cfg, native, listing, Scope::Web { camera, limit, at })
     }
 
-    /// Compare pinned directories across scans without resolving a path again.
-    pub fn identity(&self) -> Option<(bool, u64, u64)> {
-        let dir = self.directory.metadata().ok()?;
-        Some((self.native, dir.dev(), dir.ino()))
+    pub fn identity(&self) -> ArchiveIdentity {
+        self.identity
     }
 
     pub fn same_archive(&self, other: &Self) -> bool {
-        matches!((self.identity(), other.identity()), (Some(a), Some(b)) if a == b)
+        self.identity == other.identity
     }
 
     /// Open a read-only handle for targeted lookups without scanning all events.
     pub fn motion_reader(cfg: &Config) -> Result<Self> {
-        let (root, directory, db) = Self::native_index(cfg)?;
-        Ok(Self {
-            db,
-            root,
-            directory,
-            native: true,
-            motion_listing: true,
-            stream: None,
-            events: Vec::new(),
-        })
+        Self::reader(cfg, true)
     }
 
     /// Recreate the web catalog's scope for each range request. Desktop
@@ -447,29 +479,13 @@ impl Archive {
 
     /// Byte-range requests only need the pinned archive and the selected clip.
     pub fn imported_reader(cfg: &Config) -> Result<Self> {
-        let root = cfg
-            .recordings
-            .as_ref()
-            .context("No media directory")?
-            .canonicalize()?;
-        let directory = File::open(&root)?;
-        let index = cfg.archive_db.as_ref().context("No archive")?;
-        let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(Self {
-            db,
-            root,
-            directory,
-            native: false,
-            motion_listing: false,
-            stream: None,
-            events: Vec::new(),
-        })
+        Self::reader(cfg, false)
     }
 
     /// Inspect the first twenty seconds. The second segment's keyframe
     /// usually clears motion pre-roll.
     pub fn preview(&self, cam: &Camera, event: &Event) -> Result<File> {
-        ensure!(self.native, "Native archive required");
+        ensure!(self.identity.native, "Native archive required");
         let until = event
             .start
             .saturating_add(20)
@@ -601,7 +617,7 @@ impl Archive {
     fn open_media(&self, path: &Path, flags: OFlag) -> Result<File> {
         let relative = path.strip_prefix(&self.root)?;
         let mut resolve = ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_MAGICLINKS;
-        if self.native {
+        if self.identity.native {
             resolve |= ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS;
         }
         let how = OpenHow::new()
@@ -609,7 +625,7 @@ impl Archive {
             .resolve(resolve);
         let file = match openat2(&self.directory, relative, how) {
             Ok(fd) => File::from(fd),
-            Err(nix::errno::Errno::EXDEV) if !self.native => {
+            Err(nix::errno::Errno::EXDEV) if !self.identity.native => {
                 // BENEATH rejects even a contained absolute symlink. Read the
                 // final link without following it, then resolve its suffix from
                 // the same pinned directory with all original checks in force.
@@ -624,7 +640,7 @@ impl Archive {
             }
             Err(err) => return Err(err.into()),
         };
-        if !self.native {
+        if !self.identity.native {
             // Relative links may point to another MP4 below the pinned directory.
             // Check the resolved descriptor, never the configured directory name.
             let target = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
@@ -696,13 +712,13 @@ impl Archive {
         );
         if let Some(key) = &clip.journal {
             ensure!(
-                self.native && self.published(key, clip, &now)? == Some(true),
+                self.identity.native && self.published(key, clip, &now)? == Some(true),
                 "Motion clip is no longer published"
             );
         }
         if let Some((camera, path)) = &clip.imported {
             ensure!(
-                !self.native
+                !self.identity.native
                     && self.db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
                      AND start_time=?3 AND end_time=?4)",
@@ -751,7 +767,7 @@ impl Archive {
         grouped: bool,
         motion: bool,
     ) -> Result<Vec<Clip>> {
-        let journal = self.native && self.has_table("motion_clips")?;
+        let journal = self.identity.native && self.has_table("motion_clips")?;
         if let Some(stream) = &self.stream {
             ensure!(*stream == StreamScope::new(cam), "Unexpected camera stream");
             if !journal || !self.has_table("motion_origins")? {
@@ -792,7 +808,7 @@ impl Archive {
             if !start.is_finite()
                 || !end.is_finite()
                 || start >= end
-                || (self.native && !path.extension().is_some_and(|e| e == "mp4"))
+                || (self.identity.native && !path.extension().is_some_and(|e| e == "mp4"))
             {
                 continue;
             }
@@ -809,7 +825,7 @@ impl Archive {
                 end,
                 identity,
                 journal: None,
-                imported: (!self.native).then(|| (cam.id.clone(), indexed.clone())),
+                imported: (!self.identity.native).then(|| (cam.id.clone(), indexed.clone())),
             };
             if journal {
                 let key = MotionKey {

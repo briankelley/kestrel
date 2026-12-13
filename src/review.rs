@@ -84,7 +84,7 @@ fn seek_target(
             if backwards && start > when && previous.is_some() {
                 return previous;
             }
-            let offset = (when - start).clamp(0., (end - start - 0.1).max(0.));
+            let offset = (when - start).max(0.);
             return Some((index, offset));
         }
         if end > furthest {
@@ -116,6 +116,16 @@ struct Playback {
     paused: bool,
     finished: bool,
 }
+
+// After a failed refresh, playback may still have the previous clips. Only
+// a successful read of the displayed result makes those clips exportable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipList {
+    Unavailable,
+    Refreshing,
+    Ready,
+}
+
 impl Playback {
     fn next_clip(&self) -> Option<(usize, f64)> {
         let rest = self.active + 1;
@@ -130,7 +140,7 @@ pub struct Review {
     weak: Weak<Self>,
     archive: RefCell<Option<Index>>,
     reader: Reader,
-    refreshing_clips: Cell<bool>,
+    clip_list: Cell<ClipList>,
     footage: bool,
     cfg: Rc<Config>,
     holder: BoxUi,
@@ -146,6 +156,7 @@ pub struct Review {
     refresh: Button,
     scanning: RefCell<Option<glib::JoinHandle<()>>>,
     scan_gate: Arc<tokio::sync::Semaphore>,
+    preview_gate: Arc<tokio::sync::Semaphore>,
     grid_filters: RefCell<Option<Filters>>,
     context: Cell<Option<usize>>,
     bookmarks: RefCell<std::collections::HashMap<Option<usize>, (bool, Event)>>,
@@ -310,7 +321,7 @@ impl Review {
             weak: weak.clone(),
             archive: RefCell::new(archive.map(Index::new)),
             reader: Reader::default(),
-            refreshing_clips: Cell::new(false),
+            clip_list: Cell::new(ClipList::Unavailable),
             footage,
             cfg,
             holder,
@@ -326,6 +337,7 @@ impl Review {
             refresh,
             scanning: RefCell::new(None),
             scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            preview_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             grid_filters: RefCell::new(None),
             context: Cell::new(None),
             bookmarks: RefCell::default(),
@@ -550,6 +562,12 @@ impl Review {
         self.updating.set(true);
         self.which
             .set_active(Some(filters.camera.map_or(0, |i| i as u32 + 1)));
+        // Remember an explicit recorder request even if the worker cannot
+        // start. Retry must not inherit an earlier imported selection.
+        if filters.native == Some(true) && !self.source.set_active_id(Some("native")) {
+            self.source.append(Some("native"), "Kestrel");
+            self.source.set_active_id(Some("native"));
+        }
         self.hours.set_active(Some(filters.hour.unwrap_or(0)));
         self.updating.set(false);
         let gate = self.scan_gate.clone();
@@ -613,10 +631,13 @@ impl Review {
         };
         self.updating.set(true);
         self.source.remove_all();
-        if scan.native {
+        if scan.native || scan.use_native {
             self.source.append(
                 Some("native"),
-                if self.footage {
+                if scan.use_native && archive.is_none() {
+                    self.refresh.set_label("Retry");
+                    "Kestrel unavailable"
+                } else if self.footage {
                     "Kestrel"
                 } else {
                     "Kestrel motion"
@@ -626,7 +647,8 @@ impl Review {
         if scan.imported {
             self.source.append(Some("import"), "Frigate archive");
         }
-        self.source.set_visible(scan.native && scan.imported);
+        self.source
+            .set_visible((scan.native || scan.use_native) && scan.imported);
         self.source
             .set_active_id(Some(if scan.use_native { "native" } else { "import" }));
         self.previews.replace(Previews::new(&mut scan));
@@ -707,15 +729,17 @@ impl Review {
         self.range
             .set_text(&format!("{} – {} of {}", first + 1, end, count));
         let db = self.archive.borrow();
+        let native = self.source.active_id().as_deref() == Some("native");
         let Some(a) = db.as_ref() else {
-            self.blank(if self.footage {
+            self.blank(if native {
+                "Kestrel archive unavailable"
+            } else if self.footage {
                 "No footage indexed"
             } else {
                 "No event archive configured"
             });
             return;
         };
-        let native = self.source.active_id().as_deref() == Some("native");
         let native_events = !self.footage && native;
         for (index, &n) in visible.iter().skip(first).take(PAGE).enumerate() {
             let e = &a.events[n];
@@ -780,8 +804,11 @@ impl Review {
     pub fn refresh(&self) {
         self.load_library(true);
     }
+    fn can_save(&self) -> bool {
+        self.clip_list.get() == ClipList::Ready && !self.copies.busy()
+    }
     pub fn save_copy(&self) {
-        if self.copies.busy() {
+        if !self.can_save() {
             return;
         }
         let p = self.player.borrow();
@@ -858,7 +885,7 @@ impl Review {
     }
     fn reset_playback(&self) {
         self.reader.cancel();
-        self.refreshing_clips.set(false);
+        self.clip_list.set(ClipList::Unavailable);
         self.timeline.clear();
         self.scale.set_sensitive(false);
         self.save.set_sensitive(false);
@@ -877,7 +904,10 @@ impl Review {
     fn select(&self, n: usize, refresh: bool) {
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
-        if !refresh {
+        if refresh {
+            self.clip_list.set(ClipList::Refreshing);
+            self.save.set_sensitive(false);
+        } else {
             self.reset_playback();
             self.name.set_text("Opening recording…");
         }
@@ -887,7 +917,6 @@ impl Review {
         let footage = self.footage;
         let native = self.source.active_id().as_deref() == Some("native");
         let weak = self.weak.clone();
-        self.refreshing_clips.set(refresh);
         self.reader.request(
             a,
             move |archive| Selection::read(archive, &cam, event, footage, native, refresh),
@@ -899,7 +928,7 @@ impl Review {
         );
     }
     fn selected_clips(&self, result: Option<Selection>) {
-        let refresh = self.refreshing_clips.replace(false);
+        let refresh = self.clip_list.replace(ClipList::Unavailable) == ClipList::Refreshing;
         let Some(Selection {
             event: e,
             mut clips,
@@ -939,6 +968,7 @@ impl Review {
         self.scale.set_sensitive(true);
         self.play.set_sensitive(true);
         if refresh && self.reconcile(&mut clips) {
+            self.clip_list.set(ClipList::Ready);
             return;
         }
         self.scale.set_value(0.);
@@ -949,6 +979,7 @@ impl Review {
             p.paused = false;
             p.zoom = Zoom::default();
         }
+        self.clip_list.set(ClipList::Ready);
         if refresh {
             self.show_clip(index, offset);
         } else {
@@ -1007,7 +1038,7 @@ impl Review {
             p.seek = Some(offset);
             // Let the pending refresh reconcile this target with the latest
             // clips, even if a segment ends or we scrub across a boundary.
-            if self.refreshing_clips.get() {
+            if self.clip_list.get() == ClipList::Refreshing {
                 return;
             }
             p.clips[i].clone()
@@ -1130,17 +1161,19 @@ impl Review {
     }
     fn poll_previews(&self) -> bool {
         self.archive.borrow().as_ref().is_some_and(|archive| {
-            self.previews
-                .borrow_mut()
-                .tick(&self.list, &self.scroll, &archive.events)
+            self.previews.borrow_mut().tick(
+                &self.list,
+                &self.scroll,
+                &archive.events,
+                &self.preview_gate,
+            )
         })
     }
     pub fn tick(self: &Rc<Self>) {
         if !self.open.get() {
             return;
         }
-        self.save
-            .set_sensitive(!self.copies.busy() && !self.player.borrow().clips.is_empty());
+        self.save.set_sensitive(self.can_save());
         // The wall's 125 ms health checks should not limit thumbnail delivery.
         // Stop the fast poll as soon as visible rows have been filled.
         if !self.preview_polling.get() && self.poll_previews() {
@@ -1230,6 +1263,10 @@ mod tests {
         assert_eq!(seek_target(parts.into_iter(), 25., false), Some((3, 0.)));
         assert_eq!(seek_target(parts.into_iter(), 25., true), Some((2, 4.9)));
         assert_eq!(seek_target(parts.into_iter(), 39., false), Some((3, 3.9)));
+        assert_eq!(
+            seek_target([(0., 0.125)].into_iter(), 0.100, false),
+            Some((0, 0.100))
+        );
         assert_eq!(
             seek_target([(1., 1.04)].into_iter(), 1.04, false),
             Some((0, 0.))
