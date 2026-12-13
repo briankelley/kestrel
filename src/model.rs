@@ -48,6 +48,13 @@ pub fn stream_identity(cam: &Camera) -> String {
 }
 
 impl Config {
+    /// Resolve once, before loading, so retargeting a launch link cannot
+    /// silently switch the running process to a different set of sidecars.
+    pub fn resolve(path: &Path) -> Result<PathBuf> {
+        path.canonicalize()
+            .context("Cannot locate the camera configuration")
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let data = std::fs::read_to_string(path).context("Cannot open the camera configuration")?;
         Self::parse(&data)

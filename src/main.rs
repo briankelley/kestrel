@@ -65,7 +65,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     };
     let samples = options.samples;
-    let path = options.path;
+    let path = Config::resolve(&options.path)?;
     let cfg = Rc::new(Config::load(&path)?);
     if !samples {
         cfg.check_transport()?;
@@ -431,7 +431,7 @@ fn main() -> anyhow::Result<()> {
     wall.select(None);
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
     let preferences = default_path.with_file_name("view.toml");
-    if path == default_path {
+    if options.path == default_path {
         wall.restore_view(&preferences, recording.then(|| monitor.borrow()).as_deref());
     }
     let wa = wall.clone();
@@ -454,7 +454,7 @@ fn main() -> anyhow::Result<()> {
     });
     gtk::main();
     window.hide();
-    if path == default_path {
+    if options.path == default_path {
         wall.save_view(&preferences, recording.then(|| monitor.borrow()).as_deref());
     }
     review.leave();

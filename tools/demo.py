@@ -229,7 +229,24 @@ def run(args, root):
     if args.test_restart:
         return restart(target / "kestrel-record", cfg)
     loop = GLib.MainLoop()
-    app = subprocess.Popen([target / ("kestrel-record" if args.test_recorder else "kestrel"), cfg])
+    launch = cfg
+    if args.test_zones:
+        launch = root / "active.toml"
+        launch.symlink_to(cfg)
+        # Simulate an operator switching to another deployment. Camera IDs
+        # and streams match but the successor has no motion masks. A running
+        # recorder must still follow updates to the original settings.
+        successor = root / "successor.toml"
+        successor.write_bytes(cfg.read_bytes())
+
+        def retarget():
+            link = root / "swap.toml"
+            link.symlink_to(successor)
+            link.replace(launch)
+            return False
+
+        GLib.timeout_add_seconds(8, retarget)
+    app = subprocess.Popen([target / ("kestrel-record" if args.test_recorder else "kestrel"), launch])
     viewer = None
 
     def stop():

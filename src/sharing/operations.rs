@@ -69,6 +69,11 @@ pub(super) fn run(path: &Path, cfg: &Config, action: Action) -> Result<Outcome> 
     const RELOAD: &str = "Camera configuration changed or unavailable. Reopen the viewer.";
     const READ: &str = "Cannot read the accounts. Check profile files and their permissions.";
     let config = path.canonicalize().map_err(|_| RELOAD)?;
+    // The viewer passes its resolved startup path. Reject a replacement
+    // link even when both destinations happen to list the same streams.
+    if config != path {
+        return Err(RELOAD);
+    }
     let disk = Config::load(&config).map_err(|_| RELOAD)?;
     if !disk
         .camera
@@ -150,6 +155,16 @@ mod tests {
         let second = run(&path, &cfg, grant()).unwrap().key.unwrap();
         assert!(key.exists() && second.exists() && key != second);
         assert!(run(&path, &cfg, Action::Revoke(viewer)).is_err());
+    }
+
+    #[test]
+    fn replaced_configuration_path_cannot_switch_account_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let other = temp.path().join("replacement.toml");
+        fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(other, &path).unwrap();
+        assert!(run(&path, &cfg, Action::Refresh).is_err());
     }
 
     #[test]

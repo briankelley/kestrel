@@ -432,6 +432,7 @@ impl Capture {
 
 struct Source {
     cam: Camera,
+    zone_path: PathBuf,
     feed: Option<Capture>,
     retry: Instant,
     mux_retry: Duration,
@@ -467,8 +468,8 @@ impl Source {
         }
     }
 
-    fn reload(&mut self, path: &Path) {
-        match zones::load(&zones::camera_path(path, &self.cam)) {
+    fn reload(&mut self) {
+        match zones::load(&self.zone_path) {
             Ok(settings) => {
                 if let Some(m) = self.feed.as_ref().and_then(|f| f.motion.as_ref()) {
                     m.configure(&settings);
@@ -495,7 +496,7 @@ fn main() -> Result<()> {
     let Some(options) = kestrel_wall::options::Program::Recorder.options()? else {
         return Ok(());
     };
-    let path = options.path;
+    let path = Config::resolve(&options.path)?;
     let cfg = Config::load(&path)?;
     if options.check_store {
         let store = Store::open(&cfg, true)?;
@@ -543,6 +544,7 @@ fn main() -> Result<()> {
         .iter()
         .map(|c| Source {
             cam: c.clone(),
+            zone_path: zones::camera_path(&path, c),
             feed: None,
             retry: Instant::now(),
             mux_retry: RETRY,
@@ -603,7 +605,7 @@ fn main() -> Result<()> {
             let connecting =
                 s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
             if cfg.motion_only && (refresh || connecting) {
-                s.reload(&path);
+                s.reload();
             }
             if connecting {
                 match Capture::connect(&cfg, &s.cam, &store.media, &s.settings) {

@@ -44,7 +44,8 @@ pub struct Wall {
     pub nav: BoxUi,
     pub focus: Cell<Option<usize>>,
     pub editor: Rc<Editor>,
-    config_path: PathBuf,
+    zone_paths: Vec<PathBuf>,
+    activity: Option<kestrel_wall::activity::Address>,
     previous: Cell<Option<usize>>,
     screen: Rc<Screen>,
     cfg: Rc<Config>,
@@ -183,7 +184,12 @@ impl Wall {
             view,
             grid,
             editor,
-            config_path,
+            zone_paths: cfg
+                .camera
+                .iter()
+                .map(|cam| kestrel_wall::zones::camera_path(&config_path, cam))
+                .collect(),
+            activity: kestrel_wall::activity::Address::new(&config_path, &cfg).ok(),
             previous: Cell::new(None),
             tiles: RefCell::new(tiles),
             focus: Cell::new(None),
@@ -296,17 +302,12 @@ impl Wall {
             feed.editing(true);
         }
         let probe = if self.cfg.motion_only && !self.sample {
-            kestrel_wall::activity::Address::new(&self.config_path, &self.cfg)
-                .and_then(|a| a.probe(i))
-                .ok()
+            self.activity.as_ref().and_then(|a| a.probe(i).ok())
         } else {
             None
         };
-        self.editor.open(
-            &cam.name,
-            kestrel_wall::zones::camera_path(&self.config_path, cam),
-            probe,
-        );
+        self.editor
+            .open(&cam.name, self.zone_paths[i].clone(), probe);
     }
 
     pub fn finish_edit(&self, save: bool) {
