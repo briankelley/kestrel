@@ -189,13 +189,15 @@ def restart(binary, cfg):
                     else:
                         raise TimeoutError("Missing committed motion clips from test recorder")
                     if crash:
-                        before = fingerprints(store, rows)
                         child.kill()
                     else:
                         child.terminate()
                     status = child.wait(timeout=15)
                     if status != (-signal.SIGKILL if crash else 0):
                         raise RuntimeError(f"Unexpected test recorder exit ({status})")
+                    if crash:
+                        # Include commits that completed between readiness and SIGKILL.
+                        before = fingerprints(store, published(store))
                 finally:
                     if child.poll() is None:
                         child.kill()

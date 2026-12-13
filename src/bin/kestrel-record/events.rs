@@ -192,7 +192,12 @@ fn retire(
     let held = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd()))
         .join(path.file_name().context("Missing motion filename")?);
     let moved = match (observed, identify(&held)?) {
-        (Identity::Missing, Identity::Missing) => return Ok(true),
+        (Identity::Missing, Identity::Missing) => {
+            // The previous writer may have unlinked the retired entry but
+            // stopped before persisting that change. Keep the journal on error.
+            dir.sync_all()?;
+            return Ok(true);
+        }
         (Identity::Missing, Identity::Owned) if authorized => false, // interrupted move
         (Identity::Owned, Identity::Missing) if authorized => {
             if !move_exclusive(path, &held)? {

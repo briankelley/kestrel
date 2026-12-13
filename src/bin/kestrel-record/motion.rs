@@ -167,6 +167,7 @@ type Buffers = Arc<Mutex<HashMap<PathBuf, (File, PathBuf)>>>;
 struct Pending {
     retry_since: Option<Instant>,
     start: f64,
+    end: f64,
     segment: Segment,
     file: File,
 }
@@ -240,7 +241,7 @@ impl Motion {
         (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some(d.changes)
     }
 
-    pub fn push(&mut self, start: f64, mut segment: Segment) -> Result<()> {
+    pub fn push(&mut self, start: f64, duration: f64, mut segment: Segment) -> Result<()> {
         ensure!(
             self.waiting.len() < MAX_WAITING,
             "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
@@ -255,6 +256,7 @@ impl Motion {
         self.waiting.push_back(Pending {
             retry_since: None,
             start,
+            end: start + duration,
             segment,
             file,
         });
@@ -279,7 +281,8 @@ impl Motion {
             // Fragment closure follows the muxer. A delayed decoder can still
             // report motion within the pre-roll window long after that close.
             // Compare timestamps from the same stream, never host elapsed time.
-            let end = front.start + (front.segment.end - front.segment.start);
+            // Wall timestamps lose sub-microsecond precision at modern epochs.
+            let end = front.end;
             let (hit, analyzed) = {
                 let detector = self
                     .detector
@@ -513,6 +516,7 @@ mod tests {
         Ok(Pending {
             retry_since: None,
             start,
+            end: start + 10.,
             segment: Segment {
                 path: format!("synthetic-{start}.part").into(),
                 start: start + 100.,
@@ -553,6 +557,35 @@ mod tests {
     }
 
     #[test]
+    fn fractional_pre_roll_boundary_is_not_rounded_by_epoch_time() -> Result<()> {
+        let mut motion = synthetic();
+        let mut clip = pending(0.)?;
+        clip.segment.start = 1_800_000_000.;
+        clip.segment.end = clip.segment.start + 10.1;
+        assert!(clip.segment.end - clip.segment.start < 10.1);
+        motion.buffers.lock().unwrap().insert(
+            clip.segment.path.clone(),
+            (clip.file, clip.segment.path.clone()),
+        );
+        motion.push(0., 10.1, clip.segment)?;
+        let mut saved = Vec::new();
+        for (time, pixel) in [(13.1, 0), (14.1, 255), (15.1, 0)] {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[pixel; PIXELS], time);
+            motion.flush_to(false, |segment, _| {
+                saved.push(segment.start);
+                Ok(None)
+            })?;
+        }
+        assert_eq!(saved, [1_800_000_000.]);
+        assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
     fn delayed_poll_can_drain_a_burst_of_analyzed_fragments() -> Result<()> {
         let mut motion = synthetic();
         motion.detector.lock().unwrap().observe(&[0; PIXELS], 140.);
@@ -564,7 +597,7 @@ mod tests {
                 (clip.file, clip.segment.path.clone()),
             );
             motion.flush_to(false, |_, _| panic!("Still image"))?;
-            motion.push(start, clip.segment)?;
+            motion.push(start, 10., clip.segment)?;
         }
         assert_eq!(motion.waiting.len(), 1);
         motion.flush_to(false, |_, _| panic!("Still image"))?;
@@ -621,7 +654,7 @@ mod tests {
         for i in 1..MAX_WAITING {
             motion.waiting.push_back(pending(i as f64)?);
         }
-        let error = motion.push(50., pending(50.)?.segment).unwrap_err();
+        let error = motion.push(50., 10., pending(50.)?.segment).unwrap_err();
         assert!(error.to_string().contains("buffer full"));
         assert_eq!(motion.waiting.len(), MAX_WAITING);
         Ok(())

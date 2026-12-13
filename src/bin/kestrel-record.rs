@@ -335,6 +335,7 @@ impl Capture {
                             motion.flush(output.motion()?, cam, false)?;
                             motion.push(
                                 start,
+                                length,
                                 motion::Segment {
                                     path,
                                     start: wall,

@@ -710,7 +710,7 @@ impl Archive {
             if !start.is_finite()
                 || !end.is_finite()
                 || start >= end
-                || !path.extension().is_some_and(|e| e == "mp4")
+                || (self.native && !path.extension().is_some_and(|e| e == "mp4"))
             {
                 continue;
             }
@@ -1047,7 +1047,7 @@ mod tests {
         fs::write(root.join("first.mp4"), b"first")?;
         fs::write(root.join("second.mp4"), b"wrong")?;
         fs::write(root.join("other.txt"), b"private")?;
-        symlink("first.mp4", root.join("alias.mp4"))?;
+        symlink("first.mp4", root.join("alias"))?;
         symlink("other.txt", root.join("invalid.mp4"))?;
         symlink(root.join("first.mp4"), root.join("absolute.mp4"))?;
         fs::write(temp.path().join("outside.mp4"), b"outside")?;
@@ -1060,7 +1060,7 @@ mod tests {
              CREATE TABLE motion_clips(unrelated);
              INSERT INTO recordings VALUES
                  ('gate','/media/frigate/recordings/first.mp4',100,110),
-                 ('gate','alias.mp4',110,120),
+                 ('gate','alias',110,120),
                  ('gate','invalid.mp4',120,130),
                  ('gate','absolute.mp4',130,140),
                  ('gate','outside.mp4',140,150),
