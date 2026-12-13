@@ -1,6 +1,6 @@
 # Kestrel
 
-Kestrel is a native Linux camera wall and recorder written in Rust. Open it to watch RTSP cameras, double-click a tile to focus, or switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
+Kestrel is a native Linux camera wall and recorder written in Rust. Click a tile to see that camera full screen. Scroll over a detail to zoom in, or click again to return to the wall. Switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
 
 The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording.
 
@@ -35,11 +35,14 @@ kestrel                         # Live wall with the default config
 kestrel /path/to/cameras.toml   # Use another config
 ```
 
-GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. The footer reports the decoder in use. Check NVIDIA support with `gst-inspect-1.0 nvh264dec` and `gst-inspect-1.0 nvh265dec`. Software decoding is available when the plugins are absent.
+GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. The footer reports the decoder in use. Check NVIDIA support with `gst-inspect-1.0 nvh264dec` and `gst-inspect-1.0 nvh265dec`. The wall also uses `gltransformation` for GPU zoom. Software decoding and cropping are available when the plugins are absent.
+
+Zoom follows the pointer in both the grid and full screen. Each camera keeps its own zoom while you switch views. Scroll down to return to the whole frame. Zoom only changes the picture in the viewer. Recordings keep the entire frame.
 
 | Control | Action |
 | --- | --- |
-| Double-click a tile | Focus or return to the grid |
+| Click a tile | Open that camera full screen or return to the grid |
+| Scroll up / down | Zoom the camera under the pointer in or out (1× to 8×) |
 | 1–9, 0 | Focus cameras 1–10 |
 | G | Switch between two ten-camera layouts |
 | H | Show or hide camera labels |

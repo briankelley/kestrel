@@ -512,6 +512,7 @@ impl Review {
             &self.cfg,
             &self.cfg.camera[p.camera],
             Some(&p.clips[i].path),
+            false,
         ) else {
             drop(p);
             self.blank("Cannot open video");

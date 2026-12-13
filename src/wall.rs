@@ -1,5 +1,5 @@
-use crate::{model::*, video::*, widgets::*};
-use gtk::{prelude::*, Align, Box as BoxUi, Button, Label};
+use crate::{model::*, video::*, widgets::*, Screen, ScreenMode};
+use gtk::{gdk, prelude::*, Align, Box as BoxUi, Button, Label};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -17,6 +17,7 @@ struct Tile {
     shell: gtk::EventBox,
     holder: BoxUi,
     badge: BoxUi,
+    name: Label,
     waiting: Label,
     sample: Option<PathBuf>,
     feed: Option<Feed>,
@@ -32,6 +33,7 @@ pub struct Wall {
     pub layout_button: Button,
     pub nav: BoxUi,
     pub focus: Cell<Option<usize>>,
+    screen: Rc<Screen>,
     cfg: Rc<Config>,
     grid: gtk::Grid,
     tiles: RefCell<Vec<Tile>>,
@@ -40,7 +42,7 @@ pub struct Wall {
     labels: Cell<bool>,
 }
 impl Wall {
-    pub fn new(cfg: Rc<Config>, samples: Vec<PathBuf>) -> Rc<Self> {
+    pub fn new(cfg: Rc<Config>, samples: Vec<PathBuf>, screen: Rc<Screen>) -> Rc<Self> {
         let view = col(0);
         let grid = gtk::Grid::new();
         grid.set_column_homogeneous(true);
@@ -79,7 +81,11 @@ impl Wall {
             let shell = gtk::EventBox::new();
             shell.set_above_child(true);
             shell.set_visible_window(false);
-            shell.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
+            shell.add_events(
+                gdk::EventMask::BUTTON_PRESS_MASK
+                    | gdk::EventMask::SCROLL_MASK
+                    | gdk::EventMask::SMOOTH_SCROLL_MASK,
+            );
             let overlay = gtk::Overlay::new();
             class(&overlay, "tile");
             let base = col(0);
@@ -116,8 +122,9 @@ impl Wall {
             ));
             badge.set_no_show_all(true);
             badge.children()[0].show();
-            badge.add(&label(&cam.name, "name"));
-            badge.children()[1].show();
+            let name = label(&cam.name, "name");
+            badge.add(&name);
+            name.show();
             badge.set_halign(Align::Start);
             badge.set_valign(Align::End);
             badge.set_margin_start(10);
@@ -129,6 +136,7 @@ impl Wall {
                 shell,
                 holder,
                 badge,
+                name,
                 waiting,
                 sample: samples.get(i).cloned(),
                 feed: None,
@@ -142,6 +150,7 @@ impl Wall {
             grid,
             tiles: RefCell::new(tiles),
             focus: Cell::new(None),
+            screen,
             balanced: Cell::new(false),
             cfg,
             status,
@@ -155,17 +164,33 @@ impl Wall {
         for (i, t) in app.tiles.borrow().iter().enumerate() {
             let a = Rc::downgrade(&app);
             t.shell.connect_button_press_event(move |_, e| {
+                // GDK also emits a double/triple event after the ordinary press.
+                if e.event_type() != gdk::EventType::ButtonPress {
+                    return glib::Propagation::Stop;
+                }
                 if let Some(app) = a.upgrade() {
-                    if e.button() == 3 {
-                        app.select(None);
+                    match e.button() {
+                        1 if app.screen.mode.get() == ScreenMode::Window => {
+                            app.select(Some(i));
+                            app.screen.set(ScreenMode::Camera);
+                        }
+                        1 if app.focus.get().is_none() => app.select(Some(i)),
+                        1 | 3 => app.select(None),
+                        _ => {}
                     }
-                    if e.button() == 1 && e.event_type() == gtk::gdk::EventType::DoubleButtonPress {
-                        app.select(if app.focus.get() == Some(i) {
-                            None
-                        } else {
-                            Some(i)
-                        });
-                    }
+                }
+                glib::Propagation::Stop
+            });
+            let a = Rc::downgrade(&app);
+            t.shell.connect_scroll_event(move |_, e| {
+                let steps = match e.direction() {
+                    gdk::ScrollDirection::Up => 1.0,
+                    gdk::ScrollDirection::Down => -1.0,
+                    gdk::ScrollDirection::Smooth => -e.delta().1,
+                    _ => 0.0,
+                };
+                if let Some(app) = a.upgrade() {
+                    app.zoom(i, steps, e.position());
                 }
                 glib::Propagation::Stop
             });
@@ -190,11 +215,27 @@ impl Wall {
         });
         app
     }
+    fn zoom(&self, i: usize, steps: f64, pointer: (f64, f64)) {
+        let mut tiles = self.tiles.borrow_mut();
+        let tile = &mut tiles[i];
+        let Some(scale) = tile.feed.as_mut().and_then(|f| f.zoom(steps, pointer)) else {
+            return;
+        };
+        let name = &self.cfg.camera[i].name;
+        if scale > 1.0 {
+            tile.name.set_text(&format!("{name}  ·  {scale:.1}×"));
+        } else {
+            tile.name.set_text(name);
+        }
+    }
     pub fn select(&self, focus: Option<usize>) {
         if focus.is_some_and(|i| i >= self.cfg.camera.len()) {
             return;
         }
         self.focus.set(focus);
+        if focus.is_none() && self.screen.mode.get() == ScreenMode::Camera {
+            self.screen.set(ScreenMode::Window);
+        }
         self.nav.set_visible(focus.is_some());
         self.layout_button
             .set_visible(focus.is_none() && self.cfg.camera.len() == 10);
@@ -287,8 +328,9 @@ impl Wall {
             if t.feed.is_none() && !started && Instant::now() >= t.retry {
                 started = true;
                 let cam = &self.cfg.camera[i];
-                match Feed::new(&self.cfg, cam, t.sample.as_deref()) {
+                match Feed::new(&self.cfg, cam, t.sample.as_deref(), true) {
                     Ok(mut feed) => {
+                        t.name.set_text(&cam.name);
                         t.holder.pack_start(&feed.widget, true, true, 0);
                         feed.widget.show();
                         feed.start();

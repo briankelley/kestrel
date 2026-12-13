@@ -1,6 +1,8 @@
 use crate::model::{Camera, Config};
+use crate::zoom::{anchor, Zoom};
 use anyhow::{Context, Result};
 use gst::prelude::*;
+use gtk::prelude::WidgetExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,9 @@ pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
     sink: gst::Element,
+    transform: Option<gst::Element>,
+    zoom: Zoom,
+    square_pixels: bool,
     pub hw: bool,
     live: bool,
     frames: u64,
@@ -25,20 +30,26 @@ pub struct Feed {
 }
 
 impl Feed {
-    pub fn new(config: &Config, cam: &Camera, file: Option<&Path>) -> Result<Self> {
+    pub fn new(config: &Config, cam: &Camera, file: Option<&Path>, zoomable: bool) -> Result<Self> {
         let codec = &cam.codec;
         let hw = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
             && gst::ElementFactory::find("gtkglsink").is_some()
-            && gst::ElementFactory::find("glcolorconvert").is_some();
+            && gst::ElementFactory::find("glcolorconvert").is_some()
+            && (!zoomable || gst::ElementFactory::find("gltransformation").is_some());
         let input = if file.is_some() {
             "filesrc name=source ! qtdemux name=m m.video_0 ! queue".to_string()
         } else {
             kestrel_wall::stream::input(cam, false)
         };
+        let transform = match (zoomable, hw) {
+            (false, _) => "",
+            (true, true) => "gltransformation name=zoom ! ",
+            (true, false) => "videocrop name=zoom ! ",
+        };
         let decode = if hw {
-            format!("nv{codec}dec max-display-delay=0 ! video/x-raw(memory:GLMemory) ! glcolorconvert ! gtkglsink")
+            format!("nv{codec}dec max-display-delay=0 ! video/x-raw(memory:GLMemory) ! glcolorconvert ! {transform}gtkglsink")
         } else {
-            format!("avdec_{codec} ! videoconvert ! gtksink")
+            format!("avdec_{codec} ! videoconvert ! {transform}gtksink")
         };
         let description = format!(
             "{input} ! {codec}parse ! {decode} name=output sync={} enable-last-sample=false",
@@ -63,6 +74,9 @@ impl Feed {
         }
         let widget = sink.property::<gtk::Widget>("widget");
         Ok(Self {
+            transform: pipeline.by_name("zoom"),
+            zoom: Zoom::default(),
+            square_pixels: cam.force_square_pixels,
             pipeline,
             widget,
             sink,
@@ -72,6 +86,48 @@ impl Feed {
             last: Instant::now(),
             state: Health::Waiting,
         })
+    }
+    pub fn zoom(&mut self, steps: f64, pointer: (f64, f64)) -> Option<f64> {
+        let filter = self.transform.as_ref()?;
+        // Use the unmodified source dimensions even after a software crop.
+        let caps = filter.static_pad("sink")?.current_caps()?;
+        let video = caps.structure(0)?;
+        let w = video.get::<i32>("width").ok()?;
+        let h = video.get::<i32>("height").ok()?;
+        let mut aspect = w as f64 / h as f64;
+        if !self.square_pixels {
+            if let Ok(par) = video.get::<gst::Fraction>("pixel-aspect-ratio") {
+                if par.numer() > 0 {
+                    aspect *= par.numer() as f64 / par.denom() as f64;
+                }
+            }
+        }
+        let size = (
+            self.widget.allocated_width(),
+            self.widget.allocated_height(),
+        );
+        if !self.zoom.scroll(steps, anchor(pointer, size, aspect)) {
+            return None;
+        }
+        if self.hw {
+            let scale = self.zoom.scale() as f32;
+            let (x, y) = self.zoom.translation();
+            filter.set_properties(&[
+                ("scale-x", &scale),
+                ("scale-y", &scale),
+                ("translation-x", &x),
+                ("translation-y", &y),
+            ]);
+        } else {
+            let [left, right, top, bottom] = self.zoom.crop(w, h);
+            filter.set_properties(&[
+                ("left", &left),
+                ("right", &right),
+                ("top", &top),
+                ("bottom", &bottom),
+            ]);
+        }
+        Some(self.zoom.scale())
     }
     pub fn start(&mut self) {
         self.last = Instant::now();

@@ -3,11 +3,56 @@ mod review;
 mod video;
 mod wall;
 mod widgets;
+mod zoom;
 use gtk::{gdk, prelude::*};
 use model::{Archive, Config};
 use std::{cell::Cell, rc::Rc};
 use wall::Wall;
 use widgets::*;
+
+const WALL_HINTS: &str = "Click a camera for full screen     /     Scroll to zoom     /     H  Labels     /     Esc  Back";
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScreenMode {
+    Window,
+    Full,
+    // A tile opened from the desktop should return to the windowed grid.
+    Camera,
+}
+
+struct Screen {
+    window: gtk::Window,
+    top: gtk::Box,
+    bottom: gtk::Box,
+    button: gtk::Button,
+    mode: Cell<ScreenMode>,
+}
+
+impl Screen {
+    fn set(&self, mode: ScreenMode) {
+        if self.mode.replace(mode) == mode {
+            return;
+        }
+        let full = mode != ScreenMode::Window;
+        if full {
+            self.window.fullscreen();
+        } else {
+            self.window.unfullscreen();
+            self.window.maximize();
+        }
+        self.top.set_height_request(if full { 44 } else { 60 });
+        self.bottom.set_visible(!full);
+        self.button.set_label(if full {
+            "Exit full screen  ·  Esc"
+        } else {
+            "Full screen"
+        });
+        self.button
+            .set_image(Some(&icon(if full { "shrink" } else { "expand" }, 17)));
+        active(&self.button, full);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
         return Ok(());
@@ -68,7 +113,16 @@ fn main() -> anyhow::Result<()> {
     }
     active(&live, true);
     top.add(&tabs);
-    let wall = Wall::new(cfg.clone(), clips);
+    let bottom = row(13);
+    let full = button("expand", "Full screen", "Full screen  (F11)");
+    let screen = Rc::new(Screen {
+        window: window.clone(),
+        top: top.clone(),
+        bottom: bottom.clone(),
+        button: full.clone(),
+        mode: Cell::new(ScreenMode::Window),
+    });
+    let wall = Wall::new(cfg.clone(), clips, screen.clone());
     spacer(&top);
     top.add(&wall.nav);
     top.add(&wall.layout_button);
@@ -76,7 +130,6 @@ fn main() -> anyhow::Result<()> {
     let clock = label("", "clock");
     top.add(&clock);
     top.add(&divider());
-    let full = button("expand", "Full screen", "Full screen  (F11)");
     class(&full, "outline");
     top.add(&full);
     let window_controls = row(0);
@@ -94,7 +147,6 @@ fn main() -> anyhow::Result<()> {
     pages.add_named(&library.view, "recordings");
     pages.add_named(&review.view, "review");
     root.pack_start(&pages, true, true, 0);
-    let bottom = row(13);
     class(&bottom, "bottom");
     bottom.set_height_request(35);
     bottom.add(&wall.light);
@@ -102,37 +154,16 @@ fn main() -> anyhow::Result<()> {
     bottom.add(&divider());
     bottom.add(&wall.mode);
     spacer(&bottom);
-    let hints = label(
-        "Double-click to focus     /     H  Labels     /     F11  Full screen     /     Esc  Back",
-        "foot",
-    );
+    let hints = label(WALL_HINTS, "foot");
     bottom.add(&hints);
     root.pack_end(&bottom, false, false, 0);
-    let fullscreen = Rc::new(Cell::new(false));
     let toggle = {
-        let window = window.clone();
-        let fullscreen = fullscreen.clone();
-        let full = full.clone();
-        let top = top.clone();
-        let bottom = bottom.clone();
-        Rc::new(move || {
-            let f = !fullscreen.get();
-            fullscreen.set(f);
-            if f {
-                window.fullscreen();
-            } else {
-                window.unfullscreen();
-                window.maximize();
-            }
-            top.set_height_request(if f { 44 } else { 60 });
-            bottom.set_visible(!f);
-            full.set_label(if f {
-                "Exit full screen  ·  Esc"
-            } else {
-                "Full screen"
-            });
-            full.set_image(Some(&icon(if f { "shrink" } else { "expand" }, 17)));
-            active(&full, f);
+        let screen = screen.clone();
+        let wall = wall.clone();
+        Rc::new(move || match screen.mode.get() {
+            ScreenMode::Window => screen.set(ScreenMode::Full),
+            ScreenMode::Full => screen.set(ScreenMode::Window),
+            ScreenMode::Camera => wall.select(None),
         })
     };
     let t = toggle.clone();
@@ -145,6 +176,7 @@ fn main() -> anyhow::Result<()> {
         let review = review.clone();
         let library = library.clone();
         let recordings = recordings.clone();
+        let screen = screen.clone();
         let wall = wall.clone();
         let live = live.clone();
         let events = events.clone();
@@ -155,6 +187,9 @@ fn main() -> anyhow::Result<()> {
             active(&live, !show_events);
             pages.set_visible_child_name(page);
             if show_events {
+                if screen.mode.get() == ScreenMode::Camera {
+                    wall.select(None);
+                }
                 if page == "review" {
                     library.leave();
                     review.enter();
@@ -168,7 +203,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 review.leave();
                 library.leave();
-                hints.set_text("Double-click to focus     /     H  Labels     /     F11  Full screen     /     Esc  Back");
+                hints.set_text(WALL_HINTS);
                 wall.select(wall.focus.get());
             }
         })
@@ -188,7 +223,7 @@ fn main() -> anyhow::Result<()> {
         let rev = if lib.open.get() { &lib } else { &rev };
         match k {
             key::F11 => toggle(),
-            key::Escape if fullscreen.get() => toggle(),
+            key::Escape if screen.mode.get() != ScreenMode::Window => toggle(),
             key::Escape => {
                 set_page("live");
                 wa.select(None);
