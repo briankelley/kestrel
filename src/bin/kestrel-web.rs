@@ -484,7 +484,7 @@ async fn clip(
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let deadline = Instant::now() + compat::TIMEOUT;
-    let (file, filename, download) = open_before(deadline, move || {
+    open_before(deadline, move || {
         let _permit = permit;
         let (source, filename) = app
             .catalog
@@ -498,10 +498,11 @@ async fn clip(
         } else {
             source
         };
-        Ok((file, filename, download))
+        // Include file length and range preparation in the same deadline.
+        // Response-body reads are driven separately by the browser.
+        media::stream(file, &filename, &headers, download)
     })
-    .await?;
-    media::stream(file, &filename, &headers, download).await
+    .await
 }
 
 // Synchronous disk reads or GStreamer teardown may wait indefinitely even

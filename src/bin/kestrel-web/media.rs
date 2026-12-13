@@ -12,18 +12,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
-    io::SeekFrom,
+    io::{self, Read, Seek, SeekFrom},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
-    pin::Pin,
     sync::Mutex,
-    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf},
-    sync::OwnedSemaphorePermit,
-};
-use tokio_util::io::ReaderStream;
+use tokio::sync::OwnedSemaphorePermit;
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
@@ -254,35 +248,39 @@ fn span(range: &str, len: u64) -> Option<(u64, u64)> {
     (first <= last).then_some((first, last))
 }
 
-// ReaderStream drops this on EOF, read error or client disconnect, even
-// when the client cancels without polling the body once.
-struct Download {
-    file: tokio::fs::File,
-    _permit: OwnedSemaphorePermit,
+/// Read only on demand. Each blocking read owns the file and the slot together.
+/// If the client disconnects mid-read, the task keeps both until the I/O
+/// finishes. An idle or never-polled response releases them immediately.
+fn download_body<R: Read + Send + 'static>(
+    file: R,
+    bytes: u64,
+    permit: OwnedSemaphorePermit,
+) -> Body {
+    let state = (file, bytes, permit);
+    Body::from_stream(futures_util::stream::try_unfold(
+        state,
+        |(mut file, remaining, permit)| async move {
+            if remaining == 0 {
+                return Ok::<_, io::Error>(None);
+            }
+            tokio::task::spawn_blocking(move || {
+                let n = remaining.min(64 * 1024);
+                let mut data = vec![0; n as usize];
+                file.read_exact(&mut data)?;
+                Ok(Some((data, (file, remaining - n, permit))))
+            })
+            .await?
+        },
+    ))
 }
 
-impl AsyncRead for Download {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.file).poll_read(cx, buf)
-    }
-}
-
-pub async fn stream(
-    file: File,
+pub fn stream(
+    mut file: File,
     filename: &str,
     headers: &HeaderMap,
     permit: OwnedSemaphorePermit,
 ) -> Result<Response, StatusCode> {
-    let mut file = tokio::fs::File::from_std(file);
-    let len = file
-        .metadata()
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?
-        .len();
+    let len = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?.len();
     if len == 0 {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -303,7 +301,6 @@ pub async fn stream(
                 .into_response());
         };
         file.seek(SeekFrom::Start(first))
-            .await
             .map_err(|_| StatusCode::NOT_FOUND)?;
         size = last - first + 1;
         builder = builder
@@ -312,14 +309,7 @@ pub async fn stream(
     }
     builder
         .header(header::CONTENT_LENGTH, size)
-        .body(Body::from_stream(ReaderStream::with_capacity(
-            Download {
-                file,
-                _permit: permit,
-            }
-            .take(size),
-            64 * 1024,
-        )))
+        .body(download_body(file, size, permit))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -333,31 +323,87 @@ mod tests {
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let file = tempfile::NamedTempFile::new()?;
         std::fs::write(file.path(), b"bytes")?;
-        let open = async |headers: &HeaderMap| {
+        let open = |headers: &HeaderMap| {
             stream(
                 file.reopen().unwrap(),
                 "clip.mp4",
                 headers,
                 slots.clone().try_acquire_owned().unwrap(),
             )
-            .await
             .unwrap()
         };
-        let response = open(&HeaderMap::new()).await;
+        let response = open(&HeaderMap::new());
         assert_eq!(slots.available_permits(), 0);
         drop(response);
         assert_eq!(slots.available_permits(), 1);
 
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, "bytes=2-".parse()?);
-        let body = open(&headers).await.into_body();
+        let body = open(&headers).into_body();
         assert_eq!(slots.available_permits(), 0);
         assert_eq!(axum::body::to_bytes(body, 16).await?.as_ref(), b"tes");
         assert_eq!(slots.available_permits(), 1);
         headers.insert(header::RANGE, "bytes=99-".parse()?);
-        let response = open(&headers).await;
+        let response = open(&headers);
         assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_body_holds_slot_only_until_blocking_read_returns() -> Result<()> {
+        struct Stalled {
+            started: Option<tokio::sync::oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Read for Stalled {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.started.take().unwrap().send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                out.fill(1);
+                Ok(out.len())
+            }
+        }
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (release, block) = std::sync::mpsc::channel();
+        let body = download_body(
+            Stalled {
+                started: Some(started),
+                release: block,
+            },
+            256_000,
+            slots.clone().try_acquire_owned()?,
+        );
+        let client = tokio::spawn(axum::body::to_bytes(body, 256_000));
+        tokio::time::timeout(Duration::from_secs(2), wait).await??;
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        assert_eq!(slots.available_permits(), 0);
+        release.send(())?;
+        let _slot = tokio::time::timeout(Duration::from_secs(2), slots.acquire()).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloads_stop_at_the_requested_size_and_report_premature_eof() -> Result<()> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let full = vec![123; 150_000];
+        for length in [110_000, 150_001] {
+            let body = download_body(
+                io::Cursor::new(full.clone()),
+                length,
+                slots.clone().try_acquire_owned()?,
+            );
+            let bytes = axum::body::to_bytes(body, 160_000).await;
+            if length <= full.len() as u64 {
+                assert_eq!(bytes?.as_ref(), &full[..length as usize]);
+            } else {
+                assert!(bytes.is_err());
+            }
+            assert_eq!(slots.available_permits(), 1);
+        }
         Ok(())
     }
 
