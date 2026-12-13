@@ -4,7 +4,7 @@ mod operations;
 use crate::{model::Config, widgets::*};
 use gtk::{gdk, prelude::*, Align, Button, CheckButton, Entry, Label, Window};
 use kestrel_wall::accounts::Account;
-use operations::{Action, Outcome};
+use operations::{Action, Outcome, Receipt};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -107,6 +107,7 @@ pub struct Sharing {
     selected: Cell<Option<usize>>,
     confirming: Cell<bool>,
     busy: Cell<bool>,
+    unseen_change: Cell<bool>,
     cfg: Rc<Config>,
     path: PathBuf,
 }
@@ -222,6 +223,7 @@ impl Sharing {
             selected: Cell::default(),
             confirming: Cell::default(),
             busy: Cell::default(),
+            unseen_change: Cell::default(),
             cfg,
             path,
         });
@@ -318,7 +320,9 @@ impl Sharing {
 
     pub fn show(self: &Rc<Self>) {
         self.window.present();
-        if !self.busy.get() {
+        // A mutation may have finished while the panel was closed. Let the
+        // operator see the result before an automatic refresh replaces it.
+        if !self.busy.get() && !self.unseen_change.replace(false) {
             self.run(Action::Refresh);
         }
     }
@@ -496,13 +500,7 @@ impl Sharing {
                         panel.select(panel.selected.get());
                     }
                     if refresh {
-                        // An old list is not evidence of current permissions.
-                        panel.users.borrow_mut().clear();
-                        for row in panel.list.children() {
-                            panel.list.remove(&row);
-                        }
-                        panel.select(None);
-                        panel.form.set_sensitive(false);
+                        panel.unavailable();
                     }
                     panel.message(message, true);
                 }
@@ -511,12 +509,43 @@ impl Sharing {
         });
     }
 
+    fn unavailable(&self) {
+        // An old list is not evidence of current permissions.
+        self.users.borrow_mut().clear();
+        for row in self.list.children() {
+            self.list.remove(&row);
+        }
+        self.select(None);
+        self.form.set_sensitive(false);
+    }
+
     fn receive(self: &Rc<Self>, out: Outcome, requested: Option<&str>) {
+        let notice = out.notice();
+        match out.users {
+            Ok(users) => self.populate(users, requested),
+            Err(message) => {
+                self.unavailable();
+                self.message(message, true);
+            }
+        }
+        if let Some((message, warn)) = notice {
+            self.message(&message, warn);
+            self.unseen_change.set(!self.window.is_visible());
+        }
+        if let Some(Receipt::Created(key, _)) = out.receipt {
+            self.saved.set_text(&key.to_string_lossy());
+            self.saved.set_tooltip_text(Some(&key.to_string_lossy()));
+            self.key_path.replace(Some(key));
+            self.saved.parent().unwrap().show();
+        }
+    }
+
+    fn populate(self: &Rc<Self>, users: Vec<Account>, requested: Option<&str>) {
         for child in self.list.children() {
             self.list.remove(&child);
         }
         let mut selected = None;
-        for (i, user) in out.users.iter().enumerate() {
+        for (i, user) in users.iter().enumerate() {
             let row = Button::new();
             let column = col(4);
             let name = text(&user.username, "evtitle");
@@ -545,24 +574,15 @@ impl Sharing {
                 selected = Some(i);
             }
         }
-        if out.users.is_empty() {
+        if users.is_empty() {
             let empty = label("No web accounts", "dim");
             empty.set_margin_top(16);
             self.list.add(&empty);
         } else if selected.is_none() {
             selected = Some(0);
         }
-        self.users.replace(out.users);
+        self.users.replace(users);
         self.list.show_all();
         self.select(selected);
-        if !out.message.is_empty() {
-            self.message(out.message, false);
-        }
-        if let Some(key) = out.key {
-            self.saved.set_text(&key.to_string_lossy());
-            self.saved.set_tooltip_text(Some(&key.to_string_lossy()));
-            self.key_path.replace(Some(key));
-            self.saved.parent().unwrap().show();
-        }
     }
 }

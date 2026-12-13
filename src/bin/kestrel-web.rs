@@ -640,14 +640,20 @@ async fn main() -> Result<()> {
             std::path::absolute(&launch)? == path,
             "To revoke access, pass the concrete configuration path used at startup, without symlinks or '..'"
         );
-        access::revoke(&dir, &name)?;
+        let change = access::revoke(&dir, &name)?;
         println!("Web access revoked. Delete any saved copy of the old key.");
+        if change == kestrel_wall::accounts::Change::VisibleNotSynced {
+            eprintln!("The profile folder failed to sync. Verify revocation after a restart.");
+        }
         return Ok(());
     }
     let cfg = Arc::new(Config::load(&path)?);
     if let (Some(name), Some(output)) = (args.issue, args.output) {
-        access::issue(&cfg, &dir, &name, &output, &args.rights)?;
+        let change = access::issue(&cfg, &dir, &name, &output, &args.rights)?;
         println!("Web account created. The new private key file is needed to sign in.");
+        if change == kestrel_wall::accounts::Change::VisibleNotSynced {
+            eprintln!("The profile folder failed to sync. Keep the key and verify the account after a restart.");
+        }
         return Ok(());
     }
     let access = access::Access::load(dir, &cfg)?;

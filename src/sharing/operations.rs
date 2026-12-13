@@ -1,7 +1,7 @@
 //! Deliberate, local-only actions. No web endpoint can create an account.
 //! The GTK thread receives permissions and a filename, never a key.
 use kestrel_wall::{
-    accounts::{self, Account},
+    accounts::{self, Account, Change},
     model::Config,
 };
 use nix::unistd::Uid;
@@ -18,10 +18,47 @@ pub(super) enum Action {
     Revoke(Account),
 }
 
+const READ: &str = "Cannot read the accounts. Check profile files and their permissions.";
+
+pub(super) enum Receipt {
+    Created(PathBuf, Change),
+    Revoked(Change),
+}
+
 pub(super) struct Outcome {
-    pub users: Vec<Account>,
-    pub message: &'static str,
-    pub key: Option<PathBuf>,
+    pub users: Result<Vec<Account>>,
+    pub receipt: Option<Receipt>,
+}
+
+impl Outcome {
+    fn reload(cfg: &Config, dir: &Path, receipt: Option<Receipt>) -> Self {
+        // A failed refresh cannot undo a visible mutation or lose its key path.
+        let users = accounts::list(cfg, dir).map_err(|_| READ);
+        Self { users, receipt }
+    }
+
+    pub fn notice(&self) -> Option<(String, bool)> {
+        let (message, change) = match self.receipt.as_ref()? {
+            Receipt::Created(_, change) => ("Account created.", change),
+            Receipt::Revoked(change) => ("Access revoked.", change),
+        };
+        let mut message = message.to_owned();
+        let sync_failed = *change == Change::VisibleNotSynced;
+        if sync_failed {
+            message.push_str(" Folder sync failed. Verify after restart.");
+        }
+        if self.users.is_err() {
+            message.push_str(" Account refresh failed.");
+        }
+        if !sync_failed {
+            message.push_str(if matches!(self.receipt, Some(Receipt::Created(..))) {
+                " Restart the web companion to load the new grant."
+            } else {
+                " Remove any saved copies of the old key."
+            });
+        }
+        Some((message, sync_failed || self.users.is_err()))
+    }
 }
 
 pub(super) fn valid(name: &str) -> bool {
@@ -67,7 +104,6 @@ fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<PathBuf> {
 
 pub(super) fn run(path: &Path, cfg: &Config, action: Action) -> Result<Outcome> {
     const RELOAD: &str = "Camera configuration changed or unavailable. Reopen the viewer.";
-    const READ: &str = "Cannot read the accounts. Check profile files and their permissions.";
     let config = path.canonicalize().map_err(|_| RELOAD)?;
     // The viewer passes its resolved startup path. Reject a replacement
     // link even when both destinations happen to list the same streams.
@@ -84,33 +120,27 @@ pub(super) fn run(path: &Path, cfg: &Config, action: Action) -> Result<Outcome> 
         return Err(RELOAD);
     }
     let dir = accounts::directory(&config);
-    let mut key = None;
-    let message = match action {
-        Action::Refresh => "",
+    let receipt = match action {
+        Action::Refresh => None,
         Action::Issue { name, rights } => {
             let users = accounts::list(&disk, &dir).map_err(|_| READ)?;
             if users.iter().any(|u| u.username == name) {
                 return Err("This account name is in use. Choose a different name.");
             }
             let output = key_path(&config, &disk, &name)?;
-            accounts::issue(&disk,&dir,&name,&output,&rights)
-                .map_err(|_|"Could not finish creating the account. Refresh and check the key folder before retrying.")?;
-            key = Some(output);
-            "Account created. Restart the web companion to load the new grant."
+            let change = accounts::issue(&disk, &dir, &name, &output, &rights).map_err(|_| {
+                "Could not create the account. Refresh and check the key folder before retrying."
+            })?;
+            Some(Receipt::Created(output, change))
         }
         Action::Revoke(expected) => {
-            accounts::revoke_checked(&dir,&expected)
-                .map_err(|_|"Could not verify revocation. The account may have changed. Refresh and check again.")?;
-            "Access revoked. Remove any saved copies of the old key."
+            let change = accounts::revoke_checked(&dir, &expected).map_err(|_| {
+                "Could not verify revocation. The account may have changed. Refresh and check again."
+            })?;
+            Some(Receipt::Revoked(change))
         }
     };
-    let users = accounts::list(&disk, &dir)
-        .map_err(|_| "Could not reload the accounts. Check the current list before retrying.")?;
-    Ok(Outcome {
-        users,
-        message,
-        key,
-    })
+    Ok(Outcome::reload(&disk, &dir, receipt))
 }
 
 #[cfg(test)]
@@ -132,27 +162,36 @@ mod tests {
     fn browsing_does_not_create_files_and_reissue_keeps_old_key_private() {
         let temp = tempfile::tempdir().unwrap();
         let (path, cfg) = example(temp.path());
-        assert!(run(&path, &cfg, Action::Refresh).unwrap().users.is_empty());
+        assert!(run(&path, &cfg, Action::Refresh)
+            .unwrap()
+            .users
+            .unwrap()
+            .is_empty());
         assert_eq!(temp.path().read_dir().unwrap().count(), 1);
         let grant = || Action::Issue {
             name: "viewer".into(),
             rights: ["door".into(), String::new(), String::new()],
         };
-        let mut created = run(&path, &cfg, grant()).unwrap();
-        let key = created.key.unwrap();
+        let created = run(&path, &cfg, grant()).unwrap();
+        let Some(Receipt::Created(key, Change::Durable)) = created.receipt else {
+            panic!("Expected a saved key");
+        };
         assert_eq!(key.metadata().unwrap().mode() & 0o777, 0o600);
         assert_eq!(
             key.parent().unwrap().metadata().unwrap().mode() & 0o777,
             0o700
         );
         assert!(run(&path, &cfg, grant()).is_err());
-        let viewer = created.users.remove(0);
+        let viewer = created.users.unwrap().remove(0);
         assert!(viewer.zones.is_empty() && viewer.events.is_empty());
         assert!(run(&path, &cfg, Action::Revoke(viewer.clone()))
             .unwrap()
             .users
+            .unwrap()
             .is_empty());
-        let second = run(&path, &cfg, grant()).unwrap().key.unwrap();
+        let Some(Receipt::Created(second, _)) = run(&path, &cfg, grant()).unwrap().receipt else {
+            panic!("Expected another saved key");
+        };
         assert!(key.exists() && second.exists() && key != second);
         assert!(run(&path, &cfg, Action::Revoke(viewer)).is_err());
     }
@@ -165,6 +204,59 @@ mod tests {
         fs::rename(&path, &other).unwrap();
         std::os::unix::fs::symlink(other, &path).unwrap();
         assert!(run(&path, &cfg, Action::Refresh).is_err());
+    }
+
+    #[test]
+    fn retargeting_a_launch_alias_keeps_the_original_account_directory() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let other = temp.path().join("copy.toml");
+        fs::copy(&path, &other).unwrap();
+        let alias = temp.path().join("launch.toml");
+        symlink(&path, &alias).unwrap();
+        let resolved = Config::resolve(&alias).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        let grant = Action::Issue {
+            name: "viewer".into(),
+            rights: ["door".into(), String::new(), String::new()],
+        };
+        let created = run(&resolved, &cfg, grant).unwrap();
+        let account = created.users.unwrap().remove(0);
+        assert!(accounts::current(&accounts::directory(&path), &account).is_some());
+        assert!(!accounts::directory(&other).exists());
+    }
+
+    #[test]
+    fn failed_refresh_preserves_the_mutation_and_key_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let dir = accounts::directory(&path);
+        let grant = Action::Issue {
+            name: "viewer".into(),
+            rights: ["door".into(), String::new(), String::new()],
+        };
+        let created = run(&path, &cfg, grant).unwrap();
+        let account = created.users.unwrap().remove(0);
+        let corrupt = dir.join("broken.toml");
+        fs::write(&corrupt, b"invalid").unwrap();
+        let stale = Outcome::reload(&cfg, &dir, created.receipt);
+        assert!(stale.users.is_err());
+        let (notice, warning) = stale.notice().unwrap();
+        assert!(warning && notice.contains("created") && notice.contains("refresh failed"));
+        assert!(matches!(stale.receipt, Some(Receipt::Created(path, _)) if path.is_file()));
+        fs::remove_file(&corrupt).unwrap();
+        accounts::revoke_checked(&dir, &account).unwrap();
+        fs::write(&corrupt, b"invalid").unwrap();
+        let stale = Outcome::reload(&cfg, &dir, Some(Receipt::Revoked(Change::VisibleNotSynced)));
+        let (notice, warning) = stale.notice().unwrap();
+        assert!(
+            warning
+                && notice.contains("revoked")
+                && notice.contains("sync failed")
+                && notice.contains("refresh failed")
+        );
     }
 
     #[test]

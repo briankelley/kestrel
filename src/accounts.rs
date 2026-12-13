@@ -20,6 +20,21 @@ use subtle::{Choice, ConstantTimeEq};
 const MAX_USERS: usize = 64;
 const MAX_BYTES: usize = 64 * 1024;
 
+/// Publication or removal already happened in either case. In particular,
+/// a directory sync failure is not grounds to retry or delete a new key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change {
+    Durable,
+    VisibleNotSynced,
+}
+
+fn outcome(sync: std::io::Result<()>) -> Change {
+    match sync {
+        Ok(()) => Change::Durable,
+        Err(_) => Change::VisibleNotSynced,
+    }
+}
+
 #[derive(Clone)]
 pub struct Account {
     pub username: String,
@@ -200,7 +215,7 @@ pub fn issue(
     name: &str,
     output: &Path,
     rights: &[String; 3],
-) -> Result<()> {
+) -> Result<Change> {
     ensure!(
         valid_name(name),
         "Use a short alphanumeric account name with optional dashes or underscores"
@@ -222,17 +237,40 @@ pub fn issue(
         .mode(0o700)
         .recursive(true)
         .create(dir)?;
-    // Serialize the capacity check and publication across processes.
-    let profiles = lock_directory(dir)?;
-    let accounts = read_profiles(&profiles)?;
-    ensure!(
-        !accounts.iter().any(|(u, _)| u.username == name),
-        "Account already exists. Choose a new name or revoke the old one"
-    );
-    ensure!(accounts.len() < MAX_USERS, "Too many web accounts");
-    let dir = pinned(&profiles);
-    let target = dir.join(format!("{name}.toml"));
-    // Create the secret first. A failed write here must not enable the account.
+    let profiles = open_directory(dir)?.context("Missing web access directory")?;
+    let target = pinned(&profiles).join(format!("{name}.toml"));
+    let mut profile = tempfile::NamedTempFile::new_in(pinned(&profiles))?;
+    profile.write_all(body.as_bytes())?;
+    profile.as_file().sync_all()?;
+
+    // Neither key output nor staging holds up account listing or revocation.
+    // Only the final capacity check and publication must be serialized.
+    install_key(&profiles, output, &key, || {
+        let locked = lock_directory(dir)?;
+        let original = profiles.metadata()?;
+        let current = locked.metadata()?;
+        ensure!(
+            (current.dev(), current.ino()) == (original.dev(), original.ino()),
+            "Web access directory changed during creation"
+        );
+        let accounts = read_profiles(&locked)?;
+        ensure!(
+            !accounts.iter().any(|(u, _)| u.username == name),
+            "Account already exists. Choose a new name or revoke the old one"
+        );
+        ensure!(accounts.len() < MAX_USERS, "Too many web accounts");
+        profile.persist_noclobber(&target)?;
+        drop(locked);
+        Ok(outcome(profiles.sync_all()))
+    })
+}
+
+fn install_key(
+    profiles: &File,
+    output: &Path,
+    key: &str,
+    publish: impl FnOnce() -> Result<Change>,
+) -> Result<Change> {
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -252,21 +290,43 @@ pub fn issue(
     let filename = output
         .file_name()
         .context("Choose a new file for the key")?;
-    let mut dest = File::options()
-        .write(true)
-        .mode(0o600)
-        .create_new(true)
-        .open(pinned(&key_dir).join(filename))
+    let path = pinned(&key_dir).join(filename);
+    let mut staged = tempfile::NamedTempFile::new_in(pinned(&key_dir))?;
+    writeln!(staged, "{key}")?;
+    staged.as_file().sync_all()?;
+    let original = staged.as_file().metadata()?;
+    let _dest = staged
+        .persist_noclobber(&path)
+        .map_err(|e| e.error)
         .context("Choose a new file for the key")?;
-    writeln!(dest, "{key}")?;
-    dest.sync_all()?;
-    key_dir.sync_all()?;
-    let mut profile = tempfile::NamedTempFile::new_in(&dir)?;
-    profile.write_all(body.as_bytes())?;
-    profile.as_file().sync_all()?;
-    profile.persist_noclobber(&target)?;
-    profiles.sync_all()?;
-    Ok(())
+    // Keep the file and directory pinned. Never remove a replacement, link
+    // or edited destination when rolling back a failed profile publication.
+    let unchanged = || -> Result<()> {
+        let current = path.symlink_metadata()?;
+        ensure!(
+            current.is_file()
+                && current.nlink() == 1
+                && private(&current)
+                && current.dev() == original.dev()
+                && current.ino() == original.ino()
+                && current.len() == original.len()
+                && current.modified()? == original.modified()?,
+            "Key destination changed during creation"
+        );
+        Ok(())
+    };
+    let install = || -> Result<Change> {
+        key_dir.sync_all()?;
+        unchanged()?;
+        publish()
+    };
+    install().map_err(|error| {
+        if unchanged().is_err() || fs::remove_file(&path).is_err() || key_dir.sync_all().is_err() {
+            return error
+                .context("Could not confirm key cleanup. Check the destination before retrying");
+        }
+        error
+    })
 }
 
 fn read(path: &Path) -> Result<(Profile, [u8; 32])> {
@@ -360,7 +420,7 @@ pub fn current(dir: &Path, expected: &Account) -> Option<KeyDigest> {
     (revision == expected.revision).then_some(KeyDigest(user.key_sha256))
 }
 
-fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<()> {
+fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<Change> {
     ensure!(valid_name(name), "Invalid account name");
     let profiles = lock_directory(dir)?;
     if expected.is_some() {
@@ -377,17 +437,16 @@ fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<()> {
         );
     }
     fs::remove_file(path)?;
-    profiles.sync_all()?;
-    Ok(())
+    Ok(outcome(profiles.sync_all()))
 }
 
 /// The CLI can revoke a named profile without a readable camera config.
-pub fn revoke(dir: &Path, name: &str) -> Result<()> {
+pub fn revoke(dir: &Path, name: &str) -> Result<Change> {
     remove(dir, name, None)
 }
 
 /// Remove the selected account only if it is unchanged since listing.
-pub fn revoke_checked(dir: &Path, expected: &Account) -> Result<()> {
+pub fn revoke_checked(dir: &Path, expected: &Account) -> Result<Change> {
     remove(dir, &expected.username, Some(expected))
 }
 
@@ -418,6 +477,65 @@ camera = [
             &["a".into(), "b".into(), "a".into()],
         )?;
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn key_output_precedes_the_publication_lock() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let output = root.path().join("new.key");
+        let rights = ["a".into(), "".into(), "".into()];
+        let locked = lock_directory(&dir)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| issue(&cfg, &dir, "next", &output, &rights));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !output.exists() && Instant::now() < deadline && !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let ready = output.exists() && !dir.join("next.toml").exists();
+            drop(locked);
+            assert_eq!(worker.join().unwrap()?, Change::Durable);
+            assert!(ready);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_publication_allows_retry_without_removing_a_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let output = root.path().join("new.key");
+        let rights = ["a".into(), "".into(), "".into()];
+        assert!(issue(&cfg, &dir, "reader", &output, &rights).is_err());
+        assert!(!output.exists());
+        issue(&cfg, &dir, "new", &output, &rights)?;
+        let other = root.path().join("other.key");
+        let profiles = open_directory(&dir)?.unwrap();
+        let result = install_key(&profiles, &other, "temporary", || {
+            fs::rename(&other, root.path().join("moved"))?;
+            fs::write(&other, b"preserve")?;
+            anyhow::bail!("Simulated publication failure")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&other)?, b"preserve");
+        Ok(())
+    }
+
+    #[test]
+    fn visible_change_keeps_the_key_even_if_directory_sync_fails() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, dir) = issue_test_account(root.path())?;
+        let output = root.path().join("keep.key");
+        let profiles = open_directory(&dir)?.unwrap();
+        let result = install_key(&profiles, &output, "temporary", || {
+            Ok(outcome(Err(std::io::Error::other(
+                "Simulated sync failure",
+            ))))
+        })?;
+        assert_eq!(result, Change::VisibleNotSynced);
+        assert_eq!(fs::read_to_string(output)?, "temporary\n");
+        Ok(())
     }
 
     #[test]
