@@ -100,11 +100,17 @@ impl Store {
     // retention, including a renamed index on an otherwise intact mount.
     pub fn verify_catalog(&self, cfg: &Config, db: &Connection) -> Result<()> {
         self.verify(cfg)?;
+        self.check_catalog(db)
+    }
+
+    // A SQLite writer lock excludes competing transactions, not an external
+    // rename of the database or its directory. Recheck at destructive steps.
+    pub fn check_catalog(&self, db: &Connection) -> Result<()> {
+        let parent = self.directory.metadata()?;
+        self.check_directory(&parent)?;
         let index = self.media.join("index.db").symlink_metadata()?;
         ensure!(
-            index.is_file()
-                && index.nlink() == 1
-                && index.dev() == self.directory.metadata()?.dev(),
+            index.is_file() && index.nlink() == 1 && index.dev() == parent.dev(),
             "Invalid recording index"
         );
         self.check_index(db, &index)
@@ -112,15 +118,15 @@ impl Store {
 
     fn check_index(&self, db: &Connection, expected: &fs::Metadata) -> Result<()> {
         let resolved = db.path().context("Missing SQLite index path")?;
-        let mut moved = 1;
-        db.file_control(Some(MAIN_DB), FileControl::HasMoved(&mut moved))?;
         let identity = |m: &fs::Metadata| (m.dev(), m.ino());
         ensure!(
-            moved == 0
-                && identity(&fs::symlink_metadata(resolved)?) == identity(expected)
+            identity(&fs::symlink_metadata(resolved)?) == identity(expected)
                 && identity(&self.media.join("index.db").symlink_metadata()?) == identity(expected),
             "Recording index changed"
         );
+        let mut moved = 1;
+        db.file_control(Some(MAIN_DB), FileControl::HasMoved(&mut moved))?;
+        ensure!(moved == 0, "Recording index changed");
         Ok(())
     }
 

@@ -122,7 +122,7 @@ impl MotionBudget {
         file: &mut File,
     ) -> Result<()> {
         let previous = self.take(db);
-        let added = events::save_from(db, &store.media, &store.root, camera, segment, file)?;
+        let added = events::save_from(db, store, camera, segment, file)?;
         self.retention.published(segment.end);
         self.total = previous.and_then(|mut total| {
             total.bytes = total
