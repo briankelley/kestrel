@@ -126,13 +126,28 @@ def check_reviews(pr, reviews):
     owner = pr["base"]["repo"]["owner"]["id"]
     sha = pr["head"]["sha"]
     decisions = {}
+    inline = architecture = False
     for r in reviews:
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             decisions[r["user"]["id"]] = (r["state"], r["commit_id"])
-        if r["user"]["login"] == "coderabbitai[bot]" and r["commit_id"] == sha:
-            require(not re.search(r"actionable-architecture-row:start|actionable comments posted:\D*[1-9]"
-                                  r"|\b[1-9]\d*\s+actionable comments?\s+inline\b", r["body"] or "", re.I),
-                    "CodeRabbit reported findings on this revision. Review or fix before merging")
+        if (r["user"]["login"] == "coderabbitai[bot]" and r["commit_id"] == sha
+                and r["state"] != "DISMISSED"):
+            # Reviews arrive chronologically. Only a fresh, explicit zero
+            # summary for the same category can supersede a positive report.
+            # Comments and quoted material later in a review cannot clear it.
+            body = r["body"] or ""
+            header = re.sub(r"^(?:\s*<!--[^>]*-->)*\s*", "", body).lstrip("*")
+            if re.search(r"actionable comments posted:\D*[1-9]|\b[1-9]\d*\s+actionable comments?\s+inline\b",
+                         body, re.I):
+                inline = True
+            elif re.match(r"(?:0 actionable comments? inline\b|actionable comments posted:\s*0\b)", header, re.I):
+                inline = False
+            if "actionable-architecture-row:start" in body:
+                architecture = True
+            elif re.match(r"### Architecture review \(0\)", header, re.I):
+                architecture = False
+    require(not inline and not architecture,
+            "CodeRabbit reported findings on this revision. Review or fix before merging")
     require(all(state != "CHANGES_REQUESTED" for state, _ in decisions.values()), "Changes requested")
     if outside(pr):
         require(decisions.get(owner) == ("APPROVED", sha), "Owner approval required on the latest commit")
@@ -142,6 +157,17 @@ def api(endpoint, *args):
     out = subprocess.check_output(["/usr/bin/gh", "api", "--hostname", "github.com", endpoint, *args],
                                   cwd=Path.home(), timeout=40)
     return json.loads(out)
+
+
+def check_threads(owner, name, number):
+    query = """query($owner:String!, $name:String!, $n:Int!) {
+        repository(owner:$owner,name:$name) { pullRequest(number:$n) {
+            reviewThreads(first:100) { nodes { isResolved } pageInfo { hasNextPage } }
+        } } }"""
+    reply = api("graphql", "-f", "query=" + query, "-f", "name=" + name, "-f", "owner=" + owner, "-F", f"n={number}")
+    threads = reply["data"]["repository"]["pullRequest"]["reviewThreads"]
+    require(not threads["pageInfo"]["hasNextPage"] and all(t["isResolved"] for t in threads["nodes"]),
+            "Unresolved or incomplete review threads")
 
 
 def main():
@@ -176,14 +202,7 @@ def main():
     reviews = api(path + "/reviews?per_page=100")
     require(len(reviews) < 100, "Review history needs a separate check")
     check_reviews(pr, reviews)
-    query = """query($owner:String!, $name:String!, $n:Int!) {
-        repository(owner:$owner,name:$name) { pullRequest(number:$n) {
-            reviewThreads(first:100) { nodes { isResolved } pageInfo { hasNextPage } }
-        } } }"""
-    reply = api("graphql", "-f", "query=" + query, "-f", "name=" + name, "-f", "owner=" + owner, "-F", f"n={opt.number}")
-    threads = reply["data"]["repository"]["pullRequest"]["reviewThreads"]
-    require(not threads["pageInfo"]["hasNextPage"] and all(t["isResolved"] for t in threads["nodes"]),
-            "Unresolved or incomplete review threads")
+    check_threads(owner, name, opt.number)
     require(api(root + "/commits/main")["sha"] == base, "Base moved. Recheck after updating")
     print("Review checks passed")
     if opt.merge:
@@ -195,6 +214,7 @@ def main():
         latest = api(path + "/reviews?per_page=100")
         require(len(latest) < 100, "Review history needs a separate check")
         check_reviews(current, latest)
+        check_threads(owner, name, opt.number)
         result = api(path + "/merge", "-X", "PUT", "-f", "sha=" + sha, "-f", "merge_method=squash")
         require(result["merged"], "Merge did not complete")
         print("Merged", result["sha"])

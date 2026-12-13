@@ -27,6 +27,12 @@ SAMPLES = [
 COUNT = 10
 
 
+def route_for(i, zones):
+    codec = SAMPLES[i % 2][0]
+    source = codec + ("-still" if i >= COUNT - 2 else "")
+    return f"/{source}/sim{i}" if zones else f"/{source}"
+
+
 def serve(motion=False, zones=False):
     server = GstRtspServer.RTSPServer.new()
     server.set_address("127.0.0.1")
@@ -47,25 +53,30 @@ def serve(motion=False, zones=False):
             f"{frame} ! "
             f"{encoder} ! {codec}parse ! rtp{codec}pay config-interval=1 name=pay0 pt=96 )"
         )
-        mounts.add_factory("/" + route, stream)
+        if zones:
+            for i in range(COUNT):
+                if route_for(i, False) == "/" + route:
+                    mounts.add_factory(route_for(i, True), stream)
+        else:
+            mounts.add_factory("/" + route, stream)
     if not server.attach(None):
         raise RuntimeError("Cannot bind a local RTSP port")
     return server
 
 
-def write_config(root, port, motion=False):
+def write_config(root, port, motion=False, zones=False):
     cfg = root / "demo.toml"
     lines = [f'store = "{root}/store"']
     if motion:
         lines += ["motion_only = true", "retention_hours = 72"]
     for i in range(COUNT):
-        suffix = "-still" if motion and i >= COUNT - 2 else ""
         codec = SAMPLES[i % 2][0]
+        route = route_for(i, zones) if motion else "/" + codec
         lines.extend([
             "[[camera]]",
             f'id = "sim{i}"',
             f'name = "Test {i+1:02d}"',
-            f'url = "rtsp://127.0.0.1:{port}/{codec}{suffix}"',
+            f'url = "rtsp://127.0.0.1:{port}{route}"',
             f'codec = "{codec}"',
         ])
     cfg.write_text("\n".join(lines) + "\n")
@@ -203,10 +214,14 @@ def restart(binary, cfg):
 
 def run(args, root):
     server = serve(args.test_motion, args.test_zones)
-    cfg = write_config(root, server.get_bound_port(), args.test_motion)
+    cfg = write_config(root, server.get_bound_port(), args.test_motion, args.test_zones)
     clients = []
+    played = []
     if args.test_zones:
-        server.connect("client-connected", lambda *_: clients.append(True))
+        def connected(_, client):
+            clients.append(True)
+            client.connect("play-request", lambda _, ctx: played.append(ctx.uri.abspath))
+        server.connect("client-connected", connected)
         zone_fixture(cfg)
     target = Path("target/release" if args.release else "target/debug")
     if args.test_restart:
@@ -245,6 +260,7 @@ def run(args, root):
         verify(root / "store", args.test_motion, args.test_zones)
         if args.test_zones and not args.with_viewer:
             assert len(clients) == COUNT, "Unexpected reconnect or extra RTSP session"
+            assert sorted(played) == sorted(route_for(i, True) for i in range(COUNT)), played
     return app.returncode
 
 

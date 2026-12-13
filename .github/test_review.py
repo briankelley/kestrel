@@ -191,6 +191,17 @@ class Review(unittest.TestCase):
             gate["check_reviews"](self.owner_pr, [dict(bot, body=body, commit_id=self.base)])
         gate["check_reviews"](self.owner_pr, [dict(bot, body="**0 actionable comments inline**")])
 
+    def test_only_a_new_clean_report_for_the_same_revision_clears_findings(self):
+        bot = dict(user={"id": 3, "login": "coderabbitai[bot]"}, state="COMMENTED", commit_id=self.head)
+        finding = dict(bot, body="**1 actionable comment inline**")
+        clean = dict(bot, body="<!-- coderabbit-ai-generated:v1 -->\n**0 actionable comments inline**")
+        gate["check_reviews"](self.owner_pr, [finding, clean])
+        for reviews in ([clean, finding], [finding, dict(clean, commit_id=self.base)],
+                        [finding, dict(clean, user={"id": 2, "login": "someone"})],
+                        [finding, dict(bot, body="Other update\n**0 actionable comments inline**")],
+                        [dict(bot, body="actionable-architecture-row:start"), clean]):
+            self.assertRaises(ValueError, gate["check_reviews"], self.owner_pr, reviews)
+
 
 if __name__ == "__main__":
     unittest.main()
