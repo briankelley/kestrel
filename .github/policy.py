@@ -14,14 +14,28 @@ def inspect(event, repo, trusted_sha, api):
     number = event["number"]
     if type(number) is not int or number < 1 or event["repository"]["full_name"] != repo:
         raise ValueError("Unexpected repository or PR")
-    pr = api(f"{root}/pulls/{number}")
-    base, head = gate["revisions"](pr)
-    if (pr["number"] != number or pr["base"]["ref"] != "main"
-            or pr["base"]["repo"]["full_name"] != repo or base != trusted_sha
-            or gate["revisions"](event["pull_request"]) != (base, head)):
-        raise ValueError("Stale or mismatched PR event")
+    base, head = gate["revisions"](event["pull_request"])
 
+    def current_pr():
+        pr = api(f"{root}/pulls/{number}")
+        if (pr["number"] != number or pr["state"] != "open" or pr["base"]["ref"] != "main"
+                or pr["base"]["repo"]["full_name"] != repo or base != trusted_sha
+                or gate["revisions"](pr) != (base, head)):
+            raise ValueError("Stale or mismatched PR event")
+        return pr
+
+    pr = current_pr()
     description = gate["policy_description"](pr)
+
+    def authorization_id():
+        statuses = api(f"{root}/commits/{head}/statuses?per_page=100")
+        approval = gate["latest_status"](statuses, AUTHORIZATION)
+        owner = event["repository"]["owner"]["id"]
+        if not (type(owner) is int and owner > 0 and approval and approval["state"] == "success"
+                and approval["creator"]["id"] == owner and approval["description"] == description
+                and type(approval["id"]) is int and approval["id"] > 0):
+            raise ValueError("Missing owner authorization for sensitive changes")
+        return approval["id"]
 
     def post(state):
         api(f"{root}/statuses/{head}", "-X", "POST", "-f", "state=" + state,
@@ -32,13 +46,14 @@ def inspect(event, repo, trusted_sha, api):
         # GitHub shares this status across every PR with the same head. Never
         # use PR authorship, head repository or branch name to grant access.
         files = gate["comparison_files"](pr, api(f"{root}/compare/{base}...{head}"))
-        if not gate["ordinary_paths"](files):
-            statuses = api(f"{root}/commits/{head}/statuses?per_page=100")
-            approval = gate["latest_status"](statuses, AUTHORIZATION)
-            owner = event["repository"]["owner"]["id"]
-            if not (type(owner) is int and owner > 0 and approval and approval["state"] == "success"
-                    and approval["creator"]["id"] == owner and approval["description"] == description):
-                raise ValueError("Missing owner authorization for sensitive changes")
+        authorization = None if gate["ordinary_paths"](files) else authorization_id()
+        # A queued run can be old. Check the live refs and the exact owner
+        # decision again immediately before publishing for this commit.
+        current_pr()
+        if api(f"{root}/git/ref/heads/main")["object"]["sha"] != base:
+            raise ValueError("Main changed during inspection")
+        if authorization is not None and authorization_id() != authorization:
+            raise ValueError("Owner authorization changed during inspection")
     except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
         post("failure")
         raise SystemExit("Change policy failed. Check the base, size, paths and owner authorization.") from None

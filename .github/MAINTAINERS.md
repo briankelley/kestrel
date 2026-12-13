@@ -22,9 +22,15 @@ gh api -X POST "repos/OWNER/REPO/statuses/$head" \
   -f description="base=$base head=$head"
 ```
 
-Rerun **Trusted change policy** on that exact revision. The workflow verifies the latest authorization status, its creator's numeric ID and both hashes. Authorization covers every PR for this exact comparison. A new base or head needs fresh authorization. If the status has fallen outside the most recent 100 statuses, repeat the review and authorization. Organization repositories need a different owner policy.
+Rerun **Trusted change policy** on that exact revision. The workflow verifies the latest authorization status, its creator's numeric ID and both hashes. It rechecks the open PR, current main and the authorization's status ID before reporting success. Replacing a decision during a run requires a fresh run. Authorization covers every PR for this exact comparison. A new base or head needs fresh authorization. If the status has fallen outside the most recent 100 statuses, repeat the review and authorization. Organization repositories need a different owner policy.
 
-To withdraw authorization, post the same status with `state=failure` and rerun the policy. GitHub retains the previous policy result until a new run posts its status. Dismiss any existing PR approvals and verify the required policy has failed before relying on withdrawal.
+### Withdrawing authorization
+
+1. Hold merges and dismiss existing approvals on all PRs sharing this head. Post the owner status above with `state=failure` and the same two hashes.
+2. Rerun **Trusted change policy** for the current comparison. Posting an owner status does not itself trigger the workflow or replace its previous result. [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) queues policy runs by head SHA, including runs on other PRs. An in-flight run can finish before the withdrawal rerun starts.
+3. Keep merges on hold until the queue drains and the latest `Kestrel change policy` status from GitHub Actions on this head shows `failure` for the expected hashes. A cancelled run or a workflow error before posting can leave a previous success visible. In that case, rerun the policy on the current comparison and verify again.
+
+The owner status and required policy status are separate writes. GitHub checks the required status at merge time. The final authorization read and policy update cannot be atomic.
 
 ## Repository settings
 

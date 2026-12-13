@@ -10,6 +10,13 @@ permissions:
   pull-requests: read
   statuses: write
 
+# GitHub shares the policy status across every PR with this head. Keep the
+# withdrawal rerun queued even if another PR on the same commit changes.
+concurrency:
+  group: trusted-change-policy-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   inspect:
     runs-on: ubuntu-24.04

@@ -14,7 +14,7 @@ pr = {"changed_files": 1, "user": {"id": 2}, "head": {"repo": {"id": 2}, "sha": 
 class Review(unittest.TestCase):
     def setUp(self):
         self.base, self.head = "a" * 40, "b" * 40
-        self.request = dict(pr, number=7, head=dict(pr["head"], sha=self.head),
+        self.request = dict(pr, number=7, state="open", head=dict(pr["head"], sha=self.head),
                             base=dict(pr["base"], sha=self.base, ref="main",
                                       repo=dict(pr["base"]["repo"], full_name="org/test")))
         self.diff = dict(base_commit={"sha": self.base}, merge_base_commit={"sha": self.base},
@@ -23,7 +23,7 @@ class Review(unittest.TestCase):
         self.owner_pr = dict(self.request, number=18, user={"id": 1},
                              head=dict(self.request["head"], repo={"id": 1}, ref="owner-branch"))
         self.description = f"base={self.base} head={self.head}"
-        self.auth = dict(context=policy["AUTHORIZATION"], state="success", creator={"id": 1},
+        self.auth = dict(id=91, context=policy["AUTHORIZATION"], state="success", creator={"id": 1},
                          description=self.description)
         self.statuses = []
 
@@ -38,20 +38,24 @@ class Review(unittest.TestCase):
         self.assertRaises(ValueError, gate["check_comparison"], dict(self.request, changed_files=101),
                           dict(self.diff, files=self.diff["files"] * 101))
 
-    def inspect(self, request, approvals=None, trusted=None, event_request=None):
+    def inspect(self, request, approvals=None, trusted=None, event_request=None, updated=None, main=None):
         event = dict(number=request["number"], repository={"full_name": "org/test", "owner": {"id": 1}},
                      pull_request=event_request or request)
+        snapshots = iter((request, updated or request))
 
         def api(path, *args):
             if path == f"repos/org/test/pulls/{request['number']}":
-                return request
+                return next(snapshots)
+            if path == "repos/org/test/git/ref/heads/main":
+                return {"object": {"sha": main or self.base}}
             if path == f"repos/org/test/compare/{self.base}...{self.head}":
                 return self.diff
             if path == f"repos/org/test/commits/{self.head}/statuses?per_page=100":
                 self.assertIsNotNone(approvals, "Ordinary changes must not need owner authorization")
-                if isinstance(approvals, Exception):
-                    raise approvals
-                return approvals
+                result = approvals() if callable(approvals) else approvals
+                if isinstance(result, Exception):
+                    raise result
+                return result
             self.assertEqual(path, "repos/org/test/statuses/" + self.head)
             self.assertIn("context=" + gate["POLICY"], args)
             self.assertIn("description=" + self.description, args)
@@ -66,6 +70,34 @@ class Review(unittest.TestCase):
         self.assertEqual(self.statuses, [])
         self.inspect(self.request)
         self.assertEqual(self.statuses, ["state=pending", "state=success"])
+
+    def test_policy_writers_serialize_by_head_across_prs(self):
+        workflow = Path(__file__).with_name("workflows").joinpath("policy.yml").read_text()
+        before_jobs = workflow.split("\njobs:", 1)[0]
+        block = before_jobs.split("\nconcurrency:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertIn("  group: trusted-change-policy-${{ github.event.pull_request.head.sha }}", block)
+        self.assertIn("  cancel-in-progress: false", block)
+        self.assertIn("  queue: max", block)
+
+    def test_policy_ref_change_while_in_flight_fails_the_original_head(self):
+        for update in (dict(head={"sha": "c" * 40}), dict(state="closed"),
+                       dict(base=dict(self.request["base"], sha="c" * 40))):
+            self.assertRaises(SystemExit, self.inspect, self.request, updated=dict(self.request, **update))
+            self.assertEqual(self.statuses[-2:], ["state=pending", "state=failure"])
+        self.assertRaises(SystemExit, self.inspect, self.request, main="c" * 40)
+        self.assertEqual(self.statuses[-2:], ["state=pending", "state=failure"])
+
+    def test_withdrawal_or_replacement_during_inspection(self):
+        self.diff["files"] = [{"filename": ".github/policy.py"}]
+        withdrawn = dict(self.auth, id=92, state="failure")
+        for latest in ([withdrawn, self.auth], [dict(self.auth, id=93), withdrawn, self.auth],
+                       [], subprocess.CalledProcessError(1, "gh")):
+            reads = iter(([self.auth], latest))
+            self.assertRaises(SystemExit, self.inspect, self.owner_pr, lambda: next(reads))
+            self.assertEqual(self.statuses[-2:], ["state=pending", "state=failure"])
+        # A later rerun for a different PR on this head must see the withdrawal too.
+        self.assertRaises(SystemExit, self.inspect, self.request, [withdrawn, self.auth])
+        self.assertEqual(self.statuses[-2:], ["state=pending", "state=failure"])
 
     def test_shared_head_never_inherits_author_privileges(self):
         self.diff["files"][0]["previous_filename"] = ".github/workflows/ci.yml"
