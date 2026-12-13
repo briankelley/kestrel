@@ -36,6 +36,9 @@ const RESERVE: u64 = 10 * GIB;
 const SEGMENT_SECS: u64 = 10;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 const STALL_TIMEOUT: Duration = Duration::from_secs(90);
+const MUX_TIMEOUT: Duration = Duration::from_secs(6 * SEGMENT_SECS);
+const RETRY: Duration = Duration::from_secs(10);
+const MAX_MUX_RETRY: Duration = Duration::from_secs(60);
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -43,12 +46,62 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
+// splitmuxsink splits at keyframes. One IDR followed by an endless stream
+// of delta frames keeps the input and detector alive but never closes an MP4.
+// Track actual fragment completion, before any motion selection is applied.
+#[derive(Default)]
+struct MuxWatch {
+    progress: Option<Instant>,
+    turned_over: bool,
+    timed_out: bool,
+}
+
+impl MuxWatch {
+    fn closed(&mut self, now: Instant) {
+        self.progress = Some(now);
+        self.turned_over = true;
+    }
+
+    fn stalled(&mut self, now: Instant, receiving: bool, oldest: Option<Instant>) -> bool {
+        if !receiving && oldest.is_none() {
+            return false;
+        }
+        let last = *self.progress.get_or_insert(now);
+        // Finalization is asynchronous. A newer fragment can finish while
+        // an older one is still holding a buffer and a file descriptor.
+        self.timed_out = now.saturating_duration_since(last) >= MUX_TIMEOUT
+            || oldest.is_some_and(|at| now.saturating_duration_since(at) >= MUX_TIMEOUT);
+        self.timed_out
+    }
+
+    fn retry_delay(&self, next: &mut Duration) -> Duration {
+        let delay = if self.timed_out && !self.turned_over {
+            *next
+        } else {
+            RETRY
+        };
+        *next = if self.timed_out {
+            (delay * 2).min(MAX_MUX_RETRY)
+        } else {
+            RETRY
+        };
+        delay
+    }
+}
+
+struct Fragment {
+    start: f64,
+    wall: f64,
+    opened: Instant,
+}
+
 struct Capture {
     pipeline: gst::Pipeline,
     index_root: PathBuf,
     motion: Option<motion::Motion>,
     start: Option<f64>,
-    fragments: HashMap<PathBuf, (f64, f64)>,
+    fragments: HashMap<PathBuf, Fragment>,
+    mux: MuxWatch,
     writer: gst::Element,
     ingress: gst::Element,
     origin: Instant,
@@ -155,7 +208,11 @@ impl Capture {
             .static_pad("sink")
             .context("Missing queue input")?
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                activity.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                // Zero is reserved for a pipeline still waiting for its first frame.
+                activity.store(
+                    (origin.elapsed().as_millis() as u64).max(1),
+                    Ordering::Relaxed,
+                );
                 if let Some(d) = info.buffer().and_then(|b| b.duration()) {
                     duration.store(d.nseconds(), Ordering::Relaxed);
                 }
@@ -168,6 +225,7 @@ impl Capture {
             motion,
             start: None,
             fragments: HashMap::new(),
+            mux: MuxWatch::default(),
             writer,
             ingress,
             origin,
@@ -236,12 +294,24 @@ impl Capture {
                     let stamp = s.get::<u64>("running-time")? as f64 / 1e9;
                     let base = *self.start.get_or_insert_with(|| now() - stamp);
                     if opened {
-                        self.fragments.insert(path, (stamp, base + stamp));
+                        self.fragments.insert(
+                            path,
+                            Fragment {
+                                start: stamp,
+                                wall: base + stamp,
+                                opened: Instant::now(),
+                            },
+                        );
                     } else {
-                        let &(start, wall) = self
+                        let &Fragment { start, wall, .. } = self
                             .fragments
                             .get(&path)
                             .context("Unexpected fragment closure")?;
+                        // Forced EOS can close a stalled GOP. It does not
+                        // demonstrate that the camera can split unaided.
+                        if self.drain_until.is_none() {
+                            self.mux.closed(Instant::now());
+                        }
                         // With one frame the first and last timestamps coincide.
                         // Fall back to the frame period reported by this input.
                         let length = duration::movie_seconds(&path).unwrap_or_else(|| {
@@ -299,6 +369,19 @@ impl Capture {
                 self.drain();
             }
         }
+        if self.drain_until.is_none()
+            && self.mux.stalled(
+                Instant::now(),
+                self.last_buffer_ms.load(Ordering::Relaxed) != 0,
+                self.fragments.values().map(|f| f.opened).min(),
+            )
+        {
+            eprintln!(
+                "{}: no video fragment finished within {} seconds. Check camera keyframes and storage.",
+                cam.id, MUX_TIMEOUT.as_secs()
+            );
+            self.drain();
+        }
         if !self.eos && self.stalled() {
             self.drain();
         }
@@ -315,6 +398,7 @@ struct Source {
     cam: Camera,
     feed: Option<Capture>,
     retry: Instant,
+    mux_retry: Duration,
     denied: bool,
     settings: Settings,
     invalid_settings: bool,
@@ -422,6 +506,7 @@ fn main() -> Result<()> {
             cam: c.clone(),
             feed: None,
             retry: Instant::now(),
+            mux_retry: RETRY,
             denied: false,
             settings: Settings::default(),
             invalid_settings: false,
@@ -528,10 +613,15 @@ fn main() -> Result<()> {
                     s.feed = None;
                 }
                 State::Closed | State::TimedOut { .. } => {
+                    let delay = f.mux.retry_delay(&mut s.mux_retry);
                     s.feed = None;
-                    s.retry = Instant::now() + Duration::from_secs(10);
+                    s.retry = Instant::now() + delay;
                     if exit.is_none() {
-                        eprintln!("{}: stream ended. Retrying in 10 seconds.", s.cam.id);
+                        eprintln!(
+                            "{}: stream ended. Retrying in {} seconds.",
+                            s.cam.id,
+                            delay.as_secs()
+                        );
                     }
                 }
             }
@@ -582,6 +672,47 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn mux_progress_is_per_camera_and_independent_of_motion_selection() {
+        let start = Instant::now();
+        let mut quiet = MuxWatch::default();
+        let mut stuck = MuxWatch::default();
+        // Waiting for the first frame is the input watchdog's job.
+        assert!(!stuck.stalled(start, false, None));
+        let first = start + MUX_TIMEOUT;
+        assert!(!stuck.stalled(first, true, None));
+        assert!(!quiet.stalled(first, true, None));
+        for step in 1..=12 {
+            let now = first + Duration::from_secs(step * SEGMENT_SECS);
+            quiet.closed(now);
+            assert!(!quiet.stalled(now, true, None));
+        }
+        assert!(!stuck.stalled(first + MUX_TIMEOUT - Duration::from_millis(1), true, None));
+        // Missing even the first open message must not disable the timeout.
+        assert!(stuck.stalled(first + MUX_TIMEOUT, true, None));
+        // Later async finalizers can complete around a stuck older one.
+        assert!(quiet.stalled(first + MUX_TIMEOUT * 2, true, Some(first)));
+    }
+
+    #[test]
+    fn mux_reconnect_backoff_is_bounded_and_normal_turnover_resets_it() {
+        let mut delay = RETRY;
+        for expected in [10, 20, 40, 60, 60] {
+            let mut mux = MuxWatch::default();
+            let now = Instant::now();
+            assert!(!mux.stalled(now, true, None));
+            assert!(mux.stalled(now + MUX_TIMEOUT, true, None));
+            assert_eq!(mux.retry_delay(&mut delay), Duration::from_secs(expected));
+        }
+        let mut recovered = MuxWatch::default();
+        let now = Instant::now();
+        recovered.closed(now);
+        assert!(recovered.stalled(now + MUX_TIMEOUT, true, None));
+        assert_eq!(recovered.retry_delay(&mut delay), RETRY);
+        assert_eq!(MuxWatch::default().retry_delay(&mut delay), RETRY);
+        assert_eq!(delay, RETRY);
+    }
 
     #[test]
     fn timeout_is_not_a_clean_shutdown() {
@@ -660,15 +791,20 @@ mod tests {
 
     #[test]
     fn transport_write_error_finishes_the_open_fragment() -> Result<()> {
-        interrupted_capture(gst::ResourceError::Write)
+        interrupted_capture(Some(gst::ResourceError::Write))
     }
 
     #[test]
     fn reauthentication_failure_preserves_the_open_fragment_and_disables_retry() -> Result<()> {
-        interrupted_capture(gst::ResourceError::NotAuthorized)
+        interrupted_capture(Some(gst::ResourceError::NotAuthorized))
     }
 
-    fn interrupted_capture(reason: gst::ResourceError) -> Result<()> {
+    #[test]
+    fn no_keyframe_turnover_drains_the_open_gop_without_a_transport_error() -> Result<()> {
+        interrupted_capture(None)
+    }
+
+    fn interrupted_capture(reason: Option<gst::ResourceError>) -> Result<()> {
         gst::init()?;
         let temp = tempfile::tempdir()?;
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
@@ -678,8 +814,8 @@ mod tests {
         // Keyframes every two minutes. The first fragment stays open until EOS.
         let pipe = gst::parse_launch(
             "videotestsrc name=source is-live=true ! video/x-raw,width=160,height=90,framerate=10/1 ! \
-             x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1200 ! h264parse ! \
-             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
+             x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1200 option-string=scenecut=0 ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux max-size-time=10000000000"
         )?.downcast::<gst::Pipeline>().unwrap();
         let output = Output::Direct(db, Default::default());
         let db = output.direct()?;
@@ -693,11 +829,16 @@ mod tests {
         assert!(!capture.stalled());
         let src = capture.pipeline.by_name("source").unwrap();
         let bus = capture.pipeline.bus().unwrap();
-        bus.post(
-            gst::message::Error::builder(reason, "Connection dropped")
-                .src(&src)
-                .build(),
-        )?;
+        if let Some(error) = reason {
+            bus.post(
+                gst::message::Error::builder(error, "Connection dropped")
+                    .src(&src)
+                    .build(),
+            )?;
+        } else {
+            // Advance only the mux clock. Parser buffers continue to arrive.
+            capture.mux.progress = Some(Instant::now() - MUX_TIMEOUT);
+        }
         while matches!(capture.poll(&output, cam)?, State::Running) {
             assert!(Instant::now() < deadline, "Pipeline did not drain");
             std::thread::sleep(Duration::from_millis(30));
@@ -709,7 +850,12 @@ mod tests {
         assert!(size > 0 && path.ends_with(".mp4"));
         assert_eq!(fs::metadata(path)?.len(), size);
         assert!(capture.fragments.is_empty());
-        assert_eq!(capture.denied, reason == gst::ResourceError::NotAuthorized);
+        assert_eq!(
+            capture.denied,
+            reason == Some(gst::ResourceError::NotAuthorized)
+        );
+        assert_eq!(capture.mux.timed_out, reason.is_none());
+        assert!(!capture.mux.turned_over);
         bus.post(
             gst::message::Error::builder(gst::ResourceError::Write, "Storage failed")
                 .src(&capture.writer)
