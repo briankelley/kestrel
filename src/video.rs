@@ -18,6 +18,14 @@ pub enum Health {
     Unauthorized,
 }
 
+pub struct Observation {
+    pub width: i32,
+    pub height: i32,
+    pub hw: bool,
+    pub rendered: u64,
+    pub dropped: Option<u64>,
+}
+
 pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
@@ -223,7 +231,7 @@ impl Feed {
             state: Health::Waiting,
         })
     }
-    pub fn aspect(&self) -> Option<f64> {
+    fn dimensions(&self) -> Option<(i32, i32, f64)> {
         // Use the unmodified source dimensions even after a software crop.
         let filter = self.transform.as_ref().unwrap_or(&self.sink);
         let caps = filter.static_pad("sink")?.current_caps()?;
@@ -238,7 +246,26 @@ impl Feed {
                 }
             }
         }
-        Some(aspect)
+        Some((w, h, aspect))
+    }
+
+    pub fn aspect(&self) -> Option<f64> {
+        self.dimensions().map(|(_, _, aspect)| aspect)
+    }
+
+    pub fn observation(&self) -> Option<Observation> {
+        if self.state != Health::Running {
+            return None;
+        }
+        let (width, height, _) = self.dimensions()?;
+        let stats = self.sink.property::<gst::Structure>("stats");
+        Some(Observation {
+            width,
+            height,
+            hw: self.hw,
+            rendered: self.frames,
+            dropped: stats.get("dropped").ok(),
+        })
     }
 
     /// Editing uses the whole picture without losing the operator's zoom.

@@ -3,7 +3,7 @@
 use crate::{wall::Wall, widgets::*};
 use gtk::{prelude::*, Align, Button, CheckButton, Label, Popover};
 use kestrel_wall::{
-    activity::{Address, CameraStatus, Snapshot, State},
+    activity::{Address, CameraStatus, Snapshot, State, Storage},
     model::Config,
     zones,
 };
@@ -12,6 +12,8 @@ use std::{
     sync::mpsc::{self, Receiver},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+mod streams;
 
 struct Row {
     key: String,
@@ -25,6 +27,10 @@ pub struct Monitor {
     pub button: Button,
     panel: Popover,
     summary: Label,
+    capacity: Label,
+    stack: gtk::Stack,
+    streams: streams::Streams,
+    recording: bool,
     rows: Vec<Row>,
     changes: Receiver<Option<Snapshot>>,
     snapshot: Option<Snapshot>,
@@ -87,26 +93,98 @@ fn timestamp(status: Option<&CameraStatus>, now: u64) -> String {
         .unwrap_or_else(|| "—".to_owned())
 }
 
+fn amount(bytes: u64) -> String {
+    let mib = bytes as f64 / 1_048_576.;
+    if mib >= 1_048_576. {
+        format!("{:.1} TiB", mib / 1_048_576.)
+    } else if mib >= 1024. {
+        format!("{:.1} GiB", mib / 1024.)
+    } else if bytes == 0 {
+        "0 MiB".into()
+    } else if mib < 1. {
+        "<1 MiB".into()
+    } else {
+        format!("{mib:.0} MiB")
+    }
+}
+fn storage_text(storage: Option<Storage>) -> String {
+    match storage {
+        None => "No disk usage report from the recorder".into(),
+        Some(s) if s.stale => "Waiting for current storage figures…".into(),
+        Some(s) => format!(
+            "{} of {} used    /    {} free on disk",
+            amount(s.used_bytes),
+            amount(s.budget_bytes),
+            amount(s.available_bytes)
+        ),
+    }
+}
+
 impl Monitor {
-    pub fn new(path: &Path, cfg: &Config) -> Self {
-        let button = button("bell", "", "Recorder status and motion alerts  (A)");
+    pub fn new(path: &Path, cfg: &Config, samples: bool) -> Self {
+        let recording = !samples && cfg.store.is_some();
+        let button = if recording {
+            button("bell", "", "Recorder and alerts  (A)    /    Cameras  (I)")
+        } else {
+            button("camera", "", "Camera details  (I)")
+        };
         let panel = Popover::new(Some(&button));
         class(&panel, "activity");
         panel.set_position(gtk::PositionType::Bottom);
-        let content = col(12);
-        content.set_border_width(18);
-        panel.add(&content);
-        let heading = row(10);
-        heading.add(&label("Recorder", "heading"));
+        let body = col(10);
+        body.set_border_width(16);
+        panel.add(&body);
+        let heading = row(6);
+        let stack = gtk::Stack::new();
+        let content = col(9);
+        let streams = streams::Streams::new(cfg, samples);
+        if recording {
+            stack.add_named(&content, "recorder");
+            for (name, icon, text, tip) in [
+                ("recorder", "bell", "Recorder", "Recorder and alerts  (A)"),
+                ("streams", "camera", "Cameras", "Live stream details  (I)"),
+            ] {
+                let tab = crate::widgets::button(icon, text, tip);
+                tab.set_can_focus(true);
+                heading.add(&tab);
+                let weak = stack.downgrade();
+                tab.connect_clicked(move |_| {
+                    if let Some(stack) = weak.upgrade() {
+                        stack.set_visible_child_name(name);
+                    }
+                });
+                active(&tab, name == "recorder");
+                stack.connect_visible_child_name_notify(move |stack| {
+                    active(&tab, stack.visible_child_name().as_deref() == Some(name));
+                });
+            }
+        } else {
+            heading.add(&label(
+                if samples {
+                    "Sample playback"
+                } else {
+                    "Cameras"
+                },
+                "heading",
+            ));
+        }
+        stack.add_named(&streams.view, "streams");
         spacer(&heading);
         let close = button_close();
         heading.add(&close);
-        content.add(&heading);
+        body.add(&heading);
+        body.pack_start(&stack, true, true, 0);
         let summary = label("Checking recorder…", "dim");
         summary.set_xalign(0.);
         content.add(&summary);
+        let capacity = label("Checking storage…", "dim");
+        capacity.set_xalign(0.);
+        capacity.set_tooltip_text(Some(
+            "Indexed recordings against the configured limit and free space on the recording disk.",
+        ));
+        content.add(&capacity);
         let columns = row(12);
-        columns.add(&field("Camera", 17));
+        columns.pack_start(&field("Camera", 17), true, true, 0);
         columns.add(&field("Status", 14));
         if cfg.motion_only {
             columns.add(&field("Last motion", 12));
@@ -128,7 +206,7 @@ impl Monitor {
             class(&line, "status-row");
             let name = field(&cam.name, 17);
             name.set_tooltip_text(Some(&cam.name));
-            line.add(&name);
+            line.pack_start(&name, true, true, 0);
             let status = field("—", 14);
             line.add(&status);
             let last = field("—", 12);
@@ -169,10 +247,14 @@ impl Monitor {
             footer.set_xalign(0.);
             content.add(&footer);
         }
-        content.show_all();
+        body.show_all();
         let weak = panel.downgrade();
+        let tabs = stack.downgrade();
         button.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
+                if let Some(tabs) = tabs.upgrade() {
+                    tabs.set_visible_child_name(if recording { "recorder" } else { "streams" });
+                }
                 p.popup()
             }
         });
@@ -184,11 +266,11 @@ impl Monitor {
         });
 
         let (send, changes) = mpsc::sync_channel(1);
-        if let Ok(addr) = Address::new(path, cfg) {
+        if let Some(addr) = recording.then(|| Address::new(path, cfg).ok()).flatten() {
             let _ = std::thread::Builder::new()
                 .name("wall-status".into())
                 .spawn(move || loop {
-                    let observation = addr.snapshot().ok();
+                    let observation = addr.desktop_snapshot().ok();
                     if send.send(observation).is_err() {
                         break;
                     }
@@ -199,6 +281,10 @@ impl Monitor {
             button,
             panel,
             summary,
+            capacity,
+            stack,
+            streams,
+            recording,
             rows,
             changes,
             snapshot: None,
@@ -206,6 +292,18 @@ impl Monitor {
         }
     }
 
+    pub fn connect_view(&self, open: impl Fn(usize) + 'static) {
+        self.streams.connect_view(&self.panel, open);
+    }
+    pub fn show(&self, cameras: bool) {
+        self.stack
+            .set_visible_child_name(if cameras || !self.recording {
+                "streams"
+            } else {
+                "recorder"
+            });
+        self.panel.popup();
+    }
     pub fn visible(&self) -> bool {
         self.panel.is_visible()
     }
@@ -238,6 +336,10 @@ impl Monitor {
         }
     }
     pub fn tick(&mut self, wall: &Wall) {
+        self.streams.tick(wall);
+        if !self.recording {
+            return;
+        }
         if let Ok(snapshot) = self.changes.try_recv() {
             self.snapshot = snapshot;
             self.last_update = std::time::Instant::now();
@@ -281,15 +383,18 @@ impl Monitor {
             "Recorder unavailable. Live video works independently.".into()
         };
         self.summary.set_text(&detail);
+        self.capacity
+            .set_text(&storage_text(snapshot.and_then(|s| s.storage)));
         style(&self.button, "signal", flagged);
         style(&self.button, "attention", active < total && !flagged);
-        self.button
-            .set_tooltip_text(Some(&format!("Recorder and alerts  (A)\n{detail}")));
+        self.button.set_tooltip_text(Some(&format!(
+            "Recorder and alerts  (A)    /    Cameras  (I)\n{detail}"
+        )));
     }
 }
 
 fn button_close() -> Button {
-    let b = button("close", "", "Close recorder status  (Esc)");
+    let b = button("close", "", "Close status  (Esc)");
     b.set_can_focus(true);
     b
 }
@@ -297,6 +402,24 @@ fn button_close() -> Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_distinguishes_zero_stale_and_unavailable() {
+        let mut s = Storage {
+            used_bytes: 0,
+            budget_bytes: 30 << 30,
+            available_bytes: 2 << 40,
+            stale: false,
+        };
+        assert_eq!(
+            storage_text(Some(s)),
+            "0 MiB of 30.0 GiB used    /    2.0 TiB free on disk"
+        );
+        s.stale = true;
+        assert!(!storage_text(Some(s)).contains("GiB"));
+        assert_ne!(storage_text(None), storage_text(Some(s)));
+        assert_eq!(amount(1024), "<1 MiB");
+    }
+
     #[test]
     fn stale_future_or_disconnected_hits_never_light_the_wall() {
         let mut status = CameraStatus {

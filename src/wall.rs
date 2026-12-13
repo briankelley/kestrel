@@ -425,6 +425,29 @@ impl Wall {
             }
         }
     }
+    pub fn observations(&self) -> Vec<Result<Observation, &'static str>> {
+        self.tiles
+            .borrow()
+            .iter()
+            .map(|tile| {
+                if tile.blocked {
+                    Err(if self.sample {
+                        "No sample"
+                    } else {
+                        "Login failed"
+                    })
+                } else if let Some(feed) = &tile.feed {
+                    feed.observation().ok_or("Starting…")
+                } else if self.sample {
+                    Err("Loading…")
+                } else if tile.failures > 0 {
+                    Err("Retrying…")
+                } else {
+                    Err("Connecting…")
+                }
+            })
+            .collect()
+    }
     pub fn tick(&self) {
         let mut online = 0;
         let mut hw = 0;

@@ -1,8 +1,10 @@
 //! An editor on top of the existing wall feed. The camera continues to play at
 //! its original framing and the recorder only sees a new mask after Save.
 use crate::widgets::*;
+mod interaction;
 mod preview;
 use gtk::{cairo, gdk, prelude::*, Button, Label};
+use interaction::{Corner, Drag, Tool};
 use kestrel_wall::activity::Probe;
 use kestrel_wall::zones::{self, SaveOutcome, Settings, Zone};
 use preview::Preview;
@@ -14,6 +16,7 @@ use std::{
 };
 
 type Point = (f64, f64);
+const EDIT_TIP: &str = "Drag a zone to move it or a corner to resize it.\nPage Up and Page Down select zones. Arrows move. Shift + arrows resize.\nDelete removes the selection. Esc cancels a drag or leaves Edit.";
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -68,8 +71,10 @@ struct Draft {
     path: PathBuf,
     original: Settings,
     settings: Settings,
-    history: Vec<Vec<Zone>>,
-    drag: Option<(Point, Point)>,
+    history: Vec<(Vec<Zone>, Option<usize>)>,
+    drag: Option<Drag>,
+    selected: Option<usize>,
+    exclude: bool,
     invalid_file: bool,
     outcome: Option<SaveOutcome>,
 }
@@ -101,22 +106,12 @@ impl Draft {
         Ok(outcome)
     }
 
-    fn preview(&self, exclude: bool) -> Cow<'_, Settings> {
-        let mut settings = Cow::Borrowed(&self.settings);
-        if let Some((from, to)) = self.drag {
-            let zone = rect(from, to, exclude);
-            if usable(&zone) {
-                settings.to_mut().zones.push(zone);
-            }
-        }
-        settings
-    }
-
     fn remember(&mut self) {
         if self.history.len() >= 64 {
             self.history.remove(0);
         }
-        self.history.push(self.settings.zones.clone());
+        self.history
+            .push((self.settings.zones.clone(), self.selected));
     }
 }
 
@@ -128,6 +123,8 @@ pub struct Editor {
     title: Label,
     watch: Button,
     ignore: Button,
+    edit: Button,
+    hint: Label,
     undo: Button,
     clear: Button,
     summary: Label,
@@ -136,7 +133,7 @@ pub struct Editor {
     controls: gtk::ScrolledWindow,
     test: Preview,
     draft: RefCell<Draft>,
-    exclude: Cell<bool>,
+    cursor: Cell<Option<&'static str>>,
     aspect: Cell<Option<f64>>,
     sample: bool,
 }
@@ -157,10 +154,14 @@ impl Editor {
         surface.set_hexpand(true);
         surface.set_vexpand(true);
         surface.set_no_show_all(true);
+        surface.set_can_focus(true);
+        if let Some(accessible) = surface.accessible() {
+            accessible.set_description(EDIT_TIP);
+        }
         surface.add_events(
             gdk::EventMask::BUTTON_PRESS_MASK
                 | gdk::EventMask::BUTTON_RELEASE_MASK
-                | gdk::EventMask::BUTTON1_MOTION_MASK
+                | gdk::EventMask::POINTER_MOTION_MASK
                 | gdk::EventMask::SCROLL_MASK,
         );
         let panel = col(10);
@@ -184,12 +185,21 @@ impl Editor {
         let body = col(10);
         controls.add(&body);
         panel.pack_start(&controls, true, true, 0);
-        body.add(&copy("Drag to draw. Right-click to remove.", "zone-copy"));
+        let hint = copy("", "zone-copy");
+        body.add(&hint);
         let tools = row(6);
         tools.set_homogeneous(true);
-        let watch = button("zones", "Watch", "Detect motion in this area");
-        let ignore = button("minus", "Ignore", "Exclude an area from detection");
-        for b in [&watch, &ignore] {
+        let watch = Button::with_label("Watch");
+        watch.set_tooltip_text(Some(
+            "Drag anywhere to add an area to watch, even over another zone.",
+        ));
+        let ignore = Button::with_label("Ignore");
+        ignore.set_tooltip_text(Some(
+            "Drag anywhere to exclude movement, even inside a watched area.",
+        ));
+        let edit = Button::with_label("Edit");
+        edit.set_tooltip_text(Some(EDIT_TIP));
+        for b in [&watch, &ignore, &edit] {
             class(b, "outline");
             tools.add(b);
         }
@@ -257,7 +267,9 @@ impl Editor {
             "Close without saving  (Esc)",
         );
         let save = button("check", "Save zones", "Apply to this camera  (Ctrl+S)");
-        for control in [&close, &watch, &ignore, &undo, &clear, &cancel, &save] {
+        for control in [
+            &close, &watch, &ignore, &edit, &undo, &clear, &cancel, &save,
+        ] {
             control.set_can_focus(true);
         }
         class(&save, "primary");
@@ -278,6 +290,8 @@ impl Editor {
             title,
             watch,
             ignore,
+            edit,
+            hint,
             undo,
             clear,
             summary,
@@ -286,17 +300,25 @@ impl Editor {
             controls,
             test,
             draft: RefCell::new(Draft::default()),
-            exclude: Cell::new(false),
+            cursor: Cell::new(None),
             aspect: Cell::new(None),
             sample,
         });
         let cancel = e.cancel.clone();
         close.connect_clicked(move |_| cancel.emit_clicked());
-        for (button, exclude) in [(&e.watch, false), (&e.ignore, true)] {
+        for (button, tool) in [
+            (&e.watch, Tool::Watch),
+            (&e.ignore, Tool::Ignore),
+            (&e.edit, Tool::Edit),
+        ] {
             let weak = Rc::downgrade(&e);
             button.connect_clicked(move |_| {
                 if let Some(editor) = weak.upgrade() {
-                    editor.tool(exclude);
+                    editor.draft.borrow_mut().choose(tool);
+                    editor.refresh();
+                    if tool == Tool::Edit {
+                        editor.surface.grab_focus();
+                    }
                 }
             });
         }
@@ -312,10 +334,18 @@ impl Editor {
                 {
                     let mut draft = editor.draft.borrow_mut();
                     draft.remember();
+                    draft.selected = None;
+                    draft.drag = None;
                     draft.settings.zones.clear();
                 }
                 editor.refresh();
             }
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_key_press_event(move |_, event| {
+            weak.upgrade()
+                .is_some_and(|editor| editor.key(event))
+                .into()
         });
         let weak = Rc::downgrade(&e);
         e.sensitivity.connect_value_changed(move |scale| {
@@ -353,7 +383,20 @@ impl Editor {
         let weak = Rc::downgrade(&e);
         e.surface.connect_motion_notify_event(move |_, event| {
             if let Some(editor) = weak.upgrade() {
-                editor.drag(event.position(), false);
+                if editor.draft.borrow().drag.is_some() {
+                    editor.drag(event.position(), false);
+                }
+                let name = editor.frame().and_then(|frame| {
+                    let point = frame.point(event.position(), false)?;
+                    editor.draft.borrow().cursor(frame, point)
+                });
+                if editor.cursor.replace(name) != name {
+                    if let Some(window) = event.window() {
+                        let cursor =
+                            name.and_then(|n| gdk::Cursor::from_name(&window.display(), n));
+                        window.set_cursor(cursor.as_ref());
+                    }
+                }
             }
             glib::Propagation::Stop
         });
@@ -365,6 +408,17 @@ impl Editor {
                 }
             }
             glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_grab_broken_event(move |_, event| {
+            // A menu or window switch can take the pointer grab. In that case
+            // GTK may never deliver the matching release to this surface.
+            if let Some(editor) = weak.upgrade() {
+                if !event.is_keyboard() && editor.draft.borrow_mut().drag.take().is_some() {
+                    editor.refresh();
+                }
+            }
+            glib::Propagation::Proceed
         });
         e
     }
@@ -385,7 +439,7 @@ impl Editor {
         self.controls.vadjustment().set_value(0.);
         self.panel.show();
         self.surface.show();
-        self.tool(false);
+        self.cursor.set(None);
         self.refresh();
         self.sensitivity.grab_focus();
     }
@@ -396,6 +450,14 @@ impl Editor {
         self.surface.hide();
         self.aspect.set(None);
         *self.draft.borrow_mut() = Draft::default();
+    }
+
+    pub fn escape(&self) -> bool {
+        let handled = self.draft.borrow_mut().cancel_interaction();
+        if handled {
+            self.refresh();
+        }
+        handled
     }
 
     pub fn commit(&self) -> bool {
@@ -441,10 +503,8 @@ impl Editor {
     }
 
     fn update_test(&self) {
-        self.test.score(
-            &self.draft.borrow().preview(self.exclude.get()),
-            self.aspect.get().is_some(),
-        );
+        self.test
+            .score(&self.draft.borrow().preview(), self.aspect.get().is_some());
         if self.test.mark.is_active() {
             self.surface.queue_draw();
         }
@@ -460,30 +520,73 @@ impl Editor {
         )
     }
 
-    fn tool(&self, exclude: bool) {
-        self.exclude.set(exclude);
-        active(&self.watch, !exclude);
-        active(&self.ignore, exclude);
+    fn key(&self, event: &gdk::EventKey) -> bool {
+        use gdk::keys::constants as key;
+        if event
+            .state()
+            .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::MOD1_MASK)
+        {
+            return false;
+        }
+        let k = event.keyval();
+        let mut d = self.draft.borrow_mut();
+        match k {
+            key::Page_Up | key::Page_Down => d.cycle(k == key::Page_Down),
+            _ if d.selected.is_none() => return false,
+            key::Delete | key::KP_Delete => {
+                if let Some(i) = d.selected {
+                    d.remove(i);
+                }
+            }
+            _ => {
+                let (dx, dy) = match k {
+                    key::Left => (-1, 0),
+                    key::Right => (1, 0),
+                    key::Up => (0, -1),
+                    key::Down => (0, 1),
+                    _ => return false,
+                };
+                d.nudge(
+                    dx,
+                    dy,
+                    event.state().contains(gdk::ModifierType::SHIFT_MASK),
+                );
+            }
+        }
+        drop(d);
+        self.refresh();
+        true
     }
 
     fn refresh(&self) {
         let d = self.draft.borrow();
         let zones = &d.settings.zones;
-        let included = zones.iter().filter(|z| !z.exclude).count();
-        let coverage = d.settings.mask().into_iter().filter(|p| *p).count() as f64
-            / (zones::WIDTH * zones::HEIGHT) as f64
-            * 100.;
-        let desc = if zones.is_empty() {
-            "Watching the full frame".to_string()
+        let tool = d.tool();
+        active(&self.watch, tool == Tool::Watch);
+        active(&self.ignore, tool == Tool::Ignore);
+        active(&self.edit, tool == Tool::Edit);
+        self.edit.set_sensitive(!zones.is_empty());
+        self.hint.set_text(if d.drag.is_some() {
+            "Release to finish. Press Esc to cancel this change."
+        } else if tool == Tool::Edit {
+            "Drag to move. Pull a corner to resize. Right-click to remove."
         } else {
-            format!(
-                "{included} watch   ·   {} ignore   ·   {coverage:.1}% active",
-                zones.len() - included
-            )
-        };
-        self.summary.set_text(&desc);
-        self.undo.set_sensitive(!d.history.is_empty());
-        self.clear.set_sensitive(!zones.is_empty());
+            "Drag to draw. Click a zone to edit. Right-click to remove."
+        });
+        if let Some(accessible) = self.surface.accessible() {
+            let name = if let Some(i) = d.selected {
+                let kind = if zones[i].exclude { "Ignore" } else { "Watch" };
+                format!("{kind} zone {} of {}", i + 1, zones.len())
+            } else {
+                format!("Motion zones, {} drawn", zones.len())
+            };
+            accessible.set_name(&name);
+        }
+        let coverage = self.update_summary(&d.settings);
+        self.undo
+            .set_sensitive(d.drag.is_some() || !d.history.is_empty());
+        self.clear
+            .set_sensitive(d.drag.is_none() && !zones.is_empty());
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
         } else if self.aspect.get().is_none() {
@@ -507,64 +610,56 @@ impl Editor {
         self.surface.queue_draw();
     }
 
-    pub fn undo(&self) {
-        {
-            let mut d = self.draft.borrow_mut();
-            if d.drag.take().is_none() {
-                if let Some(zones) = d.history.pop() {
-                    d.settings.zones = zones;
-                }
-            }
+    fn update_summary(&self, settings: &Settings) -> f64 {
+        let zones = &settings.zones;
+        let included = zones.iter().filter(|z| !z.exclude).count();
+        let coverage = settings.mask().into_iter().filter(|p| *p).count() as f64
+            / (zones::WIDTH * zones::HEIGHT) as f64
+            * 100.;
+        let desc = if zones.is_empty() {
+            "Watching the full frame".to_string()
+        } else {
+            format!(
+                "{included} watch   ·   {} ignore   ·   {coverage:.1}% active",
+                zones.len() - included
+            )
+        };
+        if self.summary.text().as_str() != desc {
+            self.summary.set_text(&desc);
         }
+        coverage
+    }
+
+    pub fn undo(&self) {
+        self.draft.borrow_mut().undo();
         self.refresh();
     }
 
     fn press(&self, pos: Point, button: u32) {
-        let Some(point) = self.frame().and_then(|f| f.point(pos, false)) else {
+        let Some(f) = self.frame() else { return };
+        let Some(point) = f.point(pos, false) else {
             return;
         };
-        {
-            let mut d = self.draft.borrow_mut();
-            if button == 1 {
-                d.drag = Some((point, point));
-            } else if button == 3 {
-                let (x, y) = point;
-                if let Some(i) = d
-                    .settings
-                    .zones
-                    .iter()
-                    .rposition(|z| x >= z.x && x <= z.x + z.w && y >= z.y && y <= z.y + z.h)
-                {
-                    d.remember();
-                    d.settings.zones.remove(i);
-                }
-            }
-        }
+        self.surface.grab_focus();
+        self.draft.borrow_mut().press(f, point, button);
         self.refresh();
     }
 
     fn drag(&self, pos: Point, finish: bool) {
-        let Some(point) = self.frame().and_then(|f| f.point(pos, true)) else {
+        let Some(f) = self.frame() else { return };
+        let Some(point) = f.point(pos, true) else {
             return;
         };
-        {
-            let mut d = self.draft.borrow_mut();
-            let Some((start, _)) = d.drag else { return };
-            if !finish {
-                d.drag = Some((start, point));
-                drop(d);
-                self.update_test();
-                self.surface.queue_draw();
-                return;
-            }
-            d.drag = None;
-            let z = rect(start, point, self.exclude.get());
-            if usable(&z) {
-                d.remember();
-                d.settings.zones.push(z);
-            }
+        self.draft.borrow_mut().drag_to(f, point, finish);
+        if finish {
+            self.refresh();
+        } else {
+            let d = self.draft.borrow();
+            let draft = d.preview();
+            self.update_summary(&draft);
+            self.test.score(&draft, true);
+            self.surface.queue_draw();
         }
-        self.refresh();
     }
 
     fn draw(&self, cr: &cairo::Context, f: Frame) {
@@ -573,9 +668,9 @@ impl Editor {
         cr.translate(f.left, f.top);
         cr.rectangle(0., 0., f.w, f.h);
         cr.clip();
-        self.test.draw(cr, f, &d.preview(self.exclude.get()));
-        let draft = d.drag.map(|(a, b)| rect(a, b, self.exclude.get()));
-        for z in d.settings.zones.iter().chain(draft.iter()) {
+        let draft = d.preview();
+        self.test.draw(cr, f, &draft);
+        for z in &draft.zones {
             let (r, g, b) = if z.exclude {
                 (1., 0.47, 0.33)
             } else {
@@ -606,6 +701,18 @@ impl Editor {
                 let _ = cr.show_text(text);
             }
         }
+        if let Some(i) = d.selected {
+            let zone = &draft.zones[i];
+            for corner in Corner::ALL {
+                let (x, y, half) = corner.handle(zone, f);
+                cr.rectangle(x - half, y - half, half * 2., half * 2.);
+                cr.set_source_rgb(0.98, 1., 1.);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(0.03, 0.06, 0.08, 0.96);
+                cr.set_line_width(1.5);
+                let _ = cr.stroke();
+            }
+        }
         let _ = cr.restore();
     }
 }
@@ -616,18 +723,21 @@ mod tests {
 
     #[test]
     fn a_drag_can_be_scored_without_committing_the_zone() {
-        let mut draft = Draft {
-            drag: Some(((0., 0.), (0.5, 1.))),
-            ..Default::default()
-        };
+        let mut draft = Draft::default();
+        let f = Frame::fit((800, 450), 16. / 9.).unwrap();
+        draft.press(f, (0., 0.), 1);
+        draft.drag_to(f, (0.5, 1.), false);
         let mut sample = kestrel_wall::changes::Sample::default();
         sample.current[..10].fill(255);
         sample.previous = sample.current;
-        assert!(sample.score(&draft.preview(false)).triggered);
-        assert!(!sample.score(&draft.preview(true)).triggered);
+        assert!(sample.score(&draft.preview()).triggered);
+        draft.choose(Tool::Ignore);
+        draft.press(f, (0., 0.), 1);
+        draft.drag_to(f, (0.5, 1.), false);
+        assert!(!sample.score(&draft.preview()).triggered);
         assert!(draft.settings.zones.is_empty());
-        draft.drag = Some(((0., 0.), (0.0001, 0.0001)));
-        assert!(draft.preview(false).zones.is_empty());
+        draft.drag_to(f, (0.0001, 0.0001), false);
+        assert!(draft.preview().zones.is_empty());
     }
     #[test]
     fn a_busy_save_preserves_the_draft_and_can_be_retried() -> anyhow::Result<()> {
@@ -636,7 +746,7 @@ mod tests {
         let mut draft = Draft::load(path.clone());
         assert_eq!(draft.save()?, SaveOutcome::Saved);
         draft.settings.sensitivity = 79;
-        draft.drag = Some(((0., 0.), (0.7, 0.7)));
+        draft.press(Frame::fit((800, 450), 16. / 9.).unwrap(), (0., 0.), 1);
         assert!(draft.save().is_err());
         draft.drag = None;
         let lock = std::fs::File::open(path.parent().unwrap())?;

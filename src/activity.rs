@@ -62,16 +62,31 @@ pub struct Snapshot {
     /// Same order as the configuration used to derive the socket address.
     pub cameras: Vec<CameraStatus>,
     pub pending: usize,
+    /// Present only on the desktop channel, after a successful space check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<Storage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Storage {
+    pub used_bytes: u64,
+    /// Effective recording limit after reserving unindexed partial files.
+    pub budget_bytes: u64,
+    pub available_bytes: u64,
+    pub stale: bool,
 }
 
 #[derive(Clone)]
 pub struct Address {
     addr: UnixAddr,
+    desktop: UnixAddr,
     cameras: usize,
 }
 
 pub struct Server {
     listener: OwnedFd,
+    desktop: Option<OwnedFd>,
     cameras: usize,
 }
 
@@ -192,9 +207,10 @@ impl Address {
             field(camera.id.as_bytes());
             field(camera.url.as_bytes());
         }
-        let name = format!("kestrel-activity-v1-{:x}", hash.finalize());
+        let key = format!("{:x}", hash.finalize());
         Ok(Self {
-            addr: UnixAddr::new_abstract(name.as_bytes())?,
+            addr: UnixAddr::new_abstract(format!("kestrel-activity-v1-{key}").as_bytes())?,
+            desktop: UnixAddr::new_abstract(format!("kestrel-activity-v2-{key}").as_bytes())?,
             cameras,
         })
     }
@@ -202,6 +218,7 @@ impl Address {
     pub fn listen(&self) -> Result<Server> {
         Ok(Server {
             listener: bound(&self.addr)?,
+            desktop: bound(&self.desktop).ok(),
             cameras: self.cameras,
         })
     }
@@ -227,6 +244,16 @@ impl Address {
         self.receive(connected(&self.addr)?)
     }
 
+    /// The original protocol rejects unknown fields. Prefer the extended
+    /// channel on desktop, with a single v1 read if no v2 listener exists.
+    pub fn desktop_snapshot(&self) -> Result<Snapshot> {
+        match connected(&self.desktop) {
+            Ok(client) => self.receive(client),
+            Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::ECONNREFUSED) => self.snapshot(),
+            Err(e) => Err(e),
+        }
+    }
+
     fn receive(&self, client: OwnedFd) -> Result<Snapshot> {
         let mut data = [0u8; MAX_PACKET + 1];
         let packet = receive_packet(&client, &mut data)?;
@@ -238,13 +265,32 @@ impl Address {
 }
 
 impl Server {
-    /// Called from the capture loop. Encode at most once and only on demand.
+    /// Called from the capture loop. Encode only on demand for each channel.
     pub fn publish(&self, snapshot: &Snapshot) -> Result<()> {
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
         send_updates(&self.listener, |packet| {
-            serde_json::to_writer(packet, snapshot)?;
+            // Explicit v1 allowlist for old clients and the web companion.
+            #[derive(Serialize)]
+            struct Basic<'a> {
+                cameras: &'a [CameraStatus],
+                pending: usize,
+            }
+            serde_json::to_writer(
+                packet,
+                &Basic {
+                    cameras: &snapshot.cameras,
+                    pending: snapshot.pending,
+                },
+            )?;
             Ok(())
-        })
+        })?;
+        if let Some(desktop) = &self.desktop {
+            send_updates(desktop, |packet| {
+                serde_json::to_writer(packet, snapshot)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -322,6 +368,7 @@ camera = [
                 n
             ],
             pending: usize::MAX,
+            storage: None,
         }
     }
 
@@ -439,6 +486,57 @@ camera = [
         assert_ne!(day, disk);
         cfg.retention_hours = Some(48);
         assert_ne!(derive(&cfg)?, day);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_storage_fits_full_wall_and_is_excluded_from_the_original_protocol() -> Result<()> {
+        let mut cfg = config()?;
+        cfg.camera.resize(36, cfg.camera[0].clone());
+        let addr = address(&cfg)?;
+        let server = addr.listen()?;
+        let mut full = snapshot(36);
+        full.storage = Some(Storage {
+            used_bytes: u64::MAX,
+            budget_bytes: u64::MAX,
+            available_bytes: u64::MAX,
+            stale: false,
+        });
+        let web = connected(&addr.addr)?;
+        let desktop = connected(&addr.desktop)?;
+        server.publish(&full)?;
+        let mut data = [0; MAX_PACKET + 1];
+        let basic = receive_packet(&web, &mut data)?;
+        assert_eq!(basic, serde_json::to_vec(&snapshot(36))?);
+        assert_eq!(addr.receive(desktop)?, full);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_distinguishes_zero_storage_from_a_legacy_recorder() -> Result<()> {
+        let addr = address(&config()?)?;
+        let mut server = addr.listen()?;
+        let mut status = snapshot(2);
+        status.storage = Some(Storage {
+            used_bytes: 0,
+            budget_bytes: 100,
+            available_bytes: 0,
+            stale: false,
+        });
+        for legacy in [false, true] {
+            if legacy {
+                server.desktop = None;
+            }
+            let client = addr.clone();
+            let reader = thread::spawn(move || client.desktop_snapshot());
+            while !reader.is_finished() {
+                server.publish(&status)?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            let actual = reader.join().unwrap()?;
+            assert_eq!(actual.storage, if legacy { None } else { status.storage });
+            assert_eq!(actual.cameras, status.cameras);
+        }
         Ok(())
     }
 

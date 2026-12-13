@@ -8,7 +8,6 @@ use kestrel_wall::{
     zones::{self, Settings},
 };
 use nix::sys::stat::{umask, Mode};
-use rusqlite::Connection;
 #[path = "kestrel-record/duration.rs"]
 mod duration;
 #[path = "kestrel-record/events.rs"]
@@ -280,16 +279,12 @@ impl Capture {
                         let indexed = self
                             .index_root
                             .join(final_path.file_name().context("Missing file name")?);
-                        output.direct()?.execute(
-                            "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
-                                 VALUES (?1,?2,?3,?4,?5)",
-                            (
-                                &cam.id,
-                                indexed.to_str().context("Invalid recording path")?,
-                                wall,
-                                wall + length,
-                                fs::metadata(&final_path)?.len(),
-                            ),
+                        output.index_recording(
+                            &cam.id,
+                            indexed.to_str().context("Invalid recording path")?,
+                            wall,
+                            wall + length,
+                            fs::metadata(&final_path)?.len(),
                         )?;
                         self.fragments.remove(&path);
                     }
@@ -372,13 +367,6 @@ impl Source {
             }
         }
     }
-}
-
-fn check_storage(db: &Connection, root: &Path, limit: u64) -> Result<bool> {
-    let used: u64 = db.query_row("SELECT COALESCE(SUM(bytes),0) FROM recordings", [], |r| {
-        r.get(0)
-    })?;
-    Ok(used < limit && fs2::available_space(root)? >= RESERVE)
 }
 
 fn main() -> Result<()> {
@@ -564,6 +552,7 @@ fn main() -> Result<()> {
             let _ = server.publish(&Snapshot {
                 cameras,
                 pending: output.pending(),
+                storage: output.storage(),
             });
         }
         if sources.iter().all(|s| s.denied) {
@@ -592,6 +581,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
 
     #[test]
     fn timeout_is_not_a_clean_shutdown() {
@@ -621,7 +611,7 @@ mod tests {
              x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
              queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
         )?.downcast::<gst::Pipeline>().unwrap();
-        let output = Output::Direct(db);
+        let output = Output::Direct(db, Default::default());
         let db = output.direct()?;
         let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -651,7 +641,7 @@ mod tests {
              x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
              queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
         )?.downcast::<gst::Pipeline>().unwrap();
-        let output = Output::Direct(db);
+        let output = Output::Direct(db, Default::default());
         let db = output.direct()?;
         let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -691,7 +681,7 @@ mod tests {
              x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1200 ! h264parse ! \
              queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
         )?.downcast::<gst::Pipeline>().unwrap();
-        let output = Output::Direct(db);
+        let output = Output::Direct(db, Default::default());
         let db = output.direct()?;
         let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);

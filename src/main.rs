@@ -137,15 +137,16 @@ fn main() -> anyhow::Result<()> {
     spacer(&top);
     top.add(&wall.nav);
     top.add(&wall.layout_button);
-    let monitor = (!samples && cfg.store.is_some()).then(|| {
-        let panel = monitor::Monitor::new(&path, &cfg);
+    let recording = !samples && cfg.store.is_some();
+    let monitor = {
+        let panel = monitor::Monitor::new(&path, &cfg, samples);
         top.add(&panel.button);
         let b = panel.button.clone();
         wall.editor
             .panel
             .connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
         Rc::new(RefCell::new(panel))
-    });
+    };
     let clock_rule = divider();
     top.add(&clock_rule);
     let clock = label("", "clock");
@@ -199,7 +200,7 @@ fn main() -> anyhow::Result<()> {
         wall.editor.panel.connect_visible_notify(move |panel| {
             tabs.set_sensitive(!panel.is_visible());
             hints.set_text(if panel.is_visible() {
-                "Drag to draw     /     Right-click to remove     /     Ctrl+Z  Undo     /     Esc  Cancel"
+                "Click a zone to edit     /     Right-click to remove     /     Ctrl+Z  Undo     /     Esc  Back"
             } else { WALL_HINTS });
         });
     }
@@ -264,7 +265,7 @@ fn main() -> anyhow::Result<()> {
             }
         })
     };
-    if let Some(monitor) = monitor.as_ref() {
+    {
         let open = navigate.clone();
         let page = if cfg.motion_only {
             "review"
@@ -274,6 +275,14 @@ fn main() -> anyhow::Result<()> {
         monitor
             .borrow()
             .connect_history(move |i| open(page, Some(i)));
+    }
+    {
+        let open = navigate.clone();
+        let wall = wall.clone();
+        monitor.borrow().connect_view(move |i| {
+            open("live", None);
+            wall.select(Some(i));
+        });
     }
     let set_page = Rc::new(move |page: &str| navigate(page, None));
     let set = set_page.clone();
@@ -289,8 +298,12 @@ fn main() -> anyhow::Result<()> {
     window.connect_key_press_event(move |win, e| {
         use gdk::keys::constants as key;
         let k = e.keyval();
-        if let Some(m) = &status {
-            let m = m.borrow();
+        {
+            let m = status.borrow();
+            if !wa.editing() && matches!(k, key::a | key::A | key::i | key::I) {
+                m.show(matches!(k, key::i | key::I));
+                return glib::Propagation::Stop;
+            }
             if m.visible() {
                 if k == key::Escape {
                     m.close();
@@ -298,15 +311,12 @@ fn main() -> anyhow::Result<()> {
                 }
                 return glib::Propagation::Proceed;
             }
-            if !wa.editing() && (k == key::a || k == key::A) {
-                m.button.emit_clicked();
-                return glib::Propagation::Stop;
-            }
         }
         let rev = if lib.open.get() { &lib } else { &rev };
         if wa.editing() {
             let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
             match k {
+                key::Escape if wa.editor.escape() => (),
                 key::Escape => wa.finish_edit(false),
                 key::s | key::S if ctrl => wa.finish_edit(true),
                 key::z | key::Z if ctrl => wa.editor.undo(),
@@ -358,10 +368,7 @@ fn main() -> anyhow::Result<()> {
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
     let preferences = default_path.with_file_name("view.toml");
     if path == default_path {
-        wall.restore_view(
-            &preferences,
-            monitor.as_ref().map(|m| m.borrow()).as_deref(),
-        );
+        wall.restore_view(&preferences, recording.then(|| monitor.borrow()).as_deref());
     }
     let wa = wall.clone();
     let status = monitor.clone();
@@ -374,9 +381,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         wa.tick();
-        if let Some(m) = &status {
-            m.borrow_mut().tick(&wa);
-        }
+        status.borrow_mut().tick(&wa);
         r.tick();
         lib.tick();
         glib::ControlFlow::Continue
@@ -384,10 +389,7 @@ fn main() -> anyhow::Result<()> {
     gtk::main();
     window.hide();
     if path == default_path {
-        wall.save_view(
-            &preferences,
-            monitor.as_ref().map(|m| m.borrow()).as_deref(),
-        );
+        wall.save_view(&preferences, recording.then(|| monitor.borrow()).as_deref());
     }
     review.leave();
     library.leave();

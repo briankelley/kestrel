@@ -49,6 +49,7 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | H | Show or hide camera labels |
 | L, R, E | Wall, Recordings, Events |
 | A | Open recorder status and choose motion alerts |
+| I | Check live frame size, decoder and displayed frame rate |
 | F5 | Refresh Events or Recordings |
 | Left / Right | Change focused camera or seek ten seconds |
 | Click the recording or press Space | Pause or resume playback |
@@ -92,7 +93,9 @@ Use **Refresh** or **F5** to pick up new clips in a growing recording. The playe
 
 Right-click a camera or choose **Motion zones** on a focused camera. The editor temporarily restores the full picture on the existing video feed. Drag to draw a green **Watch** rectangle. Add as many as needed to cover a driveway or walkway. Choose **Ignore** and draw over trees or traffic. Ignored areas take priority. With no Watch rectangles, Kestrel monitors the whole frame except the areas you ignore.
 
-Right-click a rectangle to remove it. **Ctrl+Z** undoes the last zone edit. Higher sensitivity requires fewer changed pixels. **Save zones** or **Ctrl+S** applies the settings to Kestrel's motion recorder within a few seconds. **Esc** cancels and restores the previous zoom. Sample mode lets you practice without saving. Zones only affect motion triggers. They never crop or obscure saved video or change camera settings.
+Click a rectangle or choose **Edit** to move it. Drag a white corner to resize. With the picture selected, use the arrow keys to nudge, **Shift + arrows** to resize and **Page Up** or **Page Down** to select another rectangle. Right-click or press **Delete** to remove one. **Ctrl+Z** undoes the last zone edit. **Esc** cancels a drag or clears the selection before leaving the editor.
+
+Higher sensitivity requires fewer changed pixels. **Save zones** or **Ctrl+S** applies the settings to Kestrel's motion recorder within a few seconds. **Esc** cancels and restores the previous zoom. Sample mode lets you practice without saving. Zones only affect motion triggers. They never crop or obscure saved video or change camera settings.
 
 **Motion test** checks the current draft against the two most recent comparisons from the running recorder, including while you drag. **Would trigger** means both comparisons detected enough change. **Ignored** means movement fell outside the watched area. Select **Show recent movement** for green marks inside watched areas and orange marks elsewhere. These marks show the recent samples and can trail fast movement in the live picture. Testing leaves your saved zones and actual recording decisions alone. The test needs a matching motion recorder and a fresh feed.
 
@@ -101,6 +104,8 @@ Each camera has its own file in the directory named after the configuration, suc
 ### Check recorder health
 
 Click the bell or press **A** to check each camera independently of the live viewer. **Watching** means the motion detector is receiving frames. **Recording** means continuous capture is receiving video. The panel reports reconnects, rejected credentials, missing frames and unreadable zones. It also shows the last movement seen during the recorder session. A motion indication can precede the appearance of a playable clip.
+
+The recorder also reports how much of its recording budget it has used and the free space on the disk. Disk figures stay on the desktop. Press **I** or choose **Cameras** to check the wall’s video format, frame dimensions, decoder, displayed frames per second and frames skipped by the player. Use the button at the end of a row to open that camera. The panel reads the existing streams.
 
 Select **Alert** next to a camera to highlight its label and the bell for eight seconds after movement. This is a silent, local indicator. The default desktop configuration remembers selections on exit. Custom camera configurations keep selections for that session. Recorder status needs both programs running under the same Linux user with matching configurations.
 

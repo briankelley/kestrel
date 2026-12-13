@@ -1,14 +1,17 @@
 //! A single writer owns SQLite and every durable motion operation. Backpressure
 //! and failed publication must be reported, never mistaken for a clean drain.
-use super::{check_storage, events, motion::Segment, now, Camera, Config, Store};
+use super::{events, motion::Segment, now, Camera, Config, Store, RESERVE};
 use anyhow::{bail, ensure, Context, Result};
+use kestrel_wall::activity::Storage;
 use rusqlite::Connection;
 use std::{
+    cell::Cell,
     fs::File,
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TrySendError},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -18,6 +21,71 @@ use std::{
 // slot. Count work in progress as well as queued files against this limit.
 const MAX_CLIPS: usize = 36;
 const WRITER_DRAIN: Duration = Duration::from_secs(5);
+const STALE_AFTER: Duration = Duration::from_secs(10);
+
+fn indexed_bytes(db: &Connection) -> Result<u64> {
+    Ok(
+        db.query_row("SELECT COALESCE(SUM(bytes),0) FROM recordings", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+// Share only the small observation. Never hold this lock over storage I/O.
+#[derive(Default)]
+struct StorageCache(Mutex<Option<(Instant, Storage)>>);
+
+impl StorageCache {
+    fn check(&self, root: &Path, used_bytes: u64, budget_bytes: u64) -> Result<bool> {
+        let available_bytes = fs2::available_space(root)?;
+        let sample = Storage {
+            used_bytes,
+            budget_bytes,
+            available_bytes,
+            stale: false,
+        };
+        if let Ok(mut previous) = self.0.lock() {
+            *previous = Some((Instant::now(), sample));
+        }
+        Ok(used_bytes < budget_bytes && available_bytes >= RESERVE)
+    }
+
+    fn snapshot(&self) -> Option<Storage> {
+        let (time, mut sample) = (*self.0.try_lock().ok()?)?;
+        sample.stale |= time.elapsed() >= STALE_AFTER;
+        Some(sample)
+    }
+
+    fn mark_stale(&self) {
+        if let Ok(mut previous) = self.0.lock() {
+            if let Some((_, sample)) = previous.as_mut() {
+                sample.stale = true;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Continuous {
+    storage: StorageCache,
+    // Seed before the first capture. Only successful local inserts advance
+    // this total. SQLite invalidates data_version on another writer's commit.
+    total: Cell<Option<(i64, u64)>>,
+}
+
+impl Continuous {
+    fn used(&self, db: &Connection) -> Result<u64> {
+        let version = db.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        if let Some((seen, bytes)) = self.total.get() {
+            if seen == version {
+                return Ok(bytes);
+            }
+        }
+        let bytes = indexed_bytes(db)?;
+        self.total.set(Some((version, bytes)));
+        Ok(bytes)
+    }
+}
 
 struct Slot(Arc<AtomicUsize>);
 
@@ -54,11 +122,12 @@ pub(super) struct Publisher {
     pending: SyncSender<Job>,
     clips: Arc<AtomicUsize>,
     maintenance: Arc<AtomicUsize>,
+    storage: Arc<StorageCache>,
     worker: JoinHandle<Result<()>>,
 }
 
 pub(super) enum Output {
-    Direct(Connection),
+    Direct(Connection, Continuous),
     Motion(Publisher),
 }
 
@@ -70,6 +139,7 @@ fn maintain(
     store: &Store,
     limit: u64,
     stop: &AtomicBool,
+    storage: &StorageCache,
 ) -> Result<()> {
     let cutoff = cfg
         .retention_hours
@@ -80,7 +150,7 @@ fn maintain(
             Some(t) => events::expire(db, store, t)?,
             None => 0,
         };
-        if check_storage(db, &store.media, limit)? {
+        if storage.check(&store.media, indexed_bytes(db)?, limit)? {
             return Ok(());
         }
         ensure!(
@@ -99,7 +169,9 @@ impl Publisher {
         limit: u64,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
-        maintain(&db, &cfg, &store, limit, &stop)?;
+        let storage = Arc::new(StorageCache::default());
+        maintain(&db, &cfg, &store, limit, &stop, &storage)?;
+        let checks = storage.clone();
         let (pending, jobs) = mpsc::sync_channel(MAX_CLIPS + 1);
         let worker = thread::Builder::new()
             .name("motion-writer".into())
@@ -126,12 +198,13 @@ impl Publisher {
                                 format!("{}: cannot publish motion clip", camera.id)
                             })
                         }
-                        Job::Maintain(_slot) => maintain(&db, &cfg, &store, limit, &stop),
+                        Job::Maintain(_slot) => maintain(&db, &cfg, &store, limit, &stop, &checks),
                     };
                     if let Err(error) = result {
                         // Signal shutdown immediately. Keep the receiver alive
                         // for already accepted files and final camera drains.
                         stop.store(true, Ordering::Relaxed);
+                        checks.mark_stale();
                         failures += 1;
                         failure.get_or_insert(error);
                     }
@@ -145,6 +218,7 @@ impl Publisher {
             })?;
         Ok(Self {
             pending,
+            storage,
             worker,
             clips: Arc::default(),
             maintenance: Arc::default(),
@@ -214,15 +288,39 @@ impl Output {
                 stop,
             )?))
         } else {
-            Ok(Self::Direct(db))
+            Ok(Self::Direct(db, Continuous::default()))
         }
     }
 
+    #[cfg(test)]
     pub fn direct(&self) -> Result<&Connection> {
         match self {
-            Self::Direct(db) => Ok(db),
+            Self::Direct(db, _) => Ok(db),
             _ => bail!("Unexpected continuous recording"),
         }
+    }
+
+    pub fn index_recording(
+        &self,
+        camera: &str,
+        path: &str,
+        start: f64,
+        end: f64,
+        bytes: u64,
+    ) -> Result<()> {
+        let Self::Direct(db, counter) = self else {
+            bail!("Unexpected continuous recording");
+        };
+        db.execute(
+            "INSERT INTO recordings(camera,path,start_time,end_time,bytes) VALUES (?1,?2,?3,?4,?5)",
+            (camera, path, start, end, bytes),
+        )?;
+        if let Some((version, used)) = counter.total.get() {
+            counter
+                .total
+                .set(Some((version, used.saturating_add(bytes))));
+        }
+        Ok(())
     }
 
     pub fn motion(&self) -> Result<&Publisher> {
@@ -234,16 +332,22 @@ impl Output {
 
     pub fn refresh(&self, cfg: &Config, store: &Store, limit: u64) -> Result<()> {
         match self {
-            Self::Direct(db) => {
-                store.verify(cfg)?;
-                ensure!(
-                    check_storage(db, &store.media, limit)?,
-                    "Recording budget or free-space reserve reached"
-                );
+            Self::Direct(db, counter) => {
+                let enough = store
+                    .verify(cfg)
+                    .and_then(|()| {
+                        counter
+                            .storage
+                            .check(&store.media, counter.used(db)?, limit)
+                    })
+                    .inspect_err(|_| counter.storage.mark_stale())?;
+                ensure!(enough, "Recording budget or free-space reserve reached");
                 Ok(())
             }
             Self::Motion(p) => {
-                store.check_mount(cfg)?;
+                store
+                    .check_mount(cfg)
+                    .inspect_err(|_| p.storage.mark_stale())?;
                 ensure!(
                     fs2::available_space(glib::user_runtime_dir())? > 256 * 1024 * 1024,
                     "Low motion buffer space"
@@ -253,9 +357,20 @@ impl Output {
         }
     }
 
+    fn storage_cache(&self) -> &StorageCache {
+        match self {
+            Self::Direct(_, counter) => &counter.storage,
+            Self::Motion(p) => &p.storage,
+        }
+    }
+
+    pub fn storage(&self) -> Option<Storage> {
+        self.storage_cache().snapshot()
+    }
+
     pub fn pending(&self) -> usize {
         match self {
-            Self::Direct(_) => 0,
+            Self::Direct(..) => 0,
             Self::Motion(p) => p.clips.load(Ordering::Relaxed),
         }
     }
@@ -276,7 +391,57 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::fd::AsRawFd, path::Path};
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn storage_starts_unavailable_and_ages_without_a_capture_thread_query() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = StorageCache::default();
+        assert_eq!(cache.snapshot(), None);
+        cache.check(temp.path(), 0, 100)?;
+        let empty = cache.snapshot().unwrap();
+        assert_eq!(
+            (empty.used_bytes, empty.budget_bytes, empty.stale),
+            (0, 100, false)
+        );
+        cache.0.lock().unwrap().as_mut().unwrap().0 -= STALE_AFTER;
+        assert!(cache.snapshot().unwrap().stale);
+        // A valid reading is still current when the budget is exhausted.
+        assert!(!cache.check(temp.path(), 100, 100)?);
+        assert!(!cache.snapshot().unwrap().stale);
+        cache.mark_stale();
+        assert!(cache.snapshot().unwrap().stale);
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_totals_follow_committed_inserts_and_external_index_edits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("store"));
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes);
+             INSERT INTO recordings VALUES('a','old.mp4',1,2,20)",
+        )?;
+        let output = Output::Direct(db, Continuous::default());
+        // A tiny limit makes the budget check independent of host capacity.
+        let latest = || {
+            assert!(output.refresh(&cfg, &store, 1).is_err());
+            let reading = output.storage().unwrap();
+            assert!(!reading.stale);
+            reading.used_bytes
+        };
+        assert_eq!(latest(), 20);
+        output.index_recording("a", "new.mp4", 2., 3., 5)?;
+        assert!(output.index_recording("a", "new.mp4", 3., 4., 100).is_err());
+        assert_eq!(latest(), 25);
+        let external = Connection::open(store.root.join("index.db"))?;
+        external.execute("DELETE FROM recordings WHERE path='old.mp4'", [])?;
+        assert_eq!(latest(), 5);
+        Ok(())
+    }
 
     #[test]
     fn backlog_can_require_multiple_batches_before_cameras_start() -> Result<()> {
@@ -302,12 +467,13 @@ mod tests {
             )?;
         }
         let stop = AtomicBool::new(false);
+        let storage = StorageCache::default();
         // tmpfs on small runners can be smaller than the free-space reserve.
         if fs2::available_space(&store.media)? >= super::super::RESERVE {
-            maintain(&db, &cfg, &store, 2, &stop)?;
-            assert!(check_storage(&db, &store.media, 2)?);
+            maintain(&db, &cfg, &store, 2, &stop, &storage)?;
+            assert!(storage.snapshot().unwrap().used_bytes < 2);
         }
-        assert!(maintain(&db, &cfg, &store, 0, &stop).is_err());
+        assert!(maintain(&db, &cfg, &store, 0, &stop, &storage).is_err());
         Ok(())
     }
 
@@ -321,6 +487,7 @@ mod tests {
         let p = Publisher {
             pending,
             worker,
+            storage: Arc::default(),
             clips: Arc::default(),
             maintenance: Arc::default(),
         };
