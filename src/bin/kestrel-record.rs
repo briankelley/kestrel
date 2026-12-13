@@ -6,9 +6,9 @@ use kestrel_wall::{
     stream,
 };
 use nix::sys::stat::{umask, Mode};
-use nix::unistd::Uid;
-use rusqlite::Connection;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use rusqlite::{Connection, OpenFlags};
+#[path = "kestrel-record/store.rs"]
+mod store;
 use std::{
     collections::HashMap,
     fs,
@@ -19,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use store::Store;
 
 const GIB: u64 = 1 << 30;
 const RESERVE: u64 = 10 * GIB;
@@ -34,6 +35,7 @@ fn now() -> f64 {
 
 struct Capture {
     pipeline: gst::Pipeline,
+    index_root: PathBuf,
     start: Option<f64>,
     fragments: HashMap<PathBuf, (f64, f64)>,
     writer: gst::Element,
@@ -101,6 +103,9 @@ impl Capture {
         Self::start(pipe, cam, directory)
     }
     fn start(pipe: gst::Pipeline, cam: &Camera, directory: &Path) -> Result<Self> {
+        // Resolve the durable name once. A lazy unmount can make the name
+        // unreachable while the open directory is still draining fragments.
+        let index_root = directory.canonicalize()?;
         let prefix = directory.to_str().context("Store path must use UTF-8")?;
         ensure!(!prefix.contains('%'), "Unsupported store path");
         let pattern = format!(
@@ -131,6 +136,7 @@ impl Capture {
             .context("Cannot monitor incoming video")?;
         let stream = Self {
             pipeline: pipe,
+            index_root,
             start: None,
             fragments: HashMap::new(),
             writer,
@@ -218,12 +224,15 @@ impl Capture {
                         let final_path = path.with_extension("mp4");
                         ensure!(!final_path.exists(), "File already exists");
                         fs::rename(&path, &final_path)?;
+                        let indexed = self
+                            .index_root
+                            .join(final_path.file_name().context("Missing file name")?);
                         db.execute(
                             "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
                                  VALUES (?1,?2,?3,?4,?5)",
                             (
                                 &cam.id,
-                                final_path.to_str().context("Invalid recording path")?,
+                                indexed.to_str().context("Invalid recording path")?,
                                 wall,
                                 wall + length,
                                 fs::metadata(&final_path)?.len(),
@@ -253,21 +262,6 @@ struct Source {
     retry: Instant,
     denied: bool,
 }
-fn prepare_store(root: &Path) -> Result<PathBuf> {
-    ensure!(root.is_absolute(), "Use an absolute store path");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(root)?;
-    let root = root.canonicalize()?;
-    let info = root.metadata()?;
-    ensure!(
-        info.uid() == Uid::effective().as_raw() && info.mode() & 0o077 == 0,
-        "Use a dedicated store owned by the recorder user with mode 700"
-    );
-    Ok(root)
-}
-
 fn check_storage(db: &Connection, root: &Path, limit: u64) -> Result<()> {
     let used: u64 = db.query_row("SELECT COALESCE(SUM(bytes),0) FROM recordings", [], |r| {
         r.get(0)
@@ -287,26 +281,38 @@ fn main() -> Result<()> {
     };
     let path = options.path;
     let cfg = Config::load(&path)?;
+    if options.check_store {
+        let store = Store::open(&cfg, true)?;
+        let free = fs2::available_space(&store.media)?;
+        ensure!(
+            free >= RESERVE,
+            "Recording disk is below the free-space reserve"
+        );
+        let guard = if cfg.store_uuid.is_some() {
+            "verified filesystem UUID"
+        } else {
+            "no UUID configured"
+        };
+        println!(
+            "Store directory checked ({guard}), {} GiB available",
+            free / GIB
+        );
+        return Ok(());
+    }
     cfg.check_transport()?;
     let limit_gib: u64 = std::env::var("KESTREL_LIMIT_GIB")
         .unwrap_or_else(|_| "30".into())
         .parse()?;
     let limit = limit_gib.checked_mul(GIB).context("Invalid limit")?;
     ensure!(limit > 0, "Use a positive limit");
+    let store = Store::open(&cfg, false)?;
+    let _lock = store.lock()?;
+    store.verify(&cfg)?;
+    let db = Connection::open_with_flags(
+        store.root.join("index.db"),
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     gst::init()?;
-    let root = cfg
-        .store
-        .as_ref()
-        .context("Set store to a dedicated output directory before recording")?;
-    let root = prepare_store(root)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join("recorder.lock"))?;
-    lock.try_lock()
-        .context("A recorder is already active in this directory")?;
-    let db = Connection::open(root.join("index.db"))?;
     db.execute_batch("PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS camera_time ON recordings(camera,start_time);
@@ -329,7 +335,10 @@ fn main() -> Result<()> {
     let mut reason: Option<anyhow::Error> = None;
     while exit.is_none_or(|t| Instant::now() < t) {
         if !stop.load(Ordering::Relaxed) && Instant::now() >= check {
-            if let Err(error) = check_storage(&db, &root, limit) {
+            if let Err(error) = store
+                .verify(&cfg)
+                .and_then(|_| check_storage(&db, &store.media, limit))
+            {
                 reason = Some(error);
                 stop.store(true, Ordering::Relaxed);
             }
@@ -348,7 +357,7 @@ fn main() -> Result<()> {
                 continue;
             }
             if s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry {
-                match Capture::connect(&cfg, &s.cam, &root) {
+                match Capture::connect(&cfg, &s.cam, &store.media) {
                     Ok(feed) => s.feed = Some(feed),
                     Err(error) => {
                         reason =
@@ -418,7 +427,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn timeout_is_not_a_clean_shutdown() {
@@ -433,18 +441,6 @@ mod tests {
         assert!(!no_ack.lost_finalization(false));
         assert_eq!(State::drain_status(true, false, true), State::Closed);
         assert!(!State::Closed.lost_finalization(true));
-    }
-
-    #[test]
-    fn existing_store_must_be_private() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = dir.path().join("media");
-        prepare_store(&store)?;
-        assert_eq!(store.metadata()?.mode() & 0o077, 0);
-        fs::set_permissions(&store, fs::Permissions::from_mode(0o755))?;
-        assert!(prepare_store(&store).is_err());
-        assert_eq!(store.metadata()?.mode() & 0o777, 0o755);
-        Ok(())
     }
 
     #[test]

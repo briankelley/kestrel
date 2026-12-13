@@ -59,8 +59,13 @@ The default configuration remembers layout and label choices in `view.toml`. Eac
 Set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
 ```sh
+kestrel-record --check-store
 KESTREL_LIMIT_GIB=30 kestrel-record
 ```
+
+For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `findmnt -no UUID -T /path/to/store`. Use a direct path to a pre-created private directory on that disk. Keep the underlying mount point root-owned and unwritable by the recorder. The recorder checks the device before creating files and monitors the mount while running. Media writes use an open directory handle. If the mount disappears, the recorder stops. Without a UUID, a normal launch can create the directory on any filesystem.
+
+`--check-store` verifies the existing directory, mount and free-space reserve without recording, creating files or opening cameras. Install the viewer and recorder together before adding new configuration keys. Older builds reject unknown settings.
 
 The recorder copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. It never deletes older footage. Reopen Recordings to refresh the list.
 

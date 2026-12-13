@@ -78,3 +78,17 @@ fn username_with_empty_password_sets_both_properties() {
         Some("")
     );
 }
+
+#[test]
+fn store_guard_needs_a_uuid_and_absolute_path() {
+    let cameras = include_str!("../cameras.example.toml");
+    for bad in ["", "../1234", "/dev/sda", "not a uuid"] {
+        rejection(&format!(
+            "store='/srv/store'\nstore_uuid='{bad}'\n{cameras}"
+        ));
+    }
+    rejection(&format!("store_uuid='1234-5678'\n{cameras}"));
+    rejection(&format!(
+        "store='relative'\nstore_uuid='1234-5678'\n{cameras}"
+    ));
+}

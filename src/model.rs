@@ -15,6 +15,8 @@ pub struct Config {
     pub allow_insecure_rtsp: bool,
     pub archive_db: Option<PathBuf>,
     pub store: Option<PathBuf>,
+    /// Linux filesystem UUID. When set, the recorder requires a pre-existing store.
+    pub store_uuid: Option<String>,
     pub thumbnails: Option<PathBuf>,
     pub recordings: Option<PathBuf>,
 }
@@ -45,6 +47,14 @@ impl Config {
         Ok(c)
     }
     fn validate(&self) -> Result<()> {
+        if let Some(uuid) = &self.store_uuid {
+            ensure!(
+                self.store.as_ref().is_some_and(|p| p.is_absolute())
+                    && !uuid.is_empty()
+                    && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+                "Use an absolute store path and a filesystem UUID for store_uuid"
+            );
+        }
         ensure!(
             self.password.is_empty() || !self.username.is_empty(),
             "A password requires a username"
@@ -89,6 +99,30 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// Compare the mounted filesystem with the block device resolved by udev.
+    /// A directory left behind on the OS disk must never count as a match.
+    pub fn check_store_device(&self, device: u64) -> Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let Some(uuid) = &self.store_uuid {
+            let disk = Path::new("/dev/disk/by-uuid")
+                .join(uuid)
+                .metadata()
+                .context("Recording disk is missing. Check store_uuid and the mount")?;
+            ensure!(
+                disk.file_type().is_block_device() && disk.rdev() == device,
+                "Store is on the wrong filesystem. Check store_uuid and the mount"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn native_store(&self) -> Result<&Path> {
+        use std::os::unix::fs::MetadataExt;
+        let root = self.store.as_deref().context("No store")?;
+        self.check_store_device(root.metadata()?.dev())?;
+        Ok(root)
     }
 
     /// Reading an archive or running --sample does not contact any camera.
@@ -167,7 +201,7 @@ impl Archive {
     }
     pub fn footage(cfg: &Config, native: bool) -> Result<Self> {
         if native {
-            let root = cfg.store.as_ref().context("No store")?;
+            let root = cfg.native_store()?;
             return Self::read(cfg, root, &root.join("index.db"), true);
         }
         Self::read(

@@ -416,9 +416,8 @@ impl Review {
             self.source.remove_all();
             let native = self
                 .cfg
-                .store
-                .as_ref()
-                .is_some_and(|p| p.join("index.db").is_file());
+                .native_store()
+                .is_ok_and(|p| p.join("index.db").is_file());
             let imported = self.cfg.archive_db.is_some() && self.cfg.recordings.is_some();
             if native {
                 self.source.append(Some("native"), "Kestrel");
