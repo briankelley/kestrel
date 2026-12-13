@@ -301,12 +301,16 @@ video.magnified:active { cursor: grabbing; }
 #timeline.preview #track-caption { margin-inline: auto; }
 #timeline.gap #track-caption { color: var(--warn); }
 #track {
-  position: relative; margin-top: 6px; height: 6px; border-radius: 4px;
+  position: relative; container-type: inline-size; margin-top: 6px; height: 6px; border-radius: 4px;
   background: linear-gradient(to right, var(--mint) var(--position), #48576b var(--position));
 }
+#track-gaps { position: relative; height: 100%; border-radius: inherit; overflow: hidden; }
 #track-gaps span {
-  position: absolute; height: 100%; min-width: 2px;
-  background: repeating-linear-gradient(120deg, #78472b 0 3px, var(--warn) 3px 5px);
+  /* Subpixel gaps get a tick below the progress line. Even hundreds
+     of small discontinuities must not hide the entire progress bar. */
+  position: absolute; bottom: 0; width: calc(var(--span) * 1%); min-width: 1px;
+  height: 2px; height: clamp(2px, calc(var(--span) * 2cqw), 100%);
+  background: repeating-linear-gradient(120deg, var(--warn) 0 2px, #78472b 2px 5px);
 }
 #track::before, #track::after {
   content: ""; position: absolute; top: 50%; transform: translate(-50%, -50%); z-index: 1;

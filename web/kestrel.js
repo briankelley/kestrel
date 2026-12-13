@@ -538,8 +538,8 @@ $("zoom-in").onclick = () => zoom(focusTile, focusTile.zoom * 1.25);
 $("zoom-out").onclick = () => zoom(focusTile, focusTile.zoom * 0.8);
 $("zoom-reset").onclick = () => zoom(focusTile, 1);
 function reviewKey(event) {
-  if (!selectedEvent || accessCheck || !event.target.matches(
-    "body, #events-tab, #event-list, .event, #previous-clip, #next-clip, #inspect button"
+  if (!selectedEvent || accessCheck || scrub || !event.target.matches(
+    "body, #events-tab, #event-list, .event, #previous-clip, #next-clip, #inspect button, #timeline"
   )) return;
   const current = $("event-list").querySelector("[aria-current]");
   let button;
@@ -745,7 +745,7 @@ function buildTimeline() {
   for (const [from, to] of timeline.gaps) {
     const gap = document.createElement("span");
     gap.style.left = trackPosition(from);
-    gap.style.width = 100 * (to - from) / timeline.span + "%";
+    gap.style.setProperty("--span", 100 * (to - from) / timeline.span);
     $("track-gaps").append(gap);
   }
   clearPreview();

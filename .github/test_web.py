@@ -403,6 +403,34 @@ class WebInteractions(unittest.TestCase):
         }""")
         self.assertTrue(page.is_disabled("#next-clip"))
 
+    def test_dense_timeline_keeps_progress_visible_and_captures_release(self):
+        self.video = synthetic_clip()
+        clips = [dict(id=str(i), start=8 * i, end=8 * i + 7.94) for i in range(512)]
+        self.events = [dict(id=None, start=0, end=4096, duration=4096, clips=clips)]
+        page = self.page
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.route("**/clips/*", self.serve_video)
+        page.click("#events-tab")
+        page.wait_for_selector("#inspect-in:enabled")
+        rail = page.locator("#track").bounding_box()
+        gaps = page.locator("#track-gaps span")
+        self.assertEqual(gaps.count(), 511)
+        self.assertLess(gaps.first.bounding_box()["height"], rail["height"])
+        page.mouse.move(rail["x"] + rail["width"] / 2, rail["y"])
+        page.mouse.down()
+        page.mouse.move(319, 0)
+        self.assertEqual(page.input_value("#clips"), "0")
+        page.mouse.up()
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/511") && !v.seeking && v.currentTime > 7.8;
+        }""")
+        page.keyboard.press("=")
+        self.assertEqual(page.inner_text("#inspect-level"), "1.25×")
+        page.keyboard.press("ArrowLeft")
+        self.assertAlmostEqual(page.locator("video").evaluate("v => v.currentTime"), 6.84, delta=.05)
+        self.assertEqual(page.input_value("#clips"), "511")
+
     def test_playback_zoom_preserves_native_controls_and_media(self):
         # A red stripe covers the left quarter. Zooming towards it should
         # change the pixel at 30% from blue to red, including on pause.
