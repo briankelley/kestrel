@@ -123,7 +123,7 @@ Click the bell or press **A** to check each camera independently of the live vie
 
 The recorder also reports how much of its recording budget it has used and the free space on the disk. Disk figures stay on the desktop. Press **I** or choose **Cameras** to check the wall’s video format, frame dimensions, decoder, displayed frames per second and frames skipped by the player. Use the button at the end of a row to open that camera. The panel reads the existing streams.
 
-Select **Alert** next to a camera to highlight its label and the bell for eight seconds after movement. This is a silent, local indicator. The default desktop configuration remembers selections on exit. Custom camera configurations keep selections for that session. Recorder status needs both programs running under the same Linux user with matching configurations.
+Select **Alert** next to a camera to highlight its label and the bell for eight seconds after movement. This is a silent, local indicator. **Wall alerts** defaults to **Always**. Choose **Scheduled** to limit highlights to a daily window in local time. Enter start and end as 24-hour times, such as `22:00` to `07:00` for overnight alerts. Use the arrows to adjust by 15 minutes. Recording and camera health warnings continue at all hours. The default desktop configuration remembers selections on exit. Custom camera configurations keep selections for that session. Recorder status needs both programs running under the same Linux user with matching configurations.
 
 ### Storage and recovery
 

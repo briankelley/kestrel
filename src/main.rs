@@ -354,7 +354,7 @@ fn main() -> anyhow::Result<()> {
         }
         {
             let m = status.borrow();
-            if !wa.editing() && matches!(k, key::a | key::A | key::i | key::I) {
+            if !ctrl && !wa.editing() && matches!(k, key::a | key::A | key::i | key::I) {
                 m.show(matches!(k, key::i | key::I));
                 return glib::Propagation::Stop;
             }

@@ -1,5 +1,10 @@
 use crate::{
-    model::*, monitor::Monitor, video::*, widgets::*, zone_editor::Editor, Screen, ScreenMode,
+    model::*,
+    monitor::{AlertHours, Monitor},
+    video::*,
+    widgets::*,
+    zone_editor::Editor,
+    Screen, ScreenMode,
 };
 use gtk::{gdk, prelude::*, Align, Box as BoxUi, Button, Label};
 use std::{
@@ -17,6 +22,8 @@ struct ViewSettings {
     labels: bool,
     #[serde(default)]
     alerts: Vec<String>,
+    #[serde(default, skip_serializing_if = "AlertHours::always")]
+    alert_hours: AlertHours,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
 }
@@ -379,7 +386,7 @@ impl Wall {
         if let Ok(view) = toml::from_str::<ViewSettings>(&data) {
             self.restore_order(&view.order);
             if let Some(m) = monitor {
-                m.restore(&view.alerts);
+                m.restore(&view.alerts, view.alert_hours);
             }
             if self.balanced.get() != view.balanced {
                 self.toggle_layout();
@@ -404,6 +411,10 @@ impl Wall {
             balanced: self.balanced.get(),
             labels: self.labels.get(),
             alerts,
+            alert_hours: monitor
+                .and_then(Monitor::alert_hours)
+                .or_else(|| previous.as_ref().map(|p| p.alert_hours))
+                .unwrap_or_default(),
             order: self.saved_order(),
         };
         if previous.as_ref() == Some(&view) {
@@ -606,5 +617,34 @@ impl Wall {
                 t.holder.remove(&f.widget);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod preferences {
+    use super::ViewSettings;
+
+    #[test]
+    fn invalid_alert_hours_leave_the_existing_wall_settings_intact() {
+        let base = "balanced=true\nlabels=false\nalerts=['gate']\norder=['b','a']\n";
+        for extra in [
+            "",
+            "alert_hours = '00:00-00:00'",
+            "alert_hours = '25:00-07:00'",
+            "alert_hours = false",
+            "alert_hours = [1, 2]",
+        ] {
+            let view: ViewSettings = toml::from_str(&format!("{base}{extra}")).unwrap();
+            assert!(view.alert_hours.always());
+            assert!(view.balanced && !view.labels);
+            assert_eq!(view.alerts, ["gate"]);
+            assert_eq!(view.order, ["b", "a"]);
+            assert!(!toml::to_string(&view).unwrap().contains("alert_hours"));
+        }
+        let view: ViewSettings =
+            toml::from_str(&format!("{base}alert_hours = '22:30-07:15'")).unwrap();
+        let saved = toml::to_string(&view).unwrap();
+        assert!(saved.contains("22:30-07:15"));
+        assert!(view == toml::from_str::<ViewSettings>(&saved).unwrap());
     }
 }

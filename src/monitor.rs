@@ -13,7 +13,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod schedule;
 mod streams;
+pub(crate) use schedule::AlertHours;
 
 struct Row {
     key: String,
@@ -32,6 +34,8 @@ pub struct Monitor {
     stack: gtk::Stack,
     streams: streams::Streams,
     recording: bool,
+    schedule: Option<schedule::Controls>,
+    quiet: bool,
     rows: Vec<Row>,
     changes: Receiver<Option<Snapshot>>,
     snapshot: Option<Snapshot>,
@@ -69,12 +73,13 @@ fn description(status: Option<&CameraStatus>) -> &'static str {
     }
 }
 
-fn recent(status: Option<&CameraStatus>, now: u64) -> bool {
+fn recent(status: Option<&CameraStatus>, now: u64, hours: AlertHours) -> bool {
     let Some(s) = status else { return false };
     s.state == State::Watching
-        && s.last_motion
-            .and_then(|t| now.checked_sub(t))
-            .is_some_and(|age| age < 8)
+        && s.last_motion.is_some_and(|t| {
+            // When alerts resume, don't replay motion from quiet hours.
+            now.checked_sub(t).is_some_and(|age| age < 8) && hours.allows(t)
+        })
 }
 
 fn timestamp(status: Option<&CameraStatus>, now: u64) -> String {
@@ -213,7 +218,7 @@ impl Monitor {
         let scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroll.set_propagate_natural_height(true);
-        scroll.set_max_content_height(390);
+        scroll.set_max_content_height(if cfg.motion_only { 320 } else { 390 });
         scroll.add(&list);
         content.pack_start(&scroll, true, true, 0);
         let mut rows = Vec::new();
@@ -255,14 +260,7 @@ impl Monitor {
                 history,
             });
         }
-        if cfg.motion_only {
-            let footer = label(
-                "Alerts highlight camera labels for 8 seconds on this wall.",
-                "dim",
-            );
-            footer.set_xalign(0.);
-            content.add(&footer);
-        }
+        let schedule = (recording && cfg.motion_only).then(|| schedule::Controls::new(&content));
         body.show_all();
         let weak = panel.downgrade();
         let tabs = stack.downgrade();
@@ -302,6 +300,8 @@ impl Monitor {
             stack,
             streams,
             recording,
+            schedule,
+            quiet: false,
             rows,
             changes,
             snapshot: None,
@@ -359,9 +359,15 @@ impl Monitor {
             .map(|r| r.key.clone())
             .collect()
     }
-    pub fn restore(&self, keys: &[String]) {
+    pub fn alert_hours(&self) -> Option<AlertHours> {
+        self.schedule.as_ref().map(schedule::Controls::hours)
+    }
+    pub fn restore(&self, keys: &[String], hours: AlertHours) {
         for r in &self.rows {
             r.alert.set_active(keys.contains(&r.key));
+        }
+        if let Some(controls) = &self.schedule {
+            controls.restore(hours);
         }
     }
     pub fn tick(&mut self, wall: &Wall) {
@@ -369,19 +375,29 @@ impl Monitor {
         if !self.recording {
             return;
         }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let hours = self.alert_hours().unwrap_or_default();
+        let quiet = !hours.allows(now);
+        if let Some(controls) = &self.schedule {
+            if self.panel.is_visible() {
+                controls.update(hours, quiet);
+            }
+        }
+        // A boundary can fall between recorder snapshots.
+        let crossed = self.quiet != quiet;
+        self.quiet = quiet;
         if let Ok(snapshot) = self.changes.try_recv() {
             self.snapshot = snapshot;
             self.last_update = std::time::Instant::now();
         } else if self.last_update.elapsed() > Duration::from_secs(3) {
             self.snapshot = None;
-        } else {
+        } else if !crossed {
             return;
         }
         let snapshot = self.snapshot.as_ref();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         let mut active = 0;
         let mut flagged = false;
         for (i, row) in self.rows.iter().enumerate() {
@@ -390,7 +406,7 @@ impl Monitor {
                 matches!(s.state, State::Watching | State::Recording) && !s.invalid_zones
             });
             active += usize::from(healthy);
-            let lit = recent(status, now) && row.alert.is_active();
+            let lit = !quiet && row.alert.is_active() && recent(status, now, hours);
             flagged |= lit;
             wall.highlight(i, lit);
             row.status.set_text(description(status));
@@ -416,8 +432,13 @@ impl Monitor {
             .set_text(&storage_text(snapshot.and_then(|s| s.storage)));
         style(&self.button, "signal", flagged);
         style(&self.button, "attention", active < total && !flagged);
+        let mute = if quiet {
+            "\nWall alerts quiet. Recording is unaffected."
+        } else {
+            ""
+        };
         self.button.set_tooltip_text(Some(&format!(
-            "Recorder and alerts  (A)    /    Cameras  (I)\n{detail}"
+            "Recorder and alerts  (A)    /    Cameras  (I)\n{detail}{mute}"
         )));
     }
 }
@@ -456,11 +477,35 @@ mod tests {
             last_motion: Some(50),
             invalid_zones: false,
         };
-        assert!(!recent(None, 50));
-        assert!(!recent(Some(&status), 49));
-        assert!(recent(Some(&status), 57));
-        assert!(!recent(Some(&status), 58));
+        let hours = AlertHours::default();
+        assert!(!recent(None, 50, hours));
+        assert!(!recent(Some(&status), 49, hours));
+        assert!(recent(Some(&status), 57, hours));
+        assert!(!recent(Some(&status), 58, hours));
         status.state = State::Retry;
-        assert!(!recent(Some(&status), 50));
+        assert!(!recent(Some(&status), 50, hours));
+    }
+
+    #[test]
+    fn starting_a_local_alert_period_does_not_replay_quiet_motion() {
+        let hours = AlertHours::from(toml::Value::String("22:00-07:00".into()));
+        let start = glib::DateTime::from_local(2025, 1, 14, 22, 0, 0.)
+            .unwrap()
+            .to_unix() as u64;
+        let end = glib::DateTime::from_local(2025, 1, 15, 7, 0, 0.)
+            .unwrap()
+            .to_unix() as u64;
+        let mut status = CameraStatus {
+            state: State::Watching,
+            last_motion: Some(start - 1),
+            invalid_zones: false,
+        };
+        assert!(!hours.allows(start - 1));
+        assert!(hours.allows(start));
+        assert!(!recent(Some(&status), start, hours));
+        status.last_motion = Some(start);
+        assert!(recent(Some(&status), start + 7, hours));
+        assert!(hours.allows(end - 1));
+        assert!(!hours.allows(end));
     }
 }
