@@ -33,6 +33,7 @@ struct Detector {
     comparisons: u8,
     hits: VecDeque<f64>,
     last_frame: Option<Instant>,
+    analyzed_through: Option<f64>,
     last_motion: Option<u64>,
     settings: Settings,
     mask: CompiledMask,
@@ -47,6 +48,7 @@ impl Default for Detector {
             comparisons: 0,
             hits: VecDeque::new(),
             last_frame: None,
+            analyzed_through: None,
             last_motion: None,
             mask: CompiledMask::new(&settings),
             settings,
@@ -101,6 +103,7 @@ impl Detector {
             return;
         }
         self.last_frame = Some(Instant::now());
+        self.analyzed_through = Some(time);
         if self.previous.is_empty() {
             self.previous.extend_from_slice(frame);
             return;
@@ -161,7 +164,6 @@ pub(super) struct Segment {
 type Buffers = Arc<Mutex<HashMap<PathBuf, (File, PathBuf)>>>;
 
 struct Pending {
-    closed: Instant,
     retry_since: Option<Instant>,
     start: f64,
     segment: Segment,
@@ -240,7 +242,7 @@ impl Motion {
     pub fn push(&mut self, start: f64, mut segment: Segment) -> Result<()> {
         ensure!(
             self.waiting.len() < MAX_WAITING,
-            "Motion buffer full. Check storage performance."
+            "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
         );
         let (file, name) = self
             .buffers
@@ -250,7 +252,6 @@ impl Motion {
             .context("Missing motion fragment")?;
         segment.path = name;
         self.waiting.push_back(Pending {
-            closed: Instant::now(),
             retry_since: None,
             start,
             segment,
@@ -263,39 +264,33 @@ impl Motion {
         !self.waiting.is_empty() || self.buffers.lock().map_or(true, |open| !open.is_empty())
     }
 
-    pub fn flush(
-        &mut self,
-        writer: &Publisher,
-        camera: &Camera,
-        draining: bool,
-        eos: bool,
-    ) -> Result<()> {
-        self.flush_to(draining, eos, |segment, file| {
-            writer.save(camera, segment, file)
-        })
+    pub fn flush(&mut self, writer: &Publisher, camera: &Camera, eos: bool) -> Result<()> {
+        self.flush_to(eos, |segment, file| writer.save(camera, segment, file))
     }
 
     fn flush_to(
         &mut self,
-        draining: bool,
         eos: bool,
         mut enqueue: impl FnMut(Segment, File) -> Result<Option<(Segment, File)>>,
     ) -> Result<()> {
         let mut i = 0;
         while let Some(front) = self.waiting.get(i) {
-            // A selected clip stays selected while waiting for a writer slot.
-            let hit = front.retry_since.is_some()
-                || self
+            // Fragment closure follows the muxer. A delayed decoder can still
+            // report motion within the pre-roll window long after that close.
+            // Compare timestamps from the same stream, never host elapsed time.
+            let end = front.start + (front.segment.end - front.segment.start);
+            let (hit, analyzed) = {
+                let detector = self
                     .detector
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("Motion detector failed"))?
-                    .overlaps(
-                        front.start,
-                        front.start + (front.segment.end - front.segment.start),
-                    );
-            // A muxer can finish before the decoder has delivered its final
-            // frames. Hold that clip without blocking later confirmed hits.
-            if !hit && !eos && (draining || front.closed.elapsed().as_secs_f64() < BEFORE) {
+                    .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
+                (
+                    front.retry_since.is_some() || detector.overlaps(front.start, end),
+                    detector.analyzed_through.is_some_and(|t| t > end + BEFORE),
+                )
+            };
+            // Don't let a clip awaiting analysis block later confirmed hits.
+            if !hit && !eos && !analyzed {
                 i += 1;
                 continue;
             }
@@ -515,7 +510,6 @@ mod tests {
 
     fn pending(start: f64) -> Result<Pending> {
         Ok(Pending {
-            closed: Instant::now(),
             retry_since: None,
             start,
             segment: Segment {
@@ -525,6 +519,56 @@ mod tests {
             },
             file: tempfile::tempfile()?,
         })
+    }
+
+    #[test]
+    fn pre_roll_waits_for_detector_time_even_with_a_late_hit_on_the_boundary() -> Result<()> {
+        let mut motion = synthetic();
+        motion.waiting.push_back(pending(0.)?);
+        motion.waiting.push_back(pending(30.)?);
+        let mut saved = vec![];
+        let mut collect = |segment: Segment, _: File| {
+            saved.push(segment.start);
+            Ok(None)
+        };
+        // Decoder has reached 14 s. The first segment ends at 10 s.
+        for (time, pixel) in [(13., 0), (14., 255)] {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[pixel; PIXELS], time);
+            motion.flush_to(false, &mut collect)?;
+            assert_eq!(motion.waiting.len(), 2);
+        }
+        motion.detector.lock().unwrap().observe(&[0; PIXELS], 15.);
+        motion.flush_to(false, &mut collect)?;
+        assert_eq!(motion.waiting.len(), 1);
+        motion.detector.lock().unwrap().observe(&[0; PIXELS], 45.1);
+        motion.flush_to(false, &mut collect)?;
+        assert!(!motion.pending());
+        assert_eq!(saved, [100.]);
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_poll_can_drain_a_burst_of_analyzed_fragments() -> Result<()> {
+        let mut motion = synthetic();
+        motion.detector.lock().unwrap().observe(&[0; PIXELS], 140.);
+        for i in 0..12 {
+            let start = 10. * f64::from(i);
+            let clip = pending(start)?;
+            motion.buffers.lock().unwrap().insert(
+                clip.segment.path.clone(),
+                (clip.file, clip.segment.path.clone()),
+            );
+            motion.flush_to(false, |_, _| panic!("Still image"))?;
+            motion.push(start, clip.segment)?;
+        }
+        assert_eq!(motion.waiting.len(), 1);
+        motion.flush_to(false, |_, _| panic!("Still image"))?;
+        assert!(!motion.pending());
+        Ok(())
     }
 
     #[test]
@@ -539,18 +583,18 @@ mod tests {
         motion.detector.lock().unwrap().hits.push_back(22.);
         // The earlier clip still awaits decoder EOS. It must not hold up
         // the later confirmed hit, even if fragments close out of order.
-        motion.flush_to(true, false, |segment, file| {
+        motion.flush_to(false, |segment, file| {
             assert_eq!(file.as_raw_fd(), fd);
             Ok(Some((segment, file)))
         })?;
         assert!(motion.waiting[1].retry_since.is_some());
         // Selection is sticky even if the detector no longer retains the hit.
         motion.detector.lock().unwrap().hits.clear();
-        motion.flush_to(true, true, |segment, file| Ok(Some((segment, file))))?;
+        motion.flush_to(true, |segment, file| Ok(Some((segment, file))))?;
         assert_eq!(motion.waiting.len(), 1);
         assert!(motion.pending());
         let mut saved = Vec::new();
-        motion.flush_to(true, true, |segment, file| {
+        motion.flush_to(true, |segment, file| {
             saved.push((segment.start, file.as_raw_fd()));
             Ok(None)
         })?;
@@ -569,7 +613,7 @@ mod tests {
             waiting: VecDeque::from([clip]),
         };
         let err = motion
-            .flush_to(true, true, |segment, file| Ok(Some((segment, file))))
+            .flush_to(true, |segment, file| Ok(Some((segment, file))))
             .unwrap_err();
         assert!(err.to_string().contains("backlog timed out"));
         assert!(motion.pending());

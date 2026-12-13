@@ -261,6 +261,9 @@ impl Capture {
                         }
                         if let Some(motion) = &mut self.motion {
                             self.fragments.remove(&path);
+                            // Several close messages can arrive together after
+                            // a stall. Process older candidates before admission.
+                            motion.flush(output.motion()?, cam, false)?;
                             motion.push(
                                 start,
                                 motion::Segment {
@@ -295,7 +298,7 @@ impl Capture {
             }
         }
         if let Some(m) = &mut self.motion {
-            m.flush(output.motion()?, cam, self.drain_until.is_some(), self.eos)?;
+            m.flush(output.motion()?, cam, self.eos)?;
             if self.drain_until.is_none() && !m.healthy(self.origin) {
                 eprintln!("{}: no motion analysis frames, reconnecting", cam.id);
                 self.drain();
