@@ -49,6 +49,7 @@ fn target(store: &Store, path: &str, camera: &str) -> Option<PathBuf> {
     let (rest, index) = rest.rsplit_once('-')?;
     let (id, stamp) = rest.rsplit_once('-')?;
     (store.root.join(name).as_os_str() == path
+        && name.len() <= 255
         && id == camera
         && !id.is_empty()
         && id
@@ -150,25 +151,36 @@ impl Stage {
                 anyhow::bail!("Unrecognized continuous journal. Preserving the existing catalog")
             }
         }
+        let intent = (
+            &self.path,
+            &self.camera,
+            start,
+            end,
+            self.identity.bytes,
+            self.identity.inode,
+            &self.identity.modified,
+            self.identity.directory,
+        );
         let inserted = tx.execute(
             "INSERT INTO main.kestrel_continuous_pending
                 (path,camera,start_time,end_time,bytes,inode,modified,directory_inode)
              SELECT ?1,?2,?3,?4,?5,?6,?7,?8
              WHERE NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
-            (
-                &self.path,
-                &self.camera,
-                start,
-                end,
-                self.identity.bytes,
-                self.identity.inode,
-                &self.identity.modified,
-                self.identity.directory,
-            ),
+            intent,
+        )?;
+        // SQLite's change count excludes AFTER triggers. A different row
+        // could claim this file with a different time or identity on replay.
+        let intact: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending
+                WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4
+                  AND bytes=?5 AND inode=?6 AND modified=?7 AND directory_inode=?8)
+             AND NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+            intent,
+            |row| row.get(0),
         )?;
         ensure!(
-            inserted == 1,
-            "Continuous journal insert suppressed or path occupied"
+            inserted == 1 && intact,
+            "Continuous journal insert suppressed, changed or path occupied"
         );
         tx.commit()?;
         Ok(())
@@ -201,25 +213,35 @@ fn finish(db: &Connection, store: &Store, path: &str) -> Result<bool> {
             "SELECT camera,bytes,inode,modified,directory_inode,start_time,end_time
          FROM main.kestrel_continuous_pending
          WHERE path=?1 AND typeof(start_time)='real' AND typeof(end_time)='real'
+           AND typeof(bytes)='integer' AND bytes>0
+           AND typeof(inode)='integer' AND inode>=0
+           AND typeof(directory_inode)='integer' AND directory_inode>=0
            AND start_time>=0 AND end_time>start_time AND end_time-start_time<=3600
            AND NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
             [path],
             |row| {
+                // Non-STRICT SQLite columns can also contain blobs or invalid UTF-8.
+                let (Ok(camera), Ok(modified)) =
+                    (row.get_ref(0)?.as_str(), row.get_ref(3)?.as_str())
+                else {
+                    return Ok(None);
+                };
                 let identity = Identity {
                     bytes: row.get(1)?,
                     inode: row.get(2)?,
-                    modified: row.get(3)?,
+                    modified: modified.to_owned(),
                     directory: row.get(4)?,
                 };
-                Ok((
-                    row.get::<_, String>(0)?,
+                Ok(Some((
+                    camera.to_owned(),
                     identity,
                     row.get::<_, f64>(5)?,
                     row.get::<_, f64>(6)?,
-                ))
+                )))
             },
         )
-        .optional()?;
+        .optional()?
+        .flatten();
     let Some((camera, identity, start, end)) = pending else {
         return Ok(false);
     };
@@ -282,10 +304,16 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<()> {
     }
     let paths = db
         .prepare("SELECT path FROM main.kestrel_continuous_pending")?
-        .query_map([], |row| row.get::<_, String>(0))?
+        .query_map([], |row| {
+            Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut held = 0;
     for path in paths {
+        let Some(path) = path else {
+            held += 1;
+            continue;
+        };
         if !finish(db, store, &path)? {
             held += 1;
         }
@@ -396,6 +424,57 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_journal_insert_never_claims_a_continuous_file() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        db.execute_batch(SCHEMA)?;
+        for action in [
+            "DELETE FROM kestrel_continuous_pending",
+            "UPDATE kestrel_continuous_pending SET start_time = start_time + 1",
+            "UPDATE kestrel_continuous_pending SET inode = inode + 1",
+        ] {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER change AFTER INSERT ON kestrel_continuous_pending
+                 BEGIN {action}; END;"
+            ))?;
+            assert!(claim(&db, &store, 1).is_err());
+            assert_eq!(counts(&db)?, (0, 0));
+            assert_eq!(fs::read(part(&store, 1))?, b"clip");
+            db.execute_batch("DROP TRIGGER temp.change")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_claims_do_not_block_other_continuous_replays() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let bad = [
+            "path=x'01'",
+            "path=cast(x'ff' as text)",
+            "bytes=x'01'",
+            "camera=cast(x'ff' as text)",
+            "modified=x'01'",
+            "inode=-1",
+            "directory_inode=1.5",
+            "end_time='later'",
+        ];
+        for (i, assignment) in bad.iter().enumerate() {
+            claim(&db, &store, i as u32)?;
+            db.execute_batch(&format!(
+                "UPDATE kestrel_continuous_pending SET {assignment}
+                 WHERE rowid=(SELECT max(rowid) FROM kestrel_continuous_pending)"
+            ))?;
+        }
+        let (_, ready) = claim(&db, &store, 100)?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, bad.len() as u64));
+        assert_eq!(fs::read(ready)?, b"clip");
+        for i in 0..bad.len() {
+            assert_eq!(fs::read(part(&store, i as u32))?, b"clip");
         }
         Ok(())
     }

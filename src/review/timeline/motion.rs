@@ -68,18 +68,26 @@ pub(super) fn target(
     back: bool,
     marker: Option<f64>,
 ) -> Option<(usize, f64)> {
-    // A seek can show a frame either side of a hit. A selected mark is exact,
-    // including when two separate runs straddle a very short gap.
-    let (elapsed, tolerance) = marker.map_or((elapsed, 0.15), |at| (at, 0.));
+    // Use the selected start, not a broad exclusion window. Even a very
+    // short recording gap separates two valid targets. During ordinary
+    // playback treat a just-passed hit as current for the Back action.
     let run = if back {
-        let i = runs.partition_point(|r| r.start < elapsed - tolerance);
+        let at = marker.unwrap_or_else(|| {
+            let i = runs.partition_point(|r| r.start <= elapsed);
+            runs[..i]
+                .last()
+                .filter(|r| elapsed - r.start < 0.15)
+                .map_or(elapsed, |r| r.start)
+        });
+        let i = runs.partition_point(|r| r.start < at);
         if i == 0 {
             runs.last()
         } else {
             runs.get(i - 1)
         }
     } else {
-        let i = runs.partition_point(|r| r.start <= elapsed + tolerance);
+        let at = marker.unwrap_or(elapsed);
+        let i = runs.partition_point(|r| r.start <= at);
         runs.get(i).or_else(|| runs.first())
     }?;
     Some((run.clip, run.offset))
@@ -141,6 +149,9 @@ mod tests {
             0.,
             &[(0.65, 0.7), (1., 2.)],
         );
+        assert_eq!(target(&runs, 0.60, false, None), Some((1, 0.04)));
+        assert_eq!(target(&runs, 0.72, false, None), Some((1, 0.04)));
+        assert_eq!(target(&runs, runs[1].start, true, None), Some((0, 0.6)));
         let next = |i: usize| target(&runs, 0.4, false, Some(runs[i].start));
         let prev = |i: usize| target(&runs, 0.4, true, Some(runs[i].start));
         assert_eq!(next(0), Some((1, 0.04)));

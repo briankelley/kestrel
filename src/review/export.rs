@@ -43,6 +43,7 @@ pub(super) enum Status {
     Copying { copied: u64, total: u64 },
     Complete(PathBuf),
     SavedUnsynced(PathBuf),
+    SavedUnlocated { synced: bool },
     CleanupFailed(Option<PathBuf>),
     Cancelled,
     Failed(&'static str),
@@ -374,6 +375,7 @@ impl Request {
                 stage,
                 &self.id,
                 clip.start,
+                reserve,
             )?;
         } else {
             self.write_clips(control, archive, stage, reserve)?;
@@ -390,6 +392,9 @@ impl Request {
         reserve: u64,
     ) -> Result<()> {
         let mut index = stage.create("index.txt")?;
+        if reserve != 0 {
+            control.space(&index, self.total, self.clips.len(), reserve)?;
+        }
         writeln!(
             index,
             "Kestrel original recordings\nCamera ID  {}\nClips  {}\nAll times in UTC",
@@ -417,6 +422,14 @@ impl Request {
                 control,
                 reserve,
             )?;
+            if reserve != 0 {
+                control.space(
+                    &index,
+                    self.total - control.copied.load(Ordering::Relaxed),
+                    self.clips.len() - n,
+                    reserve,
+                )?;
+            }
             if clip.start > through {
                 writeln!(
                     index,
@@ -471,11 +484,13 @@ impl Request {
         control.check()?;
         control.space(&stage.dir, 0, 0, self.reserve(&stage.dir)?)?;
         stage.publish(folder, control)?;
-        let path = self.destination.join(folder);
-        Ok(if stage.parent.sync_all().is_ok() {
-            Status::Complete(path)
-        } else {
-            Status::SavedUnsynced(path)
+        let synced = stage.parent.sync_all().is_ok();
+        // A parent directory can move during the space probe or sync.
+        // Follow the descriptor that owns the published contents.
+        Ok(match stage.location() {
+            Some(path) if synced => Status::Complete(path),
+            Some(path) => Status::SavedUnsynced(path),
+            None => Status::SavedUnlocated { synced },
         })
     }
 }
@@ -499,20 +514,20 @@ fn copy_clip(
     reserve: u64,
 ) -> Result<String> {
     let mut hash = Sha256::new();
-    let mut since_check = 0;
     while left != 0 {
         control.check()?;
-        if reserve != 0 && since_check >= 8 << 20 {
-            control.space(output, left, 1, reserve)?;
-            since_check = 0;
-        }
         let n = left.min(buffer.len() as u64) as usize;
         input.read_exact(&mut buffer[..n]).map_err(|_| SOURCE)?;
+        // A source read can stall while other writers consume space. Check
+        // immediately before each bounded write to a shared recording disk.
+        if reserve != 0 {
+            control.space(output, left, 1, reserve)?;
+        }
+        control.check()?;
         output.write_all(&buffer[..n]).map_err(|_| WRITE)?;
         hash.update(&buffer[..n]);
         control.copied.fetch_add(n as u64, Ordering::Relaxed);
         left -= n as u64;
-        since_check += n;
     }
     if input.read(&mut [0]).map_err(|_| SOURCE)? != 0 {
         return Err(SOURCE);
@@ -1072,6 +1087,57 @@ mod tests {
         assert_eq!(fs::read(path.join("moved")).unwrap(), b"abc");
         assert!(!path.join("000002.mp4").exists());
         assert!(!path.join("index.txt").exists());
+    }
+
+    #[test]
+    fn a_parent_renamed_during_publication_reports_its_current_location() {
+        let fixture = Fixture::new();
+        let mut control = ample();
+        control.available = Some(|_, dir, files| {
+            if files == 0 {
+                let stage = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+                let parent = stage.parent().unwrap();
+                fs::rename(parent, parent.with_file_name("moved")).unwrap();
+                fs::create_dir(parent).unwrap();
+            }
+            64 << 30
+        });
+        let Status::Complete(path) = fixture.request(true).save(&control).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            path.parent().unwrap(),
+            fixture.destination.with_file_name("moved")
+        );
+        assert!(path.join("index.txt").is_file());
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn shared_disk_space_loss_stops_before_the_next_write() {
+        let mut control = ample();
+        control.available = Some(|control, _, _| {
+            if control.copied.load(Ordering::Relaxed) == 0 {
+                64 << 30
+            } else {
+                RECORDING_RESERVE_BYTES
+            }
+        });
+        let fixture = Fixture::new();
+        let mut input = File::open(fixture.config.store.unwrap().join("private-1.mp4")).unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        assert_eq!(
+            copy_clip(
+                &mut input,
+                &mut output,
+                &mut [0; 2],
+                3,
+                &control,
+                RECORDING_RESERVE_BYTES
+            ),
+            Err(SPACE)
+        );
+        assert_eq!(output.metadata().unwrap().len(), 2);
     }
 
     #[test]

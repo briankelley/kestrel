@@ -16,6 +16,7 @@ use std::{
 
 struct Reading {
     at: Instant,
+    id: Option<u64>,
     sample: Option<Sample>,
 }
 
@@ -135,13 +136,16 @@ impl Preview {
             .name("zone-preview".into())
             .spawn(move || loop {
                 let at = Instant::now();
-                let sample = probe.read().ok();
+                let (id, sample) = match probe.read_numbered() {
+                    Ok((id, sample)) => (id, Some(sample)),
+                    Err(_) => (None, None),
+                };
                 let delay = if sample.is_some() {
                     Duration::from_millis(300)
                 } else {
                     Duration::from_secs(1)
                 };
-                if send.send(Reading { at, sample }).is_err() {
+                if send.send(Reading { at, id, sample }).is_err() {
                     break;
                 }
                 std::thread::sleep(delay.saturating_sub(at.elapsed()));
@@ -170,6 +174,10 @@ impl Preview {
         self.choose(Layer::Trail);
         self.hold.hide();
         self.panel.show();
+    }
+
+    pub fn published(&self, settings: &Settings) {
+        self.trail.borrow_mut().published(settings);
     }
 
     pub fn show_sample(&self, sample: Option<Sample>) {
@@ -241,9 +249,11 @@ impl Preview {
         let changed = Reading::update(&mut last, incoming);
         if changed {
             if let Some(reading) = last.as_ref() {
-                self.trail
-                    .borrow_mut()
-                    .update(reading.at, reading.fresh().copied());
+                self.trail.borrow_mut().update_live(
+                    reading.at,
+                    reading.id,
+                    reading.fresh().copied(),
+                );
             }
         }
         changed
@@ -303,15 +313,14 @@ impl Preview {
             let counts = trail.summary(settings);
             self.hold.set_sensitive(counts.is_some());
             let caption = if let Some((saved, draft, total)) = counts {
-                format!(
-                    "{total} {}\nSaved {saved}  →  Draft {draft}",
-                    match (total, trail.held()) {
-                        (1, true) => "held check",
-                        (1, false) => "check",
-                        (_, true) => "held checks",
-                        _ => "checks",
-                    }
-                )
+                let held = if trail.held() { "held " } else { "" };
+                let noun = if trail.legacy_polls() {
+                    "poll"
+                } else {
+                    "check"
+                };
+                let plural = if total == 1 { "" } else { "s" };
+                format!("{total} {held}{noun}{plural}\nSaved {saved}  →  Draft {draft}")
             } else {
                 "Waiting for checks…".into()
             };
@@ -397,6 +406,7 @@ mod tests {
         let reading = |at| {
             Some(Reading {
                 at,
+                id: Some(1),
                 sample: Some(sample),
             })
         };

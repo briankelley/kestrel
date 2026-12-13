@@ -85,7 +85,8 @@ fn main() -> anyhow::Result<()> {
     };
     let samples = options.samples;
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
-    let default_live = !samples && options.import_device.is_none() && options.path == default_path;
+    let default_profile = std::path::absolute(&options.path)? == default_path;
+    let default_live = !samples && options.import_device.is_none() && default_profile;
     // Equivalent default paths can have different spellings (extra slashes or ./).
     let launch_path = if default_live {
         default_path.clone()
@@ -417,6 +418,7 @@ fn main() -> anyhow::Result<()> {
     let rev = review.clone();
     let trial = replay.clone();
     let status = monitor.clone();
+    let account_changes = sharing.clone();
     window.connect_key_press_event(move |win, e| {
         use gdk::keys::constants as key;
         let k = e.keyval();
@@ -554,6 +556,12 @@ fn main() -> anyhow::Result<()> {
     let on_close = copies.clone();
     let closing = session.clone();
     window.connect_delete_event(move |_, _| {
+        if account_changes
+            .as_ref()
+            .is_some_and(|panel| panel.hold_quit())
+        {
+            return glib::Propagation::Stop;
+        }
         on_close.cancel();
         closing.quit();
         glib::Propagation::Stop
@@ -562,7 +570,7 @@ fn main() -> anyhow::Result<()> {
     window.show_all();
     wall.select(None);
     let mut preferences = None;
-    if options.path == default_path {
+    if default_profile {
         match wall::Preferences::restore(
             default_path.with_file_name("view.toml"),
             &wall,
@@ -589,13 +597,8 @@ fn main() -> anyhow::Result<()> {
         }
         if last_check.elapsed() >= std::time::Duration::from_millis(400) {
             last_check = std::time::Instant::now();
-            if autosave
-                .borrow_mut()
-                .as_mut()
-                .is_some_and(|p| !p.update(&wa, motion.then(|| status.borrow()).as_deref()))
-            {
-                unsaved.show();
-                autosave.take();
+            if let Some(p) = autosave.borrow_mut().as_mut() {
+                unsaved.set_visible(!p.update(&wa, motion.then(|| status.borrow()).as_deref()));
             }
         }
         wa.tick();

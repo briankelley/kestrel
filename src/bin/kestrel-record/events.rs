@@ -195,6 +195,7 @@ pub(super) fn save_from(
     // leave a .part file, which recover() counts against the next budget.
     let size = src.metadata()?.len();
     let out = copy_source(output, src, size)?;
+    store.check_catalog(db)?;
     ensure!(size == src.metadata()?.len(), "Motion source size changed");
     let m = out.persist_noclobber(stage)?.metadata()?;
     // The journal must never promise a staged file before its directory
@@ -204,6 +205,7 @@ pub(super) fn save_from(
     // Old clips have no origin. Never infer their identity from whatever
     // stream happens to be configured when the recorder is upgraded.
     let tx = db.unchecked_transaction()?;
+    store.check_catalog(&tx)?;
     let inserted = tx.execute(
         "INSERT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
          VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
@@ -484,19 +486,28 @@ fn finish(db: &Connection, store: &Store, path: &str) -> Result<Outcome> {
     }
     fs::File::open(output)?.sync_all()?;
     let outcome = if state == 0 {
-        let added = tx.query_row(
+        let inserted = tx.execute(
             "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
-             SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1
-             RETURNING bytes",
+             SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
             [path],
-            |row| row.get(0),
         )?;
+        ensure!(inserted == 1, "Motion recording insert suppressed");
         let published = tx.execute(
             "UPDATE motion_clips SET state=1 WHERE path=?1 AND state=0",
             [path],
         )?;
         ensure!(published == 1, "Motion publication suppressed");
-        Outcome::Published(added)
+        // RETURNING cannot see trigger effects. Both rows must still agree
+        // after the last write, or roll back to the replayable intent.
+        let intact: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM motion_clips m
+             JOIN recordings USING(path,camera,start_time,end_time,bytes)
+             WHERE m.path=?1 AND m.state=1 AND m.bytes=?2 AND m.inode=?3 AND m.modified=?4)",
+            (path, bytes, inode, stamp),
+            |row| row.get(0),
+        )?;
+        ensure!(intact, "Motion recording changed during publication");
+        Outcome::Published(bytes)
     } else {
         let removed = remove_indexed(&tx, path)?;
         clear_journal(&tx, path)?;
@@ -1308,6 +1319,52 @@ mod tests {
                     0
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn losing_the_legacy_lock_prevents_new_publications_and_expiry() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        let _lock = store.lock()?;
+        save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+        let path = store.root.join("recorder.lock");
+        fs::remove_file(&path)?;
+        let legacy = fs::File::create(&path)?;
+        legacy.try_lock()?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 1)?).is_err());
+        assert!(expire(&db, &store, 10.).is_err());
+        assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        assert!(!store.media.join("motion-clip-1.part").exists());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM motion_clips", [], |r| r
+                .get::<_, u32>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changed_motion_index_writes_leave_a_replayable_intent() -> Result<()> {
+        for trigger in [
+            "AFTER INSERT ON recordings BEGIN DELETE FROM recordings; END",
+            "AFTER INSERT ON recordings BEGIN UPDATE recordings SET end_time=0; END",
+            "AFTER UPDATE ON motion_clips BEGIN UPDATE recordings SET bytes=0; END",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            db.execute_batch(&format!("CREATE TEMP TRIGGER change {trigger};"))?;
+            assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+            let counts = || {
+                db.query_row(
+                    "SELECT state, (SELECT count(*) FROM recordings) FROM motion_clips",
+                    [],
+                    |r| Ok((r.get::<_, i32>(0)?, r.get::<_, usize>(1)?)),
+                )
+            };
+            assert_eq!(counts()?, (0, 0));
+            db.execute_batch("DROP TRIGGER temp.change")?;
+            assert_eq!(recover(&db, &store)?, 0);
+            assert_eq!(counts()?, (1, 1));
         }
         Ok(())
     }

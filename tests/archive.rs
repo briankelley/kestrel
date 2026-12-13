@@ -265,6 +265,31 @@ fn imported_event_uses_exact_subsecond_overlap_at_search_edge() -> anyhow::Resul
 }
 
 #[test]
+fn page_includes_start_but_excludes_end_at_an_instantaneous_detection() -> anyhow::Result<()> {
+    let (_temp, cfg) = fixture();
+    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+        "DELETE FROM event; DELETE FROM recordings;
+         INSERT INTO event VALUES ('point','gate','person',302.1,302.1);
+         INSERT INTO recordings VALUES
+           ('gate','first.mp4',300.0,302.1), ('gate','second.mp4',302.1,303.0);",
+    )?;
+    let archive = Archive::camera_events_near(&cfg, false, 0, 50, None)?;
+    let page = archive.page_clips(&cfg.camera[0], 0, None, 512, || true)?;
+    assert_eq!(page.len(), 1);
+    assert!(page[0].1.path.ends_with("second.mp4"));
+    let cam = &cfg.camera[0];
+    let event = &archive.events[0];
+    for clips in [
+        archive.event_tail(cam, event, 3600)?,
+        archive.event_near(cam, event, Moment::new(302).unwrap())?,
+    ] {
+        assert_eq!(clips.len(), 1);
+        assert!(clips[0].path.ends_with("second.mp4"));
+    }
+    Ok(())
+}
+
+#[test]
 fn dense_pages_stop_after_the_nearest_verified_candidates() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
     Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
@@ -349,6 +374,28 @@ fn archive_directory_pin_rejects_a_fifo_without_a_writer() -> anyhow::Result<()>
     });
     assert!(recv.recv_timeout(std::time::Duration::from_secs(2))?);
     reader.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn imported_links_may_use_the_original_configured_spelling() -> anyhow::Result<()> {
+    let (temp, mut cfg) = fixture();
+    let alias = temp.path().join("alias");
+    let root = cfg.recordings.replace(alias.clone()).unwrap();
+    symlink(&root, &alias)?;
+    symlink(alias.join("second.mp4"), root.join("alias.mp4"))?;
+    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+        "DELETE FROM recordings; INSERT INTO recordings VALUES ('gate','alias.mp4',0,1);",
+    )?;
+    let archive = Archive::imported_reader(&cfg)?;
+    fs::remove_file(&alias)?;
+    fs::create_dir(&alias)?;
+    fs::write(alias.join("second.mp4"), "wrong")?;
+    let clips = archive.clips(&cfg.camera[0], 0, 1)?;
+    assert_eq!(
+        std::io::read_to_string(archive.open_clip(&clips[0])?)?,
+        "second"
+    );
     Ok(())
 }
 

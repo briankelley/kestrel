@@ -14,7 +14,7 @@ use std::{
 const MAX_SECONDS: u64 = 30;
 const MAX_FRAMES: usize = MAX_SECONDS as usize * 3 + 1;
 const MAX_JPEGS: usize = 32 << 20;
-const TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) struct Frame {
     pub offset: f64,
@@ -148,7 +148,9 @@ impl Batch {
     fn finish(mut self, duration: f64) -> Result<Vec<Frame>> {
         // MP4 movie and track clocks may round to different ticks.
         ensure!(
-            !self.images.is_empty()
+            self.images
+                .first()
+                .is_some_and(|first| first.offset <= 0.02)
                 && self.images.len() == self.samples.len()
                 && self.end + 0.02 >= duration,
             "Incomplete clip"
@@ -421,6 +423,15 @@ mod tests {
         batch.samples.push((0., None));
         batch.end = 0.4;
         assert!(batch.finish(3.).is_err());
+
+        let mut late = Batch {
+            end: 3.,
+            aspect: 1.,
+            ..Default::default()
+        };
+        late.image(2., &frame)?;
+        late.samples.push((2., None));
+        assert!(late.finish(3.).is_err());
 
         let mut unmatched = Batch {
             end: 1.,

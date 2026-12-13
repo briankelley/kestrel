@@ -14,7 +14,10 @@ use std::{
     collections::VecDeque,
     fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -37,6 +40,8 @@ struct Detector {
     previous: Vec<u8>,
     changes: Sample,
     comparisons: u8,
+    comparison_id: u64,
+    interval: Duration,
     hits: VecDeque<Duration>,
     last_frame: Option<Instant>,
     analyzed_through: Option<Duration>,
@@ -52,6 +57,8 @@ impl Default for Detector {
             previous: Vec::new(),
             changes: Sample::default(),
             comparisons: 0,
+            comparison_id: 0,
+            interval: Duration::ZERO,
             hits: VecDeque::new(),
             last_frame: None,
             analyzed_through: None,
@@ -77,6 +84,22 @@ impl Detector {
         self.previous.clear();
         self.changes = Sample::default();
         self.comparisons = 0;
+    }
+
+    fn set_rate(&mut self, caps: &gst::CapsRef) {
+        self.interval = caps
+            .structure(0)
+            .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
+            .filter(|fps| fps.numer() > 0 && fps.denom() > 0)
+            .map(|fps| {
+                Duration::from_secs_f64((f64::from(fps.denom()) / f64::from(fps.numer())).min(30.))
+            })
+            .unwrap_or_default();
+    }
+
+    fn late_after(&self) -> Duration {
+        // Allow for RTSP jitter buffering and decode at slow negotiated rates.
+        Duration::from_secs(5).max(self.interval + Duration::from_secs(3))
     }
 
     fn attach(sink: &gst::Element, state: Arc<Mutex<Self>>) -> Result<()> {
@@ -118,6 +141,8 @@ impl Detector {
             if let Ok(mut detector) = state.lock() {
                 if let Some(buf) = info.buffer() {
                     detector.observe_buffer(pad, buf);
+                } else if let Some(gst::EventView::Caps(event)) = info.event().map(|e| e.view()) {
+                    detector.set_rate(event.caps());
                 } else if info.event().is_some_and(|e| {
                     e.type_() == gst::EventType::Gap
                         || e.structure().is_some_and(|s| s.name() == STREAM_BREAK)
@@ -177,6 +202,11 @@ impl Detector {
         }
         self.previous.copy_from_slice(frame);
         self.comparisons = (self.comparisons + 1).min(2);
+        // A live editor may read the same pair many times. Number comparisons
+        // once at detection, with a shared counter across camera reconnects.
+        static NEXT_ID: LazyLock<AtomicU64> =
+            LazyLock::new(|| AtomicU64::new(glib::monotonic_time() as u64));
+        self.comparison_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if self.comparisons == 2 && self.mask.score(&self.changes).triggered {
             self.hits.push_back(time);
             self.last_motion = Some(super::now() as u64);
@@ -294,11 +324,17 @@ impl Motion {
         }
     }
 
-    pub fn sample(&self) -> Option<Sample> {
+    #[cfg(test)]
+    fn sample(&self) -> Option<Sample> {
+        self.numbered_sample().map(|(_, sample)| sample)
+    }
+
+    pub fn numbered_sample(&self) -> Option<(u64, Sample)> {
         let d = self.detector.lock().ok()?;
         // Expire the editor's view only. Slow cameras must still trigger
         // on consecutive changes even when frames arrive seconds apart.
-        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some(d.changes)
+        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME)
+            .then_some((d.comparison_id, d.changes))
     }
 
     fn take_closed(&self, path: &Path) -> Result<(File, PathBuf)> {
@@ -413,23 +449,32 @@ impl Motion {
         Ok(())
     }
 
-    pub fn status(&self) -> (kestrel_wall::activity::State, Option<u64>) {
+    pub fn last_motion(&self) -> Option<u64> {
+        self.detector.lock().ok()?.last_motion
+    }
+
+    pub fn status(&self, input_age: Duration) -> kestrel_wall::activity::State {
         use kestrel_wall::activity::State;
         let Ok(d) = self.detector.lock() else {
-            return (State::Stalled, None);
+            return State::Stalled;
         };
-        let state = match d.last_frame {
-            Some(at) if at.elapsed() > Duration::from_secs(5) => State::Stalled,
+        if input_age > d.late_after() {
+            return State::Stalled;
+        }
+        match d.last_frame {
+            Some(at) if at.elapsed() > d.late_after() => State::Stalled,
             Some(_) => State::Watching,
             None => State::Connecting,
-        };
-        (state, d.last_motion)
+        }
     }
 
     pub fn healthy(&self, since: Instant) -> bool {
-        self.detector
-            .lock()
-            .is_ok_and(|d| d.last_frame.unwrap_or(since).elapsed() < Duration::from_secs(30))
+        self.detector.lock().is_ok_and(|d| {
+            // The slowest allowed camera can legitimately need 30 seconds
+            // between frames. Retain the old timeout for ordinary feeds.
+            let deadline = Duration::from_secs(30).max(d.interval + Duration::from_secs(8));
+            d.last_frame.unwrap_or(since).elapsed() < deadline
+        })
     }
 }
 
@@ -568,6 +613,51 @@ mod tests {
         motion.configure(&excluded);
         assert!(motion.sample().is_none());
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(5.)]);
+    }
+
+    #[test]
+    fn same_picture_only_advances_the_number_on_a_new_comparison() {
+        let sample = |m: &Motion, start: usize| {
+            for frame in start..3 {
+                m.detector
+                    .lock()
+                    .unwrap()
+                    .observe(&[0; PIXELS], secs(frame as f64));
+            }
+            m.numbered_sample().unwrap()
+        };
+        let first = synthetic();
+        let (id, mask) = sample(&first, 0);
+        assert_eq!(first.numbered_sample(), Some((id, mask)));
+        let (next, unchanged) = sample(&first, 2);
+        assert_eq!(mask, unchanged);
+        assert_ne!(id, next);
+        assert_ne!(next, sample(&synthetic(), 0).0);
+    }
+
+    #[test]
+    fn detector_watchdog_follows_slow_negotiated_frames_but_stays_bounded() {
+        use kestrel_wall::activity::State;
+        gst::init().unwrap();
+        let motion = synthetic();
+        let set = |rate: &str, seconds: f64| {
+            let mut detector = motion.detector.lock().unwrap();
+            let caps = format!("video/x-raw,framerate={rate}")
+                .parse::<gst::Caps>()
+                .unwrap();
+            detector.set_rate(&caps);
+            detector.last_frame = Some(Instant::now() - secs(seconds));
+        };
+        set("1/30", 30.1);
+        assert_eq!(motion.status(secs(30.1)), State::Watching);
+        assert!(motion.healthy(Instant::now()));
+        set("1/30", 40.);
+        assert_eq!(motion.status(secs(0.1)), State::Stalled);
+        assert!(!motion.healthy(Instant::now()));
+        set("3/1", 31.);
+        assert!(!motion.healthy(Instant::now()));
+        set("1/999", 40.);
+        assert!(!motion.healthy(Instant::now()));
     }
 
     #[test]
@@ -1129,6 +1219,7 @@ mod tests {
             .parse()
             .unwrap();
         assert!(pad.send_event(gst::event::Caps::new(&caps)));
+        assert_eq!(motion.detector.lock().unwrap().interval, secs(1. / 3.));
         let segment = gst::FormattedSegment::<gst::ClockTime>::new();
         assert!(pad.send_event(gst::event::Segment::new(&segment)));
         let frame = |second, value, flags| {

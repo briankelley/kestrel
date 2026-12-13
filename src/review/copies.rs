@@ -56,14 +56,43 @@ fn cleanup_message(location: Option<PathBuf>) -> String {
     }
 }
 
+fn unsynced(path: &std::path::Path) -> String {
+    format!(
+        "Saved in {}, but disk sync failed. Check this copy.",
+        path.display()
+    )
+}
+
+fn unlocated(synced: bool) -> &'static str {
+    if synced {
+        "Copy saved. The folder location could not be verified."
+    } else {
+        "Copy saved, but disk sync failed and the folder location could not be verified."
+    }
+}
+
+fn exit_warning(status: Status) -> Option<(&'static str, String)> {
+    match status {
+        Status::CleanupFailed(location) => Some((
+            "Some copied footage may remain on disk.",
+            cleanup_message(location),
+        )),
+        Status::SavedUnsynced(path) => Some(("Check the saved copy.", unsynced(&path))),
+        Status::SavedUnlocated { synced } => {
+            Some(("Check the saved copy.", unlocated(synced).into()))
+        }
+        _ => None,
+    }
+}
+
 fn warn_on_exit(status: Status) {
-    if let Status::CleanupFailed(location) = status {
+    if let Some((title, message)) = exit_warning(status) {
         let warning = gtk::MessageDialog::builder()
-            .title("Kestrel · Incomplete copy")
+            .title("Kestrel · Save a copy")
             .message_type(gtk::MessageType::Warning)
             .buttons(gtk::ButtonsType::Close)
-            .text("Some copied footage may remain on disk.")
-            .secondary_text(cleanup_message(location))
+            .text(title)
+            .secondary_text(message)
             .build();
         if let Some(close) = warning.widget_for_response(ResponseType::Close) {
             class(&close, "primary");
@@ -71,6 +100,13 @@ fn warn_on_exit(status: Status) {
         warning.run();
         warning.hide();
     }
+}
+
+fn frame_time(start: f64, end: f64, offset: f64) -> Option<f64> {
+    // Even an exact stepped cursor can outlive a shortened catalog entry.
+    // Never clamp it to a different frame.
+    let at = start + offset;
+    ((0.0..end - start).contains(&offset) && at < end).then_some(at)
 }
 
 impl Copies {
@@ -175,7 +211,10 @@ impl Copies {
                 class(&button, style);
             }
         }
-        let at = point.map(|p| clips[p.index].start + p.offset);
+        let at = point.and_then(|p| {
+            let clip = clips.get(p.index)?;
+            frame_time(clip.start, clip.end, p.offset)
+        });
         let range = range::attach(&prompt, &cfg.camera[camera].name, &clips, at);
         let weak = Rc::downgrade(self);
         let selection = RefCell::new(Some(clips));
@@ -263,13 +302,11 @@ impl Copies {
                 self.finish(&message);
             }
             Status::SavedUnsynced(path) => {
-                let message = format!(
-                    "Saved in {}, but disk sync failed. Check this copy.",
-                    path.display()
-                );
+                let message = unsynced(&path);
                 self.saved.replace(Some(path));
                 self.finish(&message);
             }
+            Status::SavedUnlocated { synced } => self.finish(unlocated(synced)),
             Status::CleanupFailed(path) => self.finish(&cleanup_message(path)),
             Status::Failed(reason) => self.finish(reason),
             Status::Cancelled => self.finish("Copy cancelled"),
@@ -356,6 +393,23 @@ impl Copies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn published_sync_errors_are_reported_even_during_exit() {
+        let path = PathBuf::from("/test/saved");
+        let (_, text) = exit_warning(Status::SavedUnsynced(path.clone())).unwrap();
+        assert_eq!(text, unsynced(&path));
+        assert!(text.contains("/test/saved") && text.contains("sync failed"));
+        assert!(exit_warning(Status::Complete(path)).is_none());
+    }
+
+    #[test]
+    fn a_shortened_clip_does_not_move_the_frame_cursor() {
+        assert_eq!(frame_time(0., 2., 1.8), Some(1.8));
+        for invalid in [1.8, 2., -0.1, f64::NAN] {
+            assert_eq!(frame_time(0., 1.8, invalid), None);
+        }
+    }
+
     #[test]
     fn copy_summary_handles_small_and_large_selections() {
         assert_eq!(description(1, 100), "1 original clip  ·  under 1 MiB");

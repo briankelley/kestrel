@@ -133,7 +133,9 @@ class Review(unittest.TestCase):
         self.assertEqual(self.statuses[-1], "state=failure")
 
     def test_active_rules_required(self):
-        rules = json.loads(Path(__file__).with_name("main-ruleset.json").read_text())["rules"]
+        template = json.loads(Path(__file__).with_name("main-ruleset.json").read_text())
+        self.assertEqual(template["enforcement"], "disabled")
+        rules = template["rules"]
         gate["check_protection"](rules)
         self.assertRaises(ValueError, gate["check_protection"], [])
         for rule in rules:

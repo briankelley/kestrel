@@ -59,6 +59,7 @@ impl Still {
         stage: &mut Stage,
         camera: &str,
         start: f64,
+        reserve: u64,
     ) -> Result<()> {
         let sample = self.sample(input, control)?;
         let buffer = sample.buffer().ok_or(DECODE)?;
@@ -79,12 +80,22 @@ impl Still {
         let jpeg = image.as_slice();
         control.check()?;
         let mut out = stage.create("frame.jpg")?;
-        out.write_all(jpeg)
-            .and_then(|_| out.sync_all())
-            .map_err(|_| WRITE)?;
+        let mut left = jpeg.len();
+        for chunk in jpeg.chunks(256 << 10) {
+            if reserve != 0 {
+                control.space(&out, left as u64, 1, reserve)?;
+            }
+            control.check()?;
+            out.write_all(chunk).map_err(|_| WRITE)?;
+            left -= chunk.len();
+        }
+        out.sync_all().map_err(|_| WRITE)?;
         control.copied.store(jpeg.len() as u64, Ordering::Relaxed);
         let digest = format!("{:x}", Sha256::digest(jpeg));
         let mut index = stage.create("index.txt")?;
+        if reserve != 0 {
+            control.space(&index, 0, 1, reserve)?;
+        }
         writeln!(index,
             "Kestrel still image\nCamera ID  {camera}\nAll times in UTC\n\nframe.jpg\nTime  {}\nRecording start  {}\nBytes  {}\nSHA-256  {digest}",
             timestamp(start + offset)?, utc(start)?, jpeg.len(),

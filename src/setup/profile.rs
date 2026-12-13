@@ -80,10 +80,29 @@ impl Folder {
         let name = path.file_name().context("Invalid profile name")?;
         let parent = path.parent().context("Invalid profile folder")?;
         if create {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
+            // Make each new name durable before installing a profile below
+            // it. An existing directory does not need to be writable by us.
+            let mut missing = Vec::new();
+            for folder in parent.ancestors() {
+                if folder.as_os_str().is_empty() || folder.try_exists()? {
+                    break;
+                }
+                missing.push(folder);
+            }
+            for folder in missing.into_iter().rev() {
+                match DirBuilder::new().mode(0o700).create(folder) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists && folder.is_dir() => (),
+                    Err(e) => return Err(e.into()),
+                }
+                let parent = folder
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                File::open(parent)?
+                    .sync_all()
+                    .context("Cannot sync the camera folder")?;
+            }
         }
         let dir = match OpenOptions::new()
             .read(true)

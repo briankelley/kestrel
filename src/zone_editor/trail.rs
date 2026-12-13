@@ -23,6 +23,7 @@ pub(super) struct Trail {
     recent: VecDeque<Check>,
     counts: Vec<u8>,
     held: bool,
+    last_id: Option<u64>,
 }
 
 impl Trail {
@@ -32,6 +33,14 @@ impl Trail {
             recent: VecDeque::new(),
             counts: vec![0; WIDTH * HEIGHT],
             held: false,
+            last_id: None,
+        }
+    }
+
+    pub fn published(&mut self, settings: &Settings) {
+        self.saved = CompiledMask::new(settings);
+        for check in &mut self.recent {
+            check.saved = self.saved.would_trigger(&check.sample);
         }
     }
 
@@ -51,6 +60,26 @@ impl Trail {
     fn reset(&mut self) {
         self.recent.clear();
         self.counts.fill(0);
+        self.last_id = None;
+    }
+
+    pub fn legacy_polls(&self) -> bool {
+        self.last_id.is_none()
+    }
+
+    pub fn update_live(&mut self, at: Instant, id: Option<u64>, sample: Option<Sample>) {
+        if self.held {
+            return;
+        }
+        if self.legacy_polls() != id.is_none() {
+            self.reset();
+        }
+        if sample.is_some() && id.is_some() && self.last_id == id {
+            self.evict(at, false);
+            return;
+        }
+        self.last_id = id;
+        self.update(at, sample);
     }
 
     pub fn update(&mut self, at: Instant, sample: Option<Sample>) {
@@ -61,7 +90,17 @@ impl Trail {
             self.reset();
             return;
         };
-        while self.recent.len() >= LIMIT
+        self.evict(at, true);
+        self.accumulate(&sample, true);
+        self.recent.push_back(Check {
+            at,
+            saved: self.saved.score(&sample).triggered,
+            sample,
+        });
+    }
+
+    fn evict(&mut self, at: Instant, adding: bool) {
+        while (adding && self.recent.len() >= LIMIT)
             || self
                 .recent
                 .front()
@@ -70,12 +109,6 @@ impl Trail {
             let old = self.recent.pop_front().unwrap();
             self.accumulate(&old.sample, false);
         }
-        self.accumulate(&sample, true);
-        self.recent.push_back(Check {
-            at,
-            saved: self.saved.score(&sample).triggered,
-            sample,
-        });
     }
 
     fn accumulate(&mut self, sample: &Sample, increment: bool) {
@@ -150,6 +183,9 @@ mod tests {
         assert_eq!(trail.summary(&Settings::default()), Some((1, 1, 2)));
         assert_eq!(trail.strength(7, 4), 1);
         assert_eq!(trail.strength(8, 4), 0);
+        trail.published(&ignored);
+        assert_eq!(trail.summary(&ignored), Some((0, 0, 2)));
+        assert_eq!(trail.summary(&Settings::default()), Some((0, 1, 2)));
         trail.update(now + SPAN, Some(Sample::default()));
         assert_eq!(trail.strength(7, 4), 0);
         assert_eq!(trail.summary(&ignored), Some((0, 0, 2)));
@@ -173,6 +209,25 @@ mod tests {
         assert!(!trail.held());
         assert_eq!(trail.strength(7, 4), 0);
         assert!(trail.summary(&Settings::default()).is_none());
+    }
+
+    #[test]
+    fn repeated_polls_count_once_but_distinct_equal_checks_count_twice() {
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let now = Instant::now();
+        for _ in 0..6 {
+            trail.update_live(now, Some(10), Some(sample()));
+        }
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+        assert_eq!(trail.strength(0, 0), 1);
+        trail.update_live(now + Duration::from_secs(1), Some(12), Some(sample()));
+        assert_eq!(trail.summary(&settings), Some((2, 2, 2)));
+        trail.update_live(now + SPAN, Some(12), Some(sample()));
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+        trail.update_live(now + SPAN, None, Some(sample()));
+        assert!(trail.legacy_polls());
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
     }
 
     #[test]

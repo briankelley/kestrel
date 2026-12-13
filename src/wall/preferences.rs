@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -126,6 +127,44 @@ pub struct Preferences {
     changes: SyncSender<()>,
     latest: Arc<Mutex<Option<ViewSettings>>>,
     finished: Receiver<bool>,
+    unsaved: Arc<AtomicBool>,
+}
+
+fn write_pending(
+    pending: Receiver<()>,
+    latest: &Mutex<Option<ViewSettings>>,
+    unsaved: &AtomicBool,
+    mut write: impl FnMut(&ViewSettings) -> Result<()>,
+) -> bool {
+    let mut retry = None;
+    loop {
+        let closing = if retry.is_some() {
+            matches!(
+                pending.recv_timeout(Duration::from_secs(3)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            )
+        } else {
+            pending.recv().is_err()
+        };
+        // A newer edit supersedes a failed snapshot. Never hold the lock
+        // while touching the filesystem or waiting for another viewer.
+        let next = latest.lock().unwrap().take().or(retry.take());
+        if let Some(view) = next {
+            let result = write(&view);
+            unsaved.store(result.is_err(), Ordering::Relaxed);
+            if let Err(err) = result {
+                // Conflicts and invalid data require reopening the profile.
+                // A retry must use the same Store, retaining its prior value.
+                if closing || !(err.is::<std::io::Error>() || err.is::<tempfile::PersistError>()) {
+                    return false;
+                }
+                retry = Some(view);
+            }
+        }
+        if closing {
+            return true;
+        }
+    }
 }
 
 impl Preferences {
@@ -147,13 +186,12 @@ impl Preferences {
         let current = latest.clone();
         let (changes, pending) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::channel();
+        let unsaved = Arc::new(AtomicBool::new(false));
+        let failed = unsaved.clone();
         std::thread::Builder::new()
             .name("wall-preferences".into())
             .spawn(move || {
-                let ok = pending.into_iter().all(|()| {
-                    let snapshot = current.lock().unwrap().take();
-                    snapshot.is_none_or(|view| store.write(&view).is_ok())
-                });
+                let ok = write_pending(pending, &current, &failed, |view| store.write(view));
                 let _ = done.send(ok);
             })?;
         Ok(Some(Self {
@@ -161,6 +199,7 @@ impl Preferences {
             changes,
             latest,
             finished,
+            unsaved,
         }))
     }
 
@@ -180,13 +219,12 @@ impl Preferences {
                 return false;
             }
         }
-        true
+        !self.unsaved.load(Ordering::Relaxed)
     }
 
     pub fn finish(mut self, wall: &Wall, monitor: Option<&Monitor>) -> bool {
-        if !self.update(wall, monitor) {
-            return false;
-        }
+        // Closing the channel wakes a delayed retry for one final attempt.
+        self.update(wall, monitor);
         drop(self.changes);
         matches!(self.finished.recv_timeout(Duration::from_secs(1)), Ok(true))
     }
@@ -222,6 +260,46 @@ mod tests {
 
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
+    }
+
+    #[test]
+    fn closing_retries_the_latest_snapshot_without_overwriting_another_viewer() -> Result<()> {
+        for (replace, conflict) in [(false, false), (true, false), (true, true)] {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("view.toml");
+            let (mut store, _) = Store::open(path.clone())?;
+            let mut newer = settings();
+            newer.labels = replace;
+            let latest = Mutex::new(Some(settings()));
+            let failed = AtomicBool::new(false);
+            let (changes, pending) = mpsc::sync_channel(1);
+            changes.send(())?;
+            drop(changes);
+            let mut attempts = 0;
+            let success = write_pending(pending, &latest, &failed, |view| {
+                attempts += 1;
+                if attempts == 1 {
+                    if replace {
+                        *latest.lock().unwrap() = Some(newer.clone());
+                    }
+                    if conflict {
+                        std::fs::write(&path, "external")?;
+                    }
+                    return Err(std::io::Error::other("temporary failure").into());
+                }
+                assert!(failed.load(Ordering::Relaxed));
+                store.write(view)
+            });
+            assert_eq!(attempts, 2);
+            assert_eq!(success, !conflict);
+            assert_eq!(failed.load(Ordering::Relaxed), conflict);
+            if conflict {
+                assert_eq!(std::fs::read_to_string(path)?, "external");
+            } else {
+                assert!(Store::open(path)?.1 == Some(newer));
+            }
+        }
+        Ok(())
     }
 
     #[test]

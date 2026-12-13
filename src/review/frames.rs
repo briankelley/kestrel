@@ -53,8 +53,17 @@ impl Steps {
         self.cursor.get()
     }
 
-    pub fn settled_marker(&self) -> Option<f64> {
-        self.marker.get().filter(|_| !self.loading.get())
+    fn marker_at(&self, elapsed: f64, paused: bool) -> Option<f64> {
+        // While playing, only compensate for a seek landing just before
+        // the selected hit. Once past it the actual playhead takes over.
+        self.marker
+            .get()
+            .filter(|t| paused || (0.0..0.15).contains(&(t - elapsed)))
+    }
+
+    pub fn settled_marker(&self, elapsed: f64, paused: bool) -> Option<f64> {
+        self.marker_at(elapsed, paused)
+            .filter(|_| !self.loading.get())
     }
 
     pub fn restore(&self, cursor: Option<f64>, marker: Option<f64>) {
@@ -107,6 +116,10 @@ fn adjacent(times: &[f64], offset: f64, back: bool) -> Option<f64> {
     times.get(neighbor).copied()
 }
 
+fn first_unseen(times: &[f64], cut: f64) -> Option<f64> {
+    times.get(times.partition_point(|&t| t < cut)).copied()
+}
+
 fn previous(intervals: impl Iterator<Item = (f64, f64)>, at: f64) -> Option<usize> {
     // A nested recording should not roll the clock back past the final
     // frames of an earlier, longer recording.
@@ -128,11 +141,16 @@ enum Request {
 impl Review {
     pub fn jump_motion(&self, back: bool) {
         self.timeline.cancel_seek();
-        let Some((i, offset)) = self.timeline.motion_target(back, self.frames.marker.get()) else {
+        let paused = self.player.borrow().paused;
+        let marker = self.frames.marker_at(self.scale.value(), paused);
+        let Some((i, offset)) = self.timeline.motion_target(back, marker) else {
             return;
         };
-        if !self.player.borrow().paused {
+        if !paused {
             self.seek_clip(i, offset, false);
+            // A playing seek also lands on the picture nearest the hit. Use
+            // that exact run as the anchor until playback moves beyond it.
+            self.frames.marker.set(Some(self.scale.value()));
         } else if self.clip_list.get() == ClipList::Ready && !self.compare.switching() {
             self.find_frame(i, offset, Request::Motion);
         }
@@ -212,28 +230,40 @@ impl Review {
                 let Request::Step { back, crossing } = request else {
                     let at = at_or_before(&table.times, offset).context("No preceding picture")?;
                     let target = table.times[at];
-                    return Ok((table, i, target));
+                    return Ok((table, i, Some(target)));
                 };
                 let target = if let Some(t) = adjacent(&table.times, offset, back) {
                     t
                 } else if let Some((j, boundary)) = crossing {
-                    // Skip empty wall time and any prefix already covered by the
-                    // previous file. Keep an overlapping last frame if necessary.
-                    table = Table::load(archive, &clips[j], active)?;
-                    i = j;
-                    let cut = table.times.partition_point(|&t| t < boundary - 1e-6);
-                    let k = if back {
-                        cut.saturating_sub(1)
+                    if back {
+                        table = Table::load(archive, &clips[j], active)?;
+                        i = j;
+                        let cut = table.times.partition_point(|&t| t < boundary - 1e-6);
+                        table.times[cut.saturating_sub(1)]
                     } else {
-                        cut.min(table.times.len() - 1)
-                    };
-                    table.times[k]
+                        // A catalog end can extend beyond the last encoded
+                        // picture. Never clamp an exhausted cut backwards.
+                        let covered = clips[i].end;
+                        for (candidate, clip) in clips.iter().enumerate().skip(j) {
+                            ensure!(active(), "Frame step canceled");
+                            if clip.end <= covered {
+                                continue;
+                            }
+                            let next = Table::load(archive, clip, active)?;
+                            if let Some(t) = first_unseen(&next.times, covered - clip.start) {
+                                return Ok((next, candidate, Some(t)));
+                            }
+                        }
+                        // The last overlapping clip had no later picture.
+                        // Keep the original cursor and skip an extra seek.
+                        return Ok((table, i, None));
+                    }
                 } else if back {
                     table.times[0]
                 } else {
                     table.times[table.times.len() - 1]
                 };
-                Ok((table, i, target))
+                Ok((table, i, Some(target)))
             },
             move |result| {
                 let Some(review) = weak.upgrade() else { return };
@@ -249,9 +279,11 @@ impl Review {
                     return;
                 }
                 if let Some((table, i, target)) = result {
-                    review.seek_clip(i, target, true);
+                    if let Some(target) = target {
+                        review.seek_clip(i, target, true);
+                        steps.restore(Some(target), marker);
+                    }
                     steps.cache.replace(Some(table));
-                    steps.restore(Some(target), marker);
                 } else if marker.is_some() {
                     // Oversized or unsupported clips still have the
                     // ordinary accurate seek used while playing.
@@ -276,6 +308,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_playing_marker_only_compensates_for_a_picture_before_the_hit() {
+        let steps = Steps::default();
+        steps.marker.set(Some(0.6));
+        assert_eq!(steps.marker_at(0.55, false), Some(0.6));
+        assert_eq!(steps.marker_at(0.74, false), None);
+        assert_eq!(steps.marker_at(0.1, false), None);
+        assert_eq!(steps.marker_at(0.1, true), Some(0.6));
+    }
+
+    #[test]
     fn a_detector_hit_selects_the_picture_covering_it() {
         let times = [0.12, 0.44, 0.56, 0.8, 0.92];
         assert_eq!(at_or_before(&times, 0.1), None);
@@ -297,6 +339,16 @@ mod tests {
         assert_eq!(adjacent(&times, 0.48, false), None);
         assert_eq!(adjacent(&times, 0.51, true), Some(0.14));
     }
+    #[test]
+    fn crossing_skips_clips_with_only_overlapping_pictures() {
+        let earlier = [0., 0.3, 0.9];
+        let later = [0., 0.7, 1.2];
+        assert_eq!(first_unseen(&earlier, 1.), None);
+        assert_eq!(first_unseen(&later, 1.), Some(1.2));
+        assert_eq!(first_unseen(&earlier, 0.9), Some(0.9));
+        assert_eq!(first_unseen(&later, -4.0), Some(0.0));
+    }
+
     #[test]
     fn previous_segment_skips_nested_results_and_equal_starts() {
         let clips = [(10., 19.), (12., 13.), (30., 39.), (30., 44.)];

@@ -122,12 +122,14 @@ pub(super) fn run(path: &Path, cfg: &Config, action: Action) -> Result<Outcome> 
         return Err(RELOAD);
     }
     let disk = accounts::load_resolved(&config).map_err(|_| RELOAD)?;
-    if !disk
+    let changed = !disk
         .camera
         .iter()
         .map(|c| (&c.id, &c.name, &c.url))
-        .eq(cfg.camera.iter().map(|c| (&c.id, &c.name, &c.url)))
-    {
+        .eq(cfg.camera.iter().map(|c| (&c.id, &c.name, &c.url)));
+    // Revocation removes only the exact account revision that was shown.
+    // Never establish new grants or repopulate a stale camera grid.
+    if changed && !matches!(action, Action::Revoke(_)) {
         return Err(RELOAD);
     }
     let dir = accounts::resolved_directory(&config);
@@ -157,6 +159,12 @@ pub(super) fn run(path: &Path, cfg: &Config, action: Action) -> Result<Outcome> 
             Some(Receipt::Revoked(change))
         }
     };
+    if changed {
+        return Ok(Outcome {
+            users: Err(RELOAD),
+            receipt,
+        });
+    }
     Ok(Outcome::reload(&disk, &dir, receipt))
 }
 
@@ -278,6 +286,27 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(!accounts::directory(&other).exists());
+    }
+
+    #[test]
+    fn checked_revocation_survives_a_camera_edit_without_reloading_stale_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let grant = || Action::Issue {
+            name: "viewer".into(),
+            rights: ["door".into(), String::new(), String::new()],
+        };
+        let account = run(&path, &cfg, grant()).unwrap().users.unwrap().remove(0);
+        let updated = fs::read_to_string(&path).unwrap().replace("/test", "/new");
+        fs::write(&path, updated).unwrap();
+        assert!(run(&path, &cfg, Action::Refresh).is_err());
+        let revoked = run(&path, &cfg, Action::Revoke(account)).unwrap();
+        assert!(matches!(revoked.receipt, Some(Receipt::Revoked(_))));
+        assert!(revoked.users.is_err());
+        assert!(accounts::list(&cfg, &accounts::directory(&path))
+            .unwrap()
+            .is_empty());
+        assert!(run(&path, &cfg, grant()).is_err());
     }
 
     #[test]

@@ -47,6 +47,16 @@ pub fn duration(file: &File) -> io::Result<Option<Duration>> {
     }
     let mut data = [0; 32];
     file.read_exact_at(&mut data, region.start)?;
+    // FullBox fields, rate, volume, matrix, predefined words and next track ID
+    // are mandatory even when we only consume the leading timestamp fields.
+    let minimum = match data[0] {
+        0 => 100,
+        1 => 112,
+        _ => return Ok(None),
+    };
+    if region.end - region.start < minimum {
+        return Ok(None);
+    }
     Ok(movie_duration(&data))
 }
 
@@ -88,9 +98,9 @@ mod tests {
         Ok(result)
     }
 
-    fn movie() -> [u8; 48] {
-        let mut data = [0; 48];
-        data[..16].copy_from_slice(b"\0\0\0\x30moov\0\0\0\x28mvhd");
+    fn movie() -> [u8; 116] {
+        let mut data = [0; 116];
+        data[..16].copy_from_slice(b"\0\0\0\x74moov\0\0\0\x6cmvhd");
         data[28..32].copy_from_slice(&3u32.to_be_bytes());
         data[32..36].copy_from_slice(&2u32.to_be_bytes());
         data
@@ -100,15 +110,15 @@ mod tests {
     fn position_independent_reads_skip_media_and_round_both_header_versions() -> io::Result<()> {
         // An apparent movie header inside the video must be skipped even
         // when the file position coincides with it.
-        let mut data = b"\0\0\0\x38mdat".to_vec();
+        let mut data = b"\0\0\0\x7cmdat".to_vec();
         data.extend(movie());
         data.extend(b"\0\0\0\x01moov");
-        data.extend(56u64.to_be_bytes());
+        data.extend(136u64.to_be_bytes());
         data.extend(b"\0\0\0\0mvhd");
-        let mut v1 = [0u8; 32];
+        let mut v1 = [0u8; 112];
         v1[0] = 1;
         v1[20..24].copy_from_slice(&30_000_000u32.to_be_bytes());
-        v1[24..].copy_from_slice(&6_000_000_001u64.to_be_bytes());
+        v1[24..32].copy_from_slice(&6_000_000_001u64.to_be_bytes());
         data.extend(v1);
         assert_eq!(inspect(&data)?, Some(Duration::from_nanos(200_000_000_033)));
         assert_eq!(inspect(&movie())?, Some(Duration::from_nanos(666_666_667)));
@@ -122,6 +132,10 @@ mod tests {
         assert!(inspect(&data)?.is_some());
         data.splice(..0, *b"\0\0\0\x08free");
         assert_eq!(inspect(&data)?, None);
+        let mut truncated = movie();
+        truncated[3] = 48;
+        truncated[11] = 40;
+        assert_eq!(inspect(&truncated[..48])?, None);
         let mut bad = movie();
         bad[3] -= 1; // Child extends past moov but remains inside the file.
         assert_eq!(inspect(&bad)?, None);

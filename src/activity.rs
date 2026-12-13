@@ -31,7 +31,8 @@ use std::{
 
 const MAX_PACKET: usize = 4096;
 const SAMPLE_BYTES: usize = 2 * BYTES;
-const _: () = assert!(SAMPLE_BYTES <= MAX_PACKET);
+const NUMBERED_BYTES: usize = SAMPLE_BYTES + 8;
+const _: () = assert!(NUMBERED_BYTES <= MAX_PACKET);
 const READERS_PER_TICK: usize = 8;
 const FLAGS: SockFlag = SockFlag::SOCK_CLOEXEC.union(SockFlag::SOCK_NONBLOCK);
 
@@ -94,10 +95,12 @@ pub struct Server {
 #[derive(Clone)]
 pub struct Probe {
     addr: UnixAddr,
+    numbered: UnixAddr,
 }
 
 pub struct ProbeServer {
     listener: OwnedFd,
+    numbered: Option<OwnedFd>,
 }
 
 fn endpoint() -> Result<OwnedFd> {
@@ -232,9 +235,10 @@ impl Address {
                 .context("Missing recorder address")?,
         );
         hash.update((camera as u64).to_be_bytes());
-        let name = format!("kestrel-probe-v1-{:x}", hash.finalize());
+        let key = format!("{:x}", hash.finalize());
         Ok(Probe {
-            addr: UnixAddr::new_abstract(name.as_bytes())?,
+            addr: UnixAddr::new_abstract(format!("kestrel-probe-v1-{key}").as_bytes())?,
+            numbered: UnixAddr::new_abstract(format!("kestrel-probe-v2-{key}").as_bytes())?,
         })
     }
 
@@ -298,6 +302,7 @@ impl Probe {
     pub fn listen(&self) -> Result<ProbeServer> {
         Ok(ProbeServer {
             listener: bound(&self.addr)?,
+            numbered: bound(&self.numbered).ok(),
         })
     }
 
@@ -306,9 +311,32 @@ impl Probe {
         Self::receive(connected(&self.addr)?)
     }
 
+    /// A detector can report the same comparison across several polls.
+    /// Older recorders have masks but no identity for de-duplicating them.
+    pub fn read_numbered(&self) -> Result<(Option<u64>, Sample)> {
+        match connected(&self.numbered) {
+            Ok(client) => Self::receive_numbered(client).map(|(id, sample)| (Some(id), sample)),
+            Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::ECONNREFUSED) => {
+                self.read().map(|sample| (None, sample))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn receive_numbered(client: OwnedFd) -> Result<(u64, Sample)> {
+        let mut data = [0u8; NUMBERED_BYTES + 1];
+        let packet = receive_packet(&client, &mut data)?;
+        ensure!(packet.len() == NUMBERED_BYTES, "Invalid comparison length");
+        let (id, sample) = packet.split_at(8);
+        Ok((u64::from_be_bytes(id.try_into()?), Self::decode(sample)?))
+    }
+
     fn receive(client: OwnedFd) -> Result<Sample> {
         let mut data = [0u8; SAMPLE_BYTES + 1];
-        let packet = receive_packet(&client, &mut data)?;
+        Self::decode(receive_packet(&client, &mut data)?)
+    }
+
+    fn decode(packet: &[u8]) -> Result<Sample> {
         ensure!(packet.len() == SAMPLE_BYTES, "Invalid change mask length");
         let (previous, current) = packet.split_at(BYTES);
         Ok(Sample {
@@ -319,6 +347,25 @@ impl Probe {
 }
 
 impl ProbeServer {
+    /// The browser and older viewers require the exact v1 packet length.
+    /// Read the detector once, lazily, even if both channels have readers.
+    pub fn publish_numbered(&self, current: impl FnOnce() -> Option<(u64, Sample)>) -> Result<()> {
+        let value = std::cell::LazyCell::new(current);
+        self.publish(|| value.as_ref().map(|(_, sample)| *sample))?;
+        if let Some(listener) = &self.numbered {
+            send_updates(listener, |packet| {
+                if let Some((id, sample)) = value.as_ref() {
+                    packet.reserve_exact(NUMBERED_BYTES);
+                    packet.extend_from_slice(&id.to_be_bytes());
+                    packet.extend_from_slice(&sample.previous);
+                    packet.extend_from_slice(&sample.current);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Called once per capture poll. Only fetch a sample for an active editor.
     pub fn publish(&self, current: impl FnOnce() -> Option<Sample>) -> Result<()> {
         send_updates(&self.listener, |packet| {
@@ -407,6 +454,41 @@ camera = [
         assert!(a.read().is_err());
         status.publish(&snapshot(2))?;
         assert_eq!(addr.receive(status_reader)?, snapshot(2));
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_comparisons_share_the_sample_with_legacy_readers() -> Result<()> {
+        let probe = address(&config()?)?.probe(0)?;
+        let server = probe.listen()?;
+        server.publish_numbered(|| panic!("No active readers"))?;
+        let v1 = connected(&probe.addr)?;
+        let v2 = connected(&probe.numbered)?;
+        let mut sample = Sample::default();
+        sample.current[2] = 17;
+        server.publish_numbered(|| Some((0x102030405060708, sample)))?;
+        assert_eq!(Probe::receive(v1)?, sample);
+        assert_eq!(Probe::receive_numbered(v2)?, (0x102030405060708, sample));
+        for len in [SAMPLE_BYTES, NUMBERED_BYTES - 1, NUMBERED_BYTES + 1] {
+            let (sender, client) =
+                socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
+            send(sender.as_raw_fd(), &vec![0u8; len], MsgFlags::MSG_NOSIGNAL)?;
+            assert!(Probe::receive_numbered(client).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_motion_recorder_provides_polls_without_a_comparison_id() -> Result<()> {
+        let probe = address(&config()?)?.probe(0)?;
+        let mut server = probe.listen()?;
+        drop(server.numbered.take());
+        let reader = thread::spawn(move || probe.read_numbered());
+        while !reader.is_finished() {
+            server.publish(|| Some(Sample::default()))?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(reader.join().unwrap()?, (None, Sample::default()));
         Ok(())
     }
 

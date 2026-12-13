@@ -8,6 +8,10 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -32,6 +36,8 @@ pub struct Feed {
     pub widget: gtk::Widget,
     sink: gst::Element,
     transform: Option<gst::Element>,
+    gl_reset: Option<GlReset>,
+    drawn: Rc<Cell<bool>>,
     zoom: Rc<Cell<ZoomState>>,
     square_pixels: bool,
     // filesrc can open or reopen its location after the initial state change.
@@ -43,6 +49,55 @@ pub struct Feed {
     frames: u64,
     last: Instant,
     state: Health,
+}
+
+// gtkglsink can retain the previous crop indefinitely on a stalled feed.
+// The transform and sink are adjacent, with no intervening queue. Capture
+// the sink count at the *input* of the first buffer after the reset. This
+// excludes an already cropped buffer still on its way to the sink.
+struct GlReset {
+    probe: Option<(gst::Pad, gst::PadProbeId)>,
+    before: Arc<AtomicU64>,
+}
+
+impl GlReset {
+    fn arm(filter: &gst::Element, sink: &gst::Element) -> Self {
+        let before = Arc::new(AtomicU64::new(u64::MAX));
+        let count = before.clone();
+        let sink = sink.downgrade();
+        let probe = filter.static_pad("sink").and_then(|pad| {
+            let id = pad.add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                move |_, _| {
+                    if count.load(Ordering::Relaxed) == u64::MAX {
+                        if let Some(rendered) = sink.upgrade().and_then(|s| {
+                            s.property::<gst::Structure>("stats")
+                                .get::<u64>("rendered")
+                                .ok()
+                        }) {
+                            count.store(rendered, Ordering::Relaxed);
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            )?;
+            Some((pad, id))
+        });
+        // If the probe could not be armed, drawing must stay disabled.
+        Self { probe, before }
+    }
+
+    fn delivered(&self, rendered: u64) -> bool {
+        rendered > self.before.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for GlReset {
+    fn drop(&mut self) {
+        if let Some((pad, id)) = self.probe.take() {
+            pad.remove_probe(id);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -341,9 +396,15 @@ impl Feed {
             },
             editing: false,
         }));
+        let drawn = Rc::new(Cell::new(true));
         let widget = if hw {
             if let Some(filter) = &transform {
                 zoom.get().apply_gl(filter);
+                let painted = drawn.clone();
+                widget.connect_draw(move |_, _| {
+                    painted.set(true);
+                    glib::Propagation::Proceed
+                });
             }
             widget
         } else {
@@ -351,6 +412,8 @@ impl Feed {
         };
         Ok(Self {
             transform,
+            gl_reset: None,
+            drawn,
             zoom,
             square_pixels: cam.force_square_pixels,
             clip: None,
@@ -390,10 +453,23 @@ impl Feed {
         })
     }
 
-    fn set_zoom(&self, state: ZoomState) {
-        self.zoom.set(state);
+    pub fn editing_aspect(&self) -> Option<f64> {
+        if self.state != Health::Running || self.gl_reset.is_some() || !self.drawn.get() {
+            return None;
+        }
+        self.aspect()
+    }
+
+    fn set_zoom(&mut self, state: ZoomState) {
+        let previous = self.zoom.replace(state);
         if let Some(filter) = &self.transform {
             state.apply_gl(filter);
+            if state.visible().scale() > 1. {
+                self.gl_reset = None;
+            } else if previous.visible().scale() > 1. {
+                // Also cover a manual zoom reset immediately before editing.
+                self.gl_reset = Some(GlReset::arm(filter, &self.sink));
+            }
         } else {
             self.widget.queue_draw();
         }
@@ -547,6 +623,17 @@ impl Feed {
             .property::<gst::Structure>("stats")
             .get::<u64>("rendered")
             .unwrap_or(0);
+        if self
+            .gl_reset
+            .as_ref()
+            .is_some_and(|reset| reset.delivered(frames))
+        {
+            self.gl_reset = None;
+            // A rendered buffer may still be queued for GTK. Require a draw
+            // after delivery before exposing full-frame editing coordinates.
+            self.drawn.set(false);
+            self.widget.queue_draw();
+        }
         // A paused file can preroll without increasing the rendered-frame count.
         // Once the transition completes, review can apply a queued seek while paused.
         let prerolled = !self.live
@@ -643,6 +730,38 @@ mod tests {
             anyhow::ensure!(visible(state)? == (0., 0., 640., 480.));
             anyhow::ensure!(original.buffer() == frame()?.buffer());
             anyhow::ensure!(pipeline.query_position::<gst::ClockTime>() == Some(at));
+            Ok::<_, anyhow::Error>(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+
+    #[test]
+    fn resetting_a_crop_waits_for_fresh_transform_input_and_sink_delivery() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch(
+            "videotestsrc num-buffers=3 ! identity name=filter ! fakesink name=sink sync=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = pipeline.by_name("sink").unwrap();
+        let filter = pipeline.by_name("filter").unwrap();
+        let reset = GlReset::arm(&filter, &sink);
+        // A sink update before the next input cannot release the editor.
+        assert!(!reset.delivered(1));
+        let result = (|| {
+            pipeline.set_state(gst::State::Paused)?;
+            pipeline.state(gst::ClockTime::from_seconds(3)).0?;
+            anyhow::ensure!(reset.before.load(Ordering::Relaxed) == 0);
+            anyhow::ensure!(!reset.delivered(0));
+            pipeline.set_state(gst::State::Playing)?;
+            let bus = pipeline.bus().unwrap();
+            bus.timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Eos])
+                .context("Missing EOS")?;
+            let rendered = sink
+                .property::<gst::Structure>("stats")
+                .get::<u64>("rendered")?;
+            anyhow::ensure!(reset.delivered(rendered));
             Ok::<_, anyhow::Error>(())
         })();
         pipeline.set_state(gst::State::Null)?;

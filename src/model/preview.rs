@@ -4,6 +4,8 @@ use super::{Archive, Camera, Clip, Event};
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
 
+pub type PreviewFrame = (File, Option<[u32; 2]>);
+
 impl Archive {
     pub fn preview(&self, cam: &Camera, event: &Event) -> Result<File> {
         Ok(self.preview_frame(cam, event, || true)?.0)
@@ -15,7 +17,29 @@ impl Archive {
         cam: &Camera,
         event: &Event,
         active: impl Fn() -> bool,
-    ) -> Result<(File, Option<[u32; 2]>)> {
+    ) -> Result<PreviewFrame> {
+        self.poster_candidates(cam, event, active, 1)?
+            .pop()
+            .context("Preview unavailable")
+    }
+
+    /// Keep one alternative if a decoder cannot display the preferred segment.
+    pub fn preview_frames(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        active: impl Fn() -> bool,
+    ) -> Result<Vec<PreviewFrame>> {
+        self.poster_candidates(cam, event, active, 2)
+    }
+
+    fn poster_candidates(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        active: impl Fn() -> bool,
+        limit: usize,
+    ) -> Result<Vec<PreviewFrame>> {
         ensure!(self.identity.native, "Native archive required");
         let motion = event.label == "motion";
         let mut until = (event.exact_start + 20.).min(event.exact_end);
@@ -23,46 +47,66 @@ impl Archive {
             // A segment can extend into the next five-minute group.
             until = until.min((event.start.div_euclid(300) + 1) as f64 * 300.);
         }
-        let mut choice = None;
-        let mut first_hit = until;
-        let mut seen = 0_usize;
-        let select = |clip: Clip| {
-            seen += 1;
-            if motion && self.stream.is_none() {
-                if let Some(&ms) = clip.trigger_ms.first() {
-                    // Overlapping clips may contain hits in a different
-                    // order from their start times.
-                    let at = clip.start + f64::from(ms) / 1000.;
-                    if at < first_hit {
-                        first_hit = at;
-                        choice = Some(clip);
-                        return;
+        // Retention may retire the winner between lookup and opening it.
+        // Retry selection once, always checking identity and journal again.
+        for retry in [false, true] {
+            ensure!(active(), "Preview canceled");
+            let mut ranked = Vec::<(f64, Clip)>::new();
+            let mut seen = 0;
+            let select = |clip: Clip| {
+                seen += 1;
+                // Prefer the first burst in absolute time. When annotations
+                // are absent, prefer the second motion segment after pre-roll.
+                let hit = clip
+                    .trigger_ms
+                    .first()
+                    .filter(|_| motion && self.stream.is_none())
+                    .map(|ms| clip.start + f64::from(*ms) / 1000.)
+                    .filter(|at| *at < until);
+                let rank = hit.unwrap_or(if motion && seen == 2 {
+                    until
+                } else {
+                    f64::INFINITY
+                });
+                let i = ranked.partition_point(|(other, _)| *other <= rank);
+                if i < limit {
+                    ranked.insert(i, (rank, clip));
+                    ranked.truncate(limit);
+                }
+            };
+            self.visit_clips(cam, event.exact_start..until, true, motion, &active, select)?;
+            ensure!(active(), "Preview canceled");
+            let mut frames = Vec::new();
+            let mut expired = false;
+            for (rank, clip) in ranked {
+                ensure!(active(), "Preview canceled");
+                let Ok(file) = self.open_clip(&clip) else {
+                    expired = true;
+                    continue;
+                };
+                let burst = if rank < until {
+                    let (&first, rest) = clip.trigger_ms.split_first().context("Missing mark")?;
+                    let mut end = first;
+                    for &ms in rest {
+                        if ms - end > 1000 || clip.start + f64::from(ms) / 1000. >= until {
+                            break;
+                        }
+                        end = ms;
                     }
-                }
+                    Some([first, end])
+                } else {
+                    None
+                };
+                frames.push((file, burst));
             }
-            // For legacy or unmarked motion the second segment usually
-            // clears pre-roll. Continuous groups keep the first keyframe.
-            if seen == 1 || (seen == 2 && motion && first_hit == until) {
-                choice = Some(clip);
+            if !frames.is_empty() {
+                return Ok(frames);
             }
-        };
-        self.visit_clips(cam, event.exact_start..until, true, motion, &active, select)?;
-        ensure!(active(), "Preview canceled");
-        let clip = choice.context("Preview unavailable")?;
-        let burst = if first_hit < until {
-            let (&first, rest) = clip.trigger_ms.split_first().context("Missing mark")?;
-            let mut end = first;
-            for &ms in rest {
-                if ms - end > 1000 || clip.start + f64::from(ms) / 1000. >= until {
-                    break;
-                }
-                end = ms;
+            if retry || !expired {
+                break;
             }
-            Some([first, end])
-        } else {
-            None
-        };
-        Ok((self.open_clip(&clip)?, burst))
+        }
+        anyhow::bail!("Preview unavailable")
     }
 }
 
@@ -134,6 +178,13 @@ mod tests {
             read(&desktop, event)?,
             ("overlap.mp4".into(), Some([2200, 2500]))
         );
+        let mut choices = desktop.preview_frames(cam, event, || true)?.into_iter();
+        assert_eq!(
+            io::read_to_string(choices.next().unwrap().0)?,
+            "overlap.mp4"
+        );
+        assert_eq!(io::read_to_string(choices.next().unwrap().0)?, "second.mp4");
+        assert!(choices.next().is_none());
         assert!(desktop.preview_frame(cam, event, || false).is_err());
         let scoped = Archive::stream_reader(&cfg, 0)?;
         assert_eq!(read(&scoped, event)?, ("second.mp4".into(), None));

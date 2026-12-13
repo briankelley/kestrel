@@ -101,7 +101,7 @@ impl Archive {
                 exact_start: span.start,
                 exact_end: span.end,
                 start,
-                end: (span.end + 0.999) as i64,
+                end: span.end.ceil() as i64,
                 duration: span.end - span.start,
                 thumbnail: None,
             });
@@ -419,7 +419,7 @@ mod tests {
                 cameras(id) AS (VALUES('gate'),('garage'))
              INSERT INTO motion_clips SELECT id,{zero}+20*n+0.25,{zero}+20*n+8,1 FROM ticks,cameras;
              INSERT INTO motion_clips VALUES
-                ('quiet',{zero}+61000.125,{zero}+62000.25,1),
+                ('quiet',{zero}+61000.125,{zero}+62000.0005,1),
                 ('gate',{zero}-10.5,{zero}+3.25,1),
                 ('gate',{zero}+0.25,{zero}+1,1),
                 ('gate',{zero}+4.25,{zero}+8,1),
@@ -430,6 +430,10 @@ mod tests {
         ))?;
         let list = |filter: &DesktopFilter| -> Result<_> {
             let archive = Archive::desktop_filtered(&cfg, true, false, None, filter)?;
+            assert!(archive
+                .events
+                .iter()
+                .all(|e| e.end == e.exact_end.ceil() as i64));
             let bounds: Vec<_> = archive
                 .events
                 .iter()

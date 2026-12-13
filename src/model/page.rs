@@ -225,7 +225,8 @@ impl Archive {
                 continue;
             }
             let window = event.window(at);
-            if window.start > window.end {
+            let point = event.exact_start == event.exact_end;
+            if window.start > window.end || (window.start == window.end && !point) {
                 continue;
             }
             spans.push("(?,?,?,?)");
@@ -261,7 +262,8 @@ impl Archive {
             "WITH windows(pos,first,lo,hi) AS (VALUES {})
              SELECT r.path,r.start_time,r.end_time,w.pos
              FROM windows w JOIN recordings r ON r.camera=? {lower}
-                AND r.start_time<w.hi AND r.end_time>w.lo {}
+                AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
+                AND r.end_time>w.lo {}
              ORDER BY {order} LIMIT {}",
             spans.join(","),
             self.clip_filter(),

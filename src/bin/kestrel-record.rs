@@ -61,9 +61,9 @@ struct MuxWatch {
 }
 
 impl MuxWatch {
-    fn closed(&mut self, now: Instant) {
+    fn closed(&mut self, now: Instant, timing_verified: bool) {
         self.progress = Some(now);
-        self.turned_over = true;
+        self.turned_over |= timing_verified;
     }
 
     fn stalled(&mut self, now: Instant, receiving: bool, oldest: Option<Instant>) -> bool {
@@ -210,10 +210,15 @@ impl InputActivity {
     }
 }
 
+struct PendingClose {
+    reply: std::sync::mpsc::Receiver<Finalized>,
+    before_drain: bool,
+}
+
 struct Capture {
     session: Arc<Session>,
     pipeline: gst::Pipeline,
-    finalizing: Vec<std::sync::mpsc::Receiver<Finalized>>,
+    finalizing: Vec<PendingClose>,
     motion: Option<motion::Motion>,
     start: Option<f64>,
     fragments: HashMap<PathBuf, Fragment>,
@@ -529,20 +534,25 @@ impl Capture {
                                 },
                             )?;
                         } else {
-                            self.finalizing.push(output.close(
-                                &cam.id,
-                                Closed {
-                                    path,
-                                    fragment,
-                                    stamp,
-                                    frame_ns,
-                                },
-                            )?);
+                            self.finalizing.push(PendingClose {
+                                reply: output.close(
+                                    &cam.id,
+                                    Closed {
+                                        path,
+                                        fragment,
+                                        stamp,
+                                        frame_ns,
+                                    },
+                                )?,
+                                before_drain: self.drain_until.is_none(),
+                            });
                         }
                         // Forced EOS can close a stalled GOP. It does not
                         // demonstrate that the camera can split unaided.
                         if self.drain_until.is_none() {
-                            self.mux.closed(Instant::now());
+                            // Continuous timing is only known after the storage
+                            // worker checks the movie and indexes the fragment.
+                            self.mux.closed(Instant::now(), self.motion.is_some());
                         }
                     }
                 }
@@ -550,8 +560,9 @@ impl Capture {
             }
         }
         for i in (0..self.finalizing.len()).rev() {
-            match self.finalizing[i].try_recv() {
-                Ok(Finalized::Indexed) => (),
+            let pending = &self.finalizing[i];
+            match pending.reply.try_recv() {
+                Ok(Finalized::Indexed) => self.mux.turned_over |= pending.before_drain,
                 Ok(Finalized::Untimed) => self.invalid_timing(cam),
                 Err(std::sync::mpsc::TryRecvError::Empty) => continue,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -630,10 +641,11 @@ impl Source {
             Some(f) if f.drain_until.is_some() => CameraState::Retry,
             Some(f) => {
                 let last = f.activity.last();
-                if f.origin.elapsed().saturating_sub(last) > Duration::from_secs(5) {
+                let age = f.origin.elapsed().saturating_sub(last);
+                if let Some(m) = &f.motion {
+                    m.status(age)
+                } else if age > Duration::from_secs(5) {
                     CameraState::Stalled
-                } else if let Some(m) = &f.motion {
-                    m.status().0
                 } else if last.is_zero() {
                     CameraState::Connecting
                 } else {
@@ -707,8 +719,9 @@ fn main() -> Result<()> {
     gst::init()?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
-    store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
     let limit = events::prepare(&db, &cfg, &store, limit)?;
+    // The optional covering index must not consume space needed for recovery.
+    store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
     let mut sources = cfg
         .camera
         .iter()
@@ -807,7 +820,7 @@ fn main() -> Result<()> {
             let Some(f) = &mut s.feed else { continue };
             let poll = f.poll(&output, &s.cam);
             if let Some(m) = &f.motion {
-                s.last_motion = m.status().1.or(s.last_motion);
+                s.last_motion = m.last_motion().or(s.last_motion);
             }
             let state = match poll {
                 Ok(state) => state,
@@ -865,12 +878,12 @@ fn main() -> Result<()> {
         }
         for (s, probe) in sources.iter().zip(&probes) {
             if let Some(probe) = probe {
-                let _ = probe.publish(|| {
+                let _ = probe.publish_numbered(|| {
                     let feed = s.feed.as_ref()?;
                     if feed.drain_until.is_some() {
                         return None;
                     }
-                    feed.motion.as_ref()?.sample()
+                    feed.motion.as_ref()?.numbered_sample()
                 });
             }
         }
@@ -979,7 +992,7 @@ mod tests {
         assert!(!quiet.stalled(first, true, None));
         for step in 1..=12 {
             let now = first + Duration::from_secs(step * SEGMENT_SECS);
-            quiet.closed(now);
+            quiet.closed(now, true);
             assert!(!quiet.stalled(now, true, None));
         }
         assert!(!stuck.stalled(first + MUX_TIMEOUT - Duration::from_millis(1), true, None));
@@ -1001,7 +1014,7 @@ mod tests {
         }
         let mut recovered = MuxWatch::default();
         let now = Instant::now();
-        recovered.closed(now);
+        recovered.closed(now, true);
         assert!(recovered.stalled(now + MUX_TIMEOUT, true, None));
         assert_eq!(recovered.retry_delay(&mut delay), RETRY);
         assert_eq!(MuxWatch::default().retry_delay(&mut delay), RETRY);
@@ -1012,10 +1025,11 @@ mod tests {
     fn invalid_timing_backs_off_and_metadata_errors_remain_distinct() -> Result<()> {
         let mut delay = RETRY;
         for expected in [10, 20, 40, 60, 60] {
-            let watch = MuxWatch {
-                invalid_timing: true,
-                ..MuxWatch::default()
-            };
+            let mut watch = MuxWatch::default();
+            let now = Instant::now();
+            watch.closed(now, false);
+            assert_eq!(watch.progress, Some(now));
+            watch.invalid_timing = true;
             assert_eq!(watch.retry_delay(&mut delay), Duration::from_secs(expected));
         }
         let start = Duration::from_secs(10);
@@ -1241,6 +1255,66 @@ mod tests {
     }
 
     #[test]
+    fn continuous_backoff_uses_verified_timing_and_original_close_state() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[0];
+        let lease = session(&cfg, temp.path())?;
+        let (output, _reader) = continuous(&lease)?;
+        let pipe = gst::parse_launch(
+            "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false",
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let path = capture
+            .session
+            .store
+            .media
+            .join(format!("continuous-{}-1-00000000.part", cam.id));
+        fs::write(&path, b"no movie header")?;
+        let bus = capture.pipeline.bus().unwrap();
+        for (event, stamp) in [
+            ("splitmuxsink-fragment-opened", 0u64),
+            ("splitmuxsink-fragment-closed", u64::MAX),
+        ] {
+            bus.post(
+                gst::message::Element::builder(
+                    gst::Structure::builder(event)
+                        .field("location", path.to_str().unwrap())
+                        .field("running-time", stamp)
+                        .build(),
+                )
+                .src(&capture.writer)
+                .build(),
+            )?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !capture.mux.invalid_timing {
+            capture.poll(&output, cam)?;
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(capture.mux.progress.is_some());
+        assert!(!capture.mux.turned_over);
+        assert!(capture.drain_until.is_some());
+        let mut delay = MAX_MUX_RETRY;
+        assert_eq!(capture.mux.retry_delay(&mut delay), MAX_MUX_RETRY);
+        // Both replies arrive during drain. Only the earlier close counts.
+        for before_drain in [false, true] {
+            let (sender, reply) = std::sync::mpsc::sync_channel(1);
+            sender.send(Finalized::Indexed)?;
+            capture.finalizing.push(PendingClose {
+                reply,
+                before_drain,
+            });
+            capture.poll(&output, cam)?;
+            assert_eq!(capture.mux.turned_over, before_drain);
+        }
+        assert_eq!(capture.mux.retry_delay(&mut delay), RETRY);
+        output.finish()
+    }
+
+    #[test]
     fn stalled_continuous_writer_cannot_block_peer_poll_or_its_deadline() -> Result<()> {
         gst::init()?;
         let temp = tempfile::tempdir()?;
@@ -1304,9 +1378,9 @@ mod tests {
         );
         assert_eq!(output.pending(), 2);
         drop(capture);
-        let mut movie = [0u8; 48];
-        movie[..8].copy_from_slice(b"\0\0\x000moov");
-        movie[8..16].copy_from_slice(b"\0\0\x00(mvhd");
+        let mut movie = [0u8; 116];
+        movie[..8].copy_from_slice(b"\0\0\x00\x74moov");
+        movie[8..16].copy_from_slice(b"\0\0\x00\x6cmvhd");
         movie[28..32].copy_from_slice(&1000u32.to_be_bytes());
         movie[32..36].copy_from_slice(&1250u32.to_be_bytes());
         fs::write(second, movie)?;

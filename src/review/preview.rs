@@ -216,10 +216,18 @@ impl Scan {
                     }
                     let thumbnail = if let Some(reader) = &reader {
                         let cam = &cfg.camera[job.event.camera];
+                        // A valid file identity does not guarantee a decodable
+                        // picture. Both candidates share one deadline and slot.
+                        let start = Instant::now();
+                        let visible = || active() && start.elapsed() < Duration::from_secs(2);
                         reader
-                            .preview_frame(cam, &job.event, active)
+                            .preview_frames(cam, &job.event, visible)
                             .ok()
-                            .and_then(|(file, burst)| decode(&file, cam, burst, active))
+                            .and_then(|files| {
+                                files
+                                    .into_iter()
+                                    .find_map(|(file, burst)| decode(&file, cam, burst, visible))
+                            })
                     } else {
                         thumbnails
                             .as_ref()
@@ -742,16 +750,21 @@ mod tests {
         let worker = scan.requests.unwrap();
         assert_eq!(archive.events.len(), 2);
         let gate = Arc::new(Semaphore::new(1));
-        for event in archive.events {
-            let (job, result) = Request::reserve(&event, &gate).unwrap();
-            worker.send(job).unwrap();
-            let rgb = receive(result)?.pixels;
-            assert_eq!(rgb.len(), (HEIGHT * STRIDE) as usize);
-            // The 4:3 source is fully visible with black bars beside it.
-            let center = (HEIGHT / 2 * STRIDE) as usize;
-            assert!(rgb[center] < 16);
-            assert!(rgb[center + STRIDE as usize / 2] > 220);
-            assert!(rgb[center + STRIDE as usize - 1] < 16);
+        for mut event in archive.events {
+            // A continuous group prefers the damaged first clip. Fallback
+            // should recover the same picture as unmarked motion.
+            for label in ["motion", "footage"] {
+                event.label = label.into();
+                let (job, result) = Request::reserve(&event, &gate).unwrap();
+                worker.send(job).unwrap();
+                let rgb = receive(result)?.pixels;
+                assert_eq!(rgb.len(), (HEIGHT * STRIDE) as usize);
+                // The 4:3 source is fully visible with black bars beside it.
+                let center = (HEIGHT / 2 * STRIDE) as usize;
+                assert!(rgb[center] < 16);
+                assert!(rgb[center + STRIDE as usize / 2] > 220);
+                assert!(rgb[center + STRIDE as usize - 1] < 16);
+            }
         }
         assert_eq!(fs::read_dir(temp.path())?.count(), 4);
         Ok(())

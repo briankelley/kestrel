@@ -83,7 +83,7 @@ fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> 
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum OnLoad {
     #[default]
     Play,
@@ -91,7 +91,7 @@ enum OnLoad {
     Results,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Filters {
     camera: Option<usize>,
     native: Option<bool>,
@@ -103,6 +103,18 @@ struct Filters {
 }
 
 impl Filters {
+    fn request(
+        retry: Option<(Self, bool)>,
+        refresh: bool,
+        widgets: impl FnOnce() -> Self,
+    ) -> (Self, bool) {
+        // Retry and F5 repeat the original scan, including an alert or
+        // bookmark. A deliberate change of filters starts a fresh search.
+        retry
+            .filter(|_| refresh)
+            .unwrap_or_else(|| (widgets(), refresh))
+    }
+
     fn query(&self) -> DesktopFilter {
         DesktopFilter {
             day: self.day.as_ref().map(ToString::to_string),
@@ -220,6 +232,7 @@ pub struct Review {
     count: Label,
     refresh: Button,
     scanning: RefCell<Option<glib::JoinHandle<()>>>,
+    retry: RefCell<Option<(Filters, bool)>>,
     scan_gate: Arc<tokio::sync::Semaphore>,
     preview_gate: Arc<tokio::sync::Semaphore>,
     grid_filters: RefCell<Option<Filters>>,
@@ -446,6 +459,7 @@ impl Review {
             count,
             refresh,
             scanning: RefCell::new(None),
+            retry: RefCell::default(),
             scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             grid_filters: RefCell::new(None),
@@ -661,7 +675,8 @@ impl Review {
         }
     }
     fn load_library(&self, preserve: bool) {
-        self.scan(self.filters(), preserve);
+        let (filters, keep) = Filters::request(self.retry.take(), preserve, || self.filters());
+        self.scan(filters, keep);
     }
     fn loading(&self, busy: bool) {
         self.refresh.set_sensitive(!busy);
@@ -682,6 +697,7 @@ impl Review {
         if self.scanning.borrow().is_some() || !self.open.get() {
             return;
         }
+        self.retry.take();
         self.updating.set(true);
         self.which
             .set_active(Some(filters.camera.map_or(0, |i| i as u32 + 1)));
@@ -731,6 +747,7 @@ impl Review {
         self.refresh
             .set_tooltip_text(Some("Check for new recordings  (F5)"));
         let Some(mut scan) = result else {
+            self.retry.replace(Some((filters, preserve)));
             self.refresh.set_label("Retry");
             if !preserve {
                 self.blank("Cannot read the archive. Try Refresh.");
@@ -743,10 +760,15 @@ impl Review {
             .active_id()
             .is_some_and(|id| (id == "native") != scan.use_native);
         if preserve && self.archive.borrow().is_some() && (archive.is_none() || changed_source) {
+            self.retry.replace(Some((filters, preserve)));
             self.refresh.set_label("Retry");
             self.refresh
                 .set_tooltip_text(Some("Refresh failed. Showing previous results."));
             return;
+        }
+        if archive.is_none() {
+            self.retry.replace(Some((filters.clone(), preserve)));
+            self.refresh.set_label("Retry");
         }
         let selected = if preserve {
             self.archive.borrow().as_ref().and_then(|previous| {
@@ -1027,6 +1049,7 @@ impl Review {
         self.scan(filters, false);
     }
     pub fn leave(&self) {
+        self.retry.take();
         if self.open.replace(false) {
             if let (Some(source), Some(event)) = (self.source.active_id(), self.selected()) {
                 self.bookmarks
@@ -1548,6 +1571,36 @@ mod tests {
             Some((0, 0.))
         );
     }
+    #[test]
+    fn retry_keeps_an_alert_until_success_or_a_new_search() {
+        let failed = || {
+            Some((
+                Filters {
+                    camera: Some(3),
+                    native: Some(true),
+                    on_load: OnLoad::Alert(789),
+                    ..Filters::default()
+                },
+                false,
+            ))
+        };
+        let widgets = || Filters {
+            hour: Some(9),
+            ..Filters::default()
+        };
+        let (retry, preserve) = Filters::request(failed(), true, widgets);
+        assert!(!preserve && matches!(retry.on_load, OnLoad::Alert(789)));
+        assert_eq!(
+            (retry.camera, retry.native, retry.hour),
+            (Some(3), Some(true), None)
+        );
+        for (previous, refresh) in [(failed(), false), (None, true)] {
+            let (fresh, preserve) = Filters::request(previous, refresh, widgets);
+            assert!(matches!(fresh.on_load, OnLoad::Play));
+            assert_eq!((fresh.hour, preserve), (Some(9), refresh));
+        }
+    }
+
     #[test]
     fn hour_selection_distinguishes_all_hours_from_midnight() {
         let mut f = Filters {

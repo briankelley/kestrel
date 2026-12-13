@@ -38,12 +38,10 @@ Keep build jobs read-only, pin allowed actions by full commit and deny fork secr
 
 The separate `pull_request_target` workflow inspects only GitHub metadata. It checks out two policy files from the trusted default branch and posts the `Kestrel change policy` status on the exact head. Its only write permission is commit statuses. Never check out or execute a proposed revision, interpolate PR text into commands, or load artifacts or caches in this job. Keep write access limited to trusted maintainers.
 
-The file `main-ruleset.json` is a template. It has no effect until installed on GitHub. Land the trusted policy on main first. Check for existing rulesets, confirm that all five checks run on a fresh PR to main and verify the providers. The ruleset requires one independent approval, including for owner-authored PRs. Arrange a second trusted reviewer before enabling it. There are no bypass actors.
+The checked-in `main-ruleset.json` is a **disabled** template. An Actions app ID and check name alone do not identify the workflow that produced a result. Keep the repository private and restrict writes to trusted maintainers until server-side controls can enforce the intended workflow or a dedicated trusted integration. Do not use a green web merge button to approve an outside contribution.
 
-```sh
-gh api repos/OWNER/REPO/rulesets
-gh api -X POST repos/OWNER/REPO/rulesets --input .github/main-ruleset.json
-gh api repos/OWNER/REPO/rules/branches/main
-```
+Land the policy on main first. Before enabling enforcement, bind required checks to trusted producers, arrange an independent reviewer and verify the effective rules on main. The template requires one approval, including for owner-authored PRs. It has no bypass actors. See [GitHub ruleset options](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets).
+
+Run the trusted review tool separately. It checks the actual policy commit status, the Actions run and its workflow path for outside pull requests. When protection or provenance cannot be verified, leave the contribution unmerged.
 
 Before accepting outside contributions, require approval for all outside workflow runs, enable secret scanning and push protection where available, and test a failing PR, a workflow change from a fork and a dismissed approval. Keep fork builds on GitHub-hosted runners.

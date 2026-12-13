@@ -92,27 +92,53 @@ impl Reader {
         read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
         done: impl FnOnce(Option<T>) + 'static,
     ) {
+        self.request_then(index, None, read, |value, _| Ok(value), done);
+    }
+
+    /// Verify against the pinned index, then release it before CPU work,
+    /// streaming I/O or decoder cleanup. A timeout drops the receiver only.
+    /// Even a wedged decoder still occupies this reader's sole worker.
+    pub fn request_then<T: Send + 'static, U: Send + 'static>(
+        &self,
+        index: &Index,
+        timeout: Option<std::time::Duration>,
+        read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        process: impl FnOnce(T, &dyn Fn() -> bool) -> Result<U> + Send + 'static,
+        done: impl FnOnce(Option<U>) + 'static,
+    ) {
         self.cancel();
         let archive = index.archive.clone();
         let (reply, result) = oneshot::channel();
         let job = Box::new(move || {
-            if !reply.is_closed() {
-                if let Ok(db) = archive.lock() {
-                    if !reply.is_closed() {
-                        let result = read(&db, &|| !reply.is_closed()).ok();
-                        let _ = reply.send(result);
-                    }
+            let active = || !reply.is_closed();
+            if !active() {
+                return;
+            }
+            let value = {
+                let Ok(db) = archive.lock() else {
+                    return;
+                };
+                if !active() {
+                    return;
                 }
+                read(&db, &active).ok()
+            };
+            if active() {
+                let result = value.and_then(|value| process(value, &active).ok());
+                let _ = reply.send(result);
             }
         });
         let jobs = self.sender(Self::spawn);
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
-            let Some(jobs) = jobs else { return done(None) };
-            if jobs.send(job).await.is_err() {
-                done(None);
-            } else {
-                done(result.await.ok().flatten());
-            }
+            let wait = async move {
+                jobs?.send(job).await.ok()?;
+                result.await.ok().flatten()
+            };
+            let value = match timeout {
+                Some(limit) => glib::future_with_timeout(limit, wait).await.ok().flatten(),
+                None => wait.await,
+            };
+            done(value);
         });
         self.pending.replace(Some(task));
     }
@@ -269,6 +295,41 @@ mod tests {
         drop(receiver);
         let recovered = reader.sender(Reader::spawn).unwrap();
         assert!(!recovered.is_closed() && !recovered.same_channel(&original));
+    }
+
+    #[test]
+    fn a_stalled_decoder_releases_the_index_and_cannot_delay_the_timeout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let index = Index::new(Archive::open(&fixture(temp.path())?)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            let (started, running) = sync_channel(1);
+            let (release, wait) = sync_channel(1);
+            let (finished, observed) = sync_channel(1);
+            let (tx, rx) = oneshot::channel();
+            reader.request_then(
+                &index,
+                Some(Duration::from_millis(100)),
+                |_, _| Ok(1),
+                move |value, active| {
+                    started.send(())?;
+                    wait.recv_timeout(Duration::from_secs(3))?;
+                    finished.send(active())?;
+                    Ok(value)
+                },
+                move |result| {
+                    let _ = tx.send(result);
+                },
+            );
+            ctx.iteration(false);
+            running.recv_timeout(Duration::from_secs(2))?;
+            assert!(index.archive.try_lock().is_ok());
+            assert_eq!(ctx.block_on(rx)?, None);
+            release.send(())?;
+            assert!(!observed.recv_timeout(Duration::from_secs(2))?);
+            Ok(())
+        })?
     }
 
     #[test]

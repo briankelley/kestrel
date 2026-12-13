@@ -118,6 +118,7 @@ pub struct Sharing {
     selected: Cell<Option<usize>>,
     mode: Cell<Mode>,
     busy: Cell<bool>,
+    changing: Cell<bool>,
     unseen_change: Cell<bool>,
     cfg: Rc<Config>,
     path: PathBuf,
@@ -240,6 +241,7 @@ impl Sharing {
             selected: Cell::default(),
             mode: Cell::default(),
             busy: Cell::default(),
+            changing: Cell::default(),
             unseen_change: Cell::default(),
             cfg,
             path,
@@ -345,6 +347,24 @@ impl Sharing {
             glib::Propagation::Stop
         });
         panel
+    }
+
+    /// A background refresh may be discarded. A mutation can already have
+    /// created a key, so keep the main loop alive to show its receipt first.
+    pub fn hold_quit(&self) -> bool {
+        if self.changing.get() {
+            self.window.present();
+            self.message(
+                "Finishing an account change. Review the result before quitting.",
+                true,
+            );
+            return true;
+        }
+        if self.unseen_change.replace(false) {
+            self.window.present();
+            return true;
+        }
+        false
     }
 
     pub fn show(self: &Rc<Self>) {
@@ -548,6 +568,7 @@ impl Sharing {
             Action::Revoke(_) => None,
         };
         let refresh = matches!(action, Action::Refresh);
+        self.changing.set(!refresh);
         self.message("Checking local web access…", false);
         if refresh {
             self.form.set_sensitive(false);
@@ -575,6 +596,7 @@ impl Sharing {
                 Err(_) => Err("Unable to load local accounts. Try again."),
             };
             panel.busy.set(false);
+            panel.changing.set(false);
             panel.sync_web();
             panel.body.set_sensitive(true);
             match result {
@@ -585,6 +607,8 @@ impl Sharing {
                     }
                     if refresh {
                         panel.unavailable();
+                    } else {
+                        panel.unseen_change.set(!panel.window.is_visible());
                     }
                     panel.message(message, true);
                 }

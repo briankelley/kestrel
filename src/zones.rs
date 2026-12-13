@@ -107,7 +107,12 @@ pub fn settings_path(config: &Path, camera_id: &str) -> PathBuf {
     dir.push(".motion-zones");
     // Valid camera IDs are already plain filenames. Keep even arbitrary input
     // within the sidecar directory and separate from valid IDs.
-    let name = camera_id.replace('%', "%25").replace('/', "%2F");
+    let mut name = camera_id.replace('%', "%25").replace('/', "%2F");
+    // Preserve existing names. The long form hashes the complete key
+    // (including the stream suffix). An escaped ID cannot begin with "%h".
+    if name.len() + ".toml".len() > 255 {
+        name = format!("%h{:x}", Sha256::digest(camera_id.as_bytes()));
+    }
     PathBuf::from(dir).join(format!("{name}.toml"))
 }
 
@@ -219,7 +224,7 @@ fn save_with_sync(
     path: &Path,
     original: &Settings,
     settings: &Settings,
-    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+    mut sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
     settings.validate()?;
     let text = toml::to_string(&Document {
@@ -242,8 +247,16 @@ fn save_with_sync(
     tmp.as_file().sync_all()?;
     // Replace only a recognized Kestrel sidecar. Refuse any other file, including
     // unknown versions, symlinks and hard links. Publish new files without clobbering.
+    let identity = dir.metadata()?;
+    let still_active = || {
+        directory(path, false)
+            .ok()
+            .flatten()
+            .and_then(|dir| dir.metadata().ok())
+            .is_some_and(|m| (m.dev(), m.ino()) == (identity.dev(), identity.ino()))
+    };
     let current = read(&target)?;
-    if current.as_ref().unwrap_or(&Settings::default()) != original {
+    if current.as_ref().unwrap_or(&Settings::default()) != original || !still_active() {
         return Ok(SaveOutcome::Conflict);
     }
     if current.is_some() {
@@ -254,9 +267,20 @@ fn save_with_sync(
         }
         return Err(e.into());
     }
-    Ok(match sync_directory(&dir) {
-        Ok(()) => SaveOutcome::Saved,
-        Err(_) => SaveOutcome::VisibleNotSynced,
+    // Sync both the rename and the sidecar directory entry, even on a
+    // retry after the directory was created but the parent flush failed.
+    let synced = sync_directory(&dir)
+        .and_then(|()| File::open(format!("/proc/self/fd/{}/..", dir.as_raw_fd())))
+        .and_then(|parent| sync_directory(&parent));
+    // A restore can move the pinned directory without touching its lock.
+    // Do not claim that a publication in the old directory is visible.
+    if !still_active() {
+        return Ok(SaveOutcome::Conflict);
+    }
+    Ok(if synced.is_ok() {
+        SaveOutcome::Saved
+    } else {
+        SaveOutcome::VisibleNotSynced
     })
 }
 
@@ -414,6 +438,75 @@ mod tests {
         cam.url = "rtsp://replacement.invalid/live".into();
         assert_eq!(load(&camera_path(&config, &cam))?, Settings::default());
         assert_eq!(load(&original)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn long_camera_ids_have_distinct_bounded_sidecars() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cfg = tmp.path().join("config.toml");
+        let mut cam = Camera {
+            id: "a".repeat(217),
+            name: "Gate".into(),
+            url: "rtsp://example.invalid/live".into(),
+            codec: "h264".into(),
+            force_square_pixels: false,
+        };
+        let short = camera_path(&cfg, &cam);
+        assert_eq!(short.file_name().unwrap().len(), 255);
+        cam.id.push('a');
+        let long = camera_path(&cfg, &cam);
+        assert!(long.file_name().unwrap().len() < 255);
+        let changed = Settings {
+            sensitivity: 91,
+            ..Settings::default()
+        };
+        save(&long, &changed)?;
+        assert_eq!(load(&long)?, changed);
+        assert_ne!(long, short);
+        cam.id.push('b');
+        assert_ne!(camera_path(&cfg, &cam), long);
+        cam.id.pop();
+        cam.url.push('2');
+        assert_ne!(camera_path(&cfg, &cam), long);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_flush_the_parent_and_reject_a_replaced_directory() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = settings_path(&tmp.path().join("config.toml"), "gate");
+        let base = Settings::default();
+        let changed = Settings {
+            sensitivity: 72,
+            ..base.clone()
+        };
+        let parent = tmp.path().metadata()?.ino();
+        for original in [&base, &changed] {
+            let mut calls = 0;
+            let outcome = save_with_sync(&path, original, &changed, |dir| {
+                calls += 1;
+                if dir.metadata()?.ino() == parent {
+                    Err(io::Error::other("parent sync failed"))
+                } else {
+                    Ok(())
+                }
+            })?;
+            assert_eq!(calls, 2);
+            assert_eq!(outcome, SaveOutcome::VisibleNotSynced);
+            assert_eq!(load(&path)?, changed);
+        }
+        let folder = path.parent().unwrap();
+        let moved = tmp.path().join("old");
+        let outcome = save_with_sync(&path, &changed, &base, |_| {
+            if !moved.exists() {
+                fs::rename(folder, &moved)?;
+                fs::create_dir(folder)?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(outcome, SaveOutcome::Conflict);
+        assert!(!path.exists());
         Ok(())
     }
 

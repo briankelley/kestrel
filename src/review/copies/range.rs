@@ -73,8 +73,10 @@ impl Choice {
         let b = offset(self.end);
         if a != b {
             from.push_str(&a);
-            to.push_str(&b);
         }
+        // One UTC offset still distinguishes ranges wholly inside either
+        // occurrence of a repeated local hour.
+        to.push_str(&b);
         let gaps = if self.gaps { "  ·  Includes gaps" } else { "" };
         format!("{from}  –  {to}{gaps}")
     }
@@ -270,7 +272,7 @@ mod tests {
         let span = choices([(-0.125, 0.25, 1)].into_iter(), None)[0].span(&glib::TimeZone::utc());
         assert_eq!(
             span,
-            "1969-12-31  23:59:59.875  –  1970-01-01  00:00:00.250"
+            "1969-12-31  23:59:59.875  –  1970-01-01  00:00:00.250 +00:00"
         );
         let before = glib::DateTime::from_utc(2025, 11, 2, 5, 59, 58.)
             .unwrap()
@@ -279,5 +281,11 @@ mod tests {
             .span(&glib::TimeZone::new(Some("America/New_York")));
         assert!(fall.contains("01:59:58.000 -04:00"));
         assert!(fall.contains("01:00:02.000 -05:00"));
+        let repeated = |from| {
+            choices([(from, from + 600., 1)].into_iter(), None)[0]
+                .span(&glib::TimeZone::new(Some("America/New_York")))
+        };
+        assert!(repeated(before - 2998.).contains("01:20:00.000 -04:00"));
+        assert!(repeated(before + 602.).contains("01:20:00.000 -05:00"));
     }
 }

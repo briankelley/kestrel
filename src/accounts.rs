@@ -251,7 +251,20 @@ fn open_directory(dir: &Path) -> Result<Option<File>> {
 fn lock_directory(dir: &Path) -> Result<File> {
     let file = open_directory(dir)?.context("Missing web access directory")?;
     file.lock()?;
+    verify_directory(dir, &file)?;
     Ok(file)
+}
+
+fn verify_directory(dir: &Path, file: &File) -> Result<()> {
+    let pinned = file.metadata()?;
+    let current = dir.symlink_metadata()?;
+    ensure!(
+        current.is_dir()
+            && private(&current)
+            && (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
+        "Web access directory changed while waiting for the lock"
+    );
+    Ok(())
 }
 
 fn grants(cfg: &Config, ids: &str) -> Result<Vec<String>> {
@@ -453,12 +466,11 @@ fn install_key_with(
         .context("Choose a new file for the key")?;
     // Keep the file and directory pinned. Never remove a replacement, link
     // or edited destination when rolling back a failed profile publication.
-    let unchanged = |path: &Path, original: &fs::Metadata| -> Result<()> {
-        let current = path.symlink_metadata()?;
+    let verify_metadata = |current: &fs::Metadata, original: &fs::Metadata| -> Result<()> {
         ensure!(
             current.is_file()
                 && current.nlink() == 1
-                && private(&current)
+                && private(current)
                 && current.dev() == original.dev()
                 && current.ino() == original.ino()
                 && current.len() == original.len()
@@ -466,6 +478,9 @@ fn install_key_with(
             "Key destination changed during creation"
         );
         Ok(())
+    };
+    let unchanged = move |path: &Path, original: &fs::Metadata| {
+        verify_metadata(&path.symlink_metadata()?, original)
     };
     let uncertain = Cell::new(false);
     let install = || -> Result<Change> {
@@ -484,12 +499,7 @@ fn install_key_with(
             let verify = move || -> Result<()> {
                 let _pins = (dir, file);
                 unchanged(&pinned_path, &original)?;
-                let current = reported(&output)?;
-                ensure!(
-                    (current.dev(), current.ino()) == (original.dev(), original.ino()),
-                    "Key path changed during creation"
-                );
-                Ok(())
+                verify_metadata(&reported(&output)?, &original)
             };
             let (send, recv) = mpsc::channel();
             std::thread::Builder::new()
@@ -910,6 +920,39 @@ camera = [
     }
 
     #[test]
+    fn locked_directory_and_final_key_metadata_must_still_match() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, dir) = issue_test_account(root.path())?;
+        let pinned = lock_directory(&dir)?;
+        fs::rename(&dir, root.path().join("retired"))?;
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        assert!(verify_directory(&dir, &pinned).is_err());
+        static CHECKS: KeyChecks = KeyChecks {
+            slots: Semaphore::const_new(1),
+            timeout: Duration::from_secs(2),
+        };
+        let key = root.path().join("truncated.key");
+        let result = install_key_with(
+            &pinned,
+            &key,
+            "unpublished",
+            |check| {
+                check()?;
+                Ok(Change::Durable)
+            },
+            &CHECKS,
+            |p| {
+                fs::write(p, b"")?;
+                p.symlink_metadata()
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(key.metadata()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn publication_rechecks_key_and_parent_after_waiting_for_lock() -> Result<()> {
         use std::time::{Duration, Instant};
         for move_folder in [false, true] {
@@ -919,8 +962,8 @@ camera = [
             fs::create_dir(&folder)?;
             let output = folder.join("new.key");
             let rights = ["a".into(), "".into(), "".into()];
-            let locked = lock_directory(&dir)?;
             std::thread::scope(|scope| -> Result<()> {
+                let locked = lock_directory(&dir)?;
                 let worker = scope.spawn(|| issue(&cfg, &dir, "next", &output, &rights));
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while !output.exists() && Instant::now() < deadline && !worker.is_finished() {

@@ -46,9 +46,16 @@ impl Point {
             at: clip.start + offset,
             offset,
             exact: cursor.is_some(),
-            marker: review.frames.settled_marker(),
+            marker: review
+                .frames
+                .settled_marker(review.scale.value(), player.paused),
             zoom: player.zoom,
         })
+    }
+
+    fn reopenable(&self, archive: &Archive) -> Option<Clip> {
+        let clip = &self.clips[self.index];
+        archive.open_clip(clip).ok().map(|_| clip.clone())
     }
 
     fn relative_to(&self, start: f64) -> f64 {
@@ -388,14 +395,25 @@ impl Compare {
         };
         let checking = session.choices.is_empty();
         let count = session.choices.iter().flatten().count();
-        let summary = format!("{count} cameras with video");
+        // The current player can retain a retired file by descriptor. It
+        // may still switch to another camera, even with one choice left.
+        let other = session
+            .choices
+            .iter()
+            .enumerate()
+            .any(|(i, clip)| i != viewing && clip.is_some());
+        let summary = if count == 1 {
+            "1 camera with video".to_owned()
+        } else {
+            format!("{count} cameras with video")
+        };
         let status = message.unwrap_or(if checking {
             "Checking recordings…"
         } else if session.pending.is_some() {
             "Opening recording…"
         } else if session.failed {
             "Check failed. Try Refresh."
-        } else if count < 2 {
+        } else if !other {
             "No other recordings"
         } else {
             &summary
@@ -403,14 +421,16 @@ impl Compare {
         self.status.set_text(status);
         self.status.set_tooltip_text(Some(status));
         self.refresh.set_sensitive(!checking);
-        self.prev.set_sensitive(count > 1);
-        self.next.set_sensitive(count > 1);
+        self.prev.set_sensitive(other);
+        self.next.set_sensitive(other);
         for (i, (button, detail)) in self.cameras.iter().enumerate() {
             let available = !checking && session.choices[i].is_some();
             active(button, i == viewing);
             button.set_sensitive(available);
             let state = if checking {
                 "Checking…"
+            } else if !available && i == viewing {
+                "Viewing only"
             } else if !available && session.failed {
                 "Unavailable"
             } else if !available {
@@ -522,7 +542,7 @@ impl Review {
                 for (i, camera) in cameras.iter().enumerate() {
                     ensure!(active(), "Comparison canceled");
                     choices.push(if i == original.camera {
-                        Some(original.clips[original.index].clone())
+                        original.reopenable(archive)
                     } else {
                         archive.clip_at(camera, original.at, active)?
                     });
@@ -544,12 +564,7 @@ impl Review {
                 return;
             };
             session.failed = choices.is_none();
-            session.choices = choices.unwrap_or_else(|| {
-                let mut choices = vec![None; self.cfg.camera.len()];
-                let original = &session.original;
-                choices[original.camera] = Some(original.clips[original.index].clone());
-                choices
-            });
+            session.choices = choices.unwrap_or_else(|| vec![None; self.cfg.camera.len()]);
             session.pending.take()
         };
         let camera = self.player.borrow().camera;
@@ -642,6 +657,9 @@ impl Review {
                 return;
             }
             session.pending = None;
+            if result.is_none() {
+                session.choices[camera] = None;
+            }
         }
         let message = if let Some((point, file)) = result {
             self.show_point(point, Some(file));
@@ -836,8 +854,16 @@ mod tests {
         let camera = &cfg.camera[1];
         let at = midnight() as f64 + 2.;
         let expected = archive.clip_at(camera, at, || true)?.unwrap();
+        let pin = Point::other(
+            1,
+            at,
+            &expected,
+            archive.comparison_clips(camera, at, || true)?,
+        )?;
+        assert!(pin.reopenable(&archive).is_some());
         let path = dir.path().join("nested.mp4");
         fs::remove_file(&path)?;
+        assert!(pin.reopenable(&archive).is_none());
         assert!(archive.clip_at(camera, at, || true)?.is_some());
         let context = || archive.comparison_clips(camera, at, || true);
         assert!(Point::other(1, at, &expected, context()?).is_err());

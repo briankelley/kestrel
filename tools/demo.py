@@ -103,7 +103,18 @@ def zone_fixture(cfg, enable=False):
     return False
 
 
-def verify(store, motion=False, zones=False):
+def partial_fingerprints(paths):
+    result = {}
+    for path in paths:
+        assert path.is_file() and not path.is_symlink()
+        with path.open("rb") as clip:
+            stamp = os.fstat(clip.fileno())
+            result[path] = (stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns,
+                            hashlib.file_digest(clip, "sha256").digest())
+    return result
+
+
+def verify(store, motion=False, zones=False, preserved=None):
     db = sqlite3.connect((store / "index.db").as_uri() + "?mode=ro", uri=True)
     media = db.execute(
         "SELECT camera,path,end_time-start_time,bytes FROM recordings ORDER BY camera,start_time"
@@ -136,7 +147,7 @@ def verify(store, motion=False, zones=False):
         assert marked == triggered, marked
     db.close()
     assert all(sum(cam == name for cam, *_ in media) >= 2 for name in triggered), len(media)
-    assert not list(store.glob("*.part"))
+    assert partial_fingerprints(store.glob("*.part")) == (preserved or {}), "Unexpected or changed partial"
     assert {Path(row[1]) for row in media} == set(store.glob("*.mp4"))
     for camera, path, duration, size in media:
         assert size == Path(path).stat().st_size
@@ -149,7 +160,8 @@ def verify(store, motion=False, zones=False):
         assert info["packets"][0]["flags"].startswith("K"), "Clip starts before a keyframe"
         assert stream["codec_name"] == ("hevc" if int(camera[3:]) % 2 else "h264")
         assert duration > 0 and abs(float(stream["duration"]) - duration) < 0.6
-    print(f"Verified {len(media)} MP4 clips from {len(triggered)} of {COUNT} cameras. No unfinished files.")
+    detail = f"Preserved {len(preserved)} unclaimed partial(s)." if preserved else "No unfinished files."
+    print(f"Verified {len(media)} MP4 clips from {len(triggered)} of {COUNT} cameras. {detail}")
 
 
 def published(store, final=False):
@@ -181,6 +193,7 @@ def fingerprints(store, rows):
 def restart(binary, cfg):
     store = cfg.parent / "store"
     moving = {f"sim{i}" for i in range(COUNT - 2)}
+    preserved = {}
     loop = GLib.MainLoop()
     streams = threading.Thread(target=loop.run, daemon=True)
     streams.start()
@@ -197,7 +210,7 @@ def restart(binary, cfg):
                     while time.monotonic() < deadline:
                         if child.poll() is not None:
                             raise RuntimeError(f"Test recorder exited early ({child.returncode})")
-                        if any(store.glob("*.mp4")) and not any(store.glob("*.part")):
+                        if any(store.glob("*.mp4")) and set(store.glob("*.part")) == preserved.keys():
                             rows = published(store)
                             if {r[1] for r in rows if r[2] >= started} == moving:
                                 break
@@ -216,6 +229,16 @@ def restart(binary, cfg):
                         # Include commits that completed between readiness and SIGKILL.
                         before = fingerprints(store, published(store))
                         assert committed.items() <= before.items(), "Committed rows or clip bytes lost at forced exit"
+                        # A kill between staging and journal commit leaves an
+                        # unclaimed file. Exercise that edge even on fast disks.
+                        with (store / "motion-test-orphan.part").open("xb") as orphan:
+                            orphan.write(b"uncommitted")
+                        uri = (store / "index.db").as_uri() + "?mode=ro"
+                        with closing(sqlite3.connect(uri, uri=True)) as db:
+                            claimed = {Path(r[0]).with_suffix(".part")
+                                       for r in db.execute("SELECT path FROM motion_clips")}
+                        # Journaled files must still be recovered, not ignored.
+                        preserved = partial_fingerprints(set(store.glob("motion-*.part")) - claimed)
                 finally:
                     if child.poll() is None:
                         child.kill()
@@ -227,7 +250,7 @@ def restart(binary, cfg):
         streams.join(timeout=5)
     after = fingerprints(store, published(store, final=True))
     assert before.items() < after.items(), "Committed rows or clip bytes changed across restart"
-    verify(store, motion=True)
+    verify(store, motion=True, preserved=preserved)
     print(f"Restart preserved {len(before)} committed clips and added {len(after) - len(before)}. SQLite integrity OK.")
     return 0
 

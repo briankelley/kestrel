@@ -560,6 +560,7 @@ impl Editor {
             Ok(SaveOutcome::Saved) => true,
             Ok(outcome) => {
                 if outcome == SaveOutcome::VisibleNotSynced {
+                    self.test.published(&self.draft.borrow().original);
                     self.cancel.set_label("Close");
                     self.cancel
                         .set_tooltip_text(Some("Close this editor  (Esc)"));

@@ -8,12 +8,14 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
+    sync::Mutex,
 };
 
 pub(super) struct Store {
     location: Location,
     pub root: PathBuf,
     pub media: PathBuf,
+    legacy_identity: Mutex<Option<(u64, u64)>>,
 }
 
 pub(super) struct StoreLock {
@@ -39,17 +41,15 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
         [],
         |row| row.get(0),
     )?;
-    if legacy {
-        // Allow for sorting, the new pages and their WAL before touching
-        // a working index. The recording reserve stays available for video.
-        let size: u64 = tx.query_row(
-            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
-            [],
-            |row| row.get(0),
-        )?;
-        if available.saturating_sub(super::RESERVE) < size.saturating_mul(2) {
-            return Ok(());
-        }
+    // A catalog can also be missing the index altogether. Leave enough
+    // space for sorting, the new pages and their WAL in either case.
+    let size: u64 = tx.query_row(
+        "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+        [],
+        |row| row.get(0),
+    )?;
+    if available.saturating_sub(super::RESERVE) < size.saturating_mul(2) {
+        return Ok(());
     }
     let install = || {
         if legacy {
@@ -64,11 +64,7 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
     match install() {
         // Space can disappear mid-build. A rolled-back upgrade should
         // leave the recorder free to run recovery and retention.
-        Err(e)
-            if legacy
-                && e.sqlite_error_code() == Some(ErrorCode::DiskFull)
-                && db.is_autocommit() =>
-        {
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::DiskFull) && db.is_autocommit() => {
             eprintln!("Recording index upgrade deferred for lack of space.");
             Ok(())
         }
@@ -91,15 +87,36 @@ impl Store {
         Ok(Self {
             root: location.root().to_owned(),
             media: location.media(),
+            legacy_identity: Mutex::default(),
             location,
         })
     }
 
+    // A legacy binary only locks the named inode. We cannot prevent it
+    // starting on a replacement inode. Stop this writer if that lock changes
+    // and refuse further publications or retirements against the catalog.
+    fn check_legacy_lock(&self) -> Result<()> {
+        let expected = *self
+            .legacy_identity
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Recorder lock unavailable"))?;
+        if let Some(identity) = expected {
+            let current = self.media.join("recorder.lock").symlink_metadata()?;
+            ensure!(
+                (current.dev(), current.ino()) == identity && current.nlink() == 1,
+                "Recorder lock changed"
+            );
+        }
+        Ok(())
+    }
+
     pub fn check_mount(&self, cfg: &Config) -> Result<fs::Metadata> {
+        self.check_legacy_lock()?;
         self.location.check_mount(cfg)
     }
 
     pub fn verify(&self, cfg: &Config) -> Result<()> {
+        self.check_legacy_lock()?;
         self.location.verify(cfg)
     }
 
@@ -118,6 +135,7 @@ impl Store {
     // A SQLite writer lock excludes competing transactions, not an external
     // rename of the database or its directory. Recheck at destructive steps.
     pub fn check_catalog(&self, db: &Connection) -> Result<()> {
+        self.check_legacy_lock()?;
         let parent = self.location.check_directory()?;
         let index = self.media.join("index.db").symlink_metadata()?;
         ensure!(
@@ -142,6 +160,7 @@ impl Store {
     }
 
     pub fn open_index(&self) -> Result<Connection> {
+        self.check_legacy_lock()?;
         let parent = self.location.check_directory()?;
         let index = self.media.join("index.db");
         // SQLite canonicalizes /proc/self/fd paths. Create an empty index only
@@ -178,6 +197,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         let verify = || {
+            self.check_legacy_lock()?;
             self.location.check_directory()?;
             self.check_index(&db, &expected)
         };
@@ -219,11 +239,12 @@ impl Store {
         );
         lock.try_lock()
             .context("A recorder is already active in this directory")?;
-        let current = path.symlink_metadata()?;
-        ensure!(
-            (current.dev(), current.ino()) == (info.dev(), info.ino()),
-            "Recorder lock changed"
-        );
+        *self
+            .legacy_identity
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Recorder lock unavailable"))? =
+            Some((info.dev(), info.ino()));
+        self.check_legacy_lock()?;
         Ok(StoreLock {
             _directory: directory,
             _legacy: lock,
@@ -264,9 +285,14 @@ mod tests {
             )?;
             if legacy {
                 db.execute_batch(OLD_INDEX)?;
-                prepare_camera_time(&db, super::super::RESERVE)?;
-                assert_eq!(columns(&db)?, "camera,start_time");
             }
+            prepare_camera_time(&db, super::super::RESERVE)?;
+            let before: u32 = db.query_row(
+                "SELECT COUNT(*) FROM pragma_index_info('camera_time')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(before, if legacy { 2 } else { 0 });
             prepare_camera_time(&db, u64::MAX)?;
             assert_eq!(columns(&db)?, "camera,start_time,end_time,path");
             let version = || db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0));
@@ -320,6 +346,17 @@ mod tests {
             db.query_row("SELECT count(*) FROM recordings", [], |r| r
                 .get::<_, i64>(0))?,
             500
+        );
+        db.execute_batch("DROP INDEX camera_time")?;
+        prepare_camera_time(&db, u64::MAX)?;
+        assert!(db.is_autocommit());
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM pragma_index_info('camera_time')",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            0
         );
         db.execute_batch("PRAGMA max_page_count=10000")?;
         prepare_camera_time(&db, u64::MAX)?;
@@ -480,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_lock_survives_replaced_legacy_lock_and_excludes_old_recorders() -> Result<()> {
+    fn directory_lock_survives_replacement_and_legacy_lock_loss_stops_publication() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cfg = config()?;
         cfg.store = Some(dir.path().join("store"));
@@ -492,10 +529,18 @@ mod tests {
         assert!(store.lock().is_err());
         drop(old);
         let active = store.lock()?;
+        let db = store.open_index()?;
+        store.check_catalog(&db)?;
         assert!(File::open(&path)?.try_lock().is_err());
         fs::remove_file(&path)?;
         fs::write(&path, b"replacement")?;
         assert!(other.lock().is_err());
+        // This is the complete legacy lock protocol after a replacement.
+        let old = File::open(&path)?;
+        old.try_lock()?;
+        assert!(store.check_mount(&cfg).is_err());
+        assert!(store.check_catalog(&db).is_err());
+        drop(old);
         drop(active);
         let _next = other.lock()?;
         assert_eq!(fs::read(&path)?, b"replacement");

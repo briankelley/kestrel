@@ -320,11 +320,7 @@ impl Wall {
         // Use the running picture now, but keep waiting feeds read-only.
         let aspect = tile.feed.as_mut().and_then(|feed| {
             feed.editing(true);
-            if feed.waiting() {
-                None
-            } else {
-                feed.aspect()
-            }
+            feed.editing_aspect()
         });
         let probe = if self.cfg.motion_only && !self.sample {
             self.activity.as_ref().and_then(|a| a.probe(i).ok())
@@ -375,6 +371,9 @@ impl Wall {
     }
 
     fn zoom(&self, i: usize, change: zoom::Adjustment) {
+        if self.arranging() || self.editing() {
+            return;
+        }
         let mut tiles = self.tiles.borrow_mut();
         let tile = &mut tiles[i];
         let Some(scale) = tile.feed.as_mut().and_then(|f| f.zoom(change)) else {
@@ -534,7 +533,7 @@ impl Wall {
                     }
                     t.waiting.hide();
                     if editing == Some(i) {
-                        aspect = feed.aspect();
+                        aspect = feed.editing_aspect();
                     }
                     t.badge.set_visible(labels && editing != Some(i));
                 }

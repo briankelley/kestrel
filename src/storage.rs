@@ -102,10 +102,7 @@ impl Location {
     /// statistics and SQLite work to the storage worker.
     pub fn check_mount(&self, cfg: &Config) -> Result<fs::Metadata> {
         let info = self.directory.metadata()?;
-        if let Some(uuid) = &cfg.store_uuid {
-            ensure!(valid_uuid(uuid), "Invalid recording filesystem UUID");
-        }
-        cfg.check_store_device(info.dev())?;
+        verify_uuid(&self.directory, cfg)?;
         self.check_current(&info)?;
         Ok(info)
     }
@@ -153,12 +150,86 @@ impl Location {
     /// Only suggest an unambiguous udev link to this exact block device.
     /// Never open the device or infer an identifier from a mount name.
     pub fn detect_uuid(&self) -> Option<String> {
-        let device = self.check_directory().ok()?.dev();
+        self.check_directory().ok()?;
+        let identity = Volume::from_directory(&self.directory).ok()?;
         unique_uuid(Path::new("/dev/disk/by-uuid"), |link| {
-            let info = link.metadata()?;
-            Ok(info.file_type().is_block_device() && info.rdev() == device)
+            identity.matches(link)
         })
     }
+}
+
+// Linux btrfs subvolumes have an anonymous st_dev. Read only the mounted
+// filesystem's ID from the pinned directory, never the underlying raw disk.
+enum Volume {
+    Device(u64),
+    Btrfs(String),
+}
+
+// linux/btrfs.h, BTRFS_IOC_FS_INFO. The full 1024 byte buffer includes
+// reserved fields. Two u64s precede the 16-byte FSID.
+#[repr(C)]
+struct BtrfsInfo {
+    counters: [u64; 2],
+    fsid: [u8; 16],
+    remaining: [u8; 992],
+}
+const _: () = assert!(std::mem::size_of::<BtrfsInfo>() == 1024);
+nix::ioctl_read!(btrfs_info, 0x94, 31, BtrfsInfo);
+
+fn format_fsid(bytes: [u8; 16]) -> String {
+    let n = u128::from_be_bytes(bytes);
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        n >> 96,
+        (n >> 80) as u16,
+        (n >> 64) as u16,
+        (n >> 48) as u16,
+        n & 0xffff_ffff_ffff
+    )
+}
+
+impl Volume {
+    fn from_directory(directory: &File) -> Result<Self> {
+        let device = directory.metadata()?.dev();
+        if nix::sys::stat::major(device) != 0
+            || nix::sys::statfs::fstatfs(directory)?.filesystem_type()
+                != nix::sys::statfs::BTRFS_SUPER_MAGIC
+        {
+            return Ok(Self::Device(device));
+        }
+        let mut info = BtrfsInfo {
+            counters: [0; 2],
+            fsid: [0; 16],
+            remaining: [0; 992],
+        };
+        // SAFETY: a live btrfs directory and a writable, fully zeroed C
+        // structure of the ioctl's exact size. No pointers are retained.
+        unsafe { btrfs_info(directory.as_raw_fd(), &mut info) }?;
+        Ok(Self::Btrfs(format_fsid(info.fsid)))
+    }
+
+    fn matches(&self, link: &Path) -> io::Result<bool> {
+        let info = link.metadata()?;
+        Ok(info.file_type().is_block_device()
+            && match self {
+                Self::Device(device) => info.rdev() == *device,
+                Self::Btrfs(id) => link.file_name().is_some_and(|n| n == id.as_str()),
+            })
+    }
+}
+
+pub(crate) fn verify_uuid(directory: &File, cfg: &Config) -> Result<()> {
+    if let Some(uuid) = &cfg.store_uuid {
+        ensure!(valid_uuid(uuid), "Invalid recording filesystem UUID");
+        let link = Path::new("/dev/disk/by-uuid").join(uuid);
+        ensure!(
+            Volume::from_directory(directory)?
+                .matches(&link)
+                .context("Recording disk is missing. Check store_uuid and the mount")?,
+            "Store is on the wrong filesystem. Check store_uuid and the mount"
+        );
+    }
+    Ok(())
 }
 
 fn check_reserve(available: u64) -> Result<u64> {
@@ -284,6 +355,12 @@ mod tests {
         assert!(folder.recheck(&cfg).is_err());
         assert!(Location::inspect(&cfg)?.empty()?);
         Ok(())
+    }
+
+    #[test]
+    fn btrfs_id_keeps_byte_order_and_zeroes() {
+        let bytes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        assert_eq!(format_fsid(bytes), "00010203-0405-0607-0809-0a0b0c0d0e0f");
     }
 
     #[test]

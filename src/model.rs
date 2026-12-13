@@ -10,6 +10,7 @@ mod preview;
 pub use desktop::{Coverage, DesktopFilter, Overview, RecordingDay};
 pub use marks::{MARKED_ORIGINS, MAX_MARKS};
 pub use page::{EventKey, EventPage};
+pub use preview::PreviewFrame;
 use std::{
     fs::{File, Metadata},
     os::{
@@ -138,26 +139,15 @@ impl Config {
         Ok(())
     }
 
-    /// Compare the mounted filesystem with the block device resolved by udev.
-    /// A directory left behind on the OS disk must never count as a match.
-    pub fn check_store_device(&self, device: u64) -> Result<()> {
-        use std::os::unix::fs::FileTypeExt;
-        if let Some(uuid) = &self.store_uuid {
-            let disk = Path::new("/dev/disk/by-uuid")
-                .join(uuid)
-                .metadata()
-                .context("Recording disk is missing. Check store_uuid and the mount")?;
-            ensure!(
-                disk.file_type().is_block_device() && disk.rdev() == device,
-                "Store is on the wrong filesystem. Check store_uuid and the mount"
-            );
-        }
-        Ok(())
-    }
-
     pub fn native_store(&self) -> Result<&Path> {
         let root = self.store.as_deref().context("No store")?;
-        self.check_store_device(root.metadata()?.dev())?;
+        if self.store_uuid.is_some() {
+            let directory = File::options()
+                .read(true)
+                .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NONBLOCK).bits())
+                .open(root)?;
+            crate::storage::verify_uuid(&directory, self)?;
+        }
         Ok(root)
     }
 
@@ -288,6 +278,7 @@ pub struct ArchiveIdentity {
 pub struct Archive {
     db: Connection,
     root: PathBuf,
+    configured_root: PathBuf,
     directory: File,
     identity: ArchiveIdentity,
     motion_listing: bool,
@@ -369,19 +360,19 @@ fn grouped_motion_sql(filter: &str) -> String {
 
 impl Archive {
     fn reader(cfg: &Config, native: bool) -> Result<Self> {
-        let root = if native {
+        let configured_root = std::path::absolute(if native {
             cfg.native_store()?
         } else {
             cfg.recordings.as_deref().context("No media directory")?
-        }
-        .canonicalize()?;
+        })?;
+        let root = configured_root.canonicalize()?;
         let directory = File::options()
             .read(true)
             .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
             .open(&root)?;
         let pinned = directory.metadata()?;
         let index = if native {
-            cfg.check_store_device(pinned.dev())?;
+            crate::storage::verify_uuid(&directory, cfg)?;
             root.join("index.db")
         } else {
             // Existing imports may use a symlink to an external catalog.
@@ -417,6 +408,7 @@ impl Archive {
             has_marks: native && marks::available(&db),
             db,
             root,
+            configured_root,
             directory,
             identity: ArchiveIdentity {
                 native,
@@ -674,7 +666,7 @@ impl Archive {
                         exact_end: end,
                         start: start as i64,
                         end: if matches!(listing, Listing::Motion) {
-                            (end + 0.999) as i64
+                            end.ceil() as i64
                         } else {
                             end as i64
                         },
@@ -707,7 +699,12 @@ impl Archive {
                 let link = nix::fcntl::readlinkat(&node, "")?;
                 let target = Path::new(&link);
                 if target.is_absolute() {
-                    prefix = target.strip_prefix(&self.root)?.to_owned();
+                    // Both spellings identify the directory pinned at open.
+                    // Never follow a replacement at the configured pathname.
+                    prefix = target
+                        .strip_prefix(&self.configured_root)
+                        .or_else(|_| target.strip_prefix(&self.root))?
+                        .to_owned();
                 } else {
                     prefix.pop();
                     prefix.push(target);
@@ -888,7 +885,12 @@ impl Archive {
     pub fn event_tail(&self, cam: &Camera, event: &Event, seconds: i64) -> Result<Vec<Clip>> {
         let from = event.exact_start.max(event.exact_end - seconds as f64);
         let grouped = self.motion_listing && from == event.exact_start;
-        self.query_clips(cam, from, event.exact_end, grouped, self.motion_listing)
+        let end = if event.exact_start == event.exact_end {
+            event.exact_end.next_up()
+        } else {
+            event.exact_end
+        };
+        self.query_clips(cam, from, end, grouped, self.motion_listing)
     }
     pub fn event_near(&self, cam: &Camera, event: &Event, at: Moment) -> Result<Vec<Clip>> {
         let mut clips = Vec::new();
@@ -906,7 +908,18 @@ impl Archive {
         active: impl Fn() -> bool,
         visit: impl FnMut(Clip),
     ) -> Result<()> {
-        let window = event.window(at);
+        let mut window = event.window(at);
+        if window.start > window.end {
+            return Ok(());
+        }
+        if window.start == window.end {
+            if event.exact_start != event.exact_end {
+                return Ok(());
+            }
+            // Widen an instantaneous detection by one representable value
+            // to include a segment beginning precisely at that timestamp.
+            window.end = window.end.next_up();
+        }
         let grouped = self.motion_listing && window.start == event.exact_start;
         self.visit_clips(cam, window, grouped, self.motion_listing, active, visit)
     }
