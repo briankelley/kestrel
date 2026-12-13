@@ -487,7 +487,9 @@ fn main() -> Result<()> {
     let limit = limit_gib.checked_mul(GIB).context("Invalid limit")?;
     ensure!(limit > 0, "Use a positive limit");
     let store = Arc::new(Store::open(&cfg, false)?);
-    let _lock = store.lock()?;
+    // Capture and publication can finish independently. The last writer
+    // out of the store releases both the directory and legacy file locks.
+    let lock = Arc::new(store.lock()?);
     store.verify(&cfg)?;
     let db = store.open_index()?;
     gst::init()?;
@@ -517,7 +519,7 @@ fn main() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let sig = stop.clone();
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
-    let output = Output::new(db, &cfg, store.clone(), limit, stop.clone())?;
+    let output = Output::new(db, &cfg, store.clone(), lock.clone(), limit, stop.clone())?;
     // A status channel failure never interferes with recording.
     let address = Address::new(&path, &cfg).ok();
     let status = address.as_ref().and_then(|a| a.listen().ok());
@@ -587,7 +589,9 @@ fn main() -> Result<()> {
                 Ok(state) => state,
                 Err(error) => {
                     // Give the other inputs their normal shutdown path on an output failure.
-                    reason = Some(error.context(format!("{}: recording failed", s.cam.id)));
+                    reason.get_or_insert_with(|| {
+                        error.context(format!("{}: recording failed", s.cam.id))
+                    });
                     s.feed = None;
                     stop.store(true, Ordering::Relaxed);
                     continue;
@@ -647,9 +651,9 @@ fn main() -> Result<()> {
             });
         }
         if sources.iter().all(|s| s.denied) {
-            reason = Some(anyhow::anyhow!(
-                "No camera accepted the configured credentials"
-            ));
+            reason.get_or_insert_with(|| {
+                anyhow::anyhow!("No camera accepted the configured credentials")
+            });
             stop.store(true, Ordering::Relaxed);
             exit.get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
             break;
@@ -659,20 +663,52 @@ fn main() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    output.finish()?;
-    if let Some(problem) = reason {
-        return Err(problem);
-    }
     if sources.iter().any(|s| s.feed.is_some()) {
-        bail!("Some streams did not finish within eight seconds.");
+        reason.get_or_insert_with(|| {
+            anyhow::anyhow!("Some streams did not finish within eight seconds.")
+        });
     }
-    Ok(())
+    shutdown_result(reason, output.finish())
+}
+
+// A lost mount may also leave the writer blocked. Preserve the initiating
+// failure and the final drain result so operators can distinguish both.
+fn shutdown_result(reason: Option<anyhow::Error>, drain: Result<()>) -> Result<()> {
+    match (reason, drain) {
+        (None, result) => result,
+        (Some(problem), Ok(())) => Err(problem),
+        (Some(problem), Err(error)) => Err(error.context(format!("{problem:#}"))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn writer_timeout_does_not_hide_mount_loss() {
+        let mount = || anyhow::anyhow!("mount changed").context("recording stopped");
+        let timeout = || anyhow::anyhow!("writer timeout");
+        let both = shutdown_result(Some(mount()), Err(timeout())).unwrap_err();
+        let report = format!("{both:#}");
+        assert!(report.contains("recording stopped") && report.contains("mount changed"));
+        assert!(report.contains("writer timeout"));
+        assert_eq!(
+            shutdown_result(None, Err(timeout()))
+                .unwrap_err()
+                .to_string(),
+            "writer timeout"
+        );
+        assert_eq!(
+            shutdown_result(Some(mount()), Ok(()))
+                .unwrap_err()
+                .root_cause()
+                .to_string(),
+            "mount changed"
+        );
+        assert!(shutdown_result(None, Ok(())).is_ok());
+    }
 
     #[test]
     fn mux_progress_is_per_camera_and_independent_of_motion_selection() {

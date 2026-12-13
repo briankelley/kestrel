@@ -1,6 +1,6 @@
 //! A single writer owns SQLite and every durable motion operation. Backpressure
 //! and failed publication must be reported, never mistaken for a clean drain.
-use super::{events, motion::Segment, now, Camera, Config, Store, RESERVE};
+use super::{events, motion::Segment, now, store::StoreLock, Camera, Config, Store, RESERVE};
 use anyhow::{bail, ensure, Context, Result};
 use kestrel_wall::activity::Storage;
 use rusqlite::Connection;
@@ -166,6 +166,7 @@ impl Publisher {
         db: Connection,
         cfg: Config,
         store: Arc<Store>,
+        lock: Arc<StoreLock>,
         limit: u64,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -176,6 +177,10 @@ impl Publisher {
         let worker = thread::Builder::new()
             .name("motion-writer".into())
             .spawn(move || {
+                // A drain timeout detaches this thread. Retain the lock here,
+                // until the last accepted save and closing SQLite both finish.
+                let _lock = lock;
+                let index = db;
                 let mut failure = None;
                 let mut failures = 0;
                 for job in jobs {
@@ -187,7 +192,7 @@ impl Publisher {
                             slot: _slot,
                         } => {
                             events::save_from(
-                                &db,
+                                &index,
                                 &store.media,
                                 &store.root,
                                 &camera,
@@ -198,7 +203,7 @@ impl Publisher {
                                 format!("{}: cannot publish motion clip", camera.id)
                             })
                         }
-                        Job::Maintain(_slot) => maintain(&db, &cfg, &store, limit, &stop, &checks),
+                        Job::Maintain(_slot) => maintain(&index, &cfg, &store, limit, &stop, &checks),
                     };
                     if let Err(error) = result {
                         // Signal shutdown immediately. Keep the receiver alive
@@ -276,6 +281,7 @@ impl Output {
         db: Connection,
         cfg: &Config,
         store: Arc<Store>,
+        lock: Arc<StoreLock>,
         limit: u64,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -284,6 +290,7 @@ impl Output {
                 db,
                 cfg.clone(),
                 store,
+                lock,
                 limit,
                 stop,
             )?))
@@ -526,6 +533,60 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_writer_retains_the_store_lock_until_the_last_publication() -> Result<()> {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("store"));
+        cfg.motion_only = true;
+        let store = Arc::new(Store::open(&cfg, false)?);
+        let lock = Arc::new(store.lock()?);
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
+        )?;
+        events::init(&db)?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        // Hold the journal insertion behind another transaction until after
+        // both the capture lock and the writer's join handle have gone away.
+        let blocker = Connection::open(store.root.join("index.db"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        let stop = Arc::new(AtomicBool::new(true));
+        let p = Publisher::spawn(db, cfg.clone(), store.clone(), lock.clone(), 1024, stop)?;
+        let mut source = tempfile::tempfile_in(temp.path())?;
+        source.write_all(b"synthetic")?;
+        assert!(p.save(&cfg.camera[0], segment(), source)?.is_none());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !store.media.join("motion-synthetic.part").try_exists()? {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let timeout = p.finish(Instant::now()).unwrap_err();
+        assert!(timeout.to_string().contains("timed out"));
+        drop(lock);
+        assert!(store.lock().is_err());
+        blocker.execute_batch("ROLLBACK")?;
+        let _next = loop {
+            if let Ok(lock) = store.lock() {
+                break lock;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            std::fs::read(store.media.join("motion-synthetic.mp4"))?,
+            b"synthetic"
+        );
+        assert_eq!(
+            blocker.query_row("SELECT COUNT(*) FROM recordings", [], |r| r
+                .get::<_, u64>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn shutdown_drains_accepted_saves_and_reports_origin_commit_failure() -> Result<()> {
         use std::{fs, io::Write};
 
@@ -535,6 +596,7 @@ mod tests {
         cfg.motion_only = true;
         cfg.retention_hours = Some(24);
         let store = Arc::new(Store::open(&cfg, false)?);
+        let lock = Arc::new(store.lock()?);
         let db = store.open_index()?;
         db.execute_batch(
             "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
@@ -547,7 +609,7 @@ mod tests {
         )?;
         // During shutdown skip maintenance, but still finish camera fragments.
         let stop = Arc::new(AtomicBool::new(true));
-        let p = Publisher::spawn(db, cfg.clone(), store.clone(), 1024, stop)?;
+        let p = Publisher::spawn(db, cfg.clone(), store.clone(), lock.clone(), 1024, stop)?;
         let pending = p.clips.clone();
         for i in 0..3 {
             if i == 1 {
@@ -566,6 +628,8 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("origin insert interrupted"));
         assert_eq!(pending.load(Ordering::Relaxed), 0);
+        // The capture side still excludes replacement writers after join.
+        assert!(store.lock().is_err());
         let db = store.open_index()?;
         assert_eq!(events::recover(&db, &store)?, 6);
         assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
