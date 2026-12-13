@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101419">
+  <title>Kestrel</title>
+  <link rel="stylesheet" href="/kestrel.css">
+  <script src="/kestrel.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <path fill="currentColor" stroke="none" d="M1 4 18 8l6 5 5 1 2 4-6-1-7 5-7 8 2-10-9-3 9-2zm14 8 4 3h3l-3-2z" fill-rule="evenodd"/>
+    </symbol>
+    <symbol id="grid" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/>
+      <rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>
+    </symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="adjust" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
+    <symbol id="leave" viewBox="0 0 24 24"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m6-13 5 5-5 5m5-5H9"/></symbol>
+    <symbol id="left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M4 12h16"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+    <symbol id="shrink" viewBox="0 0 24 24"><path d="M9 4v5H4m16 0h-5V4m0 16v-5h5M4 15h5v5"/></symbol>
+    <symbol id="zone" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="18" height="18" rx="3" stroke-dasharray="4 4"/>
+      <rect x="8" y="8" width="8" height="8" rx="1"/>
+    </symbol>
+    <symbol id="refresh" class="icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6m2-12v6h-6"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="undo" viewBox="0 0 24 24"><path d="M9 4 4 9l5 5M5 9h10a5 5 0 0 1 0 10h-4"/></symbol>
+    <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  </svg>
+
+  <main id="welcome">
+    <form id="login" method="post" action="/api/login">
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Kestrel</div>
+      <fieldset id="credentials" disabled>
+        <label for="account">Account name</label>
+        <input id="account" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <label for="key">Access key</label>
+        <div class="key-field">
+          <input id="key" name="key" type="password" autocomplete="current-password" required>
+          <button type="button" id="reveal" class="icon" title="Show access key" aria-label="Show access key" aria-pressed="false"><svg aria-hidden="true"><use href="#eye"/></svg></button>
+        </div>
+        <button class="primary" type="submit">Sign in<svg aria-hidden="true"><use href="#right"/></svg></button>
+      </fieldset>
+      <p id="login-message" role="status">Connecting…</p>
+    </form>
+  </main>
+
+  <main id="app" hidden>
+    <header>
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg><span>Kestrel</span></div>
+      <nav aria-label="Views">
+        <button id="live-tab"><svg aria-hidden="true"><use href="#grid"/></svg>Wall</button>
+        <button id="events-tab"><svg aria-hidden="true"><use href="#activity"/></svg>Events</button>
+      </nav>
+      <span id="sample" hidden>Sample</span>
+      <span id="username"></span>
+      <button id="logout" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#leave"/></svg><span>Sign out</span></button>
+    </header>
+    <p id="empty" class="empty" hidden>No cameras are available to this account.</p>
+    <section id="live" aria-label="Camera wall" hidden>
+      <div class="workspace">
+        <div id="wall"></div>
+        <form id="editor" hidden>
+          <div class="editor-title">
+            <h2>Motion zones</h2>
+            <strong id="editor-camera"></strong>
+          </div>
+          <fieldset id="tools" disabled>
+            <div class="button-row" role="group" aria-label="Drawing tool">
+              <button type="button" id="include" aria-pressed="true"><svg aria-hidden="true"><use href="#plus"/></svg>Include</button>
+              <button type="button" id="exclude" aria-pressed="false"><svg aria-hidden="true"><use href="#minus"/></svg>Exclude</button>
+            </div>
+            <p>Drag to draw. Detection covers the full frame by default. Exclusions take priority.</p>
+            <div class="button-row">
+              <button type="button" id="undo-zone"><svg aria-hidden="true"><use href="#undo"/></svg>Undo</button>
+              <button type="button" id="clear-zones">Clear all</button>
+            </div>
+            <label for="sensitivity">Sensitivity <output id="level" for="sensitivity"></output></label>
+            <input id="sensitivity" type="range" min="1" max="100" step="1">
+          </fieldset>
+          <p id="editor-message" role="status"></p>
+          <div class="button-row">
+            <button type="button" id="cancel">Cancel</button>
+            <button type="submit" id="save" class="primary" disabled>Save zones</button>
+          </div>
+        </form>
+      </div>
+      <footer id="overview">
+        <div id="overview-health">
+          <span id="health"></span>
+          <span id="recorder-warning" role="status" hidden>Recorder unavailable</span>
+        </div>
+        <div class="button-row" id="activity-controls" hidden>
+          <button id="show-activity" aria-pressed="false" title="Show recorder status and recent motion on this wall">
+            <svg aria-hidden="true"><use href="#activity"/></svg><span id="activity-label">Motion</span>
+          </button>
+          <button id="activity-options" class="icon" aria-haspopup="dialog" title="Recorder status and motion highlights" aria-label="Recorder status and motion highlights" hidden>
+            <svg aria-hidden="true"><use href="#adjust"/></svg>
+          </button>
+        </div>
+        <time id="clock"></time>
+      </footer>
+      <footer id="focus-bar" hidden>
+        <button id="back" title="Back to all cameras (Esc)"><svg aria-hidden="true"><use href="#grid"/></svg><span>All cameras</span></button>
+        <div class="button-row" id="step">
+          <button id="previous" class="icon" aria-label="Previous camera" title="Previous camera"><svg aria-hidden="true"><use href="#left"/></svg></button>
+          <button id="next" class="icon" aria-label="Next camera" title="Next camera"><svg aria-hidden="true"><use href="#right"/></svg></button>
+        </div>
+        <div class="button-row" id="zoom">
+          <button id="zoom-out" class="icon" aria-label="Zoom out" title="Zoom out"><svg aria-hidden="true"><use href="#minus"/></svg></button>
+          <button id="zoom-reset" aria-label="Reset zoom" title="Reset zoom">1×</button>
+          <button id="zoom-in" class="icon" aria-label="Zoom in" title="Zoom in"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+        </div>
+        <button id="edit" title="Motion zones" aria-label="Motion zones"><svg aria-hidden="true"><use href="#zone"/></svg><span>Motion zones</span></button>
+        <button id="fullscreen" class="icon" title="Full screen" aria-label="Full screen"><svg aria-hidden="true"><use href="#expand"/></svg></button>
+      </footer>
+    </section>
+
+    <section id="history" aria-label="Motion events" hidden>
+      <aside>
+        <div class="filter">
+          <select id="camera" aria-label="Event camera"></select>
+          <button id="refresh" class="icon" title="Refresh events" aria-label="Refresh events"><svg aria-hidden="true"><use href="#refresh"/></svg></button>
+        </div>
+        <div id="event-list" aria-label="Recent events"></div>
+      </aside>
+      <div id="playback">
+        <p id="player-message" class="empty" role="status"></p>
+        <div id="player" hidden>
+          <video controls muted playsinline preload="metadata" aria-label="Event playback"></video>
+          <div class="media-bar">
+            <span id="event-time"></span>
+            <select id="clips" aria-label="Clip"></select>
+            <a id="download-clip" download><svg aria-hidden="true"><use href="#download"/></svg>Download</a>
+          </div>
+          <p id="codec-warning" role="status" hidden></p>
+        </div>
+      </div>
+    </section>
+    <p id="notice" role="status" hidden></p>
+    <dialog id="activity-dialog" aria-labelledby="activity-title">
+      <h2 id="activity-title">Motion highlights</h2>
+      <p id="activity-help">Check recorder status and choose which cameras to highlight for eight seconds after motion. Choices reset on refresh or sign-out.</p>
+      <div id="activity-list"></div>
+      <button id="close-activity" class="primary" autofocus>Done</button>
+    </dialog>
+  </main>
+
+  <template id="camera-tile">
+    <button class="tile">
+      <canvas aria-hidden="true"></canvas>
+      <span class="placeholder">Connecting…</span>
+      <span class="badge"><span class="camera-name"></span><span class="magnification"></span><span class="recorder-state"></span></span>
+    </button>
+  </template>
+  <template id="activity-row">
+    <label>
+      <input type="checkbox">
+      <span class="camera-name"></span>
+      <small></small>
+    </label>
+  </template>
+</body>
+</html>

@@ -3,6 +3,7 @@
 /*.toml.local
 /cameras.toml
 *.motion-zones/
+*.web-access/
 /recordings/
 /screenshots/
 *.db*

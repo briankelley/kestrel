@@ -44,7 +44,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked
-      - name: Build both binaries
+      - name: Build the viewer, recorder and web companion
         run: cargo build --locked
       - name: Record H.264 and H.265 on loopback
         run: /usr/bin/python3 tools/demo.py --test-recorder

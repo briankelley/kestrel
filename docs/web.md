@@ -1,0 +1,57 @@
+# Kestrel in a browser
+
+The optional Rust companion serves a camera wall, motion events and a zone editor at [127.0.0.1:8976](http://127.0.0.1:8976/). Start it on the recorder workstation when needed. No service is installed automatically. The desktop viewer, recorder and browser companion can each run independently.
+
+## Give someone access
+
+Use the same private camera configuration as the recorder. In these examples, `gate` and `garage` are camera IDs. Replace them with the IDs from your configuration. Use a separate account per person and put each generated key in a new private file outside the repository.
+
+```sh
+install -d -m 700 "$HOME/.config/kestrel/keys"
+kestrel-web --issue guest --live gate \
+  --key-out "$HOME/.config/kestrel/keys/guest.key"
+kestrel-web --issue operator --live '*' --events gate,garage --zones gate \
+  --key-out "$HOME/.config/kestrel/keys/operator.key"
+kestrel-web
+```
+
+If your camera file is in a different location, pass it as the first argument to **every** command, including revocation. For a foreground test without installing, use `target/release/kestrel-web` after `cargo build --locked --release`.
+
+| Option | Grants |
+| --- | --- |
+| `--live` | On-demand previews and current recorder activity for those cameras |
+| `--events` | Review and download motion clips for those cameras |
+| `--zones` | Change Kestrel motion zones and sensitivity for cameras also granted live access |
+
+An omitted permission grants nothing. A quoted `'*'` expands to the cameras in the configuration when the account is issued. Newly added cameras stay private. Each grant is tied to its camera ID and a digest of its stream URL. Revoke and reissue affected accounts when changing a URL, removing a camera or reusing an ID. The companion refuses startup with a mismatched or outdated profile.
+
+Sign in using the account name and the contents of its key file. Each key is a reusable secret. Transfer it privately and keep it out of URLs, screenshots, shell arguments and logs. Access profiles live in a private directory beside the camera configuration, such as `cameras.toml.web-access/`. Profiles store key digests. Keep the actual key separately. Use **Sign out** on shared computers. Sessions expire after eight hours and end on server restart.
+
+Restart just the companion after adding accounts. To revoke one, use the command below. New requests from that account are rejected. Playback already in progress may have buffered data. Revocation cannot recall a downloaded clip. Remove saved copies of the retired key.
+
+```sh
+kestrel-web --revoke guest
+```
+
+## Watch from another computer
+
+The listener uses IPv4 loopback only. Use a trusted client with existing SSH access to the workstation. Forward the same port at both ends so the browser's Host and Origin match what Kestrel expects.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8976:127.0.0.1:8976 user@workstation
+```
+
+Leave that session open and visit [127.0.0.1:8976](http://127.0.0.1:8976/) on the client. Ctrl+C closes the tunnel. For another port, start the companion with `--port` and use that number throughout. Keep HTTP local to the endpoints. Do not expose the port through a router or a public proxy. Use a dedicated browser profile on a trusted machine. Cookies on a host can be sent to other ports on that host.
+
+## Use the wall
+
+- Click a tile to focus it. Scroll to zoom, click the magnification to reset and use **Back** or **Esc** to return. The full-screen control is available where the browser supports it.
+- Turn on **Motion** to highlight current recorder activity, then choose which cameras should light up. The choices reset when you reload the page or sign out. Continuous mode labels this control **Recorder**. It produces no external notifications.
+- With zone permission, focus a camera to edit the full frame. Saving affects detection on the running motion recorder. If another editor has saved a change, reload the zones and redraw the pending edits.
+- **Events** lists up to 50 recent events and a total of 512 clips per permitted camera. Long events show up to the most recent hour of clips. Use the desktop viewer to review earlier footage. Browser access is limited to motion clips recorded from the granted stream URL. Earlier builds did not store that association. Their clips remain available on the desktop.
+
+The browser displays JPEG previews up to 960 pixels per side, typically one update per second on the grid and four when focused. The first viewer of a camera opens a separate RTSP stream. Other web clients share it. The decoder stops after about ten idle seconds. Cameras with limited connection slots may need a smaller live grant.
+
+Playback first tries the original MP4. If the browser cannot decode it, Kestrel can produce an H.264 copy in memory, one conversion at a time. Input clips are limited to 30 seconds and 128 MiB for conversion, and the output limit is 16 MiB. Hardware codecs are preferred when available. A small cache supports seeking. **Download** keeps the original file. Nothing is transcoded in the recording store.
+
+For offline practice, run `kestrel-web --sample` with an imported archive and issued accounts. This mode uses archived previews and events. Camera connections, recorder status and zone edits are disabled.

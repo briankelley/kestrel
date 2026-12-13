@@ -20,9 +20,19 @@ chrono = "0.4"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 anyhow = "1"
 fs2 = "0.4"
-nix = { version = "0.32", features = ["fs", "user"] }
+nix = { version = "0.32", features = ["fs", "user", "socket"] }
 ctrlc = { version = "3.4", features = ["termination"] }
 tempfile = "3.27.0"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "signal", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+serde_json = "1"
+getrandom = "0.4"
+sha2 = "0.10"
+subtle = "2.6"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
 debug = 0

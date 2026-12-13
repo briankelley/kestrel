@@ -1,4 +1,5 @@
 use kestrel_wall::model;
+mod monitor;
 mod review;
 mod video;
 mod wall;
@@ -7,7 +8,10 @@ mod zone_editor;
 mod zoom;
 use gtk::{gdk, prelude::*};
 use model::{Archive, Config};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use wall::Wall;
 use widgets::*;
 
@@ -66,7 +70,11 @@ fn main() -> anyhow::Result<()> {
     }
     gst::init()?;
     gtk::init().map_err(|_| anyhow::anyhow!("No desktop session"))?;
-    let archive = Archive::open(&cfg).ok();
+    let archive = if samples {
+        Archive::open(&cfg).ok()
+    } else {
+        None
+    };
     let clips = if samples {
         let a = archive
             .as_ref()
@@ -127,6 +135,15 @@ fn main() -> anyhow::Result<()> {
     spacer(&top);
     top.add(&wall.nav);
     top.add(&wall.layout_button);
+    let monitor = (!samples && cfg.store.is_some()).then(|| {
+        let panel = monitor::Monitor::new(&path, &cfg);
+        top.add(&panel.button);
+        let b = panel.button.clone();
+        wall.editor
+            .panel
+            .connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
+        Rc::new(RefCell::new(panel))
+    });
     top.add(&divider());
     let clock = label("", "clock");
     top.add(&clock);
@@ -232,9 +249,24 @@ fn main() -> anyhow::Result<()> {
     let wa = wall.clone();
     let lib = library.clone();
     let rev = review.clone();
+    let status = monitor.clone();
     window.connect_key_press_event(move |win, e| {
         use gdk::keys::constants as key;
         let k = e.keyval();
+        if let Some(m) = &status {
+            let m = m.borrow();
+            if m.visible() {
+                if k == key::Escape {
+                    m.close();
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
+            if !wa.editing() && (k == key::a || k == key::A) {
+                m.button.emit_clicked();
+                return glib::Propagation::Stop;
+            }
+        }
         let rev = if lib.open.get() { &lib } else { &rev };
         if wa.editing() {
             let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
@@ -244,7 +276,7 @@ fn main() -> anyhow::Result<()> {
                 key::z | key::Z if ctrl => wa.editor.undo(),
                 key::q | key::Q if ctrl => win.close(),
                 key::F11 => toggle(),
-                _ => {}
+                _ => return glib::Propagation::Proceed,
             }
             return glib::Propagation::Stop;
         }
@@ -264,6 +296,7 @@ fn main() -> anyhow::Result<()> {
             }
             key::h | key::H => wa.toggle_labels(),
             key::z | key::Z if !rev.open.get() => wa.edit(wa.focus.get().unwrap_or(0)),
+            key::F5 if rev.open.get() => rev.refresh(),
             key::space if rev.open.get() => rev.toggle(),
             key::Left if rev.open.get() => rev.jump(-10.),
             key::Right if rev.open.get() => rev.jump(10.),
@@ -291,9 +324,13 @@ fn main() -> anyhow::Result<()> {
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
     let preferences = default_path.with_file_name("view.toml");
     if path == default_path {
-        wall.restore_view(&preferences);
+        wall.restore_view(
+            &preferences,
+            monitor.as_ref().map(|m| m.borrow()).as_deref(),
+        );
     }
     let wa = wall.clone();
+    let status = monitor.clone();
     let r = review.clone();
     let lib = library.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
@@ -302,6 +339,9 @@ fn main() -> anyhow::Result<()> {
             clock.set_text(&now);
         }
         wa.tick();
+        if let Some(m) = &status {
+            m.borrow_mut().tick(&wa);
+        }
         r.tick();
         lib.tick();
         glib::ControlFlow::Continue
@@ -309,7 +349,10 @@ fn main() -> anyhow::Result<()> {
     gtk::main();
     window.hide();
     if path == default_path {
-        wall.save_view(&preferences);
+        wall.save_view(
+            &preferences,
+            monitor.as_ref().map(|m| m.borrow()).as_deref(),
+        );
     }
     review.leave();
     library.leave();

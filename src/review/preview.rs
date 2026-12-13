@@ -1,0 +1,516 @@
+//! The index scan and the one-at-a-time preview decoder share a background
+//! thread. Only the visible page submits work. GTK objects stay on the UI thread.
+use crate::model::{Archive, Camera, Config, Event};
+use gst::prelude::*;
+use gtk::{gdk_pixbuf::Pixbuf, prelude::*};
+use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+};
+
+const WIDTH: i32 = 80;
+const HEIGHT: i32 = 45;
+const STRIDE: i32 = WIDTH * 3;
+const CACHE: usize = 100;
+const IMPORT_SIZE: i32 = 56;
+
+pub(super) struct Scan {
+    pub archive: Option<Archive>,
+    pub native: bool,
+    pub imported: bool,
+    pub use_native: bool,
+    requests: Option<SyncSender<Request>>,
+}
+
+struct Request {
+    event: Event,
+    reply: SyncSender<Thumbnail>,
+}
+
+// Only immutable pixel storage crosses threads. Imported images can have
+// transparency, arbitrary aspect ratios and padding at the end of each row.
+struct Thumbnail {
+    pixels: glib::Bytes,
+    alpha: bool,
+    width: i32,
+    height: i32,
+    stride: i32,
+}
+
+struct ImportedThumbnails {
+    root: PathBuf,
+    directory: File,
+}
+
+impl ImportedThumbnails {
+    fn open(path: &Path) -> Option<Self> {
+        let root = path.canonicalize().ok()?;
+        let directory = File::open(&root).ok()?;
+        Some(Self { root, directory })
+    }
+
+    fn load(&self, path: &Path) -> Option<Thumbnail> {
+        // A row may scroll into view long after the scan. Resolve its saved
+        // canonical path beneath the original directory and pin the file.
+        let relative = path.strip_prefix(&self.root).ok()?;
+        let how = OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let file = File::from(openat2(&self.directory, relative, how).ok()?);
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let name = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let buf = Pixbuf::from_file_at_scale(name, IMPORT_SIZE, IMPORT_SIZE, true).ok()?;
+        Some(Thumbnail {
+            pixels: buf.read_pixel_bytes(),
+            alpha: buf.has_alpha(),
+            width: buf.width(),
+            height: buf.height(),
+            stride: buf.rowstride(),
+        })
+    }
+}
+
+impl Thumbnail {
+    fn pixbuf(&self) -> Pixbuf {
+        Pixbuf::from_bytes(
+            &self.pixels,
+            gtk::gdk_pixbuf::Colorspace::Rgb,
+            self.alpha,
+            8,
+            self.width,
+            self.height,
+            self.stride,
+        )
+    }
+}
+
+impl Scan {
+    pub fn start(cfg: &Config, footage: bool, selected: Option<bool>) -> Receiver<Self> {
+        let (send, result) = mpsc::sync_channel(1);
+        let mut cfg = cfg.clone();
+        cfg.username.clear();
+        cfg.password.clear();
+        for cam in &mut cfg.camera {
+            cam.url.clear();
+        }
+        let _ = std::thread::Builder::new()
+            .name("archive".into())
+            .spawn(move || {
+                let native = if footage {
+                    cfg.native_store()
+                        .is_ok_and(|root| root.join("index.db").is_file())
+                } else {
+                    Archive::has_motion_index(&cfg)
+                };
+                let imported = cfg.archive_db.is_some() && cfg.recordings.is_some();
+                let mut use_native = native && (selected != Some(false) || !imported);
+                let mut thumbnails = None;
+                let mut open_imported = || {
+                    thumbnails = cfg.thumbnails.as_deref().and_then(ImportedThumbnails::open);
+                    Archive::open(&cfg)
+                };
+                let mut archive = if footage {
+                    Archive::footage(&cfg, use_native)
+                } else if use_native {
+                    Archive::motion(&cfg)
+                } else {
+                    open_imported()
+                }
+                .ok();
+                // A switch to continuous recording can leave an empty motion
+                // index. Prefer existing imported events on first entry only.
+                if !footage
+                    && !cfg.motion_only
+                    && selected.is_none()
+                    && use_native
+                    && imported
+                    && archive.as_ref().is_none_or(|a| a.events.is_empty())
+                {
+                    if let Ok(previous) = open_imported() {
+                        if !previous.events.is_empty() {
+                            archive = Some(previous);
+                            use_native = false;
+                        }
+                    }
+                }
+                let reader = archive.as_ref().filter(|_| use_native).and_then(|a| {
+                    Archive::motion_reader(&cfg)
+                        .ok()
+                        .filter(|reader| a.same_archive(reader))
+                });
+                let previews = reader.is_some() || (!use_native && thumbnails.is_some());
+                // A page change can leave at most one in-flight decode.
+                // Reject extra requests until the worker is ready again.
+                let (requests, jobs) = mpsc::sync_channel::<Request>(0);
+                let response = Self {
+                    archive,
+                    native,
+                    imported,
+                    use_native,
+                    requests: previews.then_some(requests),
+                };
+                if send.send(response).is_err() || !previews {
+                    return;
+                }
+                while let Ok(job) = jobs.recv() {
+                    let thumbnail = if let Some(reader) = &reader {
+                        let cam = &cfg.camera[job.event.camera];
+                        reader
+                            .preview(cam, &job.event)
+                            .ok()
+                            .and_then(|file| decode(&file, cam))
+                    } else {
+                        thumbnails
+                            .as_ref()
+                            .zip(job.event.thumbnail.as_deref())
+                            .and_then(|(root, path)| root.load(path))
+                    };
+                    if let Some(thumbnail) = thumbnail {
+                        let _ = job.reply.send(thumbnail);
+                    }
+                }
+            });
+        result
+    }
+}
+
+// Use the verified open descriptor throughout. PAUSED prerolls one frame.
+// A single software decoder avoids competing for the wall's NVDEC sessions.
+fn decode(file: &File, cam: &Camera) -> Option<Thumbnail> {
+    let decoder = match cam.codec.as_str() {
+        "h264" => "h264parse name=parsed ! avdec_h264",
+        "h265" => "h265parse name=parsed ! avdec_h265",
+        _ => return None,
+    };
+    let square = if cam.force_square_pixels {
+        "capssetter caps=\"video/x-raw,pixel-aspect-ratio=(fraction)1/1\" !"
+    } else {
+        ""
+    };
+    let pipeline = gst::parse_launch(&format!(
+        "filesrc name=input ! qtdemux name=demux demux.video_0 ! {decoder} max-threads=1 ! {square} \
+         videoscale add-borders=true ! video/x-raw,width={WIDTH},height={HEIGHT},pixel-aspect-ratio=1/1 ! \
+         videoconvert ! video/x-raw,format=RGB ! fakesink name=frame"
+    )).ok()?.downcast::<gst::Pipeline>().ok()?;
+    pipeline
+        .by_name("input")?
+        .set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
+    // Older clips may begin with frames that depend on a missing keyframe.
+    kestrel_wall::stream::wait_for_keyframe(&pipeline.by_name("parsed")?).ok()?;
+    let frame = pipeline.by_name("frame")?;
+    let rgb = (|| {
+        pipeline.set_state(gst::State::Paused).ok()?;
+        let (result, current, _) = pipeline.state(gst::ClockTime::from_seconds(2));
+        if result.is_err() || current != gst::State::Paused {
+            return None;
+        }
+        let sample = frame.property::<Option<gst::Sample>>("last-sample")?;
+        let data = sample.buffer()?.map_readable().ok()?;
+        (data.len() == (HEIGHT * STRIDE) as usize).then(|| Thumbnail {
+            pixels: glib::Bytes::from_owned(data.to_vec()),
+            alpha: false,
+            width: WIDTH,
+            height: HEIGHT,
+            stride: STRIDE,
+        })
+    })();
+    let _ = pipeline.set_state(gst::State::Null);
+    rgb
+}
+
+struct Slot {
+    row: i32,
+    key: usize,
+    image: gtk::Image,
+}
+
+#[derive(Default)]
+pub(super) struct Previews {
+    requests: Option<SyncSender<Request>>,
+    waiting: Vec<Slot>,
+    pending: Option<(Slot, Receiver<Thumbnail>)>,
+    cache: VecDeque<(usize, Pixbuf)>,
+}
+
+impl Previews {
+    pub fn new(scan: &mut Scan) -> Self {
+        Self {
+            requests: scan.requests.take(),
+            ..Self::default()
+        }
+    }
+
+    pub fn change_page(&mut self) {
+        self.waiting.clear();
+        self.pending.take();
+    }
+
+    pub fn image(&mut self, row: usize, key: usize, imported: bool) -> Option<gtk::Image> {
+        self.requests.as_ref()?;
+        let image = crate::widgets::icon("camera", 18);
+        if imported {
+            image.set_size_request(IMPORT_SIZE, IMPORT_SIZE);
+        } else {
+            image.set_size_request(WIDTH, HEIGHT);
+        }
+        if let Some((_, buf)) = self.cache.iter().find(|(index, _)| *index == key) {
+            image.set_from_pixbuf(Some(buf));
+        } else {
+            self.waiting.push(Slot {
+                row: row as i32,
+                key,
+                image: image.clone(),
+            });
+        }
+        Some(image)
+    }
+
+    /// Keep the fast timer active only while visible previews need work.
+    pub fn tick(
+        &mut self,
+        list: &gtk::ListBox,
+        scroll: &gtk::Adjustment,
+        archive: &Archive,
+    ) -> bool {
+        let Some(queue) = &self.requests else {
+            return false;
+        };
+        if let Some((slot, reply)) = self.pending.take() {
+            match reply.try_recv() {
+                Ok(thumbnail) => {
+                    let buf = thumbnail.pixbuf();
+                    slot.image.set_from_pixbuf(Some(&buf));
+                    if self.cache.len() == CACHE {
+                        self.cache.pop_front();
+                    }
+                    self.cache.push_back((slot.key, buf));
+                }
+                Err(TryRecvError::Empty) => {
+                    self.pending = Some((slot, reply));
+                    return true;
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        let top = scroll.value();
+        let bottom = top + scroll.page_size();
+        let Some(index) = self.waiting.iter().position(|slot| {
+            list.row_at_index(slot.row).is_some_and(|row| {
+                let bounds = row.allocation();
+                (bounds.y() as f64) < bottom && (bounds.y() + bounds.height()) as f64 > top
+            })
+        }) else {
+            return false;
+        };
+        let slot = &self.waiting[index];
+        let (reply, result) = mpsc::sync_channel(1);
+        let request = Request {
+            event: archive.events[slot.key].clone(),
+            reply,
+        };
+        match queue.try_send(request) {
+            Ok(()) => self.pending = Some((self.waiting.remove(index), result)),
+            Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                self.waiting.clear();
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{ensure, Result};
+    use std::{fs, path::Path, time::Duration};
+
+    #[test]
+    fn imported_thumbnails_are_loaded_on_demand_with_alpha_and_aspect() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(temp.path().to_owned());
+        cfg.thumbnails = cfg.recordings.clone();
+        cfg.archive_db = Some(temp.path().join("import.db"));
+        rusqlite::Connection::open(temp.path().join("import.db"))?.execute_batch(
+            "CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES ('abc','gate','person',10,20);",
+        )?;
+        fs::create_dir(temp.path().join("gate"))?;
+        let path = temp.path().join("gate/abc.webp");
+        fs::write(&path, [])?;
+        let scan = Scan::start(&cfg, false, None).recv_timeout(Duration::from_secs(5))?;
+        let event = scan.archive.unwrap().events.remove(0);
+        let queue = scan.requests.unwrap();
+        let request = || {
+            let (reply, result) = mpsc::sync_channel(1);
+            queue
+                .send(Request {
+                    event: event.clone(),
+                    reply,
+                })
+                .unwrap();
+            result.recv_timeout(Duration::from_secs(5))
+        };
+        assert!(matches!(
+            request(),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        // Save a PNG by content so the test only depends on the default loader.
+        let source = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 112, 56).unwrap();
+        source.fill(0xff000080);
+        source.savev(&path, "png", &[])?;
+        let buf = request()?.pixbuf();
+        assert_eq!((buf.width(), buf.height()), (IMPORT_SIZE, IMPORT_SIZE / 2));
+        assert!(buf.has_alpha());
+        assert_eq!(&buf.read_pixel_bytes()[..4], &[255, 0, 0, 128]);
+        let other = temp.path().join("other.png");
+        fs::rename(&path, &other)?;
+        std::os::unix::fs::symlink(other, &path)?;
+        assert!(matches!(
+            request(),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_mode_initially_prefers_imports_to_an_empty_motion_index() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        cfg.recordings = Some(temp.path().to_owned());
+        let imported = temp.path().join("import.db");
+        cfg.archive_db = Some(imported.clone());
+        rusqlite::Connection::open(imported)?.execute_batch(
+            "CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES ('abc','gate','person',10,20)",
+        )?;
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch("CREATE TABLE motion_events(camera,start_time,end_time)")?;
+        let scan = |cfg: &Config, selected| {
+            Scan::start(cfg, false, selected).recv_timeout(Duration::from_secs(5))
+        };
+        let initial = scan(&cfg, None)?;
+        assert!(initial.native && initial.imported && !initial.use_native);
+        assert_eq!(initial.archive.unwrap().events[0].label, "person");
+        assert!(scan(&cfg, Some(true))?.use_native);
+        cfg.motion_only = true;
+        assert!(scan(&cfg, None)?.use_native);
+        cfg.motion_only = false;
+        db.execute_batch("INSERT INTO motion_events VALUES ('gate',100,110)")?;
+        assert!(scan(&cfg, None)?.use_native);
+        assert!(!scan(&cfg, Some(false))?.use_native);
+        Ok(())
+    }
+
+    fn fixture(path: &Path, codec: &str, mid_group: bool) -> Result<()> {
+        let encoder = if codec == "h265" {
+            "x265enc option-string=pools=none:frame-threads=1"
+        } else {
+            "x264enc threads=1"
+        };
+        let pipeline = gst::parse_launch(&format!(
+            "videotestsrc num-buffers=8 pattern=white ! video/x-raw,format=I420,width=160,height=120 ! \
+             {encoder} key-int-max=5 tune=zerolatency speed-preset=ultrafast ! \
+             {codec}parse name=parsed ! mp4mux ! filesink name=file"
+        ))?.downcast::<gst::Pipeline>().unwrap();
+        if mid_group {
+            // Reproduce an older recording that started between keyframes.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let first = AtomicBool::new(true);
+            pipeline
+                .by_name("parsed")
+                .unwrap()
+                .static_pad("src")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    if first.swap(false, Ordering::Relaxed) {
+                        gst::PadProbeReturn::Drop
+                    } else {
+                        gst::PadProbeReturn::Remove
+                    }
+                })
+                .unwrap();
+        }
+        pipeline
+            .by_name("file")
+            .unwrap()
+            .set_property("location", path.to_str().unwrap());
+        pipeline.set_state(gst::State::Playing)?;
+        let result = pipeline.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(6),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        pipeline.set_state(gst::State::Null)?;
+        ensure!(result.is_some_and(|msg| msg.type_() == gst::MessageType::Eos));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_skips_undecodable_leading_delta_frames() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        for cam in &cfg.camera {
+            let path = temp.path().join(format!("{}.mp4", cam.id));
+            fixture(&path, &cam.codec, true)?;
+            let rgb = decode(&File::open(path)?, cam)
+                .expect("missing keyframe preview")
+                .pixels;
+            let center = (HEIGHT / 2 * STRIDE + STRIDE / 2) as usize;
+            assert!(rgb[center] > 220, "{} preview rendered gray", cam.codec);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_previews_decode_both_codecs_without_writing_images() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        cfg.camera[0].force_square_pixels = true;
+        let index = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        index.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             CREATE VIEW motion_events AS SELECT camera,MIN(start_time) AS start_time,
+             MAX(end_time) AS end_time FROM recordings GROUP BY camera;",
+        )?;
+        fs::write(temp.path().join("damaged.mp4"), b"truncated")?;
+        for cam in &cfg.camera {
+            let name = format!("{}.mp4", cam.id);
+            fixture(&temp.path().join(&name), &cam.codec, false)?;
+            index.execute(
+                "INSERT INTO recordings VALUES (?1,'damaged.mp4',100,110),(?1,?2,110,120)",
+                (&cam.id, name),
+            )?;
+        }
+        drop(index);
+        let scan = Scan::start(&cfg, false, None).recv_timeout(Duration::from_secs(5))?;
+        assert!(scan.use_native);
+        let archive = scan.archive.unwrap();
+        let worker = scan.requests.unwrap();
+        assert_eq!(archive.events.len(), 2);
+        for event in archive.events {
+            let (reply, result) = mpsc::sync_channel(1);
+            worker.send(Request { event, reply }).unwrap();
+            let rgb = result.recv_timeout(Duration::from_secs(5))?.pixels;
+            assert_eq!(rgb.len(), (HEIGHT * STRIDE) as usize);
+            // The 4:3 source is fully visible with black bars beside it.
+            let center = (HEIGHT / 2 * STRIDE) as usize;
+            assert!(rgb[center] < 16);
+            assert!(rgb[center + STRIDE as usize / 2] > 220);
+            assert!(rgb[center + STRIDE as usize - 1] < 16);
+        }
+        assert_eq!(fs::read_dir(temp.path())?.count(), 4);
+        Ok(())
+    }
+}

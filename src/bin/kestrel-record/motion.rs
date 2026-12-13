@@ -1,15 +1,16 @@
 //! Motion analysis runs on a low-resolution branch of the same camera stream.
-//! Unselected, compressed fragments live in a private, memory-backed directory.
-use super::Camera;
+//! Unselected fragments have no directory entries and disappear on process exit.
+use super::{publish::Publisher, Camera};
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::zones::{self, Settings};
 use nix::sys::statfs::{statfs, TMPFS_MAGIC};
-use rusqlite::Connection;
+
 use std::{
-    collections::VecDeque,
-    fs,
-    path::{Path, PathBuf},
+    collections::{HashMap, VecDeque},
+    fs::File,
+    os::fd::AsRawFd,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,12 +18,17 @@ use std::{
 const BEFORE: f64 = 5.;
 const AFTER: f64 = 10.;
 const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
+// Bound fragments retained outside the writer, even on a burst of unusually
+// short segments. Give the writer time to drain during the six-second EOS wait.
+const MAX_WAITING: usize = 4;
+const WRITER_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Detector {
     previous: Vec<u8>,
     changed: bool,
     hits: VecDeque<f64>,
     last_frame: Option<Instant>,
+    last_motion: Option<u64>,
     settings: Settings,
     mask: Vec<bool>,
     threshold: usize,
@@ -36,6 +42,7 @@ impl Default for Detector {
             changed: false,
             hits: VecDeque::new(),
             last_frame: None,
+            last_motion: None,
             mask: vec![true; PIXELS],
             threshold: settings.threshold(),
             settings,
@@ -88,6 +95,7 @@ impl Detector {
         let changed = count == self.threshold;
         if changed && self.changed {
             self.hits.push_back(time);
+            self.last_motion = Some(super::now() as u64);
             if self.hits.len() > 2048 {
                 self.hits.pop_front();
             }
@@ -124,25 +132,55 @@ pub(super) struct Segment {
     pub end: f64,
 }
 
+type Buffers = Arc<Mutex<HashMap<PathBuf, (File, PathBuf)>>>;
+
+struct Pending {
+    closed: Instant,
+    retry_since: Option<Instant>,
+    start: f64,
+    segment: Segment,
+    file: File,
+}
+
 pub(super) struct Motion {
-    pub buffer: tempfile::TempDir,
-    output: PathBuf,
+    buffers: Buffers,
     detector: Arc<Mutex<Detector>>,
-    waiting: VecDeque<(Instant, f64, Segment)>,
-    invalid_settings: bool,
+    waiting: VecDeque<Pending>,
 }
 
 impl Motion {
-    pub fn attach(sink: &gst::Element, output: &Path) -> Result<Self> {
+    pub fn attach(
+        sink: &gst::Element,
+        writer: &gst::Element,
+        stem: String,
+        settings: &Settings,
+    ) -> Result<Self> {
         let ram = glib::user_runtime_dir();
         ensure!(
             statfs(&ram)?.filesystem_type() == TMPFS_MAGIC,
             "Motion buffering requires a tmpfs runtime directory"
         );
-        let buffer = tempfile::Builder::new()
-            .prefix("kestrel-buffer-")
-            .tempdir_in(ram)?;
-        let detector = Arc::new(Mutex::new(Detector::default()));
+        // splitmuxsink needs a location string for each new sink. Hold the file
+        // open until the matching closed message and pass ownership to the writer.
+        // If allocation fails, force an open error instead of a disk fallback.
+        let buffers = Buffers::default();
+        let open = buffers.clone();
+        const INVALID: &str = "/dev/null/missing-motion-buffer";
+        writer.set_property("location", INVALID);
+        writer.connect("format-location", false, move |args| {
+            let allocate = || {
+                let index = args.get(1)?.get::<u32>().ok()?;
+                let file = tempfile::tempfile_in(&ram).ok()?;
+                let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+                let name = PathBuf::from(format!("{stem}-{index:08}.part"));
+                open.lock().ok()?.insert(PathBuf::from(&path), (file, name));
+                Some(path)
+            };
+            Some(allocate().unwrap_or_else(|| INVALID.to_owned()).to_value())
+        });
+        let mut d = Detector::default();
+        d.configure(settings.clone());
+        let detector = Arc::new(Mutex::new(d));
         let state = detector.clone();
         sink.static_pad("sink")
             .context("Missing detector input")?
@@ -154,55 +192,109 @@ impl Motion {
             })
             .context("Could not attach motion detector")?;
         Ok(Self {
-            buffer,
-            output: output.to_owned(),
+            buffers,
             detector,
             waiting: VecDeque::new(),
-            invalid_settings: false,
         })
     }
 
-    pub fn reload(&mut self, config: &Path, cam: &Camera) {
-        match zones::load(&zones::settings_path(config, &cam.id)) {
-            Ok(settings) => {
-                if let Ok(mut d) = self.detector.lock() {
-                    d.configure(settings);
-                }
-                self.invalid_settings = false;
-            }
-            Err(_) => {
-                if !self.invalid_settings {
-                    eprintln!(
-                        "{}: invalid motion zones, keeping previous settings",
-                        cam.id
-                    );
-                }
-                self.invalid_settings = true;
-            }
+    pub fn configure(&self, settings: &Settings) {
+        if let Ok(mut d) = self.detector.lock() {
+            d.configure(settings.clone());
         }
     }
 
-    pub fn push(&mut self, start: f64, segment: Segment) {
-        self.waiting.push_back((Instant::now(), start, segment));
+    pub fn push(&mut self, start: f64, mut segment: Segment) -> Result<()> {
+        ensure!(
+            self.waiting.len() < MAX_WAITING,
+            "Motion buffer full. Check storage performance."
+        );
+        let (file, name) = self
+            .buffers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Motion buffer failed"))?
+            .remove(&segment.path)
+            .context("Missing motion fragment")?;
+        segment.path = name;
+        self.waiting.push_back(Pending {
+            closed: Instant::now(),
+            retry_since: None,
+            start,
+            segment,
+            file,
+        });
+        Ok(())
     }
 
-    pub fn flush(&mut self, db: &Connection, cam: &Camera, root: &Path, drain: bool) -> Result<()> {
-        while let Some((closed, start, seg)) = self.waiting.front() {
-            let hit = self
-                .detector
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Motion detector failed"))?
-                .overlaps(*start, start + (seg.end - seg.start));
-            if !hit && !drain && closed.elapsed().as_secs_f64() < BEFORE {
-                break;
+    pub fn pending(&self) -> bool {
+        !self.waiting.is_empty() || self.buffers.lock().map_or(true, |open| !open.is_empty())
+    }
+
+    pub fn flush(
+        &mut self,
+        writer: &Publisher,
+        camera: &Camera,
+        draining: bool,
+        eos: bool,
+    ) -> Result<()> {
+        self.flush_to(draining, eos, |segment, file| {
+            writer.save(camera, segment, file)
+        })
+    }
+
+    fn flush_to(
+        &mut self,
+        draining: bool,
+        eos: bool,
+        mut enqueue: impl FnMut(Segment, File) -> Result<Option<(Segment, File)>>,
+    ) -> Result<()> {
+        let mut i = 0;
+        while let Some(front) = self.waiting.get(i) {
+            // A selected clip stays selected while waiting for a writer slot.
+            let hit = front.retry_since.is_some()
+                || self
+                    .detector
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Motion detector failed"))?
+                    .overlaps(
+                        front.start,
+                        front.start + (front.segment.end - front.segment.start),
+                    );
+            // A muxer can finish before the decoder has delivered its final
+            // frames. Hold that clip without blocking later confirmed hits.
+            if !hit && !eos && (draining || front.closed.elapsed().as_secs_f64() < BEFORE) {
+                i += 1;
+                continue;
             }
+            let mut clip = self.waiting.remove(i).context("Missing buffered clip")?;
             if hit {
-                super::events::save(db, &self.output, root, cam, seg)?;
+                if let Some((segment, file)) = enqueue(clip.segment, clip.file)? {
+                    clip.segment = segment;
+                    clip.file = file;
+                    let elapsed = clip.retry_since.get_or_insert_with(Instant::now).elapsed();
+                    self.waiting.insert(i, clip);
+                    ensure!(
+                        elapsed < WRITER_TIMEOUT,
+                        "Motion writer backlog timed out. Check storage performance."
+                    );
+                    break;
+                }
             }
-            fs::remove_file(&seg.path)?;
-            self.waiting.pop_front();
         }
         Ok(())
+    }
+
+    pub fn status(&self) -> (kestrel_wall::activity::State, Option<u64>) {
+        use kestrel_wall::activity::State;
+        let Ok(d) = self.detector.lock() else {
+            return (State::Stalled, None);
+        };
+        let state = match d.last_frame {
+            Some(at) if at.elapsed() > Duration::from_secs(5) => State::Stalled,
+            Some(_) => State::Watching,
+            None => State::Connecting,
+        };
+        (state, d.last_motion)
     }
 
     pub fn healthy(&self, since: Instant) -> bool {
@@ -215,6 +307,75 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending(start: f64) -> Result<Pending> {
+        Ok(Pending {
+            closed: Instant::now(),
+            retry_since: None,
+            start,
+            segment: Segment {
+                path: format!("synthetic-{start}.part").into(),
+                start: start + 100.,
+                end: start + 110.,
+            },
+            file: tempfile::tempfile()?,
+        })
+    }
+
+    #[test]
+    fn a_selected_clip_survives_backpressure_and_drain_until_accepted() -> Result<()> {
+        let selected = pending(20.)?;
+        let fd = selected.file.as_raw_fd();
+        let mut motion = Motion {
+            buffers: Buffers::default(),
+            detector: Arc::default(),
+            waiting: VecDeque::from([pending(0.)?, selected]),
+        };
+        motion.detector.lock().unwrap().hits.push_back(22.);
+        // The earlier clip still awaits decoder EOS. It must not hold up
+        // the later confirmed hit, even if fragments close out of order.
+        motion.flush_to(true, false, |segment, file| {
+            assert_eq!(file.as_raw_fd(), fd);
+            Ok(Some((segment, file)))
+        })?;
+        assert!(motion.waiting[1].retry_since.is_some());
+        // Selection is sticky even if the detector no longer retains the hit.
+        motion.detector.lock().unwrap().hits.clear();
+        motion.flush_to(true, true, |segment, file| Ok(Some((segment, file))))?;
+        assert_eq!(motion.waiting.len(), 1);
+        assert!(motion.pending());
+        let mut saved = Vec::new();
+        motion.flush_to(true, true, |segment, file| {
+            saved.push((segment.start, file.as_raw_fd()));
+            Ok(None)
+        })?;
+        assert_eq!(saved, [(120., fd)]);
+        assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_backpressure_is_bounded_and_never_reports_a_clean_drain() -> Result<()> {
+        let mut clip = pending(0.)?;
+        clip.retry_since = Some(Instant::now() - WRITER_TIMEOUT);
+        let mut motion = Motion {
+            buffers: Buffers::default(),
+            detector: Arc::default(),
+            waiting: VecDeque::from([clip]),
+        };
+        let err = motion
+            .flush_to(true, true, |segment, file| Ok(Some((segment, file))))
+            .unwrap_err();
+        assert!(err.to_string().contains("backlog timed out"));
+        assert!(motion.pending());
+        for i in 1..MAX_WAITING {
+            motion.waiting.push_back(pending(i as f64)?);
+        }
+        let error = motion.push(50., pending(50.)?.segment).unwrap_err();
+        assert!(error.to_string().contains("buffer full"));
+        assert_eq!(motion.waiting.len(), MAX_WAITING);
+        Ok(())
+    }
 
     #[test]
     fn exclusion_wins_and_edits_keep_prior_hits() {

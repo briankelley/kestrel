@@ -2,7 +2,7 @@
 //! its original framing and the recorder only sees a new mask after Save.
 use crate::widgets::*;
 use gtk::{cairo, gdk, prelude::*, Button, Label};
-use kestrel_wall::zones::{self, Settings, Zone};
+use kestrel_wall::zones::{self, SaveOutcome, Settings, Zone};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -58,13 +58,43 @@ fn rect((x, y): Point, (u, v): Point, exclude: bool) -> Zone {
 #[derive(Default)]
 struct Draft {
     path: PathBuf,
+    original: Settings,
     settings: Settings,
     history: Vec<Vec<Zone>>,
     drag: Option<(Point, Point)>,
     invalid_file: bool,
+    outcome: Option<SaveOutcome>,
 }
 
 impl Draft {
+    fn load(path: PathBuf) -> Self {
+        let loaded = zones::load(&path);
+        let invalid_file = loaded.is_err();
+        let settings = loaded.unwrap_or_default();
+        Self {
+            path,
+            original: settings.clone(),
+            settings,
+            invalid_file,
+            ..Self::default()
+        }
+    }
+
+    fn save(&mut self) -> anyhow::Result<SaveOutcome> {
+        anyhow::ensure!(!self.invalid_file, "Invalid motion settings file");
+        if self.outcome == Some(SaveOutcome::Conflict) {
+            return Ok(SaveOutcome::Conflict);
+        }
+        let outcome = zones::save_checked(&self.path, &self.original, &self.settings)?;
+        self.outcome = Some(outcome);
+        if outcome == SaveOutcome::VisibleNotSynced {
+            // The rename already succeeded. A retry must compare against the
+            // newly visible settings and still detect another writer.
+            self.original.clone_from(&self.settings);
+        }
+        Ok(outcome)
+    }
+
     fn remember(&mut self) {
         if self.history.len() >= 64 {
             self.history.remove(0);
@@ -159,7 +189,8 @@ impl Editor {
         panel.add(&line);
         let sensitivity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1., 100., 1.);
         sensitivity.set_draw_value(false);
-        sensitivity.set_can_focus(false);
+        sensitivity.set_can_focus(true);
+        sensitivity.set_tooltip_text(Some("Sensitivity  (← →)"));
         sensitivity.set_round_digits(0);
         panel.add(&sensitivity);
         panel.add(&copy(
@@ -183,6 +214,9 @@ impl Editor {
             "Close without saving  (Esc)",
         );
         let save = button("check", "Save zones", "Apply to this camera  (Ctrl+S)");
+        for control in [&close, &watch, &ignore, &undo, &clear, &cancel, &save] {
+            control.set_can_focus(true);
+        }
         class(&save, "primary");
         buttons.add(&cancel);
         spacer(&buttons);
@@ -284,23 +318,22 @@ impl Editor {
     }
 
     pub fn open(&self, name: &str, path: PathBuf) {
-        let loaded = zones::load(&path);
-        let invalid_file = loaded.is_err();
-        let settings = loaded.unwrap_or_default();
-        let sensitivity = settings.sensitivity;
-        *self.draft.borrow_mut() = Draft {
-            settings,
-            invalid_file,
-            path,
-            ..Default::default()
-        };
+        let draft = Draft::load(path);
+        let sensitivity = draft.settings.sensitivity;
+        *self.draft.borrow_mut() = draft;
         self.title.set_text(name);
+        if !self.sample {
+            self.cancel.set_label("Cancel");
+            self.cancel
+                .set_tooltip_text(Some("Close without saving  (Esc)"));
+        }
         self.sensitivity.set_value(sensitivity as f64);
         self.aspect.set(None);
         self.panel.show();
         self.surface.show();
         self.tool(false);
         self.refresh();
+        self.sensitivity.grab_focus();
     }
 
     pub fn close(&self) {
@@ -311,7 +344,7 @@ impl Editor {
     }
 
     pub fn commit(&self) -> bool {
-        let d = self.draft.borrow();
+        let mut d = self.draft.borrow_mut();
         if self.sample || d.invalid_file {
             return false;
         }
@@ -319,12 +352,25 @@ impl Editor {
             self.feedback.set_text(&error.to_string());
             return false;
         }
-        if zones::save(&d.path, &d.settings).is_err() {
-            self.feedback
-                .set_text("Could not save zones. Check the settings directory.");
-            return false;
+        let result = d.save();
+        drop(d);
+        match result {
+            Ok(SaveOutcome::Saved) => true,
+            Ok(outcome) => {
+                if outcome == SaveOutcome::VisibleNotSynced {
+                    self.cancel.set_label("Close");
+                    self.cancel
+                        .set_tooltip_text(Some("Close this editor  (Esc)"));
+                }
+                self.refresh();
+                false
+            }
+            Err(_) => {
+                self.feedback
+                    .set_text("Could not save zones. Check the settings directory.");
+                false
+            }
         }
-        true
     }
 
     pub fn set_aspect(&self, aspect: Option<f64>) {
@@ -370,6 +416,8 @@ impl Editor {
         self.clear.set_sensitive(!zones.is_empty());
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
+        } else if d.outcome == Some(SaveOutcome::Conflict) {
+            "Settings changed or another save is in progress. Nothing was written. Reopen Motion zones to reload."
         } else if self.aspect.get().is_none() {
             "Waiting for the camera image…"
         } else if coverage == 0. {
@@ -377,7 +425,11 @@ impl Editor {
         } else {
             ""
         };
-        self.feedback.set_text(warning);
+        self.feedback.set_text(if warning.is_empty() && d.outcome == Some(SaveOutcome::VisibleNotSynced) {
+            "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry."
+        } else {
+            warning
+        });
         self.save.set_sensitive(!self.sample && warning.is_empty());
         self.surface.queue_draw();
     }
@@ -484,6 +536,27 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_drafts_cannot_replace_changes_from_another_editor() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("zones/gate.toml");
+        let mut first = Draft::load(path.clone());
+        let mut other = Draft::load(path.clone());
+        first.settings.sensitivity = 24;
+        other.settings.sensitivity = 75;
+        assert_eq!(other.save()?, SaveOutcome::Saved);
+        assert_eq!(first.save()?, SaveOutcome::Conflict);
+        assert_eq!(zones::load(&path)?, other.settings);
+        let mut reopened = Draft::load(path.clone());
+        assert_eq!(reopened.original, other.settings);
+        reopened.settings.sensitivity = 60;
+        assert_eq!(reopened.save()?, SaveOutcome::Saved);
+        assert_eq!(first.save()?, SaveOutcome::Conflict);
+        assert_eq!(zones::load(&path)?, reopened.settings);
+        Ok(())
+    }
+
     #[test]
     fn bars_are_outside_the_editor_and_drags_clamp_to_the_picture() {
         let f = Frame::fit((1000, 800), 2.).unwrap();

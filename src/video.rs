@@ -162,7 +162,7 @@ impl Feed {
             format!("avdec_{codec} ! videoconvert ! {transform}gtksink")
         };
         let description = format!(
-            "{input} ! {codec}parse ! {decode} name=output sync={} enable-last-sample=false",
+            "{input} ! {codec}parse name=parsed ! {decode} name=output sync={} enable-last-sample=false",
             file.is_some()
         );
         let pipeline = match gst::parse_launch(&description) {
@@ -179,6 +179,9 @@ impl Feed {
             source.set_property("location", location);
         } else {
             kestrel_wall::stream::configure(&source, config, cam);
+            kestrel_wall::stream::wait_for_keyframe(
+                &pipeline.by_name("parsed").context("Missing parser")?,
+            )?;
         }
         let sink = pipeline.by_name("output").context("No video widget")?;
         if cam.force_square_pixels {
@@ -247,7 +250,7 @@ impl Feed {
     }
     pub fn start(&mut self) {
         self.last = Instant::now();
-        if self.pipeline.set_state(gst::State::Playing).is_err() {
+        if kestrel_wall::stream::play(&self.pipeline).is_err() {
             self.state = Health::Failed;
         }
     }

@@ -33,6 +33,7 @@ pub fn divider() -> gtk::Separator {
 pub fn icon(name: &str, size: i32) -> Image {
     let d = match name {
         "wall" => "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+        "bell" => "M6 10a6 6 0 0 1 12 0v4l2 3H4l2-3v-4M10 20a2.5 2.5 0 0 0 4 0M12 2v2",
         "events" => "M3 12a9 9 0 1 0 2.2-6M3 3v5h5M12 7v5l3 2",
         "expand" => "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
         "shrink" => "M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5",

@@ -1,10 +1,11 @@
 use anyhow::{ensure, Context, Result};
 use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -39,6 +40,11 @@ pub struct Camera {
     /// Ignore incorrect pixel aspect metadata on this camera during display.
     #[serde(default)]
     pub force_square_pixels: bool,
+}
+
+/// Match the exact configured stream without recording its URL in the journal.
+pub fn stream_identity(cam: &Camera) -> String {
+    format!("{:x}", Sha256::digest(cam.url.as_bytes()))
 }
 
 impl Config {
@@ -195,6 +201,29 @@ pub struct Clip {
     pub start: f64,
     pub end: f64,
     identity: Metadata,
+    journal: Option<MotionKey>,
+}
+
+#[derive(Clone)]
+struct MotionKey {
+    path: String,
+    camera: String,
+    source: Option<String>,
+}
+
+#[derive(PartialEq)]
+struct StreamScope {
+    camera: String,
+    source: String,
+}
+
+impl StreamScope {
+    fn new(cam: &Camera) -> Self {
+        Self {
+            camera: cam.id.clone(),
+            source: stream_identity(cam),
+        }
+    }
 }
 
 pub struct Archive {
@@ -202,6 +231,8 @@ pub struct Archive {
     root: PathBuf,
     directory: File,
     native: bool,
+    motion_listing: bool,
+    stream: Option<StreamScope>,
     pub events: Vec<Event>,
 }
 
@@ -209,6 +240,32 @@ enum Listing {
     Imported,
     Motion,
     Footage,
+}
+
+/// Group adjacent published clips exactly as in the recorder's motion view.
+/// SQLite cannot push a camera restriction through both window functions.
+/// The web query binds both camera (?2) and source (?3) before either window
+/// runs. Other streams must never extend or join this stream's events.
+pub fn motion_events_sql(scoped: bool) -> String {
+    let filter = if scoped {
+        "AND m.camera=?2 AND EXISTS (
+            SELECT 1 FROM motion_origins o WHERE o.path=m.path AND o.source=?3)
+         AND EXISTS (SELECT 1 FROM recordings r WHERE r.path=m.path AND r.camera=m.camera
+            AND r.start_time=m.start_time AND r.end_time=m.end_time)"
+    } else {
+        ""
+    };
+    format!(
+        "WITH cuts AS (
+            SELECT camera,start_time,end_time, CASE WHEN start_time <= LAG(end_time) OVER
+                (PARTITION BY camera ORDER BY start_time) + 1.0 THEN 0 ELSE 1 END AS new_event
+            FROM motion_clips m WHERE state=1 {filter}
+         ), numbered AS (
+            SELECT *, SUM(new_event) OVER (PARTITION BY camera ORDER BY start_time) AS batch FROM cuts
+         )
+         SELECT camera, MIN(start_time) AS start_time, MAX(end_time) AS end_time
+         FROM numbered GROUP BY camera,batch"
+    )
 }
 
 impl Archive {
@@ -248,44 +305,149 @@ impl Archive {
     }
 
     pub fn motion(cfg: &Config) -> Result<Self> {
-        Self::read(cfg, true, Listing::Motion)
+        Self::read(cfg, true, Listing::Motion, None)
+    }
+
+    /// Apply the camera restriction before the result limit. Busy cameras
+    /// must not push a quieter camera's history out of its own event list.
+    pub fn camera_events(cfg: &Config, native: bool, camera: usize, limit: usize) -> Result<Self> {
+        let cam = cfg.camera.get(camera).context("Missing camera")?;
+        let listing = if native {
+            Listing::Motion
+        } else {
+            Listing::Imported
+        };
+        Self::read(cfg, native, listing, Some((cam, limit)))
+    }
+
+    pub fn same_archive(&self, other: &Self) -> bool {
+        let id = |dir: &File| dir.metadata().map(|m| (m.dev(), m.ino()));
+        self.native == other.native
+            && matches!((id(&self.directory), id(&other.directory)), (Ok(a), Ok(b)) if a == b)
+    }
+
+    /// Open a read-only handle for targeted lookups without scanning all events.
+    pub fn motion_reader(cfg: &Config) -> Result<Self> {
+        let (root, directory, db) = Self::native_index(cfg)?;
+        Ok(Self {
+            db,
+            root,
+            directory,
+            native: true,
+            motion_listing: true,
+            stream: None,
+            events: Vec::new(),
+        })
+    }
+
+    /// Recreate the web catalog's scope for each range request. Desktop
+    /// readers deliberately retain access to pre-origin recordings.
+    pub fn stream_reader(cfg: &Config, camera: usize) -> Result<Self> {
+        let cam = cfg.camera.get(camera).context("Missing camera")?;
+        let mut archive = Self::motion_reader(cfg)?;
+        archive.stream = Some(StreamScope::new(cam));
+        Ok(archive)
+    }
+
+    /// Byte-range requests only need the pinned archive and the selected clip.
+    pub fn imported_reader(cfg: &Config) -> Result<Self> {
+        let root = cfg
+            .recordings
+            .as_ref()
+            .context("No media directory")?
+            .canonicalize()?;
+        let directory = File::open(&root)?;
+        let index = cfg.archive_db.as_ref().context("No archive")?;
+        let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self {
+            db,
+            root,
+            directory,
+            native: false,
+            motion_listing: false,
+            stream: None,
+            events: Vec::new(),
+        })
+    }
+
+    /// Inspect the first twenty seconds. The second segment's keyframe
+    /// usually clears motion pre-roll.
+    pub fn preview(&self, cam: &Camera, event: &Event) -> Result<File> {
+        ensure!(self.native, "Native archive required");
+        let until = event
+            .start
+            .saturating_add(20)
+            .min(event.end.max(event.start.saturating_add(1)));
+        let motion = event.label == "motion";
+        let clips = self.query_clips(cam, event.start, until, true, motion)?;
+        let clip = if motion {
+            clips.get(1).or_else(|| clips.first())
+        } else {
+            clips.first()
+        };
+        self.open_clip(clip.context("Preview unavailable")?)
     }
 
     pub fn open(cfg: &Config) -> Result<Self> {
-        Self::read(cfg, false, Listing::Imported)
+        Self::read(cfg, false, Listing::Imported, None)
     }
     pub fn footage(cfg: &Config, native: bool) -> Result<Self> {
-        Self::read(cfg, native, Listing::Footage)
+        Self::read(cfg, native, Listing::Footage, None)
     }
-    fn read(cfg: &Config, native: bool, listing: Listing) -> Result<Self> {
-        let (root, directory, db) = if native {
-            Self::native_index(cfg)?
+    fn read(
+        cfg: &Config,
+        native: bool,
+        listing: Listing,
+        scope: Option<(&Camera, usize)>,
+    ) -> Result<Self> {
+        let mut archive = if native {
+            Self::motion_reader(cfg)?
         } else {
-            let root = cfg
-                .recordings
-                .as_ref()
-                .context("No media directory")?
-                .canonicalize()?;
-            let directory = File::open(&root)?;
-            let index = cfg.archive_db.as_ref().context("No archive")?;
-            let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            (root, directory, db)
+            Self::imported_reader(cfg)?
         };
-        let thumbs = cfg.thumbnails.as_ref().and_then(|p| p.canonicalize().ok());
+        archive.motion_listing = matches!(listing, Listing::Motion);
+        if native {
+            archive.stream = scope.map(|(cam, _)| StreamScope::new(cam));
+        }
+        let thumbs = cfg
+            .thumbnails
+            .as_ref()
+            .filter(|_| scope.is_none() && matches!(listing, Listing::Imported))
+            .and_then(|p| p.canonicalize().ok());
+        let filter = if scope.is_some() {
+            "WHERE camera=?2"
+        } else {
+            ""
+        };
         let sql = match listing {
-            Listing::Motion => "SELECT camera,'motion', CAST(start_time AS INTEGER), CAST(end_time + 0.999 AS INTEGER),NULL
-                 FROM motion_events ORDER BY start_time DESC LIMIT 5000",
+            Listing::Motion => {
+                let source = if archive.stream.is_some() {
+                    if !archive.has_table("motion_clips")? || !archive.has_table("motion_origins")? {
+                        return Ok(archive);
+                    }
+                    format!("({})", motion_events_sql(true))
+                } else {
+                    "motion_events".to_owned()
+                };
+                format!("SELECT camera,'motion', CAST(start_time AS INTEGER), CAST(end_time + 0.999 AS INTEGER),NULL
+                 FROM {source} {filter} ORDER BY start_time DESC LIMIT ?1")
+            }
             Listing::Footage =>
             "SELECT camera,'footage',CAST(MIN(start_time) AS INTEGER),CAST(MAX(end_time) AS INTEGER),NULL
              FROM recordings GROUP BY camera, CAST(start_time/300 AS INTEGER)
-             ORDER BY MIN(start_time) DESC LIMIT 5000",
-            Listing::Imported => "SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id
-             FROM event ORDER BY start_time DESC LIMIT 5000"
+             ORDER BY MIN(start_time) DESC LIMIT ?1".to_owned(),
+            Listing::Imported => format!("SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id
+             FROM event {filter} ORDER BY start_time DESC LIMIT ?1")
         };
-        let mut events = Vec::new();
         {
-            let mut stmt = db.prepare(sql)?;
-            let mut rows = stmt.query([])?;
+            let mut stmt = archive.db.prepare(&sql)?;
+            let mut rows = match (scope, &archive.stream) {
+                (Some((_, limit)), Some(stream)) => {
+                    stmt.query((limit, &stream.camera, &stream.source))?
+                }
+                (Some((cam, limit)), None) => stmt.query((limit, &cam.id))?,
+                (None, _) => stmt.query([5000])?,
+            };
             while let Some(r) = rows.next()? {
                 let key: String = r.get(0)?;
                 if let Some(camera) = cfg.camera.iter().position(|c| c.id == key) {
@@ -298,7 +460,7 @@ impl Archive {
                             .ok()?;
                         path.starts_with(base).then_some(path)
                     });
-                    events.push(Event {
+                    archive.events.push(Event {
                         camera,
                         label: r.get(1)?,
                         start: r.get(2)?,
@@ -308,29 +470,78 @@ impl Archive {
                 }
             }
         }
-        Ok(Self {
-            db,
-            root,
-            directory,
-            native,
-            events,
-        })
+        Ok(archive)
     }
     /// Use the same pinned directory for listing, playback and later seeks.
     fn open_media(&self, path: &Path, flags: OFlag) -> Result<File> {
         let relative = path.strip_prefix(&self.root)?;
-        let mut resolve = ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS;
+        let mut resolve = ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_MAGICLINKS;
         if self.native {
-            resolve |= ResolveFlag::RESOLVE_NO_XDEV;
+            resolve |= ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS;
         }
         let how = OpenHow::new()
             .flags(flags | OFlag::O_CLOEXEC)
             .resolve(resolve);
-        Ok(File::from(openat2(&self.directory, relative, how)?))
+        let file = File::from(openat2(&self.directory, relative, how)?);
+        if !self.native {
+            // Relative links may point to another MP4 below the pinned directory.
+            // Check the resolved descriptor, never the configured directory name.
+            let target = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            ensure!(
+                target.extension().is_some_and(|e| e == "mp4"),
+                "Invalid imported clip"
+            );
+        }
+        Ok(file)
+    }
+
+    // A store can contain both continuous and journaled recordings. A missing
+    // row may be continuous. A mismatched or pending row must never be played.
+    fn published(&self, key: &MotionKey, clip: &Clip, file: &Metadata) -> Result<Option<bool>> {
+        // Check origin and publication together, including on every reopen.
+        // The desktop query must also work before motion_origins exists.
+        let origin = if key.source.is_some() {
+            "EXISTS(SELECT 1 FROM motion_origins o WHERE o.path=m.path AND o.source=?8)"
+        } else {
+            "?8 IS NULL"
+        };
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT state=1 AND camera=?2 AND start_time=?3 AND end_time=?4
+                AND bytes=?5 AND inode=?6 AND modified=?7
+                AND EXISTS(SELECT 1 FROM recordings r WHERE r.path=m.path AND r.camera=m.camera
+                           AND r.start_time=m.start_time AND r.end_time=m.end_time)
+                AND {origin}
+             FROM motion_clips m WHERE path=?1",
+        ))?;
+        let stamp = format!("{}-{}", file.mtime(), file.mtime_nsec());
+        Ok(stmt
+            .query_row(
+                (
+                    &key.path,
+                    &key.camera,
+                    clip.start,
+                    clip.end,
+                    file.len(),
+                    file.ino(),
+                    stamp,
+                    &key.source,
+                ),
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// A later mount or file replacement cannot redirect a cached result.
     pub fn open_clip(&self, clip: &Clip) -> Result<File> {
+        if let Some(stream) = &self.stream {
+            ensure!(
+                clip.journal
+                    .as_ref()
+                    .is_some_and(|key| key.camera == stream.camera
+                        && key.source.as_ref() == Some(&stream.source)),
+                "Clip does not belong to this stream"
+            );
+        }
         let file = self.open_media(&clip.path, OFlag::O_RDONLY | OFlag::O_NONBLOCK)?;
         let now = file.metadata()?;
         let original = &clip.identity;
@@ -342,40 +553,80 @@ impl Archive {
                 && now.modified()? == original.modified()?,
             "Recording changed after lookup"
         );
+        if let Some(key) = &clip.journal {
+            ensure!(
+                self.native && self.published(key, clip, &now)? == Some(true),
+                "Motion clip is no longer published"
+            );
+        }
         Ok(file)
     }
     pub fn clips(&self, cam: &Camera, from: i64, to: i64) -> Result<Vec<Clip>> {
-        self.query_clips(cam, from, to, false)
+        self.query_clips(cam, from, to, false, self.motion_listing)
+    }
+    /// Native events begin at MIN(start_time) of their own clips. Restrict
+    /// the indexed range to that point unless the time window cuts a clip.
+    /// Imported events may always start during a recording.
+    pub fn event_tail(&self, cam: &Camera, event: &Event, seconds: i64) -> Result<Vec<Clip>> {
+        let from = event.start.max(event.end.saturating_sub(seconds));
+        let grouped = self.motion_listing && from == event.start;
+        self.query_clips(cam, from, event.end, grouped, self.motion_listing)
     }
     pub fn group(&self, cam: &Camera, event: &Event) -> Result<Vec<Clip>> {
         let from = event.start.div_euclid(300) * 300;
-        self.query_clips(cam, from, from + 300, true)
+        self.query_clips(cam, from, from + 300, true, false)
     }
-    fn query_clips(&self, cam: &Camera, from: i64, to: i64, grouped: bool) -> Result<Vec<Clip>> {
+    fn has_table(&self, name: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+            [name],
+            |row| row.get(0),
+        )?)
+    }
+    fn query_clips(
+        &self,
+        cam: &Camera,
+        from: i64,
+        to: i64,
+        grouped: bool,
+        motion: bool,
+    ) -> Result<Vec<Clip>> {
+        let journal = self.native && self.has_table("motion_clips")?;
+        if let Some(stream) = &self.stream {
+            ensure!(*stream == StreamScope::new(cam), "Unexpected camera stream");
+            if !journal || !self.has_table("motion_origins")? {
+                return Ok(Vec::new());
+            }
+        }
         // In the library each segment belongs to exactly one five-minute group.
         // Events need every overlapping segment, including one already in progress.
-        let sql = if grouped {
-            "SELECT path,start_time,end_time FROM recordings
-             WHERE camera=?1 AND start_time>=?2 AND start_time<?3 ORDER BY start_time"
+        let lower = if grouped {
+            "r.start_time>=?2"
         } else {
-            "SELECT path,start_time,end_time FROM recordings
-             WHERE camera=?1 AND end_time>?2 AND start_time<?3 ORDER BY start_time"
+            "r.end_time>?2"
         };
-        let mut query = self.db.prepare(sql)?;
-        let mut rows = query.query((&cam.id, from, to))?;
+        let filter = if self.stream.is_some() {
+            "AND EXISTS (SELECT 1 FROM motion_clips m JOIN motion_origins o ON o.path=m.path
+                WHERE m.path=r.path AND m.camera=r.camera AND m.state=1 AND o.source=?4
+                AND m.start_time=r.start_time AND m.end_time=r.end_time)"
+        } else {
+            ""
+        };
+        let mut query = self.db.prepare_cached(&format!(
+            "SELECT r.path,r.start_time,r.end_time FROM recordings r
+             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 {filter} ORDER BY r.start_time"
+        ))?;
+        let mut rows = match &self.stream {
+            Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
+            None => query.query((&cam.id, from, to))?,
+        };
         let mut clips = Vec::new();
         while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let rel = Path::new(&path)
+            let indexed: String = row.get(0)?;
+            let rel = Path::new(&indexed)
                 .strip_prefix("/media/frigate/recordings")
-                .unwrap_or(Path::new(&path));
-            let mut path = self.root.join(rel);
-            if !self.native {
-                let Ok(resolved) = path.canonicalize() else {
-                    continue;
-                };
-                path = resolved;
-            }
+                .unwrap_or(Path::new(&indexed));
+            let path = self.root.join(rel);
             let start: f64 = row.get(1)?;
             let end: f64 = row.get(2)?;
             if !start.is_finite()
@@ -389,14 +640,29 @@ impl Archive {
                 continue;
             };
             let identity = file.metadata()?;
-            if identity.is_file() {
-                clips.push(Clip {
-                    path,
-                    start,
-                    end,
-                    identity,
-                });
+            if !identity.is_file() {
+                continue;
             }
+            let mut clip = Clip {
+                path,
+                start,
+                end,
+                identity,
+                journal: None,
+            };
+            if journal {
+                let key = MotionKey {
+                    path: indexed,
+                    camera: cam.id.clone(),
+                    source: self.stream.as_ref().map(|scope| scope.source.clone()),
+                };
+                match self.published(&key, &clip, &clip.identity)? {
+                    Some(true) => clip.journal = Some(key),
+                    None if !motion && self.stream.is_none() => {}
+                    _ => continue,
+                }
+            }
+            clips.push(clip);
         }
         Ok(clips)
     }
@@ -419,6 +685,266 @@ impl Archive {
 mod tests {
     use super::*;
     use std::{fs, io, os::unix::fs::symlink};
+
+    #[test]
+    fn scoped_motion_uses_the_same_boundaries_and_filters_before_limiting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(&format!(
+            "CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state);
+             CREATE VIEW motion_events AS {};
+             INSERT INTO motion_clips VALUES
+               ('gate',0,1,1),('gate',10.2,20.2,1),('gate',21.2,31.2,1),
+               ('gate',31.2,41.2,0),('gate',41.2,51.2,1),('gate',52,62,2),
+               ('garage',12,23,1),('garage',55,65,1),('garage',75,85,1);
+             ALTER TABLE motion_clips ADD COLUMN path TEXT;
+             UPDATE motion_clips SET path=rowid;
+             CREATE TABLE recordings AS SELECT * FROM motion_clips;
+             CREATE TABLE motion_origins(path TEXT PRIMARY KEY, source TEXT NOT NULL);",
+            motion_events_sql(false)
+        ))?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,?1 FROM motion_clips",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        let all = Archive::motion(&cfg)?;
+        let each = Archive::camera_events(&cfg, true, 0, 2)?;
+        let bounds = |e: &Event| (e.camera, e.start, e.end);
+        let expected = all
+            .events
+            .iter()
+            .filter(|e| e.camera == 0)
+            .take(2)
+            .map(bounds)
+            .collect::<Vec<_>>();
+        assert_eq!(expected, [(0, 41, 52), (0, 10, 32)]);
+        assert_eq!(each.events.iter().map(bounds).collect::<Vec<_>>(), expected);
+        assert!(Archive::camera_events(&cfg, true, 2, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn web_motion_binds_each_camera_and_source_before_grouping_and_on_reopen() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let gate = &cfg.camera[0];
+        let mut changed = cfg.clone();
+        changed.camera[0].url.push_str("?replacement");
+        let replacement = &changed.camera[0];
+        assert_eq!(
+            stream_identity(gate),
+            "e23bd7164c8d2a24c54c62b9d8d38d985f7ca658d083104095d06cce05af4530"
+        );
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(&format!(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera TEXT,start_time REAL,end_time REAL,
+                bytes INTEGER,inode INTEGER,modified TEXT,state INTEGER);
+             CREATE TABLE recordings(camera TEXT,path TEXT PRIMARY KEY,start_time REAL,end_time REAL,bytes);
+             CREATE VIEW motion_events AS {};",
+            motion_events_sql(false)
+        ))?;
+        for (name, camera, start) in [
+            ("first.mp4", gate, 100),
+            ("legacy.mp4", gate, 110),
+            ("second.mp4", gate, 120),
+            ("other.mp4", replacement, 100),
+            ("garage.mp4", &cfg.camera[1], 100),
+        ] {
+            let path = temp.path().join(name);
+            fs::write(&path, name)?;
+            let info = path.metadata()?;
+            let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+            db.execute(
+                "INSERT INTO motion_clips VALUES(?1,?2,?3,?3+10,?4,?5,?6,1)",
+                (name, &camera.id, start, info.len(), info.ino(), stamp),
+            )?;
+        }
+        db.execute_batch(
+            "INSERT INTO recordings SELECT camera,path,start_time,end_time,bytes FROM motion_clips",
+        )?;
+        let catalog = |cfg: &Config| Archive::camera_events(cfg, true, 0, 50);
+        // A pre-migration database and clips without a binding remain desktop-only.
+        assert!(catalog(&cfg)?.events.is_empty());
+        db.execute_batch(
+            "CREATE TABLE motion_origins(path TEXT PRIMARY KEY,source TEXT NOT NULL)",
+        )?;
+        assert!(catalog(&cfg)?.events.is_empty());
+        for (name, camera) in [
+            ("first.mp4", gate),
+            ("second.mp4", gate),
+            ("other.mp4", replacement),
+            ("garage.mp4", &cfg.camera[1]),
+        ] {
+            db.execute(
+                "INSERT INTO motion_origins VALUES(?1,?2)",
+                (name, stream_identity(camera)),
+            )?;
+        }
+        let desktop = Archive::motion(&cfg)?;
+        let local = desktop.clips(gate, 100, 130)?;
+        assert_eq!(local.len(), 4);
+        let web = catalog(&cfg)?;
+        let bounds = web
+            .events
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>();
+        assert_eq!(bounds, [(120, 130), (100, 110)]);
+        let visible = web.event_tail(gate, &web.events[1], 3600)?;
+        assert_eq!(visible.len(), 1);
+        let clip = &visible[0];
+        assert_eq!(io::read_to_string(web.open_clip(clip)?)?, "first.mp4");
+        assert!(web.open_clip(&local[0]).is_err());
+        assert!(web.clips(replacement, 100, 130).is_err());
+        let other = catalog(&changed)?;
+        assert_eq!(other.events.len(), 1);
+        let other_clips = other.clips(replacement, 100, 130)?;
+        assert_eq!(other_clips.len(), 1);
+        assert_eq!(
+            io::read_to_string(other.open_clip(&other_clips[0])?)?,
+            "other.mp4"
+        );
+        assert!(Archive::stream_reader(&changed, 0)?
+            .open_clip(clip)
+            .is_err());
+        assert!(Archive::stream_reader(&cfg, 1)?.open_clip(clip).is_err());
+        let reader = Archive::stream_reader(&cfg, 0)?;
+        assert!(reader.open_clip(clip).is_ok());
+        db.execute(
+            "UPDATE motion_origins SET source=?1 WHERE path='first.mp4'",
+            [stream_identity(replacement)],
+        )?;
+        assert!(reader.open_clip(clip).is_err());
+        assert!(web.clips(gate, 100, 110)?.is_empty());
+        assert_eq!(catalog(&cfg)?.events.len(), 1);
+        db.execute_batch(
+            "DELETE FROM motion_origins WHERE path='other.mp4';
+                          UPDATE motion_clips SET state=2 WHERE path='second.mp4'",
+        )?;
+        assert!(other.open_clip(&other_clips[0]).is_err());
+        assert!(catalog(&cfg)?.events.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn motion_identity_is_verified_at_lookup_and_when_reopened() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time REAL,end_time REAL,bytes);
+             CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera,start_time REAL,end_time REAL,
+                 bytes INTEGER,inode INTEGER,modified TEXT,state INTEGER);
+             CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM motion_clips WHERE state=1;
+             INSERT INTO recordings VALUES('gate','continuous.mp4',109.0,119.0,4);"
+        )?;
+        fs::write(temp.path().join("continuous.mp4"), b"also")?;
+        let path = temp.path().join("motion-a.mp4");
+        fs::write(&path, b"first")?;
+        let meta = path.metadata()?;
+        let stamp = format!("{}-{}", meta.mtime(), meta.mtime_nsec());
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'gate',100.25,110.25,5,?2,?3,1)",
+            (path.to_str().unwrap(), meta.ino(), stamp),
+        )?;
+        db.execute_batch(
+            "INSERT INTO recordings SELECT camera,path,start_time,end_time,bytes FROM motion_clips;
+             CREATE TEMP TABLE original AS SELECT * FROM motion_clips;",
+        )?;
+        let motion = Archive::motion(&cfg)?;
+        let web = Archive::motion_reader(&cfg)?;
+        let footage = Archive::footage(&cfg, true)?;
+        let cam = &cfg.camera[0];
+        let event = &motion.events[0];
+        let lookup = || motion.clips(cam, event.start, event.end);
+        let clips = lookup()?;
+        // A continuous clip overlapping the same time range belongs only in Recordings.
+        assert_eq!(clips.len(), 1);
+        assert_eq!(motion.event_tail(cam, event, 3600)?.len(), 1);
+        // A time cap cutting across a clip must retain its leading overlap.
+        assert_eq!(motion.event_tail(cam, event, 4)?.len(), 1);
+        assert_eq!(footage.group(cam, &footage.events[0])?.len(), 2);
+        assert_eq!(io::read_to_string(web.open_clip(&clips[0])?)?, "first");
+        assert_eq!(io::read_to_string(web.preview(cam, event)?)?, "first");
+        for change in [
+            "state=0",
+            "state=2",
+            "bytes=4",
+            "modified='old'",
+            "inode=inode+1",
+            "camera='garage'",
+            "start_time=101",
+            "end_time=112",
+        ] {
+            db.execute_batch(&format!("UPDATE motion_clips SET {change}"))?;
+            assert!(lookup()?.is_empty(), "{change}");
+            assert!(web.open_clip(&clips[0]).is_err(), "{change}");
+            assert!(web.preview(cam, event).is_err(), "{change}");
+            assert_eq!(footage.group(cam, &footage.events[0])?.len(), 1);
+            db.execute_batch("INSERT OR REPLACE INTO motion_clips SELECT * FROM original")?;
+        }
+        for change in [
+            "DELETE FROM motion_clips",
+            "UPDATE recordings SET camera='garage'",
+        ] {
+            db.execute_batch(change)?;
+            assert!(lookup()?.is_empty());
+            assert!(web.open_clip(&clips[0]).is_err());
+            db.execute_batch(
+                "INSERT OR REPLACE INTO motion_clips SELECT * FROM original;
+                              UPDATE recordings SET camera='gate'",
+            )?;
+        }
+        // An unrelated file was already present at the first lookup by a new reader.
+        fs::rename(&path, temp.path().join("original.mp4"))?;
+        fs::write(&path, b"other")?;
+        File::open(&path)?.set_modified(meta.modified()?)?;
+        let fresh = Archive::motion(&cfg)?;
+        assert!(fresh.clips(cam, event.start, event.end)?.is_empty());
+        assert!(fresh.preview(cam, event).is_err());
+        assert!(web.open_clip(&clips[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn imported_lookups_follow_only_contained_links_in_the_original_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("recordings");
+        fs::create_dir(&root)?;
+        fs::write(root.join("first.mp4"), b"first")?;
+        fs::write(root.join("second.mp4"), b"wrong")?;
+        fs::write(root.join("other.txt"), b"private")?;
+        symlink("first.mp4", root.join("alias.mp4"))?;
+        symlink("other.txt", root.join("invalid.mp4"))?;
+        let index = temp.path().join("import.db");
+        Connection::open(&index)?.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             CREATE TABLE event(id,camera,label,start_time,end_time);
+             CREATE TABLE motion_clips(unrelated);
+             INSERT INTO recordings VALUES
+                 ('gate','/media/frigate/recordings/first.mp4',100,110),
+                 ('gate','alias.mp4',110,120),
+                 ('gate','invalid.mp4',120,130);",
+        )?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(root.clone());
+        cfg.archive_db = Some(index);
+        let archive = Archive::open(&cfg)?;
+        fs::rename(&root, temp.path().join("original"))?;
+        fs::create_dir(&root)?;
+        symlink("second.mp4", root.join("first.mp4"))?;
+        fs::write(root.join("second.mp4"), b"wrong")?;
+        let clips = archive.clips(&cfg.camera[0], 100, 130)?;
+        assert_eq!(clips.len(), 2);
+        for clip in clips {
+            assert_eq!(io::read_to_string(archive.open_clip(&clip)?)?, "first");
+        }
+        Ok(())
+    }
 
     #[test]
     fn retained_motion_survives_switching_to_continuous_recording() -> Result<()> {

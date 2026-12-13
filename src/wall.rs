@@ -1,4 +1,6 @@
-use crate::{model::*, video::*, widgets::*, zone_editor::Editor, Screen, ScreenMode};
+use crate::{
+    model::*, monitor::Monitor, video::*, widgets::*, zone_editor::Editor, Screen, ScreenMode,
+};
 use gtk::{gdk, prelude::*, Align, Box as BoxUi, Button, Label};
 use std::{
     cell::{Cell, RefCell},
@@ -7,10 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
 struct ViewSettings {
     balanced: bool,
     labels: bool,
+    #[serde(default)]
+    alerts: Vec<String>,
 }
 
 struct Tile {
@@ -269,7 +273,7 @@ impl Wall {
         }
         self.editor.open(
             &cam.name,
-            kestrel_wall::zones::settings_path(&self.config_path, &cam.id),
+            kestrel_wall::zones::camera_path(&self.config_path, cam),
         );
     }
 
@@ -322,11 +326,24 @@ impl Wall {
                 .set_visible(self.labels.get() && !t.waiting.is_visible());
         }
     }
-    pub fn restore_view(&self, path: &Path) {
+    pub fn highlight(&self, index: usize, active: bool) {
+        if let Some(t) = self.tiles.borrow().get(index) {
+            let style = t.badge.style_context();
+            if active {
+                style.add_class("motion")
+            } else {
+                style.remove_class("motion")
+            }
+        }
+    }
+    pub fn restore_view(&self, path: &Path, monitor: Option<&Monitor>) {
         let Ok(data) = std::fs::read_to_string(path) else {
             return;
         };
         if let Ok(view) = toml::from_str::<ViewSettings>(&data) {
+            if let Some(m) = monitor {
+                m.restore(&view.alerts);
+            }
             if self.balanced.get() != view.balanced {
                 self.toggle_layout();
             }
@@ -335,20 +352,33 @@ impl Wall {
             }
         }
     }
-    pub fn save_view(&self, path: &Path) {
-        let data = format!(
-            "balanced = {}\nlabels = {}\n",
-            self.balanced.get(),
-            self.labels.get()
-        );
-        if std::fs::read_to_string(path).as_ref().ok() == Some(&data) {
+    pub fn save_view(&self, path: &Path, monitor: Option<&Monitor>) {
+        use std::io::Write;
+        let previous = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|data| toml::from_str::<ViewSettings>(&data).ok());
+        let alerts = monitor.map(Monitor::enabled).unwrap_or_else(|| {
+            previous
+                .as_ref()
+                .map(|p| p.alerts.clone())
+                .unwrap_or_default()
+        });
+        let view = ViewSettings {
+            balanced: self.balanced.get(),
+            labels: self.labels.get(),
+            alerts,
+        };
+        if previous.as_ref() == Some(&view) {
             return;
         }
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&temp, data)
-            .and_then(|_| std::fs::rename(&temp, path))
-            .is_err()
-        {
+        let save = || -> anyhow::Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+            tmp.write_all(toml::to_string(&view)?.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path)?;
+            Ok(())
+        };
+        if save().is_err() {
             eprintln!("Could not save display preferences");
         }
     }

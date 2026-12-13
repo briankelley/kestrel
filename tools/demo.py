@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Run the wall or exercise recording against local synthetic video."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import tomllib
 
 import gi
 
@@ -69,10 +71,12 @@ def write_config(root, port, motion=False):
 def zone_fixture(cfg, enable=False):
     directory = cfg.with_name(cfg.name + ".motion-zones")
     directory.mkdir(mode=0o700, exist_ok=True)
+    cameras = tomllib.loads(cfg.read_text())["camera"]
     for i in range(4):
         # 0 and 1 watch only the still area until live reload. 2 and 3
         # permanently exclude all moving pixels. 4 to 7 use the default mask.
-        path = directory / f"sim{i}.toml"
+        key = hashlib.sha256(cameras[i]["url"].encode()).hexdigest()[:32]
+        path = directory / f"sim{i}-{key}.toml"
         tmp = path.with_suffix(".tmp")
         x = "0.0" if enable or i >= 2 else "0.625"
         width = "0.625" if i >= 2 else "0.375"
@@ -106,10 +110,12 @@ def verify(store, motion=False, zones=False):
     for camera, path, duration, size in media:
         assert size == Path(path).stat().st_size
         info = json.loads(subprocess.check_output([
-            "ffprobe", "-v", "error", "-show_entries", "stream=codec_name,duration",
+            "ffprobe", "-v", "error", "-read_intervals", "%+#1",
+            "-show_entries", "stream=codec_name,duration:packet=flags",
             "-of", "json", path,
         ]))
         [stream] = info["streams"]
+        assert info["packets"][0]["flags"].startswith("K"), "Clip starts before a keyframe"
         assert stream["codec_name"] == ("hevc" if int(camera[3:]) % 2 else "h264")
         assert duration > 0 and abs(float(stream["duration"]) - duration) < 0.6
     print(f"Verified {len(media)} MP4 clips from {len(triggered)} of {COUNT} cameras. No unfinished files.")

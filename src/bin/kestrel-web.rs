@@ -1,0 +1,591 @@
+//! Optional loopback web companion. No remote bind, implicit users or control
+//! of the recorder. All camera resources go through the same permission check.
+#[path = "kestrel-web/access.rs"]
+mod access;
+#[path = "kestrel-web/compat.rs"]
+mod compat;
+#[path = "kestrel-web/media.rs"]
+mod media;
+#[path = "kestrel-web/preview.rs"]
+mod preview;
+
+use anyhow::{bail, ensure, Context, Result};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, MatchedPath, Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use kestrel_wall::{
+    activity,
+    model::{Archive, Config},
+    zones,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex, Semaphore};
+
+const HELP: &str = "Usage: kestrel-web [CONFIG] [--port 8976] [--sample]
+       kestrel-web [CONFIG] --issue NAME --key-out NEW_FILE [--live IDS] [--events IDS] [--zones IDS]
+       kestrel-web [CONFIG] --revoke NAME
+
+Use comma-separated camera IDs or '*' for all currently configured cameras.
+Grant --live to an account before granting --zones on the same camera.
+Restart the web companion to load new grants. Revocations apply on the next request.
+The server listens on 127.0.0.1 only. Sample mode reads the imported archive and never writes zones.";
+
+#[derive(Default)]
+struct Args {
+    path: Option<PathBuf>,
+    sample: bool,
+    port: Option<u16>,
+    issue: Option<String>,
+    revoke: Option<String>,
+    output: Option<PathBuf>,
+    rights: [String; 3],
+}
+
+impl Args {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>> {
+        let mut opts = Args::default();
+        while let Some(arg) = args.next() {
+            let mut value = || {
+                args.next()
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .context("Missing option value")
+            };
+            match arg.as_str() {
+                "-h" | "--help" => return Ok(None),
+                "--port" if opts.port.is_none() => opts.port = Some(value()?.parse()?),
+                "--sample" if !opts.sample => opts.sample = true,
+                "--issue" if opts.issue.is_none() => opts.issue = Some(value()?),
+                "--revoke" if opts.revoke.is_none() => opts.revoke = Some(value()?),
+                "--key-out" if opts.output.is_none() => opts.output = Some(value()?.into()),
+                "--live" if opts.rights[0].is_empty() => opts.rights[0] = value()?,
+                "--events" if opts.rights[1].is_empty() => opts.rights[1] = value()?,
+                "--zones" if opts.rights[2].is_empty() => opts.rights[2] = value()?,
+                s if !s.starts_with('-') && opts.path.is_none() => opts.path = Some(s.into()),
+                _ => bail!("Unknown or duplicate option. See --help"),
+            }
+        }
+        ensure!(
+            opts.issue.is_none() || opts.revoke.is_none(),
+            "Choose one account action"
+        );
+        ensure!(
+            opts.issue.is_some() == opts.output.is_some(),
+            "Use --issue together with --key-out"
+        );
+        ensure!(
+            opts.issue.is_some() || opts.rights.iter().all(String::is_empty),
+            "Use permission options with --issue"
+        );
+        ensure!(
+            (!opts.sample && opts.port.is_none())
+                || (opts.issue.is_none() && opts.revoke.is_none()),
+            "Account changes and serving are separate operations"
+        );
+        Ok(Some(opts))
+    }
+}
+
+struct App {
+    config: Arc<Config>,
+    zone_paths: Vec<PathBuf>,
+    zone_epoch: [u8; 16],
+    sample: bool,
+    port: u16,
+    access: access::Access,
+    activity: Option<activity::Address>,
+    status_cache: Arc<Mutex<Option<CachedStatus>>>,
+    previews: preview::Previews,
+    catalog: media::Catalog,
+    readers: Arc<Semaphore>,
+}
+type Shared = Arc<App>;
+type WebResult<T> = Result<T, StatusCode>;
+
+struct CachedStatus {
+    read_at: Instant,
+    snapshot: Option<activity::Snapshot>,
+}
+
+#[derive(Clone, Copy)]
+enum Permission {
+    Live,
+    Events,
+    Zones,
+}
+
+impl App {
+    // Cache both success and failure, never a previous good sample on failure.
+    // An owned lock keeps even abandoned requests to one recorder read at a time.
+    async fn snapshot(&self) -> WebResult<activity::Snapshot> {
+        let address = self.activity.clone().ok_or(StatusCode::NOT_FOUND)?;
+        let mut cache = self
+            .status_cache
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        if let Some(entry) = cache
+            .as_ref()
+            .filter(|s| s.read_at.elapsed() < Duration::from_secs(1))
+        {
+            return entry
+                .snapshot
+                .clone()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        tokio::task::spawn_blocking(move || {
+            let snapshot = address.snapshot().ok();
+            *cache = Some(CachedStatus {
+                read_at: Instant::now(),
+                snapshot: snapshot.clone(),
+            });
+            snapshot
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    // Scope validators to this server's camera assignments without including
+    // stream URLs, file paths or their hashes in anything sent to browsers.
+    fn zone_snapshot(&self, index: usize) -> WebResult<(zones::Settings, String)> {
+        let current = zones::load(&self.zone_paths[index]).map_err(|_| StatusCode::CONFLICT)?;
+        let bytes = serde_json::to_vec(&(self.zone_epoch, &self.config.camera[index].id, &current))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok((current, format!("\"{:x}\"", Sha256::digest(bytes))))
+    }
+
+    fn authorize(
+        &self,
+        profile: &access::Profile,
+        id: &str,
+        right: Permission,
+    ) -> WebResult<usize> {
+        let allowed = match right {
+            Permission::Live => profile.live.iter().any(|i| i == id),
+            Permission::Events => profile.events.iter().any(|i| i == id),
+            Permission::Zones => !self.sample && profile.zones.iter().any(|i| i == id),
+        };
+        if !allowed {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        self.config
+            .camera
+            .iter()
+            .position(|cam| cam.id == id)
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+}
+
+fn trusted_request(app: &App, req: &Request) -> bool {
+    let h = req.headers();
+    let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port) {
+        return false;
+    }
+    if let Some(value) = h.get("sec-fetch-site") {
+        if value != "same-origin" && value != "none" {
+            return false;
+        }
+    }
+    match h.get(header::ORIGIN) {
+        Some(origin) => origin == format!("http://{host}").as_str(),
+        None => req.method() == Method::GET || req.method() == Method::HEAD,
+    }
+}
+
+async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    let mut res = if trusted_request(&app, &req) {
+        next.run(req).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    };
+    let headers = res.headers_mut();
+    for (name,value) in [
+        ("cache-control","private, no-store"),
+        ("x-content-type-options","nosniff"),
+        ("referrer-policy","no-referrer"),
+        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; media-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+        ("cross-origin-resource-policy","same-origin"),
+        ("permissions-policy","camera=(), microphone=(), geolocation=()"),
+    ]{headers.insert(name,HeaderValue::from_static(value));}
+    res
+}
+
+async fn authenticate(
+    State(app): State<Shared>,
+    mut req: Request,
+    next: Next,
+) -> WebResult<Response> {
+    let headers = req.headers().clone();
+    let profile = tokio::task::spawn_blocking(move || app.access.user(&headers).cloned())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    req.extensions_mut().insert(profile);
+    Ok(next.run(req).await)
+}
+
+async fn login(
+    State(app): State<Shared>,
+    Json(data): Json<access::Credentials>,
+) -> WebResult<Response> {
+    let cookie = tokio::task::spawn_blocking(move || app.access.login(data))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+}
+
+async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    app.access.logout(&headers);
+    (
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, access::DELETE_COOKIE)],
+    )
+        .into_response()
+}
+
+async fn cameras(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+) -> Json<Value> {
+    let items: Vec<_> = app
+        .config
+        .camera
+        .iter()
+        .filter_map(|cam| {
+            let live = user.live.contains(&cam.id);
+            let events = user.events.contains(&cam.id);
+            (live || events).then(|| {
+                json!({"id":cam.id, "name":cam.name,"live":live,"events":events,
+            "zones":!app.sample && user.zones.contains(&cam.id)})
+            })
+        })
+        .collect();
+    Json(json!({
+        "username": user.username,
+        "cameras": items,
+        "sample": app.sample,
+        "motion_only": !app.sample && !user.live.is_empty() && app.config.motion_only,
+    }))
+}
+
+// Keep live-only grants limited to a brief indication. Recording is the
+// continuous mode, where motion detection is inactive.
+fn motion_ms(status: &activity::CameraStatus, now: u64) -> u64 {
+    if status.state != activity::State::Watching {
+        return 0;
+    }
+    status
+        .last_motion
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .and_then(|start| now.checked_sub(start))
+        .map_or(0, |age| 8000u64.saturating_sub(age))
+}
+
+async fn activity(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+) -> WebResult<Json<Value>> {
+    if user.live.is_empty() || app.sample {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let snapshot = app.snapshot().await?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .as_millis() as u64;
+    // Filter after the shared read, on every request. Explicitly select fields
+    // so future recorder diagnostics cannot accidentally cross this boundary.
+    let items: Vec<_> = app
+        .config
+        .camera
+        .iter()
+        .zip(&snapshot.cameras)
+        .filter(|(cam, _)| user.live.contains(&cam.id))
+        .map(|(cam, status)| {
+            json!({
+                "id": cam.id,
+                "state": status.state,
+                "invalid_zones": status.invalid_zones,
+                "motion_ms": motion_ms(status, now)
+            })
+        })
+        .collect();
+    Ok(Json(json!({"cameras": items})))
+}
+
+async fn jpeg(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+    Path(id): Path<String>,
+) -> WebResult<Response> {
+    let index = app.authorize(&user, &id, Permission::Live)?;
+    match app
+        .previews
+        .jpeg(index)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+        Some(frame) => Ok((
+            [(header::CONTENT_TYPE, "image/jpeg")],
+            Bytes::copy_from_slice(&frame),
+        )
+            .into_response()),
+    }
+}
+
+async fn settings(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+    Path(id): Path<String>,
+) -> WebResult<Response> {
+    let index = app.authorize(&user, &id, Permission::Zones)?;
+    let (current, etag) = tokio::task::spawn_blocking(move || app.zone_snapshot(index))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(([(header::ETAG, etag)], Json(current)).into_response())
+}
+
+async fn set_zones(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<zones::Settings>,
+) -> WebResult<Response> {
+    let index = app.authorize(&user, &id, Permission::Zones)?;
+    if !headers.contains_key(header::IF_MATCH) {
+        return Err(StatusCode::PRECONDITION_REQUIRED);
+    }
+    tokio::task::spawn_blocking(move || {
+        input
+            .validate()
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let (original, etag) = app.zone_snapshot(index)?;
+        // Require exactly one strong tag from the editor's GET. In particular,
+        // If-Match: * must never allow an unconditional overwrite.
+        if !headers.get_all(header::IF_MATCH).iter().eq([etag.as_str()]) {
+            return Err(StatusCode::PRECONDITION_FAILED);
+        }
+        // A native or browser editor may have saved after the read above.
+        match zones::save_checked(&app.zone_paths[index], &original, &input)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        {
+            zones::SaveOutcome::Saved => Ok(StatusCode::NO_CONTENT.into_response()),
+            zones::SaveOutcome::Conflict => Err(StatusCode::CONFLICT),
+            zones::SaveOutcome::VisibleNotSynced => {
+                Ok(Json(json!({"durable": false})).into_response())
+            }
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+async fn events(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+    Path(id): Path<String>,
+) -> WebResult<Json<Value>> {
+    let index = app.authorize(&user, &id, Permission::Events)?;
+    let permit = app
+        .readers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        app.catalog.list(&app.config, index, app.sample)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map(Json)
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn clip(
+    State(app): State<Shared>,
+    Extension(user): Extension<access::Profile>,
+    Path((id, handle)): Path<(String, String)>,
+    route: MatchedPath,
+    headers: HeaderMap,
+) -> WebResult<Response> {
+    let index = app.authorize(&user, &id, Permission::Events)?;
+    let permit = app
+        .readers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let file = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let source = app
+            .catalog
+            .file(&app.config, index, app.sample, &handle)
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        if route.as_str().ends_with("/compatible") {
+            app.catalog
+                .compatible(&app.config.camera[index], &handle, source)
+                .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        } else {
+            Ok(source)
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    media::stream(file, &headers).await
+}
+
+fn routes(app: Shared) -> Router {
+    let private = Router::new()
+        .route("/api/cameras", get(cameras))
+        .route("/api/activity", get(activity))
+        .route("/api/cameras/{id}/preview.jpg", get(jpeg))
+        .route("/api/cameras/{id}/events", get(events))
+        .route("/api/cameras/{id}/clips/{clip}", get(clip))
+        .route("/api/cameras/{id}/clips/{clip}/compatible", get(clip))
+        .route("/api/cameras/{id}/zones", get(settings).put(set_zones))
+        .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
+    Router::new()
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../../web/index.html")) }),
+        )
+        .route(
+            "/kestrel.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../../web/kestrel.css"),
+                )
+            }),
+        )
+        .route(
+            "/kestrel.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/kestrel.js"),
+                )
+            }),
+        )
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .merge(private)
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    let Some(args) = Args::parse(std::env::args().skip(1))? else {
+        println!("{HELP}");
+        return Ok(());
+    };
+    let path = args
+        .path
+        .unwrap_or_else(|| glib::user_config_dir().join("kestrel/cameras.toml"));
+    let dir = access::directory(&path);
+    if let Some(name) = args.revoke {
+        access::revoke(&dir, &name)?;
+        println!("Web access revoked. Delete any saved copy of the old key.");
+        return Ok(());
+    }
+    let cfg = Arc::new(Config::load(&path)?);
+    if let (Some(name), Some(output)) = (args.issue, args.output) {
+        access::issue(&cfg, &dir, &name, &output, &args.rights)?;
+        println!("Web account created. The new private key file is needed to sign in.");
+        return Ok(());
+    }
+    let access = access::Access::load(dir, &cfg)?;
+    let samples = if args.sample {
+        let archive = Archive::open(&cfg)?;
+        Some(
+            cfg.camera
+                .iter()
+                .map(|cam| archive.sample(cam))
+                .collect::<Result<Vec<_>>>()?,
+        )
+    } else {
+        cfg.check_transport()?;
+        None
+    };
+    gst::init()?;
+    let listener =
+        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, args.port.unwrap_or(8976))).await?;
+    let port = listener.local_addr()?.port();
+    let mut zone_epoch = [0; 16];
+    getrandom::fill(&mut zone_epoch).map_err(|_| anyhow::anyhow!("Cannot initialize zone tags"))?;
+    let app = Arc::new(App {
+        previews: preview::Previews::new(cfg.clone(), samples),
+        activity: (!args.sample)
+            .then(|| activity::Address::new(&path, &cfg))
+            .transpose()?,
+        status_cache: Arc::default(),
+        zone_paths: cfg
+            .camera
+            .iter()
+            .map(|cam| zones::camera_path(&path, cam))
+            .collect(),
+        zone_epoch,
+        config: cfg,
+        port,
+        access,
+        sample: args.sample,
+        catalog: media::Catalog::default(),
+        readers: Arc::new(Semaphore::new(4)),
+    });
+    let cache = Arc::downgrade(&app);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            let Some(app) = cache.upgrade() else {
+                break;
+            };
+            app.catalog.reap();
+        }
+    });
+    println!("Kestrel web companion on http://127.0.0.1:{port}/");
+    axum::serve(listener, routes(app)).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_highlights_expire_and_reject_future_timestamps() {
+        let remaining = |last_motion| {
+            motion_ms(
+                &activity::CameraStatus {
+                    state: activity::State::Watching,
+                    last_motion,
+                    invalid_zones: false,
+                },
+                20_500,
+            )
+        };
+        assert_eq!(remaining(None), 0);
+        assert_eq!(remaining(Some(12)), 0);
+        assert_eq!(remaining(Some(13)), 500);
+        assert_eq!(remaining(Some(20)), 7500);
+        assert_eq!(remaining(Some(21)), 0);
+        assert_eq!(remaining(Some(u64::MAX)), 0);
+    }
+}

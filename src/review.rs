@@ -4,7 +4,11 @@ use gtk::{prelude::*, Box as BoxUi, Button, ComboBoxText, Label, ListBox, Orient
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::mpsc::{Receiver, TryRecvError},
 };
+
+mod preview;
+use preview::{Previews, Scan};
 
 const PAGE: usize = 50;
 
@@ -23,6 +27,23 @@ fn title(s: &str) -> String {
 fn stamp(t: f64) -> String {
     let sec = t.max(0.) as i64;
     format!("{:02}:{:02}", sec / 60, sec % 60)
+}
+
+/// New results can move a selection onto a different page. A growing event
+/// keeps its place but needs a fresh clip list before playing its new tail.
+fn refreshed_position(
+    events: &[Event],
+    visible: &[usize],
+    selected: &Event,
+) -> Option<(usize, bool)> {
+    visible.iter().enumerate().find_map(|(row, &id)| {
+        let event = &events[id];
+        (event.start == selected.start
+            && event.camera == selected.camera
+            && event.label == selected.label
+            && event.thumbnail == selected.thumbnail)
+            .then_some((row, event.end == selected.end))
+    })
 }
 
 struct Playback {
@@ -45,6 +66,11 @@ pub struct Review {
     time: Label,
     scale: Scale,
     count: Label,
+    refresh: Button,
+    scanning: RefCell<Option<(Receiver<Scan>, bool)>>,
+    previews: RefCell<Previews>,
+    preview_polling: Cell<bool>,
+    scroll: gtk::Adjustment,
     list: ListBox,
     which: ComboBoxText,
     kind: ComboBoxText,
@@ -77,6 +103,11 @@ impl Review {
         spacer(&line);
         let count = label("", "dim");
         line.add(&count);
+        let refresh = Button::with_label("Refresh");
+        class(&refresh, "outline");
+        refresh.set_can_focus(false);
+        refresh.set_tooltip_text(Some("Check for new recordings  (F5)"));
+        line.add(&refresh);
         head.add(&line);
         let which = ComboBoxText::new();
         which.append_text("All cameras");
@@ -176,6 +207,11 @@ impl Review {
             time,
             scale,
             count,
+            refresh,
+            scanning: RefCell::new(None),
+            previews: RefCell::new(Previews::default()),
+            preview_polling: Cell::new(false),
+            scroll: scroll.vadjustment(),
             list,
             which,
             kind,
@@ -202,10 +238,16 @@ impl Review {
         });
         r.update_days();
         let weak = Rc::downgrade(&r);
+        r.refresh.connect_clicked(move |_| {
+            if let Some(r) = weak.upgrade() {
+                r.load_library(true);
+            }
+        });
+        let weak = Rc::downgrade(&r);
         r.source.connect_changed(move |_| {
             if let Some(r) = weak.upgrade() {
                 if !r.updating.get() {
-                    r.load_library();
+                    r.load_library(false);
                 }
             }
         });
@@ -222,6 +264,9 @@ impl Review {
         let weak = Rc::downgrade(&r);
         r.list.connect_row_selected(move |_, item| {
             if let (Some(r), Some(row)) = (weak.upgrade(), item) {
+                if r.updating.get() {
+                    return;
+                }
                 let index = r
                     .visible
                     .borrow()
@@ -304,18 +349,97 @@ impl Review {
         }
         self.updating.set(false);
     }
-    fn load_library(&self) {
-        let native = self.source.active_id().as_deref() == Some("native");
-        let archive = if self.footage {
-            Archive::footage(&self.cfg, native)
-        } else if native {
-            Archive::motion(&self.cfg)
-        } else {
-            Archive::open(&self.cfg)
+    fn load_library(&self, preserve: bool) {
+        if self.scanning.borrow().is_some() || !self.open.get() {
+            return;
         }
-        .ok();
+        let chosen = self.source.active_id().map(|id| id == "native");
+        let scan = Scan::start(&self.cfg, self.footage, chosen);
+        self.scanning.replace(Some((scan, preserve)));
+        self.refresh.set_sensitive(false);
+        self.refresh.set_label("Reading…");
+        self.source.set_sensitive(false);
+        if !preserve {
+            self.list.set_sensitive(false);
+            self.release_results();
+            self.clear();
+            self.name.set_text("Reading archive…");
+            self.time.set_text("");
+            self.play.set_sensitive(false);
+            self.count.set_text("");
+            self.pager.hide();
+        }
+    }
+
+    fn accept_results(&self) {
+        let Some((result, preserve)) = self
+            .scanning
+            .borrow()
+            .as_ref()
+            .map(|(receiver, preserve)| (receiver.try_recv(), *preserve))
+        else {
+            return;
+        };
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return;
+        }
+        self.scanning.take();
+        self.refresh.set_sensitive(true);
+        self.source.set_sensitive(true);
+        self.list.set_sensitive(true);
+        self.refresh.set_label("Refresh");
+        self.refresh
+            .set_tooltip_text(Some("Check for new recordings  (F5)"));
+        let Ok(mut scan) = result else {
+            self.refresh.set_label("Retry");
+            if !preserve {
+                self.blank("Cannot read the archive");
+            }
+            return;
+        };
+        let archive = scan.archive.take();
+        let changed_source = self
+            .source
+            .active_id()
+            .is_some_and(|id| (id == "native") != scan.use_native);
+        if preserve && self.archive.borrow().is_some() && (archive.is_none() || changed_source) {
+            self.refresh.set_label("Retry");
+            self.refresh
+                .set_tooltip_text(Some("Refresh failed. Showing previous results."));
+            return;
+        }
+        let selected = if preserve {
+            self.archive.borrow().as_ref().and_then(|previous| {
+                if !previous.same_archive(archive.as_ref()?) {
+                    return None;
+                }
+                let row = self.list.selected_row()?.index() as usize;
+                let index = *self.visible.borrow().get(self.offset.get() + row)?;
+                previous.events.get(index).cloned()
+            })
+        } else {
+            None
+        };
+        self.updating.set(true);
+        self.source.remove_all();
+        if scan.native {
+            self.source.append(
+                Some("native"),
+                if self.footage {
+                    "Kestrel"
+                } else {
+                    "Kestrel motion"
+                },
+            );
+        }
+        if scan.imported {
+            self.source.append(Some("import"), "Frigate archive");
+        }
+        self.source.set_visible(scan.native && scan.imported);
+        self.source
+            .set_active_id(Some(if scan.use_native { "native" } else { "import" }));
+        self.previews.replace(Previews::new(&mut scan));
         if !self.footage {
-            self.updating.set(true);
             let current = self.kind.active_id();
             self.kind.remove_all();
             self.kind.append_text("All types");
@@ -333,13 +457,15 @@ impl Review {
             if current.is_some() {
                 self.kind.set_active_id(current.as_deref());
             }
-            self.updating.set(false);
         }
         self.archive.replace(archive);
         self.update_days();
-        self.populate();
+        self.populate_with_selection(selected);
     }
     fn populate(&self) {
+        self.populate_with_selection(None);
+    }
+    fn populate_with_selection(&self, selected: Option<Event>) {
         let db = self.archive.borrow();
         let which = self.which.active().unwrap_or(0) as usize;
         let kind = self.kind.active_id();
@@ -361,10 +487,20 @@ impl Review {
             visible.push(n);
         }
         self.count.set_text(&visible.len().to_string());
+        let (position, unchanged) = selected
+            .as_ref()
+            .zip(db.as_ref())
+            .and_then(|(previous, archive)| refreshed_position(&archive.events, &visible, previous))
+            .unwrap_or_default();
+        let keep_playing = unchanged && self.player.borrow().feed.is_some();
         self.visible.replace(visible);
-        self.page(0, 0);
+        self.show_page(position / PAGE * PAGE, position % PAGE, keep_playing);
     }
     fn page(&self, first: usize, selected: usize) {
+        self.show_page(first, selected, false);
+    }
+    fn show_page(&self, first: usize, selected: usize, keep_playing: bool) {
+        self.previews.borrow_mut().change_page();
         for w in self.list.children() {
             self.list.remove(&w);
         }
@@ -386,29 +522,36 @@ impl Review {
             });
             return;
         };
-        for &n in visible.iter().skip(first).take(PAGE) {
+        let native = self.source.active_id().as_deref() == Some("native");
+        let native_events = !self.footage && native;
+        for (index, &n) in visible.iter().skip(first).take(PAGE).enumerate() {
             let e = &a.events[n];
             let group = row(12);
-            if let Some(path) = &e.thumbnail {
-                if let Ok(buf) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 56, 56, true) {
-                    group.add(&gtk::Image::from_pixbuf(Some(&buf)));
+            if native || e.thumbnail.is_some() {
+                if let Some(image) = self.previews.borrow_mut().image(index, n, !native) {
+                    group.add(&image);
                 }
             }
             let item = col(5);
             item.set_valign(gtk::Align::Center);
             group.pack_start(&item, true, true, 0);
             let top = row(8);
-            let heading = if self.footage {
+            let heading = if self.footage || native_events {
                 self.cfg.camera[e.camera].name.clone()
             } else {
                 title(&e.label)
             };
-            top.add(&label(&heading, "evtitle"));
+            let headline = label(&heading, "evtitle");
+            headline.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            headline.set_tooltip_text(Some(&heading));
+            top.add(&headline);
             spacer(&top);
             top.add(&label(&local(e.start, "%H:%M:%S"), "clock"));
             item.add(&top);
             let sub = row(6);
-            let subtitle = if self.footage {
+            let subtitle = if native_events {
+                format!("Motion  ·  {}", stamp((e.end - e.start) as f64))
+            } else if self.footage {
                 stamp((e.end - e.start) as f64)
             } else {
                 self.cfg.camera[e.camera].name.clone()
@@ -421,7 +564,9 @@ impl Review {
         }
         self.list.show_all();
         if let Some(r) = self.list.row_at_index(selected as i32) {
+            self.updating.set(keep_playing);
             self.list.select_row(Some(&r));
+            self.updating.set(false);
             r.grab_focus();
             if selected == 0 {
                 if let Some(scroll) = self.list.adjustment() {
@@ -429,54 +574,38 @@ impl Review {
                 }
             }
         } else {
-            self.blank("No matching results");
+            self.blank(if a.events.is_empty() && native_events {
+                "No motion events yet"
+            } else if a.events.is_empty() && self.footage {
+                "No recordings yet"
+            } else {
+                "No matching results"
+            });
         }
+    }
+    pub fn refresh(&self) {
+        self.load_library(true);
     }
     pub fn enter(&self) {
         if self.open.replace(true) {
             return;
         }
-        if self.footage || self.cfg.store.is_some() {
-            self.updating.set(true);
-            let chosen = self.source.active_id();
-            self.source.remove_all();
-            let native = if self.footage {
-                self.cfg
-                    .native_store()
-                    .is_ok_and(|p| p.join("index.db").is_file())
-            } else {
-                Archive::has_motion_index(&self.cfg)
-            };
-            let imported = self.cfg.archive_db.is_some() && self.cfg.recordings.is_some();
-            if native {
-                self.source.append(
-                    Some("native"),
-                    if self.footage {
-                        "Kestrel"
-                    } else {
-                        "Kestrel motion"
-                    },
-                );
-            }
-            if imported {
-                self.source.append(Some("import"), "Frigate archive");
-            }
-            self.source.set_visible(native && imported);
-            self.source.set_active(Some(0));
-            if chosen.is_some() {
-                self.source.set_active_id(chosen.as_deref());
-            }
-            self.updating.set(false);
-            self.load_library();
-        } else if let Some(r) = self.list.selected_row() {
-            self.select(self.visible.borrow()[self.offset.get() + r.index() as usize]);
-        } else {
-            self.populate();
-        }
+        self.load_library(false);
     }
     pub fn leave(&self) {
         self.open.set(false);
+        self.scanning.take();
+        self.release_results();
         self.clear();
+    }
+    fn release_results(&self) {
+        self.previews.replace(Previews::default());
+        self.archive.take();
+        self.player.borrow_mut().clips.clear();
+        self.visible.borrow_mut().clear();
+        for row in self.list.children() {
+            self.list.remove(&row);
+        }
     }
     fn clear(&self) {
         self.player.borrow_mut().feed = None;
@@ -614,9 +743,34 @@ impl Review {
             self.show_clip(i, offset);
         }
     }
-    pub fn tick(&self) {
+    fn poll_previews(&self) -> bool {
+        self.archive.borrow().as_ref().is_some_and(|archive| {
+            self.previews
+                .borrow_mut()
+                .tick(&self.list, &self.scroll, archive)
+        })
+    }
+    pub fn tick(self: &Rc<Self>) {
         if !self.open.get() {
             return;
+        }
+        self.accept_results();
+        // The wall's 125 ms health checks should not limit thumbnail delivery.
+        // Stop the fast poll as soon as visible rows have been filled.
+        if !self.preview_polling.get() && self.poll_previews() {
+            self.preview_polling.set(true);
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                let Some(review) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if review.poll_previews() {
+                    glib::ControlFlow::Continue
+                } else {
+                    review.preview_polling.set(false);
+                    glib::ControlFlow::Break
+                }
+            });
         }
         let mut p = self.player.borrow_mut();
         if p.finished {
@@ -670,5 +824,43 @@ impl Review {
                 self.blank("Playback failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refreshing_retains_the_same_event_across_page_boundaries() {
+        let selected = Event {
+            camera: 2,
+            label: "motion".into(),
+            start: 1234,
+            end: 1255,
+            thumbnail: None,
+        };
+        let mut events = vec![
+            Event {
+                camera: 1,
+                ..selected.clone()
+            };
+            PAGE
+        ];
+        events.push(selected.clone());
+        let visible = (0..events.len()).collect::<Vec<_>>();
+        assert_eq!(
+            refreshed_position(&events, &visible, &selected),
+            Some((PAGE, true))
+        );
+        events[PAGE].end += 10;
+        assert_eq!(
+            refreshed_position(&events, &visible, &selected),
+            Some((PAGE, false))
+        );
+        assert_eq!(
+            refreshed_position(&events, &visible[..PAGE], &selected),
+            None
+        );
     }
 }

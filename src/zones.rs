@@ -1,7 +1,9 @@
 //! Camera-local motion settings. Coordinates refer to the full, unzoomed frame.
+use crate::model::Camera;
 use anyhow::{ensure, Context, Result};
 use nix::{fcntl::OFlag, unistd::Uid};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -98,12 +100,22 @@ impl Settings {
 }
 
 pub fn settings_path(config: &Path, camera_id: &str) -> PathBuf {
-    let mut dir = config.as_os_str().to_owned();
+    let mut dir = config
+        .canonicalize()
+        .unwrap_or_else(|_| config.to_owned())
+        .into_os_string();
     dir.push(".motion-zones");
     // Valid camera IDs are already plain filenames. Keep even arbitrary input
     // within the sidecar directory and separate from valid IDs.
     let name = camera_id.replace('%', "%25").replace('/', "%2F");
     PathBuf::from(dir).join(format!("{name}.toml"))
+}
+
+/// Reusing an ID for a different stream must not apply the old camera's mask.
+/// Keep the address and any query parameters out of both the path and file.
+pub fn camera_path(config: &Path, cam: &Camera) -> PathBuf {
+    let digest = format!("{:x}", Sha256::digest(cam.url.as_bytes()));
+    settings_path(config, &format!("{}-{}", cam.id, &digest[..32]))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,7 +201,26 @@ pub fn load(path: &Path) -> Result<Settings> {
     Ok(read(&pinned(&dir, path)?)?.unwrap_or_default())
 }
 
-pub fn save(path: &Path, settings: &Settings) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum SaveOutcome {
+    Saved,
+    /// Another writer is active or the file no longer matches the draft.
+    Conflict,
+    /// The new settings are already visible, but crash durability is uncertain.
+    VisibleNotSynced,
+}
+
+pub fn save_checked(path: &Path, original: &Settings, settings: &Settings) -> Result<SaveOutcome> {
+    save_with_sync(path, original, settings, File::sync_all)
+}
+
+fn save_with_sync(
+    path: &Path,
+    original: &Settings,
+    settings: &Settings,
+    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<SaveOutcome> {
     settings.validate()?;
     let text = toml::to_string(&Document {
         format: FORMAT.to_owned(),
@@ -200,27 +231,45 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
         "Motion settings file is too large"
     );
     let dir = directory(path, true)?.context("Missing motion settings directory")?;
-    dir.try_lock()
-        .context("Motion settings are being updated")?;
+    match dir.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(SaveOutcome::Conflict),
+        Err(e) => return Err(e).context("Cannot lock motion settings"),
+    }
     let target = pinned(&dir, path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
     // Replace only a recognized Kestrel sidecar. Refuse any other file, including
     // unknown versions, symlinks and hard links. Publish new files without clobbering.
-    if read(&target)?.is_some() {
-        tmp.persist(&target)?;
-    } else {
-        tmp.persist_noclobber(&target)?;
+    let current = read(&target)?;
+    if current.as_ref().unwrap_or(&Settings::default()) != original {
+        return Ok(SaveOutcome::Conflict);
     }
-    dir.sync_all()?;
-    Ok(())
+    if current.is_some() {
+        tmp.persist(&target)?;
+    } else if let Err(e) = tmp.persist_noclobber(&target) {
+        if e.error.kind() == io::ErrorKind::AlreadyExists {
+            return Ok(SaveOutcome::Conflict);
+        }
+        return Err(e.into());
+    }
+    Ok(match sync_directory(&dir) {
+        Ok(()) => SaveOutcome::Saved,
+        Err(_) => SaveOutcome::VisibleNotSynced,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn save(path: &Path, settings: &Settings) -> Result<()> {
+        let original = load(path)?;
+        ensure!(save_checked(path, &original, settings)? == SaveOutcome::Saved);
+        Ok(())
+    }
 
     fn strip(x: f64, w: f64, exclude: bool) -> Zone {
         Zone {
@@ -334,6 +383,97 @@ mod tests {
     }
 
     #[test]
+    fn camera_masks_follow_config_symlinks_and_stream_identity() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("cameras.toml");
+        fs::write(&config, "")?;
+        let alias = tmp.path().join("alias.toml");
+        symlink("cameras.toml", &alias)?;
+        let mut cam = Camera {
+            id: "gate".into(),
+            name: "Gate".into(),
+            url: "rtsp://unit-test.invalid/live?token=private".into(),
+            codec: "h264".into(),
+            force_square_pixels: false,
+        };
+        let original = camera_path(&config, &cam);
+        assert_eq!(camera_path(&alias, &cam), original);
+        assert!(original
+            .ends_with("cameras.toml.motion-zones/gate-884b0359368f0ae59135b9ec65d1f706.toml"));
+        let saved = Settings {
+            sensitivity: 73,
+            ..Settings::default()
+        };
+        save(&original, &saved)?;
+        assert!(!fs::read_to_string(&original)?.contains("unit-test.invalid"));
+        cam.name = "Entrance".into();
+        assert_eq!(load(&camera_path(&alias, &cam))?, saved);
+        cam.id = "driveway".into();
+        assert_eq!(load(&camera_path(&config, &cam))?, Settings::default());
+        cam.id = "gate".into();
+        cam.url = "rtsp://replacement.invalid/live".into();
+        assert_eq!(load(&camera_path(&config, &cam))?, Settings::default());
+        assert_eq!(load(&original)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn competing_drafts_cannot_overwrite_one_another() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = settings_path(&tmp.path().join("config.toml"), "gate");
+        let base = Settings::default();
+        let first = Settings {
+            sensitivity: 70,
+            ..base.clone()
+        };
+        let second = Settings {
+            sensitivity: 10,
+            ..base.clone()
+        };
+        let start = std::sync::Barrier::new(2);
+        let writer = |settings: &Settings| {
+            start.wait();
+            save_checked(&path, &base, settings)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| writer(&first));
+            let b = writer(&second);
+            (a.join().unwrap(), b)
+        });
+        let winner = match (a?, b?) {
+            (SaveOutcome::Saved, SaveOutcome::Conflict) => &first,
+            (SaveOutcome::Conflict, SaveOutcome::Saved) => &second,
+            results => panic!("Unexpected concurrent save outcomes {results:?}"),
+        };
+        assert_eq!(&load(&path)?, winner);
+        assert_eq!(save_checked(&path, &base, &base)?, SaveOutcome::Conflict);
+        assert_eq!(&load(&path)?, winner);
+        fs::remove_file(&path)?;
+        assert_eq!(save_checked(&path, winner, &base)?, SaveOutcome::Conflict);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_flush_failure_reports_an_already_published_change() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = settings_path(&tmp.path().join("config.toml"), "gate");
+        let base = Settings::default();
+        let changed = Settings {
+            sensitivity: 90,
+            ..base.clone()
+        };
+        let outcome = save_with_sync(&path, &base, &changed, |_| {
+            Err(io::Error::other("synthetic sync failure"))
+        })?;
+        assert_eq!(outcome, SaveOutcome::VisibleNotSynced);
+        assert_eq!(load(&path)?, changed);
+        assert_eq!(save_checked(&path, &base, &base)?, SaveOutcome::Conflict);
+        assert_eq!(save_checked(&path, &changed, &base)?, SaveOutcome::Saved);
+        Ok(())
+    }
+
+    #[test]
     fn refuses_unrecognized_files_and_links() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let cfg = tmp.path().join("one.toml");
@@ -342,21 +482,21 @@ mod tests {
         save(&path, &settings)?;
         let other = settings_path(&cfg, "other");
         fs::hard_link(&path, &other)?;
-        assert!(save(&other, &settings).is_err());
+        assert!(save_checked(&other, &settings, &settings).is_err());
         fs::remove_file(&other)?;
         symlink(&path, &other)?;
         assert!(load(&other).is_err());
-        assert!(save(&other, &settings).is_err());
+        assert!(save_checked(&other, &settings, &settings).is_err());
         assert!(other.is_symlink());
         fs::remove_file(&other)?;
         fs::write(&other, "unrelated = true")?;
         assert!(load(&other).is_err());
-        assert!(save(&other, &settings).is_err());
+        assert!(save_checked(&other, &settings, &settings).is_err());
         assert_eq!(fs::read_to_string(&other)?, "unrelated = true");
         let alias = settings_path(&tmp.path().join("alias.toml"), "gate");
         symlink(path.parent().unwrap(), alias.parent().unwrap())?;
         assert!(load(&alias).is_err());
-        assert!(save(&alias, &settings).is_err());
+        assert!(save_checked(&alias, &settings, &settings).is_err());
         assert_eq!(load(&path)?, settings);
         Ok(())
     }

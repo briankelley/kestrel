@@ -2,7 +2,7 @@
 
 Kestrel is a native Linux camera wall and recorder written in Rust. Click a tile to see that camera full screen. Scroll over a detail to zoom in, or click again to return to the wall. Switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
 
-The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording.
+The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording. An optional [local web companion](docs/web.md) provides browser viewing, per-camera access and motion zone editing.
 
 ## Try it without cameras
 
@@ -18,7 +18,7 @@ cargo build --locked
 /usr/bin/python3 tools/demo.py
 ```
 
-The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install both programs in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
+The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install all three programs in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
 
 ## Connect cameras
 
@@ -48,6 +48,8 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | G | Switch between two ten-camera layouts |
 | H | Show or hide camera labels |
 | L, R, E | Wall, Recordings, Events |
+| A | Open recorder status and choose motion alerts |
+| F5 | Refresh Events or Recordings |
 | Left / Right | Change focused camera or seek ten seconds |
 | Space | Pause or resume playback |
 | F11, Esc | Toggle full screen, exit full screen or go back |
@@ -68,7 +70,7 @@ For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `fi
 
 `--check-store` verifies the existing directory, mount and free-space reserve without recording, creating files or opening cameras. Install the viewer and recorder together before adding new configuration keys. Older builds reject unknown settings.
 
-By default the recorder continuously copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Reopen Recordings to refresh the list.
+By default the recorder continuously copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Choose **Refresh** or press **F5** to update the list while keeping your place.
 
 ### Motion events
 
@@ -79,7 +81,7 @@ motion_only = true
 retention_hours = 72
 ```
 
-The recorder samples three small grayscale frames per second from the same RTSP connection. Repeated pixel changes trigger recording. It keeps the complete segments that overlap five seconds before and ten seconds after detected motion. Adjacent segments appear as one result in **Events**. Reopen Events to refresh. If a Frigate snapshot is also configured, use the source selector to switch archives.
+The recorder samples three small grayscale frames per second from the same RTSP connection. Repeated pixel changes trigger recording. It keeps the complete segments that overlap five seconds before and ten seconds after detected motion. Adjacent segments appear as one result in **Events**. The list loads in the background and builds previews for visible rows. Press **F5** to refresh. If a Frigate snapshot is also configured, use the source selector to switch archives.
 
 ### Draw motion zones
 
@@ -87,11 +89,17 @@ Right-click a camera or choose **Motion zones** on a focused camera. The editor 
 
 Right-click a rectangle to remove it. **Ctrl+Z** undoes the last zone edit. Higher sensitivity requires fewer changed pixels. **Save zones** or **Ctrl+S** applies the settings to Kestrel's motion recorder within a few seconds. **Esc** cancels and restores the previous zoom. Sample mode lets you practice without saving. Zones only affect motion triggers. They never crop or obscure saved video or change camera settings.
 
-Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
+Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. An ID and a digest of the stream URL identify the camera. Changing the URL starts with a fresh mask. If a second editor changes the zones, reopen them before saving your changes. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
+
+### Check recorder health
+
+Click the bell or press **A** to check each camera independently of the live viewer. **Watching** means the motion detector is receiving frames. **Recording** means continuous capture is receiving video. The panel reports reconnects, rejected credentials, missing frames and unreadable zones. It also shows the last movement seen during the recorder session. A motion indication can precede the appearance of a playable clip.
+
+Select **Alert** next to a camera to highlight its label and the bell for eight seconds after movement. This is a silent, local indicator. The default desktop configuration remembers selections on exit. Custom camera configurations keep selections for that session. Recorder status needs both programs running under the same Linux user with matching configurations.
 
 ### Storage and recovery
 
-Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder finishes journaled writes and deletions when it starts in motion mode. In-memory footage and unfinished copies may be lost.
+Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder finishes journaled writes and deletions when it starts in motion mode. In-memory footage and unfinished copies may be lost.
 
 Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
 
