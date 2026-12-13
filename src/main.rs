@@ -2,6 +2,7 @@ use kestrel_wall::model;
 mod monitor;
 mod review;
 mod sharing;
+mod shortcuts;
 mod video;
 mod wall;
 mod widgets;
@@ -229,6 +230,8 @@ fn main() -> anyhow::Result<()> {
         });
     }
     bottom.add(&hints);
+    let guide = shortcuts::Shortcuts::new(&window);
+    bottom.add(&guide.button);
     root.pack_end(&bottom, false, false, 0);
     let toggle = {
         let screen = screen.clone();
@@ -326,6 +329,11 @@ fn main() -> anyhow::Result<()> {
         let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
         if ctrl && matches!(k, key::q | key::Q) {
             win.close();
+            return glib::Propagation::Stop;
+        }
+        if matches!(k, key::F1 | key::question) {
+            status.borrow().close();
+            guide.show();
             return glib::Propagation::Stop;
         }
         if wa.arranging() {

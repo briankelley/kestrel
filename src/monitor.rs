@@ -130,6 +130,16 @@ impl Monitor {
             button("camera", "", "Camera details  (I)")
         };
         let panel = Popover::new(Some(&button));
+        // GtkPopover can consume Escape before the main window sees it.
+        // Release the input grab now, before the next camera shortcut.
+        panel.connect_key_press_event(|panel, event| {
+            if event.keyval() == gtk::gdk::keys::constants::Escape {
+                panel.hide();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
         class(&panel, "activity");
         panel.set_position(gtk::PositionType::Bottom);
         let body = col(10);
@@ -267,7 +277,7 @@ impl Monitor {
         let weak = panel.downgrade();
         close.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
-                p.popdown()
+                p.hide()
             }
         });
 
@@ -303,7 +313,7 @@ impl Monitor {
         let panel = self.panel.downgrade();
         self.web.connect_clicked(move |_| {
             if let Some(panel) = panel.upgrade() {
-                panel.popdown();
+                panel.hide();
             }
             open();
         });
@@ -325,7 +335,9 @@ impl Monitor {
         self.panel.is_visible()
     }
     pub fn close(&self) {
-        self.panel.popdown();
+        // Release the grab immediately. During a popdown animation the next
+        // camera shortcut can otherwise be swallowed for several frames.
+        self.panel.hide();
     }
     pub fn connect_history(&self, open: impl Fn(usize) + 'static) {
         let open = std::rc::Rc::new(open);
@@ -334,7 +346,7 @@ impl Monitor {
             let open = open.clone();
             row.history.connect_clicked(move |_| {
                 if let Some(panel) = panel.upgrade() {
-                    panel.popdown();
+                    panel.hide();
                     open(i);
                 }
             });

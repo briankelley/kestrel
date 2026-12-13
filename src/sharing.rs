@@ -304,6 +304,7 @@ impl Sharing {
                     }
                 }
                 key::q | key::Q if e.state().contains(gdk::ModifierType::CONTROL_MASK) => {
+                    w.hide();
                     if let Some(parent) = parent.upgrade() {
                         parent.close();
                     }

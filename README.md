@@ -58,6 +58,7 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | Click the recording or press Space | Pause or resume playback |
 | Scroll on a recording | Zoom into the video, even while paused. Click the zoom level to reset |
 | F11, Esc | Toggle full screen, exit full screen or go back |
+| F1 or ? | Open the keyboard shortcut guide |
 | Ctrl+Q | Close the viewer |
 
 To put a camera in a large tile, choose **Arrange** or press **M** on the wall. Click the camera, then click the tile you want it to occupy. You can swap any pair, including cameras that are offline. **Undo** or **Ctrl+Z** reverses a change. **Restore order** returns to the camera file order. Choose **Done** or press **Enter** to keep the arrangement. **Cancel** or **Esc** discards the changes.

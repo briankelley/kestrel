@@ -119,7 +119,7 @@ impl Streams {
             let open = open.clone();
             row.open.connect_clicked(move |_| {
                 if let Some(panel) = panel.upgrade() {
-                    panel.popdown();
+                    panel.hide();
                     open(i);
                 }
             });
