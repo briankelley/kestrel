@@ -1,0 +1,348 @@
+//! Optional, local snapshots. Reading happens only when the Cameras tab opens.
+use crate::{model::Config, widgets::*};
+use gtk::{prelude::*, Button, Label, Stack};
+use kestrel_wall::inventory::{self, Motion, Survey};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    rc::Rc,
+};
+
+pub(super) fn codec(value: &str) -> &'static str {
+    // Both Config and Survey validate these values.
+    if value == "h265" {
+        "H.265"
+    } else {
+        "H.264"
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Format {
+    size: (i32, i32),
+    codec: &'static str,
+}
+
+impl Format {
+    fn description(self) -> String {
+        format!("{} × {}    /    {}", self.size.0, self.size.1, self.codec)
+    }
+
+    fn comparison(self, live: Option<Self>) -> String {
+        let Some(live) = live else {
+            return "Live format unavailable".into();
+        };
+        let difference = match (live.size != self.size, live.codec != self.codec) {
+            (false, false) => return "Live frame size and codec match the survey".into(),
+            (true, false) => "Frame size differs",
+            (false, true) => "Codec differs",
+            (true, true) => "Frame size and codec differ",
+        };
+        format!("Live    {}    ·    {difference}", live.description())
+    }
+}
+
+fn image_control(name: &str) -> &str {
+    match name {
+        "WhiteBalance" => "White balance",
+        "IrcutFilter" => "IR cut filter",
+        "WDR" => "Wide dynamic range",
+        "BLC" => "Backlight compensation",
+        "HLC" => "Highlight compensation",
+        "NoiseReduce" => "Noise reduction",
+        "ImageFlip" => "Image flip",
+        "DigitalZoom" => "Digital zoom",
+        "LensDistortionCorrection" => "Lens correction",
+        "PowerLineFrequency" => "Power frequency",
+        _ => name,
+    }
+}
+
+fn motion_description(motion: Option<&Motion>) -> String {
+    let Some(m) = motion else {
+        return "Not reported".into();
+    };
+    let state = if m.enabled { "On" } else { "Off" };
+    let mut text = format!("{state}    /    {} × {} grid", m.columns, m.rows);
+    if let Some(level) = m.sensitivity {
+        text.push_str(&format!("    /    Sensitivity {level}"));
+    }
+    text
+}
+
+fn text(parent: &gtk::Box, style: &str) -> Label {
+    let widget = label("", style);
+    widget.set_xalign(0.);
+    widget.set_line_wrap(true);
+    widget.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    widget.set_max_width_chars(65);
+    parent.add(&widget);
+    widget
+}
+
+fn group(parent: &gtk::Box, title: &str) -> gtk::Box {
+    let panel = col(6);
+    class(&panel, "device-card");
+    let heading = label(title, "device-title");
+    heading.set_xalign(0.);
+    panel.add(&heading);
+    parent.add(&panel);
+    panel
+}
+
+pub(super) struct Card {
+    name: Label,
+    date: Label,
+    model: Label,
+    stream: Label,
+    live: Label,
+    selected: Cell<Option<(usize, Format)>>,
+    formats: Vec<Cell<Option<Format>>>,
+    motion: Label,
+    image: Label,
+}
+
+impl Card {
+    pub(super) fn observe(&self, i: usize, codec: &'static str, size: Option<(i32, i32)>) {
+        let live = size.map(|size| Format { size, codec });
+        if self.formats[i].replace(live) != live {
+            if let Some((_, survey)) = self.selected.get().filter(|(id, _)| *id == i) {
+                self.compare(survey, live);
+            }
+        }
+    }
+
+    fn compare(&self, survey: Format, live: Option<Format>) {
+        self.live.set_text(&survey.comparison(live));
+        super::style(&self.live, "healthy", live == Some(survey));
+        super::style(&self.live, "signal", live.is_some_and(|f| f != survey));
+    }
+
+    fn update(&self, i: usize, name: &str, survey: &Survey) {
+        self.name.set_text(name);
+        self.name.set_tooltip_text(Some(name));
+        let date = glib::DateTime::from_unix_local(survey.observed_at)
+            .and_then(|date| date.format("%b %d, %Y   %H:%M"))
+            .map(|date| format!("Surveyed {date}"))
+            .unwrap_or_else(|_| "Survey date unavailable".into());
+        self.date.set_text(&date);
+        self.model.set_text(&format!(
+            "{}    /    Firmware {}",
+            survey.model, survey.firmware
+        ));
+        let saved = Format {
+            size: (i32::from(survey.width), i32::from(survey.height)),
+            codec: codec(&survey.codec),
+        };
+        self.stream
+            .set_text(&format!("Survey    {}", saved.description()));
+        self.selected.set(Some((i, saved)));
+        self.compare(saved, self.formats[i].get());
+        self.motion
+            .set_text(&motion_description(survey.motion.as_ref()));
+        let items: Vec<_> = survey
+            .image
+            .iter()
+            .map(|item| image_control(item).replace(' ', "\u{a0}"))
+            .collect();
+        if items.is_empty() {
+            self.image.set_text("Not reported");
+        } else {
+            self.image.set_text(&items.join(",  "));
+        }
+    }
+}
+
+/// Only the video format can be checked against the active stream.
+pub(super) fn attach(
+    path: &Path,
+    cfg: &Config,
+    panel: &gtk::Popover,
+    stack: &Stack,
+    buttons: Vec<Button>,
+) -> Rc<Card> {
+    let detail = col(12);
+    let title = row(10);
+    let back = button("back", "Streams", "Return to live stream details");
+    back.set_can_focus(true);
+    class(&back, "outline");
+    title.add(&back);
+    let name = label("", "heading");
+    name.set_xalign(0.);
+    name.set_single_line_mode(true);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    name.set_max_width_chars(26);
+    title.pack_start(&name, true, true, 0);
+    let date = label("", "dim");
+    title.add(&date);
+    detail.add(&title);
+    let scroll = super::panel_scroll(panel, 360);
+    let body = col(10);
+    let device = group(&body, "Device");
+    let model = text(&device, "evtitle");
+    let stream = text(&device, "dim");
+    let live = text(&device, "status-field");
+    let detection = group(&body, "Camera motion detection");
+    let motion = text(&detection, "status-field");
+    text(&detection, "dim").set_text(
+        "Kestrel detects motion separately. Right-click this camera on the wall to edit its zones.",
+    );
+    let controls = group(&body, "Image controls reported by the camera");
+    let image = text(&controls, "status-field");
+    scroll.add(&body);
+    detail.pack_start(&scroll, true, true, 0);
+    let note = label(
+        "Read-only survey. Only the video format is checked live.",
+        "dim",
+    );
+    note.set_xalign(0.);
+    detail.add(&note);
+    stack.add_named(&detail, "device");
+    let display = Rc::new(Card {
+        name,
+        date,
+        model,
+        stream,
+        live,
+        selected: Cell::new(None),
+        formats: vec![Cell::new(None); cfg.camera.len()],
+        motion,
+        image,
+    });
+    let surveys = Rc::new(RefCell::new(Vec::<Option<Survey>>::new()));
+    for (i, link) in buttons.iter().enumerate() {
+        let target = stack.downgrade();
+        let display = display.clone();
+        let name = cfg.camera[i].name.clone();
+        let surveys = surveys.clone();
+        let back = back.downgrade();
+        let adjustment = scroll.vadjustment();
+        link.connect_clicked(move |_| {
+            let Some(stack) = target.upgrade() else {
+                return;
+            };
+            if let Some(Some(data)) = surveys.borrow().get(i) {
+                display.update(i, &name, data);
+                stack.set_visible_child_name("device");
+                adjustment.set_value(0.);
+                if let Some(button) = back.upgrade() {
+                    button.grab_focus();
+                }
+            }
+        });
+    }
+    let links = Rc::new(buttons);
+    let target = stack.downgrade();
+    let restore = links.iter().map(|b| b.downgrade()).collect::<Vec<_>>();
+    let card = display.clone();
+    back.connect_clicked(move |_| {
+        if let Some(stack) = target.upgrade() {
+            stack.set_visible_child_name("streams");
+            if let Some((i, _)) = card.selected.take() {
+                if let Some(link) = restore[i].upgrade() {
+                    link.grab_focus();
+                }
+            }
+        }
+    });
+    let card = display.clone();
+    stack.connect_unmap(move |stack| {
+        card.selected.set(None);
+        for format in &card.formats {
+            format.set(None);
+        }
+        stack.set_visible_child_name("streams");
+    });
+    // No concurrent refreshes or unbounded work on repeated open/close.
+    let path = path.to_owned();
+    let cameras = cfg.camera.clone();
+    let pending = Rc::new(Cell::new(false));
+    stack.connect_map(move |_| {
+        if pending.replace(true) {
+            return;
+        }
+        let path = path.clone();
+        let cameras = cameras.clone();
+        let pending = pending.clone();
+        let links = links.clone();
+        let surveys = surveys.clone();
+        for link in links.iter() {
+            link.hide();
+        }
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let result = gtk::gio::spawn_blocking(move || {
+                cameras
+                    .iter()
+                    .map(|cam| inventory::load(&path, cam).ok().flatten())
+                    .collect::<Vec<_>>()
+            })
+            .await;
+            pending.set(false);
+            if let Ok(data) = result {
+                for (link, entry) in links.iter().zip(&data) {
+                    link.set_visible(entry.is_some());
+                }
+                surveys.replace(data);
+            }
+        });
+    });
+    display
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_video_never_confirms_or_contradicts_a_survey() {
+        let survey = Format {
+            size: (360, 288),
+            codec: codec("h264"),
+        };
+        assert_eq!(survey.comparison(None), "Live format unavailable");
+        assert_eq!(
+            survey.comparison(Some(survey)),
+            "Live frame size and codec match the survey"
+        );
+    }
+
+    #[test]
+    fn format_changes_name_only_the_fields_that_differ() {
+        let survey = Format {
+            size: (1920, 1080),
+            codec: codec("h264"),
+        };
+        for (size, encoding, reason) in [
+            ((1920, 1080), "h265", "Codec differs"),
+            ((1440, 1080), "h264", "Frame size differs"),
+            ((1920, 960), "h264", "Frame size differs"),
+            ((640, 360), "h265", "Frame size and codec differ"),
+        ] {
+            let live = Format {
+                size,
+                codec: codec(encoding),
+            };
+            let text = survey.comparison(Some(live));
+            assert!(text.contains(&live.description()));
+            assert!(text.ends_with(reason), "{text}");
+        }
+    }
+
+    #[test]
+    fn disabled_unknown_and_zero_are_distinct() {
+        assert_eq!(motion_description(None), "Not reported");
+        let mut motion = Motion {
+            enabled: false,
+            columns: 8,
+            rows: 6,
+            sensitivity: Some(0),
+        };
+        assert_eq!(
+            motion_description(Some(&motion)),
+            "Off    /    8 × 6 grid    /    Sensitivity 0"
+        );
+        motion.enabled = true;
+        motion.sensitivity = None;
+        assert_eq!(motion_description(Some(&motion)), "On    /    8 × 6 grid");
+    }
+}

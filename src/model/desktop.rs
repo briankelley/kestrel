@@ -1,0 +1,613 @@
+//! Desktop archive queries use the workstation's local civil clock.
+mod day;
+use super::{Archive, Camera, Clip, Event};
+use anyhow::{ensure, Result};
+pub use day::{Coverage, RecordingDay};
+use glib::{DateTime, TimeType, TimeZone};
+use std::{
+    cell::Cell,
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+const DAYS: usize = 400;
+const LABELS: usize = 256;
+const RESULTS: usize = 5000;
+
+impl Archive {
+    /// Read published desktop clips in reverse motion_expiry index order.
+    /// With the latest end first, the earliest start in each run is its
+    /// boundary, even for nested clips. Once end + 1 is before that boundary
+    /// no remaining clip can bridge the gap.
+    pub(super) fn read_motion(
+        &mut self,
+        cameras: &[Camera],
+        selected: Option<&Camera>,
+        filter: &DesktopFilter,
+    ) -> Result<bool> {
+        ensure!(
+            self.identity.native && self.stream.is_none(),
+            "Native desktop archive required"
+        );
+        let mut scan = Scan::new(filter, TimeZone::local())?;
+        let mut pending = vec![None::<Range<f64>>; cameras.len()];
+        // One open run per camera. A quiet camera's only event may be
+        // the newest yet close last. Keep testing filters after the cap.
+        let mut latest = BTreeMap::new();
+        let mut capped = false;
+        let mut collect = |camera: usize, span: Range<f64>| {
+            let Some(target) = scan.match_time("motion", span.start, span.end) else {
+                return;
+            };
+            // Nonnegative finite timestamps have the same ordering as their
+            // bits. Normalize signed zero and break ties by camera ID.
+            let key = (Reverse(span.start.abs().to_bits()), &cameras[camera].id);
+            latest.insert(key, (camera, span, target));
+            if latest.len() > RESULTS {
+                latest.pop_last();
+                capped = true;
+            }
+        };
+        let scope = if selected.is_some() {
+            "AND camera=?1"
+        } else {
+            ""
+        };
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT camera,start_time,end_time FROM motion_clips
+             WHERE state=1 {scope} ORDER BY end_time DESC"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(selected.map(|c| &c.id)))?;
+        while let Some(row) = rows.next()? {
+            let id = row.get_ref(0)?.as_str()?;
+            let Some(camera) = cameras.iter().position(|c| c.id == id) else {
+                continue;
+            };
+            // Only well-formed numeric intervals support the reverse sweep.
+            // Discard all partial results and defer to SQL on other inputs.
+            let (Ok(start), Ok(end)) = (row.get::<_, f64>(1), row.get::<_, f64>(2)) else {
+                return Ok(false);
+            };
+            if !(0.0..=253_402_300_800.0).contains(&end) || !(0.0..=end).contains(&start) {
+                return Ok(false);
+            }
+            let open = &mut pending[camera];
+            if let Some(span) = open {
+                if end + 1.0 >= span.start {
+                    span.start = start.min(span.start);
+                    continue;
+                }
+            }
+            if let Some(closed) = open.replace(start..end) {
+                collect(camera, closed);
+            }
+        }
+        for (camera, span) in pending.into_iter().enumerate() {
+            if let Some(span) = span {
+                collect(camera, span);
+            }
+        }
+        scan.overview.capped = capped;
+        for (camera, span, target) in latest.into_values() {
+            let start = span.start as i64;
+            scan.overview.seek.push((target > start).then_some(target));
+            self.events.push(Event {
+                id: None,
+                camera,
+                label: "motion".to_owned(),
+                exact_start: span.start,
+                exact_end: span.end,
+                start,
+                end: (span.end + 0.999) as i64,
+                duration: span.end - span.start,
+                thumbnail: None,
+            });
+        }
+        self.overview = scan.finish();
+        Ok(true)
+    }
+
+    /// Find the nearest verified clip on one side of a gap. Order the
+    /// previous side by end so a nested recording can't hide a longer one.
+    pub fn adjacent_clip(
+        &self,
+        camera: &Camera,
+        at: f64,
+        earlier: bool,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<Clip>> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        ensure!(at.is_finite() && active(), "Invalid time search");
+        let Some(journal) = self.clip_journal(camera)? else {
+            return Ok(None);
+        };
+        let side = if earlier {
+            "start_time<?2 AND end_time<=?2 ORDER BY end_time DESC,start_time DESC,path"
+        } else {
+            "start_time>?2 ORDER BY start_time,end_time DESC,path"
+        };
+        let mut query = self.db.prepare_cached(&format!(
+            "SELECT path,start_time,end_time FROM recordings WHERE camera=?1 AND {side}"
+        ))?;
+        let mut rows = query.query((&camera.id, at))?;
+        while let Some(row) = rows.next()? {
+            ensure!(active(), "Time search canceled");
+            if let Some(clip) = self.checked_clip(camera, journal, false, row)? {
+                return Ok(Some(clip));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A comparison covers the minute around the pinned instant, regardless
+    /// of the date, event kind or camera filter on the original result list.
+    /// Include whole clips, even if a segment starts before the window.
+    pub fn comparison_clips(
+        &self,
+        cam: &Camera,
+        at: f64,
+        active: impl Fn() -> bool,
+    ) -> Result<Vec<Clip>> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        ensure!(at.is_finite() && active(), "Invalid comparison request");
+        let mut clips = Vec::new();
+        // Bound even a malformed import containing many coincident rows.
+        let rows = Cell::new(0);
+        self.visit_clips(
+            cam,
+            at - 30.0..at + 30.0,
+            false,
+            false,
+            || {
+                rows.set(rows.get() + 1);
+                rows.get() <= 512 && active()
+            },
+            |clip| clips.push(clip),
+        )?;
+        Ok(clips)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopFilter {
+    /// Local calendar date, YYYY-MM-DD.
+    pub day: Option<String>,
+    /// Local hour, 0 through 23. Either occurrence of a repeated hour matches.
+    pub hour: Option<u8>,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overview {
+    /// Local dates, newest first, before date/hour/label filtering.
+    pub days: Vec<String>,
+    pub labels: Vec<String>,
+    /// More than 5,000 rows matched the current filters.
+    pub capped: bool,
+    pub overview_capped: bool,
+    /// Per result, the first matching Unix second if later than its start.
+    pub seek: Vec<Option<i64>>,
+}
+
+// Work on half-open intervals of Unix seconds. Local calendar boundaries
+// occur at integral seconds, so floor(start)..ceil(end) retains even a
+// fractional overlap without including the exact end of an event.
+struct Clock {
+    zone: TimeZone,
+    cached: Range<i64>,
+    offset: i64,
+}
+
+impl Clock {
+    // Split UTC intervals at timezone transitions, not presumed 24-hour
+    // local midnights. This also handles a missing or repeated partial hour.
+    fn local(&mut self, mut utc: Range<i64>) -> impl Iterator<Item = (Range<i64>, i64)> + '_ {
+        std::iter::from_fn(move || {
+            if utc.is_empty() {
+                return None;
+            }
+            if !self.cached.contains(&utc.start) {
+                let interval = |t| self.zone.find_interval(TimeType::Universal, t);
+                // Most events fit in the same UTC day as the preceding one.
+                let mut lo = utc.start.div_euclid(DAY) * DAY;
+                let mut hi = (lo + DAY).max(utc.end);
+                let last = interval(hi - 1);
+                if interval(lo) != last {
+                    lo = utc.start;
+                    let current = interval(lo);
+                    if current != last {
+                        let mut left = lo;
+                        while hi - left > 1 {
+                            let mid = left + (hi - left) / 2;
+                            if interval(mid) == current {
+                                left = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                    }
+                }
+                self.offset = i64::from(self.zone.offset(interval(lo)));
+                self.cached = lo..hi;
+            }
+            let until = self.cached.end.min(utc.end);
+            let local = utc.start + self.offset..until + self.offset;
+            utc.start = until;
+            Some((local, self.offset))
+        })
+    }
+}
+
+pub(super) struct Scan<'a> {
+    clock: Clock,
+    day: Option<i64>,
+    hour: Option<i64>,
+    label: Option<&'a str>,
+    days: BTreeSet<i64>,
+    labels: BTreeSet<String>,
+    overview: Overview,
+}
+
+impl<'a> Scan<'a> {
+    pub(super) fn new(filter: &'a DesktopFilter, zone: TimeZone) -> Result<Self> {
+        ensure!(filter.hour.is_none_or(|h| h < 24), "Invalid local hour");
+        let day = if let Some(day) = &filter.day {
+            ensure!(
+                day.len() == 10
+                    && day.bytes().enumerate().all(|(i, ch)| {
+                        if i == 4 || i == 7 {
+                            ch == b'-'
+                        } else {
+                            ch.is_ascii_digit()
+                        }
+                    }),
+                "Invalid local date"
+            );
+            // A wall-clock coordinate only. UTC offsets are applied per
+            // event below, without guessing which instance of 01:00 to use.
+            Some(DateTime::from_iso8601(&format!("{day}T00:00:00Z"), None)?.to_unix())
+        } else {
+            None
+        };
+        Ok(Self {
+            clock: Clock {
+                zone,
+                cached: 0..0,
+                offset: 0,
+            },
+            day,
+            hour: filter.hour.map(|hour| i64::from(hour) * HOUR),
+            label: filter.label.as_deref(),
+            days: BTreeSet::new(),
+            labels: BTreeSet::new(),
+            overview: Overview::default(),
+        })
+    }
+
+    // The selectors describe the whole chosen source and camera, including
+    // rows outside the result cap and dates spanned by overnight recordings.
+    fn observe(&mut self, label: &str, mut range: Range<i64>) {
+        if !self.labels.contains(label) {
+            if self.labels.len() < LABELS {
+                self.labels.insert(label.to_owned());
+            } else {
+                self.overview.overview_capped = true;
+            }
+        }
+        // An imported row can claim years of footage. At most the newest
+        // 400 distinct dates matter. Allow for offsets at both endpoints.
+        let earliest = range.end - (DAYS as i64 + 2) * DAY;
+        if range.start < earliest {
+            self.overview.overview_capped = true;
+            range.start = earliest;
+        }
+        for (local, _) in self.clock.local(range) {
+            let first = local.start.div_euclid(DAY);
+            let last = (local.end - 1).div_euclid(DAY);
+            for day in (first..=last).rev() {
+                if self.days.len() == DAYS && self.days.first().is_some_and(|&old| day < old) {
+                    self.overview.overview_capped = true;
+                    break;
+                }
+                self.days.insert(day);
+                if self.days.len() > DAYS {
+                    self.days.pop_first();
+                    self.overview.overview_capped = true;
+                }
+            }
+        }
+    }
+
+    fn target(&mut self, mut range: Range<i64>) -> Option<i64> {
+        let (day, hour) = (self.day, self.hour);
+        if let Some(date) = day {
+            // Bound the transition search even on extremely long events.
+            range.start = range.start.max(date - DAY);
+            range.end = range.end.min(date + 2 * DAY);
+        } else if hour.is_none() {
+            return Some(range.start);
+        }
+        self.clock.local(range).find_map(|(local, offset)| {
+            let midnight = day.unwrap_or_else(|| local.start.div_euclid(DAY) * DAY);
+            let mut from = midnight + hour.unwrap_or(0);
+            let width = if hour.is_some() { HOUR } else { DAY };
+            if day.is_none() && from + width <= local.start {
+                from += DAY;
+            }
+            let start = local.start.max(from);
+            (start < local.end.min(from + width)).then_some(start - offset)
+        })
+    }
+
+    fn match_time(&mut self, label: &str, start: f64, end: f64) -> Option<i64> {
+        if !(0.0..253_402_300_800.0).contains(&start) || !(start..=253_402_300_800.0).contains(&end)
+        {
+            return None;
+        }
+        let from = start.floor() as i64;
+        // Imported instantaneous detections still belong to their own second.
+        let range = from..(end.ceil() as i64).max(from + 1);
+        self.observe(label, range.clone());
+        if self.overview.capped || self.label.is_some_and(|wanted| wanted != label) {
+            return None;
+        }
+        self.target(range)
+    }
+
+    pub(super) fn accepts(&mut self, label: &str, start: f64, end: f64) -> bool {
+        let Some(target) = self.match_time(label, start, end) else {
+            return false;
+        };
+        if self.overview.seek.len() == RESULTS {
+            self.overview.capped = true;
+            return false;
+        }
+        self.overview
+            .seek
+            .push((target > start as i64).then_some(target));
+        true
+    }
+
+    pub(super) fn finish(mut self) -> Overview {
+        self.overview.labels = self.labels.into_iter().collect();
+        self.overview.days = self
+            .days
+            .into_iter()
+            .rev()
+            .filter_map(|day| {
+                DateTime::from_unix_utc(day * DAY)
+                    .ok()?
+                    .format("%Y-%m-%d")
+                    .ok()
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        self.overview
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Config;
+    use super::*;
+    use std::path::Path;
+
+    fn unix(text: &str) -> i64 {
+        DateTime::from_iso8601(text, None).unwrap().to_unix()
+    }
+
+    #[test]
+    fn desktop_journal_matches_the_sql_view_across_cameras_filters_and_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        cfg.camera.push(Camera {
+            id: "quiet".into(),
+            ..cfg.camera[0].clone()
+        });
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        let zero = DateTime::from_local(2025, 2, 12, 0, 0, 0.)?.to_unix();
+        // Interleave tied starts that straddle the cap. The newest event
+        // belongs to a camera with no earlier gap, so it closes last.
+        db.execute_batch(&format!(
+            "CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state);
+             CREATE INDEX motion_expiry ON motion_clips(state,end_time);
+             WITH RECURSIVE ticks(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ticks WHERE n<3000),
+                cameras(id) AS (VALUES('gate'),('garage'))
+             INSERT INTO motion_clips SELECT id,{zero}+20*n+0.25,{zero}+20*n+8,1 FROM ticks,cameras;
+             INSERT INTO motion_clips VALUES
+                ('quiet',{zero}+61000.125,{zero}+62000.25,1),
+                ('gate',{zero}-10.5,{zero}+3.25,1),
+                ('gate',{zero}+0.25,{zero}+1,1),
+                ('gate',{zero}+4.25,{zero}+8,1),
+                ('gate',{zero}+9.0001,{zero}+12,1),
+                ('garage',{zero}-2,{zero},1);
+             CREATE TABLE motion_events AS {};",
+            super::super::motion_events_sql(false)
+        ))?;
+        let list = |filter: &DesktopFilter| -> Result<_> {
+            let archive = Archive::desktop_filtered(&cfg, true, false, None, filter)?;
+            let bounds: Vec<_> = archive
+                .events
+                .iter()
+                .map(|e| (e.camera, e.exact_start, e.exact_end))
+                .collect();
+            Ok((archive.overview, bounds))
+        };
+        let hour = DesktopFilter {
+            day: Some("2025-02-12".into()),
+            hour: Some(0),
+            label: None,
+        };
+        let mut scoped = Archive::stream_reader(&cfg, 0)?;
+        assert!(scoped.read_motion(&cfg.camera, None, &hour).is_err());
+        let all = list(&DesktopFilter::default())?;
+        assert!(all.0.capped);
+        assert_eq!(all.1.len(), RESULTS);
+        assert_eq!(all.1[0].0, 2);
+        let filtered = list(&hour)?;
+        assert!(!filtered.0.capped);
+        assert_eq!(filtered.0.seek.last(), Some(&Some(zero)));
+        db.execute_batch("ALTER TABLE motion_clips RENAME TO original")?;
+        assert_eq!(all, list(&DesktopFilter::default())?);
+        assert_eq!(filtered, list(&hour)?);
+        Ok(())
+    }
+
+    #[test]
+    fn irregular_journal_falls_back_without_partial_desktop_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state);
+             INSERT INTO motion_clips VALUES ('gate',200,210,1),('gate',100,110,1),('gate',40,39,1);",
+        )?;
+        let mut reader = Archive::motion_reader(&cfg)?;
+        assert!(!reader.read_motion(&cfg.camera, None, &DesktopFilter::default())?);
+        assert!(reader.events.is_empty());
+        let archive = Archive::motion(&cfg)?;
+        assert_eq!(
+            archive.events.iter().map(|e| e.start).collect::<Vec<_>>(),
+            [200, 100]
+        );
+        assert_eq!(archive.overview.seek, [None, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_bounds_reads_and_never_widens_a_stream_scope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time REAL,end_time REAL);
+             INSERT INTO recordings VALUES
+                ('gate','ok.mp4',60,70),
+                ('gate','ok.mp4',69,75),
+                ('gate','ok.mp4',99,105),
+                ('gate','ok.mp4',125,135),
+                ('gate','ok.mp4',130,140);",
+        )?;
+        std::fs::write(dir.path().join("ok.mp4"), b"fixture")?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let clips = archive.comparison_clips(cam, 100., || true)?;
+        let spans: Vec<_> = clips.iter().map(|c| (c.start, c.end)).collect();
+        assert_eq!(spans, [(69., 75.), (99., 105.), (125., 135.)]);
+        let scoped = Archive::stream_reader(&cfg, 0)?;
+        assert!(scoped.comparison_clips(cam, 100., || true).is_err());
+        assert!(scoped.adjacent_clip(cam, 100., true, || true).is_err());
+        assert!(archive
+            .comparison_clips(cam, f64::INFINITY, || true)
+            .is_err());
+        let calls = Cell::new(0);
+        assert!(archive
+            .comparison_clips(cam, 100., || {
+                calls.set(calls.get() + 1);
+                calls.get() < 3
+            })
+            .is_err());
+        assert_eq!(calls.get(), 3);
+
+        db.execute_batch(
+            "WITH RECURSIVE many(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM many WHERE i<513
+             ) INSERT INTO recordings SELECT 'gate','missing.mp4',98,102 FROM many;",
+        )?;
+        assert!(archive.comparison_clips(cam, 100., || true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spring_gap_and_both_instances_of_the_fall_hour_are_local() -> Result<()> {
+        let zone = TimeZone::new(Some("America/New_York"));
+        let mut filter = DesktopFilter {
+            day: Some("2025-03-09".into()),
+            hour: Some(2),
+            label: None,
+        };
+        let spring = unix("2025-03-09T07:00:00Z");
+        let before = (spring - 60) as f64;
+        let after = (spring + 60) as f64;
+        let mut gap = Scan::new(&filter, zone.clone())?;
+        assert!(!gap.accepts("motion", before, after));
+        filter.hour = Some(3);
+        let mut next = Scan::new(&filter, zone.clone())?;
+        assert!(!next.accepts("motion", before, spring as f64));
+        assert!(next.accepts("motion", before, spring as f64 + 0.0001));
+        assert_eq!(next.finish().seek, [Some(spring)]);
+        filter.day = Some("2025-11-02".into());
+        filter.hour = Some(1);
+        let mut repeated = Scan::new(&filter, zone)?;
+        let fall = unix("2025-11-02T06:00:00Z");
+        for instant in [fall + 60, fall - 60] {
+            assert!(repeated.accepts("motion", instant as f64, (instant + 1) as f64));
+        }
+        assert!(repeated.accepts("motion", (fall - HOUR - 60) as f64, (fall + 60) as f64));
+        assert_eq!(repeated.finish().seek, [None, None, Some(fall - HOUR)]);
+        Ok(())
+    }
+
+    #[test]
+    fn any_date_matches_the_next_hour_inside_an_overnight_event() -> Result<()> {
+        let filter = DesktopFilter {
+            hour: Some(0),
+            ..Default::default()
+        };
+        let mut scan = Scan::new(&filter, TimeZone::utc())?;
+        assert!(!scan.accepts("motion", 86300., 86400.));
+        assert!(scan.accepts("motion", 86300., 86400.125));
+        assert!(scan.accepts("motion", 86400.5, 86400.5));
+        let overview = scan.finish();
+        assert_eq!(overview.days, ["1970-01-02", "1970-01-01"]);
+        assert_eq!(overview.seek, [Some(86400), None]);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_times_and_long_spans_cannot_expand_the_overview_without_bound() -> Result<()> {
+        let filter = DesktopFilter {
+            day: Some("2024-02-29".into()),
+            hour: Some(20),
+            label: None,
+        };
+        let mut scan = Scan::new(&filter, TimeZone::utc())?;
+        for (from, to) in [(0., f64::INFINITY), (0., 1e99), (2., 1.), (f64::NAN, 0.)] {
+            assert!(!scan.accepts("invalid", from, to));
+        }
+        assert!(scan.accepts("motion", 0., 253_402_300_799.));
+        for n in 0..LABELS {
+            assert!(!scan.accepts(&format!("label{n}"), 0., 1.));
+        }
+        let overview = scan.finish();
+        assert!(overview.overview_capped);
+        assert_eq!(overview.days.len(), DAYS);
+        assert_eq!(overview.labels.len(), LABELS);
+        assert_eq!(overview.seek, [Some(unix("2024-02-29T20:00:00Z"))]);
+        for day in ["2023-02-29", "2024-11-04T00:00", "not a date"] {
+            assert!(Scan::new(
+                &DesktopFilter {
+                    day: Some(day.into()),
+                    ..Default::default()
+                },
+                TimeZone::utc()
+            )
+            .is_err());
+        }
+        assert!(Scan::new(
+            &DesktopFilter {
+                hour: Some(24),
+                ..Default::default()
+            },
+            TimeZone::utc()
+        )
+        .is_err());
+        Ok(())
+    }
+}

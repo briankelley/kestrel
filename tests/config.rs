@@ -36,6 +36,20 @@ fn unsafe_ids_and_empty_hosts_are_rejected() {
 }
 
 #[test]
+fn square_pixel_correction_only_applies_to_the_selected_camera() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let settings = include_str!("../cameras.example.toml");
+    std::fs::write(
+        file.path(),
+        format!("{settings}\nforce_square_pixels = true\n"),
+    )
+    .unwrap();
+    let cfg = Config::load(file.path()).unwrap();
+    assert!(!cfg.camera[0].force_square_pixels);
+    assert!(cfg.camera[1].force_square_pixels);
+}
+
+#[test]
 fn plain_rtsp_with_a_login_requires_opt_in() {
     let cfg = Config::load(std::path::Path::new("cameras.example.toml")).unwrap();
     assert!(cfg.check_transport().is_ok());
@@ -63,4 +77,39 @@ fn username_with_empty_password_sets_both_properties() {
         source.property::<Option<String>>("user-pw").as_deref(),
         Some("")
     );
+}
+
+#[test]
+fn store_guard_needs_a_uuid_and_absolute_path() {
+    let cameras = include_str!("../cameras.example.toml");
+    for bad in ["", "../1234", "/dev/sda", "not a uuid"] {
+        rejection(&format!(
+            "store='/srv/store'\nstore_uuid='{bad}'\n{cameras}"
+        ));
+    }
+    rejection(&format!("store_uuid='1234-5678'\n{cameras}"));
+    rejection(&format!(
+        "store='relative'\nstore_uuid='1234-5678'\n{cameras}"
+    ));
+}
+
+#[test]
+fn retention_is_explicit_and_motion_only() {
+    let example = include_str!("../cameras.example.toml");
+    for bad in [
+        "retention_hours=72",
+        "motion_only=true\nretention_hours=0",
+        "motion_only=true\nretention_hours=8761",
+    ] {
+        rejection(&format!("{bad}\n{example}"));
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        format!("motion_only=true\nretention_hours=72\n{example}"),
+    )
+    .unwrap();
+    let cfg = Config::load(file.path()).unwrap();
+    assert!(cfg.motion_only);
+    assert_eq!(cfg.retention_hours, Some(72));
 }

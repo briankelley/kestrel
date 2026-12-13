@@ -1,0 +1,118 @@
+//! Single clicks stay immediate on the unzoomed wall. While magnified,
+//! wait for release so panning cannot also change views or toggle playback.
+use super::Adjustment;
+use gtk::{gdk, prelude::*};
+use std::{cell::Cell, rc::Rc};
+
+struct Press {
+    picture: glib::WeakRef<gtk::Widget>,
+    last: (f64, f64),
+    dragging: bool,
+}
+
+pub fn connect(
+    surface: &gtk::EventBox,
+    pan_target: impl Fn() -> Option<gtk::Widget> + 'static,
+    click: impl Fn(u32) + 'static,
+    adjust: impl Fn(Adjustment) + 'static,
+) {
+    use gdk::EventMask as Mask;
+    use glib::Propagation::Stop;
+    surface.add_events(
+        Mask::BUTTON_PRESS_MASK
+            | Mask::BUTTON_RELEASE_MASK
+            | Mask::BUTTON1_MOTION_MASK
+            | Mask::SCROLL_MASK
+            | Mask::SMOOTH_SCROLL_MASK,
+    );
+    let pending = Rc::new(Cell::new(None::<Press>));
+    let current = Rc::new(pan_target);
+    let target = current.clone();
+    let click = Rc::new(click);
+    let adjust = Rc::new(adjust);
+    let press = pending.clone();
+    let immediate = click.clone();
+    surface.connect_button_press_event(move |_, event| {
+        // GDK also emits a double or triple event after a regular press.
+        if event.event_type() == gdk::EventType::ButtonPress {
+            let picture = if event.button() == 1 { target() } else { None };
+            if let Some(picture) = picture {
+                press.set(Some(Press {
+                    picture: picture.downgrade(),
+                    last: event.position(),
+                    dragging: false,
+                }));
+            } else {
+                press.set(None);
+                immediate(event.button());
+            }
+        }
+        Stop
+    });
+
+    // Motion events can be coalesced. Also account for the final distance
+    // on release, including when the drag ended outside the original tile.
+    let press = pending.clone();
+    let pan = adjust.clone();
+    let update = Rc::new(
+        move |tile: &gtk::EventBox, (x, y): (f64, f64), released: bool| {
+            let Some(p) = press.take() else { return };
+            // The event surface survives camera changes and reconnects.
+            // A release belongs only to the picture that received the press.
+            if !p.picture.upgrade().is_some_and(|w| current() == Some(w)) {
+                return;
+            }
+            let (a, b) = p.last;
+            if p.dragging || tile.drag_check_threshold(a as i32, b as i32, x as i32, y as i32) {
+                if !released {
+                    press.set(Some(Press {
+                        last: (x, y),
+                        dragging: true,
+                        ..p
+                    }));
+                }
+                pan(Adjustment::Pan(x - a, y - b));
+            } else if released {
+                click(1);
+            } else {
+                press.set(Some(p));
+            }
+        },
+    );
+    let motion = update.clone();
+    surface.connect_motion_notify_event(move |tile, event| {
+        motion(tile, event.position(), false);
+        Stop
+    });
+    surface.connect_button_release_event(move |tile, event| {
+        if event.button() == 1 {
+            update(tile, event.position(), true);
+        }
+        Stop
+    });
+    let press = pending.clone();
+    surface.connect_scroll_event(move |_, event| {
+        press.set(None);
+        let steps = match event.direction() {
+            gdk::ScrollDirection::Up => 1.,
+            gdk::ScrollDirection::Down => -1.,
+            gdk::ScrollDirection::Smooth => -event.delta().1,
+            _ => 0.,
+        };
+        adjust(Adjustment::Scroll(steps, event.position()));
+        Stop
+    });
+    let press = pending.clone();
+    surface.connect_grab_broken_event(move |_, _| {
+        press.set(None);
+        glib::Propagation::Proceed
+    });
+    let press = pending.clone();
+    surface.connect_unmap(move |_| press.set(None));
+    let size = Cell::new(None);
+    surface.connect_size_allocate(move |_, rect| {
+        if size.replace(Some(*rect)) != Some(*rect) {
+            pending.set(None);
+        }
+    });
+}

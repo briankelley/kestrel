@@ -1,37 +1,74 @@
 use kestrel_wall::model;
+mod monitor;
 mod review;
+mod session;
+mod settings;
+mod setup;
+mod sharing;
+mod shortcuts;
 mod video;
 mod wall;
 mod widgets;
+mod zone_editor;
+mod zoom;
 use gtk::{gdk, prelude::*};
 use model::{Archive, Config};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use wall::Wall;
 use widgets::*;
-fn main() -> anyhow::Result<()> {
-    let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
-        return Ok(());
-    };
-    let samples = options.samples;
-    let path = options.path;
-    let cfg = Rc::new(Config::load(&path)?);
-    if !samples {
-        cfg.check_transport()?;
+
+const NARROW_HEADER: i32 = 1080;
+const WALL_HINTS: &str =
+    "Click for full screen   /   Scroll to zoom   /   Right-click for zones   /   Esc  Back";
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScreenMode {
+    Window,
+    Full,
+    // A tile opened from the desktop should return to the windowed grid.
+    Camera,
+}
+
+struct Screen {
+    window: gtk::Window,
+    top: gtk::Box,
+    bottom: gtk::Box,
+    button: gtk::Button,
+    mode: Cell<ScreenMode>,
+}
+
+impl Screen {
+    fn set(&self, mode: ScreenMode) {
+        if self.mode.replace(mode) == mode {
+            return;
+        }
+        let full = mode != ScreenMode::Window;
+        if full {
+            self.window.fullscreen();
+        } else {
+            self.window.unfullscreen();
+            self.window.maximize();
+        }
+        self.top.set_height_request(if full { 44 } else { 60 });
+        self.bottom.set_visible(!full);
+        self.button.set_label(if full {
+            // Esc can cancel a drag or leave an editor first. F11 always
+            // changes the window state while keeping an in-progress edit.
+            "Exit full screen  ·  F11"
+        } else {
+            "Full screen"
+        });
+        self.button
+            .set_image(Some(&icon(if full { "shrink" } else { "expand" }, 17)));
+        active(&self.button, full);
     }
-    gst::init()?;
+}
+
+fn desktop() -> anyhow::Result<()> {
     gtk::init().map_err(|_| anyhow::anyhow!("No desktop session"))?;
-    let archive = Archive::open(&cfg).ok();
-    let clips = if samples {
-        let a = archive
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("No recordings indexed"))?;
-        cfg.camera
-            .iter()
-            .map(|cam| a.sample(cam))
-            .collect::<anyhow::Result<Vec<_>>>()?
-    } else {
-        vec![]
-    };
     let provider = gtk::CssProvider::new();
     provider.load_from_data(include_bytes!("style.css"))?;
     gtk::StyleContext::add_provider_for_screen(
@@ -39,6 +76,69 @@ fn main() -> anyhow::Result<()> {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+    Ok(())
+}
+
+fn main() -> anyhow::Result<()> {
+    let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
+        return Ok(());
+    };
+    let samples = options.samples;
+    let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
+    let default_live = !samples && options.import_device.is_none() && options.path == default_path;
+    // Equivalent default paths can have different spellings (extra slashes or ./).
+    let launch_path = if default_live {
+        default_path.clone()
+    } else {
+        options.path.clone()
+    };
+    let interactive = default_live || options.setup;
+    let (launch, path, cfg) = if interactive {
+        desktop()?;
+        let Some(start) = setup::start(&launch_path, options.setup, default_live)? else {
+            return Ok(());
+        };
+        start
+    } else {
+        let path = Config::resolve(&options.path)?;
+        let cfg = Config::load(&path)?;
+        (session::Launch::Independent, path, cfg)
+    };
+    let session = Rc::new(launch);
+    let cfg = Rc::new(cfg);
+    if let Some((id, file)) = options.import_device {
+        let camera = cfg
+            .camera
+            .iter()
+            .find(|camera| camera.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown camera ID"))?;
+        kestrel_wall::inventory::import(&path, camera, &file)?;
+        println!("Device survey saved. Open Cameras (I) to see details.");
+        return Ok(());
+    }
+    if !samples && !interactive {
+        cfg.check_transport()?;
+    }
+    gst::init()?;
+    if !interactive {
+        desktop()?;
+    }
+    let archive = if samples {
+        Archive::open(&cfg).ok()
+    } else {
+        None
+    };
+    let clips = if samples {
+        let a = archive
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No recordings indexed"))?;
+        cfg.camera
+            .iter()
+            .map(|cam| a.sample_file(cam).ok())
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("Kestrel");
     window.set_default_size(1380, 880);
@@ -48,12 +148,17 @@ fn main() -> anyhow::Result<()> {
     class(&root, "base");
     window.add(&root);
     let top = row(12);
-    class(&top, "top");
+    class(&top, "app-header");
     top.set_height_request(60);
     root.pack_start(&top, false, false, 0);
     top.add(&icon("logo", 31));
-    top.add(&label("Kestrel", "brand"));
-    top.add(&divider());
+    let brand = label("Kestrel", "brand");
+    // Allow the window manager to shrink past the compact-layout breakpoint
+    // before GTK allocates the header and hides its optional labels.
+    brand.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let brand_rule = divider();
+    top.add(&brand);
+    top.add(&brand_rule);
     let tabs = row(4);
     let live = button(
         "wall",
@@ -68,15 +173,72 @@ fn main() -> anyhow::Result<()> {
     }
     active(&live, true);
     top.add(&tabs);
-    let wall = Wall::new(cfg.clone(), clips);
+    let bottom = row(13);
+    let full = button("expand", "Full screen", "Full screen  (F11)");
+    let screen = Rc::new(Screen {
+        window: window.clone(),
+        top: top.clone(),
+        bottom: bottom.clone(),
+        button: full.clone(),
+        mode: Cell::new(ScreenMode::Window),
+    });
+    let wall = Wall::new(cfg.clone(), clips, screen.clone(), path.clone());
+    zone_editor::guard_escape(&window, &wall.editor.panel);
     spacer(&top);
     top.add(&wall.nav);
     top.add(&wall.layout_button);
-    top.add(&divider());
+    top.add(&wall.arrange.button);
+    let replay = review::Replay::new(&window, (!samples).then(|| path.clone()));
+    top.add(&replay.button);
+    let motion = !samples && cfg.store.is_some() && cfg.motion_only;
+    let monitor = {
+        let panel = monitor::Monitor::new(&path, &cfg, samples);
+        top.add(&panel.button);
+        let b = panel.button.clone();
+        wall.editor
+            .panel
+            .connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
+        Rc::new(RefCell::new(panel))
+    };
+    let sharing = (!samples).then(|| sharing::Sharing::new(&window, path.clone(), cfg.clone()));
+    if let Some(panel) = sharing.clone() {
+        monitor.borrow().connect_web(move || panel.show());
+    }
+    let clock_rule = divider();
+    top.add(&clock_rule);
     let clock = label("", "clock");
+    clock.set_ellipsize(gtk::pango::EllipsizeMode::End);
     top.add(&clock);
     top.add(&divider());
-    let full = button("expand", "Full screen", "Full screen  (F11)");
+    let time_label = clock.clone();
+    top.connect_size_allocate(move |bar, rect| {
+        // Reserve room for camera navigation and a visible exit at all times.
+        let compact = rect.width() < 1240;
+        for w in [&brand, &time_label] {
+            w.set_visible(!compact);
+        }
+        for w in [&brand_rule, &clock_rule] {
+            w.set_visible(!compact);
+        }
+        let narrow = rect.width() < NARROW_HEADER;
+        bar.set_spacing(if narrow {
+            3
+        } else if compact {
+            6
+        } else {
+            12
+        });
+        if narrow {
+            class(bar, "narrow");
+        } else {
+            bar.style_context().remove_class("narrow");
+        }
+        if compact {
+            class(bar, "compact")
+        } else {
+            bar.style_context().remove_class("compact")
+        }
+    });
     class(&full, "outline");
     top.add(&full);
     let window_controls = row(0);
@@ -89,50 +251,84 @@ fn main() -> anyhow::Result<()> {
     let pages = gtk::Stack::new();
     pages.set_homogeneous(false);
     pages.add_named(&wall.view, "live");
-    let review = review::Review::new(cfg.clone(), archive, false);
-    let library = review::Review::new(cfg.clone(), None, true);
+    let copies = review::Copies::new(&window, path.clone());
+    let review = review::Review::new(cfg.clone(), archive, false, copies.clone());
+    let library = review::Review::new(cfg.clone(), None, true, copies.clone());
+    {
+        let events = review.clone();
+        let recordings = library.clone();
+        replay
+            .button
+            .connect_clicked(glib::clone!(@weak replay => move |_| {
+                replay.open(if recordings.open.get() { &recordings } else { &events });
+            }));
+    }
     pages.add_named(&library.view, "recordings");
     pages.add_named(&review.view, "review");
     root.pack_start(&pages, true, true, 0);
-    let bottom = row(13);
-    class(&bottom, "bottom");
+    root.pack_start(&copies.strip, false, false, 0);
+    class(&bottom, "app-footer");
     bottom.set_height_request(35);
     bottom.add(&wall.light);
     bottom.add(&wall.status);
     bottom.add(&divider());
     bottom.add(&wall.mode);
     spacer(&bottom);
-    let hints = label(
-        "Double-click to focus     /     H  Labels     /     F11  Full screen     /     Esc  Back",
-        "foot",
-    );
-    bottom.add(&hints);
-    root.pack_end(&bottom, false, false, 0);
-    let fullscreen = Rc::new(Cell::new(false));
-    let toggle = {
-        let window = window.clone();
-        let fullscreen = fullscreen.clone();
-        let full = full.clone();
-        let top = top.clone();
-        let bottom = bottom.clone();
-        Rc::new(move || {
-            let f = !fullscreen.get();
-            fullscreen.set(f);
-            if f {
-                window.fullscreen();
-            } else {
-                window.unfullscreen();
-                window.maximize();
-            }
-            top.set_height_request(if f { 44 } else { 60 });
-            bottom.set_visible(!f);
-            full.set_label(if f {
-                "Exit full screen  ·  Esc"
-            } else {
-                "Full screen"
+    let hints = label(WALL_HINTS, "foot");
+    hints.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    {
+        let hints = hints.clone();
+        {
+            let hints = hints.clone();
+            let tabs = tabs.clone();
+            let panel_button = monitor.borrow().button.clone();
+            wall.arrange.bar.connect_visible_notify(move |bar| {
+                tabs.set_sensitive(!bar.is_visible());
+                panel_button.set_sensitive(!bar.is_visible());
+                hints.set_text(if bar.is_visible() {
+                    "1–9, 0  Select camera     /     Ctrl+Z  Undo     /     Enter  Done     /     Esc  Cancel"
+                } else { WALL_HINTS });
             });
-            full.set_image(Some(&icon(if f { "shrink" } else { "expand" }, 17)));
-            active(&full, f);
+        }
+        wall.editor.panel.connect_visible_notify(move |panel| {
+            tabs.set_sensitive(!panel.is_visible());
+            hints.set_text(if panel.is_visible() {
+                "Click a zone to edit     /     Right-click to remove     /     Ctrl+Z  Undo     /     Esc  Back"
+            } else { WALL_HINTS });
+        });
+    }
+    bottom.add(&hints);
+    let unsaved = label("View not saved", "zone-warning");
+    unsaved.set_no_show_all(true);
+    unsaved.set_tooltip_text(Some("Check view.toml for errors or changes from another viewer. Your current choices will last for this session."));
+    bottom.add(&unsaved);
+    let profile = if samples {
+        settings::Profile::Samples
+    } else if options.path == default_path {
+        settings::Profile::Default
+    } else {
+        settings::Profile::Custom
+    };
+    let config = cfg.clone();
+    let camera_file = path.clone();
+    let preferences_button = settings::control(&window, &wall, profile, move |window, section| {
+        setup::open(&launch_path, window, &camera_file, &config, section);
+    });
+    for panel in [&wall.arrange.bar, &wall.editor.panel] {
+        let b = preferences_button.clone();
+        panel.connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
+    }
+    bottom.add(&preferences_button);
+    let guide = shortcuts::Shortcuts::new(&window);
+    bottom.add(&guide.button);
+    root.pack_end(&bottom, false, false, 0);
+    let toggle = {
+        let screen = screen.clone();
+        let wall = wall.clone();
+        Rc::new(move || match screen.mode.get() {
+            ScreenMode::Window => screen.set(ScreenMode::Full),
+            ScreenMode::Camera if !wall.editing() => wall.select(None),
+            ScreenMode::Full | ScreenMode::Camera => screen.set(ScreenMode::Window),
         })
     };
     let t = toggle.clone();
@@ -141,38 +337,75 @@ fn main() -> anyhow::Result<()> {
     mini.connect_clicked(move |_| w.iconify());
     let w = window.clone();
     quit.connect_clicked(move |_| w.close());
-    let set_page = {
+    let navigate = {
         let review = review.clone();
         let library = library.clone();
         let recordings = recordings.clone();
+        let screen = screen.clone();
         let wall = wall.clone();
         let live = live.clone();
         let events = events.clone();
-        Rc::new(move |page: &str| {
-            let show_events = page != "live";
-            active(&recordings, page == "recordings");
-            active(&events, page == "review");
-            active(&live, !show_events);
-            pages.set_visible_child_name(page);
-            if show_events {
-                if page == "review" {
-                    library.leave();
-                    review.enter();
+        let test = replay.button.clone();
+        Rc::new(
+            move |page: &str, from_recorder: Option<(usize, Option<i64>)>| {
+                let show_events = page != "live";
+                test.set_visible(show_events);
+                test.set_sensitive(false);
+                active(&recordings, page == "recordings");
+                active(&events, page == "review");
+                active(&live, !show_events);
+                pages.set_visible_child_name(page);
+                if show_events {
+                    let camera = from_recorder.map(|(i, _)| i).or(wall.focus.get());
+                    if screen.mode.get() == ScreenMode::Camera {
+                        // Keep focus and zoom on return, without taking the desktop
+                        // back into full screen when the user presses Escape.
+                        screen.set(ScreenMode::Window);
+                    }
+                    if page == "review" {
+                        library.leave();
+                        review.enter(
+                            camera,
+                            from_recorder.is_some(),
+                            from_recorder.and_then(|(_, at)| at),
+                        );
+                    } else {
+                        review.leave();
+                        library.enter(camera, from_recorder.is_some(), None);
+                    }
+                    hints.set_text("Click or Space  Play / pause     /     Scroll to zoom     /     ← →  Seek 10s     /     Esc  Back");
+                    wall.nav.hide();
+                    wall.layout_button.hide();
+                    wall.arrange.button.hide();
                 } else {
                     review.leave();
-                    library.enter();
+                    library.leave();
+                    hints.set_text(WALL_HINTS);
+                    wall.select(wall.focus.get());
                 }
-                hints.set_text("Space  Play / pause     /     ← →  Seek 10s     /     Esc  Back");
-                wall.nav.hide();
-                wall.layout_button.hide();
-            } else {
-                review.leave();
-                library.leave();
-                hints.set_text("Double-click to focus     /     H  Labels     /     F11  Full screen     /     Esc  Back");
-                wall.select(wall.focus.get());
-            }
-        })
+            },
+        )
     };
+    {
+        let open = navigate.clone();
+        let page = if cfg.motion_only {
+            "review"
+        } else {
+            "recordings"
+        };
+        monitor
+            .borrow()
+            .connect_history(move |i, at| open(page, Some((i, at))));
+    }
+    {
+        let open = navigate.clone();
+        let wall = wall.clone();
+        monitor.borrow().connect_view(move |i| {
+            open("live", None);
+            wall.select(Some(i));
+        });
+    }
+    let set_page = Rc::new(move |page: &str| navigate(page, None));
     let set = set_page.clone();
     live.connect_clicked(move |_| set("live"));
     let set = set_page.clone();
@@ -182,17 +415,81 @@ fn main() -> anyhow::Result<()> {
     let wa = wall.clone();
     let lib = library.clone();
     let rev = review.clone();
+    let trial = replay.clone();
+    let status = monitor.clone();
     window.connect_key_press_event(move |win, e| {
         use gdk::keys::constants as key;
         let k = e.keyval();
+        let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
+        if ctrl && matches!(k, key::q | key::Q) {
+            win.close();
+            return glib::Propagation::Stop;
+        }
+        if ctrl && k == key::comma && preferences_button.is_sensitive() {
+            status.borrow().close();
+            preferences_button.emit_clicked();
+            return glib::Propagation::Stop;
+        }
+        if matches!(k, key::F1 | key::question) {
+            status.borrow().close();
+            guide.show();
+            return glib::Propagation::Stop;
+        }
+        if wa.arranging() {
+            match k {
+                key::Escape => wa.finish_arrange(false),
+                key::Return | key::KP_Enter => wa.finish_arrange(true),
+                key::z | key::Z if ctrl => wa.undo_arrange(),
+                key::F11 => toggle(),
+                _ => {
+                    if let Some(d) = k.to_unicode().and_then(|v| v.to_digit(10)) {
+                        wa.pick_tile(((d + 9) % 10) as usize);
+                    } else {
+                        return glib::Propagation::Proceed;
+                    }
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        {
+            let m = status.borrow();
+            if !ctrl && !wa.editing() && matches!(k, key::a | key::A | key::i | key::I) {
+                m.show(matches!(k, key::i | key::I));
+                return glib::Propagation::Stop;
+            }
+            if !wa.editing() && matches!(k, key::w | key::W) && !ctrl {
+                if let Some(panel) = &sharing {
+                    m.close();
+                    panel.show();
+                    return glib::Propagation::Stop;
+                }
+            }
+            if m.visible() {
+                if k == key::Escape {
+                    m.close();
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
+        }
         let rev = if lib.open.get() { &lib } else { &rev };
+        if wa.editing() {
+            match k {
+                key::Escape if wa.editor.escape() => (),
+                key::Escape => wa.finish_edit(false),
+                key::s | key::S if ctrl => wa.finish_edit(true),
+                key::z | key::Z if ctrl => wa.editor.undo(),
+                key::F11 => toggle(),
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
         match k {
             key::F11 => toggle(),
-            key::Escape if fullscreen.get() => toggle(),
-            key::Escape => {
-                set_page("live");
-                wa.select(None);
-            }
+            key::Escape if screen.mode.get() != ScreenMode::Window => toggle(),
+            key::Escape if rev.comparing() => rev.toggle_compare(),
+            key::Escape if rev.open.get() => set_page("live"),
+            key::Escape => wa.select(None),
             key::l | key::L => set_page("live"),
             key::e | key::E => set_page("review"),
             key::r | key::R => set_page("recordings"),
@@ -200,17 +497,53 @@ fn main() -> anyhow::Result<()> {
                 set_page("live");
                 wa.toggle_layout();
             }
+            key::m | key::M if !rev.open.get() => wa.begin_arrange(),
             key::h | key::H => wa.toggle_labels(),
+            key::z | key::Z if !rev.open.get() => wa.edit(wa.focus.get().unwrap_or(0)),
+            key::z | key::Z if rev.open.get() && !ctrl => trial.open(rev),
+            key::F5 if rev.open.get() => rev.refresh(),
+            key::c | key::C if rev.open.get() && !ctrl => rev.toggle_compare(),
+            key::t | key::T if rev.open.get() && !ctrl => rev.jump_to_time(),
+            key::d | key::D if rev.open.get() && !ctrl => rev.show_day(),
+            key::Up | key::Down if rev.open.get() && !ctrl => {
+                // Let focused filters and speed selectors handle their own
+                // arrows. An alert can return to a list with no focused row.
+                if win.focused_widget().is_some_and(|w| {
+                    w.is::<gtk::ComboBox>() || w.ancestor(gtk::ComboBox::static_type()).is_some()
+                }) {
+                    return glib::Propagation::Proceed;
+                }
+                rev.step(if k == key::Up { -1 } else { 1 });
+            }
+            key::s | key::S
+                if rev.open.get() && e.state().contains(gdk::ModifierType::CONTROL_MASK) =>
+            {
+                rev.save_copy()
+            }
             key::space if rev.open.get() => rev.toggle(),
+            key::comma | key::period if rev.open.get() && !ctrl => rev.step_frame(k == key::comma),
+            key::bracketleft if rev.open.get() => rev.adjust_speed(-1),
+            key::bracketright if rev.open.get() => rev.adjust_speed(1),
+            key::BackSpace if rev.open.get() => rev.adjust_speed(0),
+            key::Left | key::Right
+                if rev.open.get() && e.state().contains(gdk::ModifierType::SHIFT_MASK) =>
+            {
+                rev.jump_motion(k == key::Left)
+            }
             key::Left if rev.open.get() => rev.jump(-10.),
             key::Right if rev.open.get() => rev.jump(10.),
+            _ if !rev.open.get() && wa.zoom_key(e) => (),
             key::Left => wa.step(-1),
             key::Right => wa.step(1),
-            key::q if e.state().contains(gdk::ModifierType::CONTROL_MASK) => win.close(),
             _ => {
                 if let Some(d) = k.to_unicode().and_then(|v| v.to_digit(10)) {
-                    set_page("live");
-                    wa.select(Some(((d + 9) % 10) as usize));
+                    let camera = ((d + 9) % 10) as usize;
+                    if rev.comparing() {
+                        rev.compare_camera(camera);
+                    } else {
+                        set_page("live");
+                        wa.select(Some(camera));
+                    }
                 } else {
                     return glib::Propagation::Proceed;
                 }
@@ -218,38 +551,76 @@ fn main() -> anyhow::Result<()> {
         }
         glib::Propagation::Stop
     });
-    window.connect_delete_event(|_, _| {
-        gtk::main_quit();
+    let on_close = copies.clone();
+    let closing = session.clone();
+    window.connect_delete_event(move |_, _| {
+        on_close.cancel();
+        closing.quit();
         glib::Propagation::Stop
     });
     window.maximize();
     window.show_all();
     wall.select(None);
-    let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
-    let preferences = default_path.with_file_name("view.toml");
-    if path == default_path {
-        wall.restore_view(&preferences);
+    let mut preferences = None;
+    if options.path == default_path {
+        match wall::Preferences::restore(
+            default_path.with_file_name("view.toml"),
+            &wall,
+            motion.then(|| monitor.borrow()).as_deref(),
+            samples,
+        ) {
+            Ok(settings) => preferences = settings,
+            Err(_) => unsaved.show(),
+        }
     }
+    let settings = Rc::new(RefCell::new(preferences));
+    let autosave = settings.clone();
+    let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
+    let status = monitor.clone();
     let r = review.clone();
     let lib = library.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
-        let now = chrono::Local::now().format("%H:%M:%S").to_string();
-        if clock.text() != now {
-            clock.set_text(&now);
+    let progress = copies.clone();
+    let heartbeat = glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
+        if let Ok(now) = glib::DateTime::now_local().and_then(|t| t.format("%H:%M:%S")) {
+            if clock.text() != now {
+                clock.set_text(&now);
+            }
+        }
+        if last_check.elapsed() >= std::time::Duration::from_millis(400) {
+            last_check = std::time::Instant::now();
+            if autosave
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|p| !p.update(&wa, motion.then(|| status.borrow()).as_deref()))
+            {
+                unsaved.show();
+                autosave.take();
+            }
         }
         wa.tick();
+        status.borrow_mut().tick(&wa);
+        progress.tick();
         r.tick();
         lib.tick();
+        if replay.button.is_visible() {
+            replay
+                .button
+                .set_sensitive(r.replay_ready() || lib.replay_ready());
+        }
         glib::ControlFlow::Continue
     });
-    gtk::main();
+    session.run();
+    heartbeat.remove();
     window.hide();
-    if path == default_path {
-        wall.save_view(&preferences);
+    if let Some(p) = settings.take() {
+        if !p.finish(&wall, motion.then(|| monitor.borrow()).as_deref()) {
+            eprintln!("Could not save display preferences");
+        }
     }
     review.leave();
     library.leave();
     wall.stop();
+    copies.shutdown();
     Ok(())
 }

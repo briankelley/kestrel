@@ -1,0 +1,421 @@
+//! Re-score the recorder's latest two comparisons against a draft. Only
+//! change bits travel over the local socket, never video or raw luma.
+use super::{trail::Trail, Frame, Settings};
+use crate::widgets::*;
+use gtk::{cairo, prelude::*, Button, Label, ProgressBar};
+use kestrel_wall::{
+    activity::Probe,
+    changes::Sample,
+    zones::{HEIGHT, WIDTH},
+};
+use std::{
+    cell::{Cell, RefCell},
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+
+struct Reading {
+    at: Instant,
+    sample: Option<Sample>,
+}
+
+impl Reading {
+    fn fresh(&self) -> Option<&Sample> {
+        self.sample
+            .as_ref()
+            .filter(|_| self.at.elapsed() <= Duration::from_millis(1200))
+    }
+
+    fn update(last: &mut Option<Self>, incoming: Option<Self>) -> bool {
+        // A stalled GTK loop can leave an already stale sample in the queue.
+        // Apply the same expiry to queued and previously displayed readings.
+        let changed = incoming.is_some();
+        if changed {
+            *last = incoming;
+        }
+        if let Some(read) = last {
+            if read.sample.is_some() && read.fresh().is_none() {
+                read.sample = None;
+                return true;
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Layer {
+    Off,
+    Live,
+    Trail,
+}
+
+pub(super) struct Preview {
+    pub panel: gtk::Box,
+    state: Label,
+    bar: ProgressBar,
+    pub modes: [Button; 3],
+    pub hold: Button,
+    summary: Label,
+    comparison: gtk::Box,
+    layer: Cell<Layer>,
+    // A saved clip is an explicit, finite set of samples. The live
+    // preview's expiry and hold controls must never apply to it.
+    next_trigger: Option<Button>,
+    practice: bool,
+    frame: RefCell<Option<Sample>>,
+    trail: RefCell<Trail>,
+    inbox: RefCell<Option<Receiver<Reading>>>,
+    last: RefCell<Option<Reading>>,
+}
+
+impl Preview {
+    pub fn new(next_trigger: Option<&Button>, practice: bool) -> Self {
+        let panel = col(8);
+        class(&panel, "draft-preview");
+        let line = row(8);
+        line.add(&label("Motion test", "footstrong"));
+        spacer(&line);
+        let state = label("Waiting…", "dim");
+        line.add(&state);
+        panel.add(&line);
+        let bar = ProgressBar::new();
+        panel.add(&bar);
+        let modes = ["No marks", "Latest", "30 s trail"].map(Button::with_label);
+        let tools = row(4);
+        for (item, hint) in modes.iter().zip([
+            "Hide movement marks.",
+            "Show the latest movement, green inside watched areas and orange elsewhere.",
+            "Show movement over the last 30 seconds in the editor. Brighter areas moved more often.",
+        ]) {
+            item.set_tooltip_text(Some(hint));
+            tools.pack_start(item, true, true, 0);
+        }
+        panel.add(&tools);
+        let comparison = row(4);
+        let hold = button("pause", "Hold", "Hold the current motion trail for editing");
+        hold.set_can_focus(true);
+        let summary = label("", "dim");
+        summary.set_xalign(0.);
+        summary.set_tooltip_text(Some("How many checks would trigger with the saved settings and with this draft? One event may include many checks."));
+        comparison.pack_start(&summary, true, true, 0);
+        comparison.add(&hold);
+        comparison.show_all();
+        comparison.hide();
+        comparison.set_no_show_all(true);
+        panel.add(&comparison);
+        panel.set_tooltip_text(Some(
+            "Test the current draft using recent movement. Only saved settings affect recordings.",
+        ));
+        Self {
+            panel,
+            state,
+            bar,
+            modes,
+            hold,
+            summary,
+            comparison,
+            layer: Cell::new(Layer::Off),
+            next_trigger: next_trigger.cloned(),
+            practice,
+            frame: RefCell::default(),
+            trail: RefCell::new(Trail::new(&Settings::default())),
+            inbox: RefCell::new(None),
+            last: RefCell::new(None),
+        }
+    }
+
+    pub fn start(&self, probe: Option<Probe>, original: &Settings) {
+        self.stop();
+        let Some(probe) = probe else { return };
+        self.trail.replace(Trail::new(original));
+        self.choose(Layer::Off);
+        let (send, receive) = mpsc::sync_channel(1);
+        let started = std::thread::Builder::new()
+            .name("zone-preview".into())
+            .spawn(move || loop {
+                let at = Instant::now();
+                let sample = probe.read().ok();
+                let delay = if sample.is_some() {
+                    Duration::from_millis(300)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if send.send(Reading { at, sample }).is_err() {
+                    break;
+                }
+                std::thread::sleep(delay.saturating_sub(at.elapsed()));
+            });
+        if started.is_ok() {
+            self.inbox.replace(Some(receive));
+            self.panel.show();
+        }
+    }
+
+    pub fn recorded<'a>(&self, samples: impl Iterator<Item = &'a Sample>, original: &Settings) {
+        let mut trail = Trail::new(original);
+        let at = Instant::now();
+        for sample in samples {
+            trail.update(at, Some(*sample));
+        }
+        trail.toggle();
+        self.trail.replace(trail);
+        self.modes[1].set_label("Frame");
+        self.modes[1].set_tooltip_text(Some("Movement at the selected frame."));
+        self.modes[2].set_label("Clip trail");
+        self.modes[2].set_tooltip_text(Some(
+            "All movement in this segment. Brighter marks moved more often.",
+        ));
+        self.panel.set_tooltip_text(Some("The selected segment is sampled again. These checks can differ from the original live detector."));
+        self.choose(Layer::Trail);
+        self.hold.hide();
+        self.panel.show();
+    }
+
+    pub fn show_sample(&self, sample: Option<Sample>) {
+        self.frame.replace(sample);
+    }
+
+    pub fn stop(&self) {
+        self.frame.take();
+        self.panel.hide();
+        self.inbox.take();
+        self.last.take();
+        self.trail.replace(Trail::new(&Settings::default()));
+    }
+
+    pub fn marking(&self) -> bool {
+        self.layer.get() != Layer::Off
+    }
+
+    pub fn choose(&self, layer: Layer) {
+        self.layer.set(layer);
+        for (button, mode) in self
+            .modes
+            .iter()
+            .zip([Layer::Off, Layer::Live, Layer::Trail])
+        {
+            active(button, mode == layer);
+        }
+        self.comparison
+            .set_visible(self.next_trigger.is_some() || layer == Layer::Trail);
+        if self.next_trigger.is_some() {
+            return;
+        }
+        if layer != Layer::Trail && self.trail.borrow().held() {
+            self.toggle_hold();
+        } else {
+            self.set_hold_label();
+        }
+    }
+
+    fn set_hold_label(&self) {
+        let held = self.trail.borrow().held();
+        let action = if held {
+            "Start a fresh trail"
+        } else {
+            "Hold the current trail while editing"
+        };
+        self.hold
+            .set_image(Some(&icon(if held { "play" } else { "pause" }, 16)));
+        self.hold.set_label(if held { "Resume" } else { "Hold" });
+        self.hold.set_tooltip_text(Some(action));
+        if let Some(accessible) = self.hold.accessible() {
+            accessible.set_name(action);
+        }
+        active(&self.hold, held);
+    }
+
+    pub fn toggle_hold(&self) {
+        self.trail.borrow_mut().toggle();
+        self.set_hold_label();
+    }
+
+    pub fn poll(&self) -> bool {
+        let incoming = self
+            .inbox
+            .borrow()
+            .as_ref()
+            .and_then(|rx| rx.try_iter().last());
+        let mut last = self.last.borrow_mut();
+        let changed = Reading::update(&mut last, incoming);
+        if changed {
+            if let Some(reading) = last.as_ref() {
+                self.trail
+                    .borrow_mut()
+                    .update(reading.at, reading.fresh().copied());
+            }
+        }
+        changed
+    }
+
+    pub fn score(&self, settings: &Settings, ready: bool) {
+        if !self.panel.is_visible() {
+            return;
+        }
+        let observation = self.last.borrow();
+        let recorded = self.frame.borrow();
+        let score = recorded
+            .as_ref()
+            .or_else(|| observation.as_ref().and_then(Reading::fresh))
+            .filter(|_| ready)
+            .map(|sample| sample.score(settings));
+        let (status, ratio, hit) = match &score {
+            None if self.next_trigger.is_some() => ("Baseline", 0., false),
+            None if observation.is_none() => ("Waiting…", 0., false),
+            None => ("Unavailable", 0., false),
+            Some(score) => {
+                let caption = if score.triggered {
+                    "Would trigger"
+                } else if score.changed >= score.threshold {
+                    "Needs repeat"
+                } else if score.changed > 0 {
+                    "Below threshold"
+                } else if score.ignored > 0 {
+                    "Ignored"
+                } else {
+                    "Quiet"
+                };
+                (
+                    caption,
+                    (score.changed as f64 / score.threshold.max(1) as f64).min(1.),
+                    score.triggered,
+                )
+            }
+        };
+        self.state.set_text(status);
+        if hit {
+            class(&self.panel, "triggered");
+        } else {
+            self.panel.style_context().remove_class("triggered");
+        }
+        let trail = self.trail.borrow();
+        if let Some(next) = &self.next_trigger {
+            let counts = trail.summary(settings);
+            let available = counts.is_some_and(|(_, draft, _)| draft > 0);
+            next.set_sensitive(available);
+            let baseline = if self.practice { "Default" } else { "Saved" };
+            self.summary.set_text(&match counts {
+                Some((saved, draft, total)) => format!("Trigger checks across this clip\n{baseline} {saved}/{total}   →   Draft {draft}/{total}"),
+                None => "Too few frames to test motion.".into(),
+            });
+        } else if self.layer.get() == Layer::Trail {
+            let counts = trail.summary(settings);
+            self.hold.set_sensitive(counts.is_some());
+            let caption = if let Some((saved, draft, total)) = counts {
+                format!(
+                    "{total} {}\nSaved {saved}  →  Draft {draft}",
+                    match (total, trail.held()) {
+                        (1, true) => "held check",
+                        (1, false) => "check",
+                        (_, true) => "held checks",
+                        _ => "checks",
+                    }
+                )
+            } else {
+                "Waiting for checks…".into()
+            };
+            self.summary.set_text(&caption);
+        }
+        self.bar.set_fraction(ratio);
+    }
+
+    pub fn draw(&self, cr: &cairo::Context, frame: Frame, settings: &Settings) {
+        let layer = self.layer.get();
+        if layer == Layer::Off || !self.panel.is_visible() {
+            return;
+        }
+        let observation = self.last.borrow();
+        let recorded = self.frame.borrow();
+        let sample = recorded
+            .as_ref()
+            .or_else(|| observation.as_ref().and_then(Reading::fresh));
+        let trail = self.trail.borrow();
+        if sample.is_none() && !trail.held() {
+            return;
+        }
+        let mask = settings.mask();
+        let w = frame.w / WIDTH as f64;
+        let h = frame.h / HEIGHT as f64;
+        let _ = cr.save();
+        cr.set_antialias(cairo::Antialias::None);
+        // Encode color and intensity in a small palette. Merge runs on
+        // each scanline so that a global light change costs only 90 rectangles.
+        let color = |x: usize, y: usize| {
+            if x >= WIDTH {
+                return 0;
+            }
+            let strength = match layer {
+                Layer::Off => 0,
+                Layer::Live => u8::from(sample.is_some_and(|s| s.changed_at(x, y))) * 2,
+                Layer::Trail => trail.strength(x, y),
+            };
+            if strength == 0 {
+                0
+            } else {
+                strength + 3 * u8::from(mask[y * WIDTH + x])
+            }
+        };
+        for y in 0..HEIGHT {
+            let mut start = 0;
+            let mut last = color(0, y);
+            for x in 1..=WIDTH {
+                let ink = color(x, y);
+                if last != ink {
+                    if last != 0 {
+                        let (r, g, b) = if last > 3 {
+                            (0.29, 0.96, 0.72)
+                        } else {
+                            (1., 0.47, 0.33)
+                        };
+                        let alpha = [0.3, 0.52, 0.78][((last - 1) % 3) as usize];
+                        cr.set_source_rgba(r, g, b, alpha);
+                        cr.rectangle(start as f64 * w, y as f64 * h, (x - start) as f64 * w, h);
+                        let _ = cr.fill();
+                    }
+                    start = x;
+                    last = ink;
+                }
+            }
+        }
+        let _ = cr.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_wall::changes::BYTES;
+
+    #[test]
+    fn delayed_readings_cannot_restore_a_stale_trigger() {
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        let stalled = Instant::now() - Duration::from_secs(3);
+        let reading = |at| {
+            Some(Reading {
+                at,
+                sample: Some(sample),
+            })
+        };
+        let mut last = None;
+        assert!(Reading::update(&mut last, reading(stalled)));
+        assert!(last.as_ref().unwrap().sample.is_none());
+        assert!(!Reading::update(&mut last, None));
+        assert!(Reading::update(&mut last, reading(Instant::now())));
+        let current = last.as_mut().unwrap();
+        assert!(
+            current
+                .fresh()
+                .unwrap()
+                .score(&Settings::default())
+                .triggered
+        );
+        current.at = stalled;
+        assert!(current.fresh().is_none());
+        assert!(Reading::update(&mut last, None));
+        assert!(last.unwrap().sample.is_none());
+    }
+}

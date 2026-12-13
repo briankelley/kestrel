@@ -1,0 +1,1159 @@
+//! Local web accounts are separate from camera credentials. Management
+//! callers receive only the grants and a revision, never the stored key proof.
+use crate::model::Config;
+use anyhow::{ensure, Context, Result};
+use nix::{fcntl::OFlag, unistd::Uid};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
+use subtle::{Choice, ConstantTimeEq};
+use tokio::sync::Semaphore;
+
+const MAX_USERS: usize = 64;
+const MAX_BYTES: usize = 64 * 1024;
+
+/// Publication or removal already happened in either case. In particular,
+/// a directory sync failure is not grounds to retry or delete a new key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change {
+    Durable,
+    VisibleNotSynced,
+}
+
+fn outcome(sync: std::io::Result<()>) -> Change {
+    match sync {
+        Ok(()) => Change::Durable,
+        Err(_) => Change::VisibleNotSynced,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Account {
+    pub username: String,
+    pub live: Vec<String>,
+    pub events: Vec<String>,
+    pub zones: Vec<String>,
+    /// False for legacy grants or grants which no longer match the streams.
+    pub valid: bool,
+    revision: [u8; 32],
+}
+
+/// Tie a desktop launch to the exact streams, storage and grants the
+/// operator saw. This stamp goes only through the private child pipe.
+pub fn viewer_revision<'a>(
+    cfg: &Config,
+    users: impl IntoIterator<Item = &'a Account>,
+) -> Result<[u8; 32]> {
+    let mut grants: Vec<_> = users.into_iter().map(|u| u.revision).collect();
+    grants.sort_unstable();
+    let mut hash = Sha256::new();
+    hash.update(b"kestrel-viewer-session-v1\0");
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            &cfg.store,
+            &cfg.store_uuid,
+            &cfg.archive_db,
+            &cfg.recordings,
+            &cfg.thumbnails,
+            cfg.motion_only,
+            cfg.allow_insecure_rtsp,
+            &cfg.username,
+            &cfg.password,
+            grants,
+        ),
+    )?;
+    for c in &cfg.camera {
+        serde_json::to_writer(
+            &mut hash,
+            &(&c.id, &c.name, &c.url, &c.codec, c.force_square_pixels),
+        )?;
+    }
+    Ok(hash.finalize().into())
+}
+
+/// Opaque comparison value for the web companion. Neither this value nor
+/// its underlying digest belongs in a desktop account or a log message.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct KeyDigest(String);
+
+impl KeyDigest {
+    pub fn hash(value: &str) -> Self {
+        Self(format!("{:x}", Sha256::digest(value.as_bytes())))
+    }
+}
+
+impl ConstantTimeEq for KeyDigest {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.0.as_bytes().ct_eq(other.0.as_bytes())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    username: String,
+    key_sha256: String,
+    live: Vec<String>,
+    events: Vec<String>,
+    zones: Vec<String>,
+    binding_sha256: Option<String>,
+}
+
+impl Profile {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_name(&self.username)
+                && valid_digest(&self.key_sha256)
+                && self.binding_sha256.as_deref().is_none_or(valid_digest),
+            "Invalid access profile"
+        );
+        for ids in [&self.live, &self.events, &self.zones] {
+            let mut seen = HashSet::new();
+            ensure!(
+                ids.len() <= 36 && ids.iter().all(|id| valid_id(id) && seen.insert(id)),
+                "Invalid or duplicate camera grant"
+            );
+        }
+        ensure!(
+            !self.live.is_empty() || !self.events.is_empty(),
+            "Choose at least one camera permission"
+        );
+        ensure!(
+            self.zones.iter().all(|id| self.live.contains(id)),
+            "Editing motion zones also requires live viewing"
+        );
+        Ok(())
+    }
+
+    fn binding(&self, cfg: &Config) -> Result<String> {
+        // Bind each ordered grant to the exact ID and a fixed-size URL digest.
+        // Config order, display names and ungranted cameras are immaterial.
+        // This catches configuration drift and edits. The file owner is trusted.
+        let mut hash = Sha256::new();
+        hash.update(b"kestrel-web-access-v1\0");
+        hash.update(serde_json::to_vec(&(
+            &self.username,
+            &self.key_sha256,
+            &self.live,
+            &self.events,
+            &self.zones,
+        ))?);
+        for id in self.live.iter().chain(&self.events).chain(&self.zones) {
+            let cam = cfg
+                .camera
+                .iter()
+                .find(|cam| &cam.id == id)
+                .context("Granted camera missing. Revoke and reissue web access")?;
+            hash.update(Sha256::digest(cam.url.as_bytes()));
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn valid_name(s: &str) -> bool {
+    s.len() <= 48 && valid_id(s)
+}
+
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn token() -> Result<String> {
+    let mut data = [0u8; 32];
+    getrandom::fill(&mut data).map_err(|_| anyhow::anyhow!("Cannot generate random key"))?;
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for b in data {
+        write!(result, "{b:02x}")?;
+    }
+    Ok(result)
+}
+
+pub fn directory(config: &Path) -> PathBuf {
+    resolved_directory(&config.canonicalize().unwrap_or_else(|_| config.to_owned()))
+}
+
+/// Append to a previously validated startup path. Never follow a new link
+/// here, even if the replacement file has identical camera settings.
+pub fn resolved_directory(config: &Path) -> PathBuf {
+    let mut dir = config.as_os_str().to_os_string();
+    dir.push(".web-access");
+    dir.into()
+}
+
+/// Load the concrete file through a pinned descriptor. An alias can be
+/// resolved at startup, but replacing that target with a link must fail.
+pub fn load_resolved(config: &Path) -> Result<Config> {
+    let file = File::options()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(config)
+        .context("Cannot open the camera configuration")?;
+    ensure!(file.metadata()?.is_file(), "Choose a configuration file");
+    let mut text = String::new();
+    const MAX_CONFIG: u64 = 1024 * 1024;
+    file.take(MAX_CONFIG + 1).read_to_string(&mut text)?;
+    ensure!(
+        text.len() as u64 <= MAX_CONFIG,
+        "Camera configuration too large"
+    );
+    Config::parse(&text)
+}
+
+fn private(info: &fs::Metadata) -> bool {
+    info.uid() == Uid::effective().as_raw() && info.mode() & 0o077 == 0
+}
+
+// Pin the private directory for all lookups and publication. A path
+// replacement cannot move a checked operation to a different directory.
+fn pinned(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+fn open_directory(dir: &Path) -> Result<Option<File>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY).bits())
+        .open(dir)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        private(&file.metadata()?),
+        "Use a private web access directory owned by this account"
+    );
+    Ok(Some(file))
+}
+
+fn lock_directory(dir: &Path) -> Result<File> {
+    let file = open_directory(dir)?.context("Missing web access directory")?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn grants(cfg: &Config, ids: &str) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    if ids == "*" {
+        return Ok(cfg.camera.iter().map(|c| c.id.clone()).collect());
+    }
+    let mut result = Vec::new();
+    for id in ids.split(',') {
+        ensure!(cfg.camera.iter().any(|c| c.id == id), "Unknown camera ID");
+        ensure!(!result.iter().any(|v| v == id), "Duplicate camera ID");
+        result.push(id.to_owned());
+    }
+    Ok(result)
+}
+
+fn profile_body(
+    cfg: &Config,
+    name: &str,
+    key_sha256: String,
+    rights: &[String; 3],
+) -> Result<String> {
+    let mut user = Profile {
+        username: name.into(),
+        key_sha256,
+        live: grants(cfg, &rights[0])?,
+        events: grants(cfg, &rights[1])?,
+        zones: grants(cfg, &rights[2])?,
+        binding_sha256: None,
+    };
+    user.validate()?;
+    user.binding_sha256 = Some(user.binding(cfg)?);
+    let body = toml::to_string(&user)?;
+    ensure!(body.len() <= MAX_BYTES, "Access profile too large");
+    Ok(body)
+}
+
+fn stage_profile(profiles: &File, body: &str) -> Result<tempfile::NamedTempFile> {
+    let mut profile = tempfile::NamedTempFile::new_in(pinned(profiles))?;
+    profile.write_all(body.as_bytes())?;
+    profile.as_file().sync_all()?;
+    Ok(profile)
+}
+
+fn lock_current(dir: &Path, profiles: &File) -> Result<File> {
+    let locked = lock_directory(dir)?;
+    let original = profiles.metadata()?;
+    let current = locked.metadata()?;
+    ensure!(
+        (current.dev(), current.ino()) == (original.dev(), original.ino()),
+        "Web access directory changed"
+    );
+    Ok(locked)
+}
+
+pub fn issue(
+    cfg: &Config,
+    dir: &Path,
+    name: &str,
+    output: &Path,
+    rights: &[String; 3],
+) -> Result<Change> {
+    ensure!(
+        valid_name(name),
+        "Use a short alphanumeric account name with optional dashes or underscores"
+    );
+    let key = token()?;
+    let body = profile_body(cfg, name, KeyDigest::hash(&key).0, rights)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(dir)?;
+    let profiles = open_directory(dir)?.context("Missing web access directory")?;
+    let target = pinned(&profiles).join(format!("{name}.toml"));
+    let profile = stage_profile(&profiles, &body)?;
+
+    // Neither key output nor staging holds up account listing or revocation.
+    // Serialize the capacity check, bounded key recheck and publication.
+    install_key(&profiles, output, &key, |check_key| {
+        let locked = lock_current(dir, &profiles)?;
+        let accounts = read_profiles(&locked)?;
+        ensure!(
+            !accounts.iter().any(|(u, _)| u.username == name),
+            "Account already exists. Choose a new name or revoke the old one"
+        );
+        ensure!(accounts.len() < MAX_USERS, "Too many web accounts");
+        // Lock acquisition and the profile scan can both take time. Verify
+        // the actual output path again immediately before publication.
+        check_key()?;
+        profile.persist_noclobber(&target)?;
+        drop(locked);
+        Ok(outcome(profiles.sync_all()))
+    })
+}
+
+/// Replace exactly the profile the owner reviewed. A different grant needs
+/// a fresh key even if this user once had the same permissions. The server
+/// rejects retired keys, including previously valid backups.
+pub fn update_checked(
+    cfg: &Config,
+    dir: &Path,
+    expected: &Account,
+    output: &Path,
+    rights: &[String; 3],
+) -> Result<Change> {
+    const STALE: &str = "Web account changed. Refresh and select it again";
+    ensure!(expected.valid && valid_name(&expected.username), STALE);
+    let profiles = open_directory(dir)?.context(STALE)?;
+    let path = pinned(&profiles).join(format!("{}.toml", expected.username));
+    let (user, revision) = read(&path)?;
+    ensure!(revision == expected.revision, STALE);
+    ensure!(user.binding_sha256 == Some(user.binding(cfg)?), STALE);
+    let key = token()?;
+    let body = profile_body(cfg, &user.username, KeyDigest::hash(&key).0, rights)?;
+    let profile = stage_profile(&profiles, &body)?;
+
+    // A failed key write must leave the old account usable. After staging,
+    // take the publication lock and recheck both the directory and revision
+    // so an intervening revoke or change always wins.
+    install_key(&profiles, output, &key, |check_key| {
+        let locked = lock_current(dir, &profiles)?;
+        read_profiles(&locked)?;
+        ensure!(read(&path)?.1 == revision, STALE);
+        check_key()?;
+        profile.persist(&path)?;
+        drop(locked);
+        Ok(outcome(profiles.sync_all()))
+    })
+}
+
+fn install_key(
+    profiles: &File,
+    output: &Path,
+    key: &str,
+    publish: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<Change>,
+) -> Result<Change> {
+    static CHECKS: KeyChecks = KeyChecks {
+        slots: Semaphore::const_new(16),
+        timeout: Duration::from_secs(1),
+    };
+    install_key_with(
+        profiles,
+        output,
+        key,
+        publish,
+        &CHECKS,
+        Path::symlink_metadata,
+    )
+}
+
+struct KeyChecks {
+    slots: Semaphore,
+    timeout: Duration,
+}
+
+fn install_key_with(
+    profiles: &File,
+    output: &Path,
+    key: &str,
+    publish: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<Change>,
+    checks: &'static KeyChecks,
+    reported: impl FnOnce(&Path) -> std::io::Result<fs::Metadata> + Send + 'static,
+) -> Result<Change> {
+    // Reserve before creating a key. A stalled read keeps its slot until it
+    // actually returns, even if the profile operation has already timed out.
+    let slot = checks
+        .slots
+        .try_acquire()
+        .context("Key checks are busy. Try again later")?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let key_dir = File::options()
+        .read(true)
+        .custom_flags(OFlag::O_DIRECTORY.bits())
+        .open(parent)?;
+    if output.extension().is_some_and(|e| e == "toml") {
+        let a = profiles.metadata()?;
+        let b = key_dir.metadata()?;
+        ensure!(
+            a.dev() != b.dev() || a.ino() != b.ino(),
+            "Choose a key file outside the access profiles"
+        );
+    }
+    let filename = output
+        .file_name()
+        .context("Choose a new file for the key")?;
+    let path = pinned(&key_dir).join(filename);
+    let mut staged = tempfile::NamedTempFile::new_in(pinned(&key_dir))?;
+    writeln!(staged, "{key}")?;
+    staged.as_file().sync_all()?;
+    let original = staged.as_file().metadata()?;
+    let dest = staged
+        .persist_noclobber(&path)
+        .map_err(|e| e.error)
+        .context("Choose a new file for the key")?;
+    // Keep the file and directory pinned. Never remove a replacement, link
+    // or edited destination when rolling back a failed profile publication.
+    let unchanged = |path: &Path, original: &fs::Metadata| -> Result<()> {
+        let current = path.symlink_metadata()?;
+        ensure!(
+            current.is_file()
+                && current.nlink() == 1
+                && private(&current)
+                && current.dev() == original.dev()
+                && current.ino() == original.ino()
+                && current.len() == original.len()
+                && current.modified()? == original.modified()?,
+            "Key destination changed during creation"
+        );
+        Ok(())
+    };
+    let uncertain = Cell::new(false);
+    let install = || -> Result<Change> {
+        key_dir.sync_all()?;
+        unchanged(&path, &original)?;
+        let pending = Cell::new(Some((slot, reported)));
+        publish(&|| {
+            let (slot, reported) = pending.take().context("Key already checked")?;
+            // Only metadata reads may outlive the wait. The worker never
+            // owns the profile lock, the staged profile or a cleanup action.
+            let dir = key_dir.try_clone()?;
+            let file = dest.try_clone()?;
+            let pinned_path = pinned(&dir).join(filename);
+            let original = original.clone();
+            let output = output.to_owned();
+            let verify = move || -> Result<()> {
+                let _pins = (dir, file);
+                unchanged(&pinned_path, &original)?;
+                let current = reported(&output)?;
+                ensure!(
+                    (current.dev(), current.ino()) == (original.dev(), original.ino()),
+                    "Key path changed during creation"
+                );
+                Ok(())
+            };
+            let (send, recv) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("key-check".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    let _ = send.send(verify());
+                })?;
+            recv.recv_timeout(checks.timeout).map_err(|_| {
+                uncertain.set(true);
+                anyhow::anyhow!("Could not verify the key in time. Account unchanged. Check the unused key file before retrying.")
+            })?
+        })
+    };
+    install().map_err(|error| {
+        if uncertain.get() {
+            // The read may still be blocked. Never retry it synchronously
+            // or unlink an unverified destination on a timeout.
+            return error;
+        }
+        if unchanged(&path, &original).is_err()
+            || fs::remove_file(&path).is_err()
+            || key_dir.sync_all().is_err()
+        {
+            return error
+                .context("Could not confirm key cleanup. Check the destination before retrying");
+        }
+        error
+    })
+}
+
+fn read(path: &Path) -> Result<(Profile, [u8; 32])> {
+    let f = File::options()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)?;
+    let info = f.metadata()?;
+    ensure!(
+        info.is_file() && private(&info) && info.nlink() == 1,
+        "Use a private web access file"
+    );
+    let mut text = String::new();
+    (&f).take(MAX_BYTES as u64 + 1).read_to_string(&mut text)?;
+    ensure!(text.len() <= MAX_BYTES, "Web access file too large");
+    let user: Profile =
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid web access profile"))?;
+    user.validate()?;
+    ensure!(
+        path.file_stem() == Some(user.username.as_ref()),
+        "Invalid account filename"
+    );
+    let now = path.symlink_metadata()?;
+    ensure!(
+        now.dev() == info.dev()
+            && now.ino() == info.ino()
+            && now.ctime() == info.ctime()
+            && now.ctime_nsec() == info.ctime_nsec(),
+        "Web access profile changed while reading"
+    );
+    // Bind the management selection to the exact file, including replacements
+    // containing the same bytes. A plain username is not a safe revoke handle.
+    let mut revision = Sha256::new();
+    revision.update(info.dev().to_be_bytes());
+    revision.update(info.ino().to_be_bytes());
+    revision.update(info.ctime().to_be_bytes());
+    revision.update(info.ctime_nsec().to_be_bytes());
+    revision.update(text.as_bytes());
+    Ok((user, revision.finalize().into()))
+}
+
+fn read_profiles(profiles: &File) -> Result<Vec<(Profile, [u8; 32])>> {
+    let mut entries = Vec::new();
+    for (i, entry) in pinned(profiles).read_dir()?.enumerate() {
+        // Include unrelated files and staging names in the work bound.
+        ensure!(i < MAX_USERS * 8, "Too many web access directory entries");
+        let path = entry?.path();
+        if !path.extension().is_some_and(|ext| ext == "toml") {
+            continue;
+        }
+        ensure!(entries.len() < MAX_USERS, "Too many web accounts");
+        entries.push(read(&path)?);
+    }
+    Ok(entries)
+}
+
+/// A missing account directory means no accounts have been issued yet.
+/// Malformed profiles fail the whole listing instead of silently hiding users.
+pub fn list(cfg: &Config, dir: &Path) -> Result<Vec<Account>> {
+    let mut accounts = credentials(cfg, dir)?
+        .into_iter()
+        .map(|(account, _)| account)
+        .collect::<Vec<_>>();
+    accounts.sort_unstable_by(|a, b| a.username.cmp(&b.username));
+    Ok(accounts)
+}
+
+/// Read one complete generation under the publication lock. Each proof
+/// and grant comes from the same checked file and revision.
+pub fn credentials(cfg: &Config, dir: &Path) -> Result<Vec<(Account, KeyDigest)>> {
+    let Some(profiles) = open_directory(dir)? else {
+        return Ok(Vec::new());
+    };
+    profiles.lock_shared()?;
+    let mut accounts = Vec::new();
+    for (profile, revision) in read_profiles(&profiles)? {
+        let valid = profile.binding_sha256.as_ref().is_some_and(|binding| {
+            profile
+                .binding(cfg)
+                .is_ok_and(|current| &current == binding)
+        });
+        accounts.push((
+            Account {
+                username: profile.username,
+                live: profile.live,
+                events: profile.events,
+                zones: profile.zones,
+                valid,
+                revision,
+            },
+            KeyDigest(profile.key_sha256),
+        ));
+    }
+    Ok(accounts)
+}
+
+/// Recheck the exact admitted profile on every web request. A deleted,
+/// modified or replaced account cannot inherit an existing session. Return
+/// an error for a failed I/O check so an unavailable proof is never accepted
+/// and other clients' sessions survive a temporary storage failure.
+pub fn current(dir: &Path, expected: &Account) -> Result<Option<KeyDigest>> {
+    if !expected.valid || !valid_name(&expected.username) {
+        return Ok(None);
+    }
+    let check = || -> Result<Option<KeyDigest>> {
+        let Some(profiles) = open_directory(dir)? else {
+            return Ok(None);
+        };
+        let path = pinned(&profiles).join(format!("{}.toml", expected.username));
+        let (user, revision) = read(&path)?;
+        Ok((revision == expected.revision).then_some(KeyDigest(user.key_sha256)))
+    };
+    match check() {
+        Ok(proof) => Ok(proof),
+        Err(error) => match error.downcast_ref::<std::io::Error>().map(|io| io.kind()) {
+            // A missing, malformed or unsafe profile is a definite denial.
+            None | Some(ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(None),
+            Some(_) => Err(error),
+        },
+    }
+}
+
+fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<Change> {
+    ensure!(valid_name(name), "Invalid account name");
+    let profiles = lock_directory(dir)?;
+    if expected.is_some() {
+        // The desktop started from a verified listing. Refuse an ambiguous
+        // directory if a duplicate or malformed profile appeared since then.
+        read_profiles(&profiles)?;
+    }
+    let path = pinned(&profiles).join(format!("{name}.toml"));
+    let (_, revision) = read(&path)?;
+    if let Some(expected) = expected {
+        ensure!(
+            revision == expected.revision,
+            "Web account changed. Refresh and select it again"
+        );
+    }
+    fs::remove_file(path)?;
+    Ok(outcome(profiles.sync_all()))
+}
+
+/// The CLI can revoke a named profile without a readable camera config.
+pub fn revoke(dir: &Path, name: &str) -> Result<Change> {
+    remove(dir, name, None)
+}
+
+/// The command line accepts the original concrete config name even if the
+/// file was removed. Pin its parent before checking the final component.
+pub fn revoke_config(config: &Path, name: &str) -> Result<Change> {
+    const CONCRETE: &str =
+        "To revoke access, pass the concrete configuration path used at startup, without symlinks or '..'";
+    let absolute = std::path::absolute(config)?;
+    let parent = absolute.parent().context(CONCRETE)?;
+    let directory = File::options()
+        .read(true)
+        .custom_flags(OFlag::O_DIRECTORY.bits())
+        .open(parent)?;
+    let base = pinned(&directory);
+    ensure!(fs::read_link(&base)? == parent, CONCRETE);
+    let target = base.join(absolute.file_name().context(CONCRETE)?);
+    match target.symlink_metadata() {
+        Ok(meta) => ensure!(meta.is_file(), CONCRETE),
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    revoke(&resolved_directory(&target), name)
+}
+
+/// Remove the selected account only if it is unchanged since listing.
+pub fn revoke_checked(dir: &Path, expected: &Account) -> Result<Change> {
+    remove(dir, &expected.username, Some(expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn issue_test_account(root: &Path) -> Result<(Config, PathBuf)> {
+        let path = root.join("test.toml");
+        fs::write(
+            &path,
+            r#"
+camera = [
+  { id = "a", name = "A", codec = "h264", url = "rtsps://127.0.0.1/a" },
+  { id = "b", name = "B", codec = "h265", url = "rtsps://127.0.0.1/b" },
+]
+"#,
+        )?;
+        let cfg = Config::load(&path)?;
+        let dir = directory(&path);
+        assert!(list(&cfg, &dir)?.is_empty());
+        issue(
+            &cfg,
+            &dir,
+            "reader",
+            &root.join("key"),
+            &["a".into(), "b".into(), "a".into()],
+        )?;
+        Ok((cfg, dir))
+    }
+
+    #[test]
+    fn updating_permissions_rotates_the_key_and_rejects_stale_selections() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let original = list(&cfg, &dir)?.remove(0);
+        let proof = current(&dir, &original)?.unwrap();
+        let old = root.path().join("key");
+        let key = fs::read(&old)?;
+        let rights = ["b".into(), "".into(), "b".into()];
+        assert!(update_checked(&cfg, &dir, &original, &old, &rights).is_err());
+        assert!(current(&dir, &original)?.as_ref() == Some(&proof));
+        let output = root.path().join("replacement");
+        update_checked(&cfg, &dir, &original, &output, &rights)?;
+        let edited = list(&cfg, &dir)?.remove(0);
+        assert!(
+            edited.valid
+                && edited.live == ["b"]
+                && edited.events.is_empty()
+                && edited.zones == ["b"]
+        );
+        assert!(current(&dir, &original)?.is_none());
+        let new = KeyDigest::hash(fs::read_to_string(&output)?.trim());
+        assert!(proof != new && current(&dir, &edited)?.as_ref() == Some(&new));
+        assert_eq!(output.metadata()?.mode() & 0o777, 0o600);
+        let extra = root.path().join("extra");
+        assert!(update_checked(&cfg, &dir, &original, &extra, &rights).is_err());
+        assert!(!extra.exists());
+        assert!(revoke_checked(&dir, &original).is_err());
+        assert_eq!(fs::read(old)?, key);
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_edits_do_not_rebind_changed_streams_or_revive_a_removed_account() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut cfg, dir) = issue_test_account(root.path())?;
+        let current_user = list(&cfg, &dir)?.remove(0);
+        let output = root.path().join("new");
+        for rights in [
+            ["", "", ""],
+            ["unknown", "", ""],
+            ["a", "b", "b"],
+            ["a,a", "", ""],
+        ] {
+            assert!(update_checked(
+                &cfg,
+                &dir,
+                &current_user,
+                &output,
+                &rights.map(String::from)
+            )
+            .is_err());
+        }
+        cfg.camera[0].url.push_str("-edited");
+        let edited = ["b".into(), "".into(), "".into()];
+        assert!(update_checked(&cfg, &dir, &current_user, &output, &edited).is_err());
+        let stale = list(&cfg, &dir)?.remove(0);
+        assert!(!stale.valid);
+        assert!(update_checked(&cfg, &dir, &stale, &output, &edited).is_err());
+        assert!(current(&dir, &current_user)?.is_some());
+        revoke_checked(&dir, &current_user)?;
+        assert!(update_checked(&cfg, &dir, &current_user, &output, &edited).is_err());
+        assert!(list(&cfg, &dir)?.is_empty());
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn account_removed_during_a_permission_update_cannot_be_resurrected() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let original = list(&cfg, &dir)?.remove(0);
+        let output = root.path().join("new.key");
+        let rights = ["b".into(), "".into(), "".into()];
+        let locked = lock_directory(&dir)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| update_checked(&cfg, &dir, &original, &output, &rights));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !output.exists() && Instant::now() < deadline && !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let staged = output.exists();
+            let removed = fs::remove_file(dir.join("reader.toml"));
+            drop(locked);
+            let update = worker.join().unwrap();
+            removed?;
+            assert!(staged && update.is_err());
+            assert!(!output.exists() && list(&cfg, &dir)?.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn key_output_precedes_the_publication_lock() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let output = root.path().join("new.key");
+        let rights = ["a".into(), "".into(), "".into()];
+        let locked = lock_directory(&dir)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| issue(&cfg, &dir, "next", &output, &rights));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !output.exists() && Instant::now() < deadline && !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let ready = output.exists() && !dir.join("next.toml").exists();
+            drop(locked);
+            assert_eq!(worker.join().unwrap()?, Change::Durable);
+            assert!(ready);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stalled_key_probe_releases_the_profile_lock_without_late_publication() -> Result<()> {
+        static CHECKS: KeyChecks = KeyChecks {
+            slots: Semaphore::const_new(1),
+            timeout: Duration::from_millis(150),
+        };
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let profiles = open_directory(&dir)?.unwrap();
+        let output = root.path().join("unconfirmed.key");
+        let target = dir.join("next.toml");
+        let profile = stage_profile(&profiles, "never publish")?;
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (complete, result) = mpsc::channel();
+        std::thread::scope(|scope| -> Result<()> {
+            scope.spawn(|| {
+                let attempt = install_key_with(
+                    &profiles,
+                    &output,
+                    "unused",
+                    |check| {
+                        let _lock = lock_current(&dir, &profiles)?;
+                        check()?;
+                        profile.persist_noclobber(&target)?;
+                        Ok(Change::Durable)
+                    },
+                    &CHECKS,
+                    move |path| {
+                        entered.send(()).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                        path.symlink_metadata()
+                    },
+                );
+                let _ = complete.send(attempt);
+            });
+            started.recv_timeout(Duration::from_secs(2))?;
+            let failure = result.recv_timeout(Duration::from_secs(2))?.unwrap_err();
+            assert!(failure.to_string().contains("unused key"));
+            // The probe is deliberately still blocked. Another file handle
+            // can already acquire the same lock used by revocation.
+            let unlocked = open_directory(&dir)?.unwrap();
+            unlocked.try_lock()?;
+            drop(unlocked);
+            assert_eq!(CHECKS.slots.available_permits(), 0);
+            let another = root.path().join("busy.key");
+            assert!(install_key_with(
+                &profiles,
+                &another,
+                "busy",
+                |_| panic!("must reject before publication"),
+                &CHECKS,
+                Path::symlink_metadata,
+            )
+            .is_err());
+            assert!(!another.exists() && !target.exists());
+            assert_eq!(fs::read_to_string(&output)?, "unused\n");
+            release.send(())?;
+            Ok(())
+        })?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while CHECKS.slots.available_permits() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_to_string(&output)?, "unused\n");
+        assert!(!target.exists());
+        assert_eq!(list(&cfg, &dir)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn publication_rechecks_key_and_parent_after_waiting_for_lock() -> Result<()> {
+        use std::time::{Duration, Instant};
+        for move_folder in [false, true] {
+            let root = tempfile::tempdir()?;
+            let (cfg, dir) = issue_test_account(root.path())?;
+            let folder = root.path().join("out");
+            fs::create_dir(&folder)?;
+            let output = folder.join("new.key");
+            let rights = ["a".into(), "".into(), "".into()];
+            let locked = lock_directory(&dir)?;
+            std::thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| issue(&cfg, &dir, "next", &output, &rights));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !output.exists() && Instant::now() < deadline && !worker.is_finished() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(output.is_file());
+                if move_folder {
+                    fs::rename(&folder, root.path().join("moved"))?;
+                    fs::create_dir(&folder)?;
+                } else {
+                    fs::remove_file(&output)?;
+                }
+                fs::write(&output, "replacement")?;
+                drop(locked);
+                assert!(worker.join().unwrap().is_err());
+                assert!(!dir.join("next.toml").exists());
+                assert_eq!(fs::read(&output)?, b"replacement");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revocation_rejects_aliases_but_allows_a_removed_config() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let original = root.path().join("test.toml");
+        let moved = root.path().join("other.toml");
+        fs::rename(&original, &moved)?;
+        symlink(&moved, &original)?;
+        assert!(load_resolved(&original).is_err());
+        assert_eq!(resolved_directory(&original), dir);
+        assert_ne!(directory(&original), dir);
+        assert!(revoke_config(&original, "reader").is_err());
+        fs::remove_file(&original)?;
+        let alias = root.path().join("alias");
+        symlink(root.path(), &alias)?;
+        assert!(revoke_config(&alias.join("test.toml"), "reader").is_err());
+        assert!(revoke_config(&dir.join("../test.toml"), "reader").is_err());
+        assert_eq!(list(&cfg, &dir)?.len(), 1);
+        revoke_config(&original, "reader")?;
+        assert!(list(&cfg, &dir)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publication_allows_retry_without_removing_a_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let output = root.path().join("new.key");
+        let rights = ["a".into(), "".into(), "".into()];
+        assert!(issue(&cfg, &dir, "reader", &output, &rights).is_err());
+        assert!(!output.exists());
+        issue(&cfg, &dir, "new", &output, &rights)?;
+        let other = root.path().join("other.key");
+        let profiles = open_directory(&dir)?.unwrap();
+        let result = install_key(&profiles, &other, "temporary", |_| {
+            fs::rename(&other, root.path().join("moved"))?;
+            fs::write(&other, b"preserve")?;
+            anyhow::bail!("Simulated publication failure")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&other)?, b"preserve");
+        Ok(())
+    }
+
+    #[test]
+    fn visible_change_keeps_the_key_even_if_directory_sync_fails() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, dir) = issue_test_account(root.path())?;
+        let output = root.path().join("keep.key");
+        let profiles = open_directory(&dir)?.unwrap();
+        let result = install_key(&profiles, &output, "temporary", |_| {
+            Ok(outcome(Err(std::io::Error::other(
+                "Simulated sync failure",
+            ))))
+        })?;
+        assert_eq!(result, Change::VisibleNotSynced);
+        assert_eq!(fs::read_to_string(output)?, "temporary\n");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_issuance_cannot_exceed_the_startup_limit_or_leave_an_extra_key() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let rights = ["a".into(), "".into(), "".into()];
+        let key = |i| root.path().join(format!("{i}.key"));
+        let grant = |i| issue(&cfg, &dir, &format!("user-{i}"), &key(i), &rights);
+        for i in 1..MAX_USERS - 1 {
+            grant(i)?;
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let race = |i| {
+            barrier.wait();
+            grant(i).is_ok()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| race(MAX_USERS - 1));
+            let b = scope.spawn(|| race(MAX_USERS));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a, b);
+        assert_eq!(key(MAX_USERS - 1).exists(), a);
+        assert_eq!(key(MAX_USERS).exists(), b);
+        assert_eq!(list(&cfg, &dir)?.len(), MAX_USERS);
+        Ok(())
+    }
+
+    #[test]
+    fn listing_reports_stale_and_legacy_grants_for_removal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut cfg, dir) = issue_test_account(root.path())?;
+        issue(
+            &cfg,
+            &dir,
+            "another",
+            &root.path().join("another.key"),
+            &["".into(), "a".into(), "".into()],
+        )?;
+        let entries = list(&cfg, &dir)?;
+        assert_eq!(entries[0].username, "another");
+        assert_eq!(entries[1].username, "reader");
+        assert_eq!(entries[1].live, ["a"]);
+        assert_eq!(entries[1].events, ["b"]);
+        assert_eq!(entries[1].zones, ["a"]);
+        assert!(entries.iter().all(|u| u.valid));
+        cfg.camera[1].url.push_str("-changed");
+        assert!(!list(&cfg, &dir)?[1].valid);
+        cfg.camera.pop();
+        let entries = list(&cfg, &dir)?;
+        assert!(entries[0].valid && !entries[1].valid);
+        revoke_checked(&dir, &entries[1])?;
+        let file = dir.join("another.toml");
+        let (mut profile, _) = read(&file)?;
+        profile.binding_sha256 = None;
+        fs::write(&file, toml::to_string(&profile)?)?;
+        let old = list(&cfg, &dir)?.remove(0);
+        assert!(!old.valid);
+        revoke_checked(&dir, &old)?;
+        assert!(list(&cfg, &dir)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn checked_revoke_does_not_remove_a_replacement_or_edited_profile() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let old = list(&cfg, &dir)?.remove(0);
+        let file = dir.join("reader.toml");
+        revoke_checked(&dir, &old)?;
+        issue(
+            &cfg,
+            &dir,
+            "reader",
+            &root.path().join("new.key"),
+            &["a".into(), "b".into(), "a".into()],
+        )?;
+        assert!(current(&dir, &old)?.is_none());
+        assert!(revoke_checked(&dir, &old).is_err());
+        let replacement = list(&cfg, &dir)?.remove(0);
+        let other = dir.join("copy");
+        fs::copy(&file, &other)?;
+        fs::rename(other, &file)?;
+        assert!(current(&dir, &replacement)?.is_none());
+        assert!(revoke_checked(&dir, &replacement).is_err());
+        let original = list(&cfg, &dir)?.remove(0);
+        fs::write(&file, format!("{}\n", fs::read_to_string(&file)?))?;
+        assert!(revoke_checked(&dir, &original).is_err());
+        assert!(file.is_file());
+        revoke_checked(&dir, &list(&cfg, &dir)?.remove(0))?;
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_or_ambiguous_profiles_fail_closed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let account = list(&cfg, &dir)?.remove(0);
+        let path = dir.join("reader.toml");
+        let alias = root.path().join("alias");
+        symlink(&dir, &alias)?;
+        assert!(list(&cfg, &alias).is_err());
+        assert!(revoke_checked(&alias, &account).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+        assert!(list(&cfg, &dir).is_err());
+        assert!(current(&dir, &account)?.is_none());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let other = dir.join("other.toml");
+        fs::copy(&path, &other)?;
+        assert!(list(&cfg, &dir).is_err());
+        assert!(revoke_checked(&dir, &account).is_err());
+        assert!(revoke(&dir, "other").is_err());
+        fs::remove_file(&other)?;
+        fs::hard_link(&path, &other)?;
+        assert!(list(&cfg, &dir).is_err());
+        assert!(revoke_checked(&dir, &account).is_err());
+        fs::remove_file(&other)?;
+        fs::rename(&path, root.path().join("real"))?;
+        symlink(root.path().join("real"), &path)?;
+        assert!(list(&cfg, &dir).is_err());
+        assert!(revoke(&dir, "reader").is_err());
+        fs::remove_file(&path)?;
+        fs::rename(root.path().join("real"), &path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        assert!(list(&cfg, &dir).is_err());
+        assert!(revoke(&dir, "reader").is_err());
+        assert!(path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_profiles_are_not_legacy_grants_and_errors_hide_contents() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let file = dir.join("reader.toml");
+        let (mut profile, _) = read(&file)?;
+        profile.live.push("a".into());
+        fs::write(&file, toml::to_string(&profile)?)?;
+        assert!(list(&cfg, &dir).is_err());
+        assert!(revoke(&dir, "reader").is_err());
+        profile.live.pop();
+        profile.binding_sha256 = Some("private".into());
+        fs::write(&file, toml::to_string(&profile)?)?;
+        assert!(list(&cfg, &dir).is_err());
+        fs::write(&file, "private contents")?;
+        let error = list(&cfg, &dir).err().context("corrupt profile listed")?;
+        assert!(!format!("{error:#}").contains("private contents"));
+        assert!(revoke(&dir, "reader").is_err());
+        let key = root.path().join("unexpected.key");
+        assert!(issue(&cfg, &dir, "new", &key, &["a".into(), "".into(), "".into()]).is_err());
+        assert!(!key.exists());
+        Ok(())
+    }
+}

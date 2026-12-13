@@ -1,37 +1,63 @@
-use crate::{model::*, video::*, widgets::*};
+use crate::{
+    model::*,
+    video::*,
+    widgets::*,
+    zone_editor::Editor,
+    zoom::{self, Zoom},
+    Screen, ScreenMode,
+};
 use gtk::{prelude::*, Align, Box as BoxUi, Button, Label};
 use std::{
     cell::{Cell, RefCell},
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-#[derive(serde::Deserialize)]
-struct ViewSettings {
-    balanced: bool,
-    labels: bool,
-}
+mod arrange;
+
+mod preferences;
+pub use preferences::Preferences;
 
 struct Tile {
     shell: gtk::EventBox,
+    selection: BoxUi,
     holder: BoxUi,
     badge: BoxUi,
+    name: Label,
     waiting: Label,
-    sample: Option<PathBuf>,
+    sample: Option<std::fs::File>,
     feed: Option<Feed>,
+    zoom: Zoom,
     retry: Instant,
     failures: u32,
     blocked: bool,
 }
+
+impl Tile {
+    fn show_zoom(&self, name: &str, scale: f64) {
+        if scale > 1.0 {
+            self.name.set_text(&format!("{name}  ·  {scale:.1}×"));
+        } else {
+            self.name.set_text(name);
+        }
+    }
+}
+
 pub struct Wall {
     pub view: BoxUi,
     pub status: Label,
     pub light: Label,
     pub mode: Label,
     pub layout_button: Button,
+    pub arrange: arrange::Arrange,
     pub nav: BoxUi,
     pub focus: Cell<Option<usize>>,
+    pub editor: Rc<Editor>,
+    zone_paths: Vec<PathBuf>,
+    activity: Option<kestrel_wall::activity::Address>,
+    previous: Cell<Option<usize>>,
+    screen: Rc<Screen>,
     cfg: Rc<Config>,
     grid: gtk::Grid,
     tiles: RefCell<Vec<Tile>>,
@@ -40,14 +66,28 @@ pub struct Wall {
     labels: Cell<bool>,
 }
 impl Wall {
-    pub fn new(cfg: Rc<Config>, samples: Vec<PathBuf>) -> Rc<Self> {
+    pub fn new(
+        cfg: Rc<Config>,
+        mut samples: Vec<Option<std::fs::File>>,
+        screen: Rc<Screen>,
+        config_path: PathBuf,
+    ) -> Rc<Self> {
         let view = col(0);
+        let arrange = arrange::Arrange::new(cfg.camera.len());
+        view.add(&arrange.bar);
+        let content = row(0);
+        view.pack_start(&content, true, true, 0);
+        let editor = Editor::new(!samples.is_empty(), cfg.motion_only);
+        let preview = gtk::Overlay::new();
         let grid = gtk::Grid::new();
         grid.set_column_homogeneous(true);
         grid.set_row_homogeneous(true);
         grid.set_column_spacing(3);
         grid.set_row_spacing(3);
-        view.pack_start(&grid, true, true, 0);
+        preview.add(&grid);
+        preview.add_overlay(&editor.surface);
+        content.pack_start(&preview, true, true, 0);
+        content.pack_start(&editor.panel, false, false, 0);
         let status = label(
             if samples.is_empty() {
                 "Connecting"
@@ -62,8 +102,21 @@ impl Wall {
         let prev = button("left", "", "Previous camera  (←)");
         let back = button("back", "All cameras", "Back to all cameras  (Esc)");
         let next = button("right", "", "Next camera  (→)");
-        for b in [&prev, &back, &next] {
+        let zones = button("zones", "Motion zones", "Edit detection areas  (Z)");
+        for b in [&prev, &back, &next, &zones] {
             nav.add(b);
+        }
+        {
+            let grid = back.clone();
+            let zones = zones.clone();
+            let short = Cell::new(false);
+            screen.top.connect_size_allocate(move |_, area| {
+                let narrow = area.width() < crate::NARROW_HEADER;
+                if short.replace(narrow) != narrow {
+                    grid.set_label(if narrow { "Grid" } else { "All cameras" });
+                    zones.set_label(if narrow { "Zones" } else { "Motion zones" });
+                }
+            });
         }
         let layout_button = button(
             "rows",
@@ -79,7 +132,6 @@ impl Wall {
             let shell = gtk::EventBox::new();
             shell.set_above_child(true);
             shell.set_visible_window(false);
-            shell.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
             let overlay = gtk::Overlay::new();
             class(&overlay, "tile");
             let base = col(0);
@@ -101,6 +153,10 @@ impl Wall {
                 ),
                 "dim",
             );
+            // Preserve the connection status or zoom level in narrow tiles.
+            waiting.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            waiting.set_margin_start(8);
+            waiting.set_margin_end(8);
             waiting.set_valign(Align::Center);
             waiting.set_halign(Align::Center);
             overlay.add_overlay(&waiting);
@@ -116,22 +172,33 @@ impl Wall {
             ));
             badge.set_no_show_all(true);
             badge.children()[0].show();
-            badge.add(&label(&cam.name, "name"));
-            badge.children()[1].show();
+            let name = label(&cam.name, "name");
+            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            badge.add(&name);
+            name.show();
             badge.set_halign(Align::Start);
             badge.set_valign(Align::End);
             badge.set_margin_start(10);
+            badge.set_margin_end(10);
             badge.set_margin_bottom(10);
             overlay.add_overlay(&badge);
+            let selection = col(0);
+            class(&selection, "swap-target");
+            selection.set_no_show_all(true);
+            overlay.add_overlay(&selection);
+            overlay.set_overlay_pass_through(&selection, true);
             shell.add(&overlay);
             grid.attach(&shell, x, y, w, h);
             tiles.push(Tile {
                 shell,
+                selection,
                 holder,
                 badge,
+                name,
                 waiting,
-                sample: samples.get(i).cloned(),
+                sample: samples.get_mut(i).and_then(Option::take),
                 feed: None,
+                zoom: Zoom::default(),
                 retry: Instant::now(),
                 failures: 0,
                 blocked: false,
@@ -140,8 +207,17 @@ impl Wall {
         let app = Rc::new(Self {
             view,
             grid,
+            editor,
+            zone_paths: cfg
+                .camera
+                .iter()
+                .map(|cam| kestrel_wall::zones::camera_path(&config_path, cam))
+                .collect(),
+            activity: kestrel_wall::activity::Address::new(&config_path, &cfg).ok(),
+            previous: Cell::new(None),
             tiles: RefCell::new(tiles),
             focus: Cell::new(None),
+            screen,
             balanced: Cell::new(false),
             cfg,
             status,
@@ -149,25 +225,60 @@ impl Wall {
             mode,
             nav,
             layout_button,
+            arrange,
             sample: !samples.is_empty(),
             labels: Cell::new(true),
         });
+        app.arrange.connect(&app);
         for (i, t) in app.tiles.borrow().iter().enumerate() {
-            let a = Rc::downgrade(&app);
-            t.shell.connect_button_press_event(move |_, e| {
-                if let Some(app) = a.upgrade() {
-                    if e.button() == 3 {
-                        app.select(None);
+            let state = Rc::downgrade(&app);
+            let click = state.clone();
+            let adjust = state.clone();
+            zoom::connect(
+                &t.shell,
+                move || {
+                    let app = state.upgrade()?;
+                    let tiles = app.tiles.borrow();
+                    let feed = tiles[i].feed.as_ref()?;
+                    (!app.arranging() && !app.editing() && feed.current_zoom().scale() > 1.)
+                        .then(|| feed.widget.clone())
+                },
+                move |button| {
+                    let Some(app) = click.upgrade() else { return };
+                    match button {
+                        1 if app.arranging() => app.pick_tile(i),
+                        _ if app.arranging() || app.editing() => (),
+                        1 if app.screen.mode.get() == ScreenMode::Window => {
+                            app.select(Some(i));
+                            app.screen.set(ScreenMode::Camera);
+                        }
+                        1 if app.focus.get().is_none() => app.select(Some(i)),
+                        1 => app.select(None),
+                        3 => app.edit(i),
+                        _ => {}
                     }
-                    if e.button() == 1 && e.event_type() == gtk::gdk::EventType::DoubleButtonPress {
-                        app.select(if app.focus.get() == Some(i) {
-                            None
-                        } else {
-                            Some(i)
-                        });
+                },
+                move |change| {
+                    if let Some(app) = adjust.upgrade() {
+                        app.zoom(i, change);
                     }
+                },
+            );
+        }
+        let a = Rc::downgrade(&app);
+        zones.connect_clicked(move |_| {
+            if let Some(app) = a.upgrade() {
+                if let Some(i) = app.focus.get() {
+                    app.edit(i);
                 }
-                glib::Propagation::Stop
+            }
+        });
+        for (button, save) in [(&app.editor.save, true), (&app.editor.cancel, false)] {
+            let a = Rc::downgrade(&app);
+            button.connect_clicked(move |_| {
+                if let Some(app) = a.upgrade() {
+                    app.finish_edit(save);
+                }
             });
         }
         for (b, delta) in [(prev, -1), (back, 0), (next, 1)] {
@@ -190,17 +301,109 @@ impl Wall {
         });
         app
     }
+
+    pub fn editing(&self) -> bool {
+        self.editor.panel.is_visible()
+    }
+
+    pub fn edit(&self, i: usize) {
+        if self.editing() || self.arranging() || i >= self.cfg.camera.len() {
+            return;
+        }
+        self.previous.set(self.focus.get());
+        self.select(Some(i));
+        self.nav.hide();
+        let cam = &self.cfg.camera[i];
+        let tile = &mut self.tiles.borrow_mut()[i];
+        tile.badge.hide();
+        // The first drag or Enter can arrive before the next wall tick.
+        // Use the running picture now, but keep waiting feeds read-only.
+        let aspect = tile.feed.as_mut().and_then(|feed| {
+            feed.editing(true);
+            if feed.waiting() {
+                None
+            } else {
+                feed.aspect()
+            }
+        });
+        let probe = if self.cfg.motion_only && !self.sample {
+            self.activity.as_ref().and_then(|a| a.probe(i).ok())
+        } else {
+            None
+        };
+        self.editor
+            .open(&cam.name, self.zone_paths[i].clone(), probe, aspect);
+    }
+
+    pub fn finish_edit(&self, save: bool) {
+        if !self.editing() || (save && (!self.editor.save.is_sensitive() || !self.editor.commit()))
+        {
+            return;
+        }
+        if let Some(i) = self.focus.get() {
+            if let Some(feed) = &mut self.tiles.borrow_mut()[i].feed {
+                feed.editing(false);
+            }
+        }
+        self.editor.close();
+        self.select(self.previous.take());
+    }
+
+    pub fn zoom_key(&self, e: &gtk::gdk::EventKey) -> bool {
+        use gtk::gdk::ModifierType as Mod;
+        let modifiers = e.state() & gtk::accelerator_get_default_mod_mask();
+        if !(modifiers - Mod::SHIFT_MASK).is_empty() {
+            return false;
+        }
+        let Some(i) = self.focus.get() else {
+            return false;
+        };
+        let change = self.tiles.borrow()[i].feed.as_ref().and_then(|feed| {
+            zoom::focused_key(
+                e.keyval(),
+                modifiers.contains(Mod::SHIFT_MASK),
+                (
+                    feed.widget.allocated_width(),
+                    feed.widget.allocated_height(),
+                ),
+                feed.aspect()?,
+            )
+        });
+        let Some(change) = change else { return false };
+        self.zoom(i, change);
+        true
+    }
+
+    fn zoom(&self, i: usize, change: zoom::Adjustment) {
+        let mut tiles = self.tiles.borrow_mut();
+        let tile = &mut tiles[i];
+        let Some(scale) = tile.feed.as_mut().and_then(|f| f.zoom(change)) else {
+            return;
+        };
+        if matches!(change, zoom::Adjustment::Scroll(..)) {
+            tile.show_zoom(&self.cfg.camera[i].name, scale);
+        }
+    }
     pub fn select(&self, focus: Option<usize>) {
-        if focus.is_some_and(|i| i >= self.cfg.camera.len()) {
+        if self.editing() || self.arranging() || focus.is_some_and(|i| i >= self.cfg.camera.len()) {
             return;
         }
         self.focus.set(focus);
+        if focus.is_none() && self.screen.mode.get() == ScreenMode::Camera {
+            self.screen.set(ScreenMode::Window);
+        }
         self.nav.set_visible(focus.is_some());
+        self.arrange
+            .button
+            .set_visible(focus.is_none() && self.cfg.camera.len() > 1);
         self.layout_button
             .set_visible(focus.is_none() && self.cfg.camera.len() == 10);
         for (i, t) in self.tiles.borrow().iter().enumerate() {
             t.shell.set_visible(focus.is_none() || focus == Some(i));
         }
+    }
+    pub fn labels_visible(&self) -> bool {
+        self.labels.get()
     }
     pub fn toggle_labels(&self) {
         self.labels.set(!self.labels.get());
@@ -209,76 +412,68 @@ impl Wall {
                 .set_visible(self.labels.get() && !t.waiting.is_visible());
         }
     }
-    pub fn restore_view(&self, path: &Path) {
-        let Ok(data) = std::fs::read_to_string(path) else {
-            return;
-        };
-        if let Ok(view) = toml::from_str::<ViewSettings>(&data) {
-            if self.balanced.get() != view.balanced {
-                self.toggle_layout();
-            }
-            if self.labels.get() != view.labels {
-                self.toggle_labels();
+    pub fn highlight(&self, index: usize, active: bool) {
+        if let Some(t) = self.tiles.borrow().get(index) {
+            let style = t.badge.style_context();
+            if active {
+                style.add_class("motion")
+            } else {
+                style.remove_class("motion")
             }
         }
-    }
-    pub fn save_view(&self, path: &Path) {
-        let data = format!(
-            "balanced = {}\nlabels = {}\n",
-            self.balanced.get(),
-            self.labels.get()
-        );
-        if std::fs::read_to_string(path).as_ref().ok() == Some(&data) {
-            return;
-        }
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&temp, data)
-            .and_then(|_| std::fs::rename(&temp, path))
-            .is_err()
-        {
-            eprintln!("Could not save display preferences");
-        }
-    }
-    pub fn step(&self, delta: i32) {
-        let current = self
-            .focus
-            .get()
-            .map(|i| i as i32)
-            .unwrap_or(if delta > 0 { -1 } else { 0 });
-        let i = (current + delta).rem_euclid(self.cfg.camera.len() as i32);
-        self.select(Some(i as usize));
     }
     pub fn toggle_layout(&self) {
-        if self.cfg.camera.len() != 10 {
+        if self.arranging() || self.cfg.camera.len() != 10 {
             return;
         }
-        self.balanced.set(!self.balanced.get());
         self.select(None);
+        self.set_layout(!self.balanced.get());
+    }
+    pub fn layout_choice(&self) -> Option<bool> {
+        (self.cfg.camera.len() == 10).then_some(self.balanced.get())
+    }
+    pub fn set_layout(&self, balanced: bool) {
+        if self.arranging() || self.layout_choice() != Some(!balanced) {
+            return;
+        }
+        self.balanced.set(balanced);
         self.layout_button.set_image(Some(&icon(
             if self.balanced.get() { "tiles" } else { "rows" },
             17,
         )));
-        for (t, (x, y, w, h)) in self
-            .tiles
+        self.redraw_order();
+    }
+    pub fn observations(&self) -> Vec<Result<Observation, &'static str>> {
+        self.tiles
             .borrow()
             .iter()
-            .zip(layout(self.cfg.camera.len(), self.balanced.get()))
-        {
-            for (key, v) in [
-                ("left-attach", x),
-                ("top-attach", y),
-                ("width", w),
-                ("height", h),
-            ] {
-                self.grid.child_set_property(&t.shell, key, &v);
-            }
-        }
+            .map(|tile| {
+                if tile.blocked {
+                    Err(if self.sample {
+                        "No sample"
+                    } else {
+                        "Login failed"
+                    })
+                } else if let Some(feed) = &tile.feed {
+                    feed.observation().ok_or("Starting…")
+                } else if self.sample {
+                    Err("Loading…")
+                } else if tile.failures > 0 {
+                    Err("Retrying…")
+                } else {
+                    Err("Connecting…")
+                }
+            })
+            .collect()
     }
     pub fn tick(&self) {
         let mut online = 0;
         let mut hw = 0;
         // Yield to GTK between GL context creations so the window stays interactive.
         let mut started = false;
+        let labels = self.labels.get() || self.arranging();
+        let editing = self.editing().then(|| self.focus.get()).flatten();
+        let mut aspect = None;
         let mut tiles = self.tiles.borrow_mut();
         for (i, t) in tiles.iter_mut().enumerate() {
             if t.blocked {
@@ -287,8 +482,26 @@ impl Wall {
             if t.feed.is_none() && !started && Instant::now() >= t.retry {
                 started = true;
                 let cam = &self.cfg.camera[i];
-                match Feed::new(&self.cfg, cam, t.sample.as_deref()) {
+                let start = if self.sample {
+                    let Some(sample) = &t.sample else {
+                        t.blocked = true;
+                        t.waiting
+                            .set_text(&format!("{}   /   Sample unavailable", cam.name));
+                        continue;
+                    };
+                    sample
+                        .try_clone()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|file| Feed::playback(&self.cfg, cam, file, t.zoom))
+                } else {
+                    Feed::live(&self.cfg, cam, t.zoom)
+                };
+                match start {
                     Ok(mut feed) => {
+                        if editing == Some(i) {
+                            feed.editing(true);
+                        }
+                        t.show_zoom(&cam.name, feed.current_zoom().scale());
                         t.holder.pack_start(&feed.widget, true, true, 0);
                         feed.widget.show();
                         feed.start();
@@ -320,7 +533,10 @@ impl Wall {
                         hw += 1;
                     }
                     t.waiting.hide();
-                    t.badge.set_visible(self.labels.get());
+                    if editing == Some(i) {
+                        aspect = feed.aspect();
+                    }
+                    t.badge.set_visible(labels && editing != Some(i));
                 }
                 Health::Unauthorized => {
                     t.blocked = true;
@@ -334,6 +550,9 @@ impl Wall {
                     t.waiting.show();
                 }
                 Health::Ended | Health::Failed => {
+                    // The normalized viewport survives outages, including
+                    // a reconnect while the zone editor uses the full frame.
+                    t.zoom = feed.current_zoom();
                     t.holder.remove(&feed.widget);
                     t.feed = None;
                     t.failures += 1;
@@ -355,6 +574,9 @@ impl Wall {
                 }
             }
         }
+        if editing.is_some() {
+            self.editor.set_aspect(aspect);
+        }
         let status = format!(
             "{online} / {} {}",
             tiles.len(),
@@ -372,7 +594,11 @@ impl Wall {
             });
         }
         let mode = if tiles.iter().any(|t| t.blocked) {
-            "Check camera login"
+            if self.sample {
+                "Some cameras have no sample"
+            } else {
+                "Check camera login"
+            }
         } else if online == 0 {
             if self.sample {
                 "Loading recordings"

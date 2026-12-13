@@ -1,0 +1,570 @@
+//! Close a continuous fragment on the storage worker. Only an explicit,
+//! synced intent allows restart to finish a rename or publish a recording.
+//! Unknown .part and .mp4 files are never discovered by scanning filenames.
+use super::{events, Store};
+use anyhow::{ensure, Context, Result};
+use kestrel_wall::mp4;
+use nix::{fcntl::OFlag, unistd::Uid};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::{
+    fs::{self, File, Metadata},
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const SCHEMA: &str = "CREATE TABLE kestrel_continuous_pending(
+    path TEXT NOT NULL PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
+    end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
+    modified TEXT NOT NULL, directory_inode INTEGER NOT NULL)";
+
+enum Journal {
+    Absent,
+    Present,
+    Unrecognized,
+}
+
+fn journal(db: &Connection) -> Result<Journal> {
+    let definition: Option<String> = db
+        .query_row(
+            "SELECT sql FROM main.sqlite_schema
+         WHERE name='kestrel_continuous_pending' COLLATE NOCASE AND type IN ('table','view')",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match definition.as_deref() {
+        Some(SCHEMA) => Journal::Present,
+        None => Journal::Absent,
+        Some(_) => Journal::Unrecognized,
+    })
+}
+
+// Compare the exact absolute path before constructing any local path.
+// Path equality alone also accepts duplicate separators and . components.
+fn target(store: &Store, path: &str, camera: &str) -> Option<PathBuf> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    let rest = name.strip_prefix("continuous-")?.strip_suffix(".mp4")?;
+    let (rest, index) = rest.rsplit_once('-')?;
+    let (id, stamp) = rest.rsplit_once('-')?;
+    (store.root.join(name).as_os_str() == path
+        && id == camera
+        && !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+        && stamp.parse::<u128>().is_ok()
+        && (8..=10).contains(&index.len())
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && index.parse::<u32>().is_ok())
+    .then(|| store.media.join(name))
+}
+
+struct Identity {
+    bytes: u64,
+    inode: u64,
+    modified: String,
+    directory: u64,
+}
+
+impl Identity {
+    fn matches(&self, file: &Metadata, parent: &Metadata) -> bool {
+        file.is_file()
+            && file.uid() == Uid::effective().as_raw()
+            && file.nlink() == 1
+            && file.dev() == parent.dev()
+            && parent.ino() == self.directory
+            && file.ino() == self.inode
+            && file.len() == self.bytes
+            && self.bytes != 0
+            && events::modified(file) == self.modified
+    }
+}
+
+pub(super) struct Stage {
+    file: File,
+    path: String,
+    camera: String,
+    identity: Identity,
+}
+
+impl Stage {
+    pub fn open(store: &Store, camera: &str, part: &Path) -> Result<Self> {
+        let path = store
+            .root
+            .join(part.file_name().context("Missing continuous filename")?)
+            .with_extension("mp4");
+        let path = path.to_str().context("Invalid continuous path")?;
+        ensure!(
+            target(store, path, camera)
+                .is_some_and(|p| p.with_extension("part").as_os_str() == part.as_os_str()),
+            "Unexpected continuous fragment path"
+        );
+        let file = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(part)?;
+        let info = file.metadata()?;
+        let parent = store.media.metadata()?;
+        let identity = Identity {
+            bytes: info.len(),
+            inode: info.ino(),
+            modified: events::modified(&info),
+            directory: parent.ino(),
+        };
+        ensure!(
+            identity.matches(&info, &parent),
+            "Invalid continuous fragment"
+        );
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+            camera: camera.to_owned(),
+            identity,
+        })
+    }
+
+    pub fn duration(&self) -> Result<Option<Duration>> {
+        Ok(mp4::duration(&self.file)?)
+    }
+
+    fn journal(&self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<()> {
+        // A power loss after this commit must leave a durable, fully closed
+        // .part, or a durable renamed target. Keep the inspected file open.
+        self.file.sync_all()?;
+        let dir = File::open(&store.media)?;
+        dir.sync_all()?;
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        store.check_catalog(&tx)?;
+        ensure!(
+            self.identity
+                .matches(&self.file.metadata()?, &dir.metadata()?),
+            "Continuous fragment changed while reading its header"
+        );
+        match journal(&tx)? {
+            Journal::Absent => tx.execute_batch(SCHEMA)?,
+            Journal::Present => (),
+            Journal::Unrecognized => {
+                anyhow::bail!("Unrecognized continuous journal. Preserving the existing catalog")
+            }
+        }
+        let inserted = tx.execute(
+            "INSERT INTO main.kestrel_continuous_pending
+                (path,camera,start_time,end_time,bytes,inode,modified,directory_inode)
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8
+             WHERE NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+            (
+                &self.path,
+                &self.camera,
+                start,
+                end,
+                self.identity.bytes,
+                self.identity.inode,
+                &self.identity.modified,
+                self.identity.directory,
+            ),
+        )?;
+        ensure!(
+            inserted == 1,
+            "Continuous journal insert suppressed or path occupied"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn publish(self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<u64> {
+        self.journal(db, store, start, end)?;
+        ensure!(
+            finish(db, store, &self.path)?,
+            "Continuous publication conflict. Preserving files and journal"
+        );
+        Ok(self.identity.bytes)
+    }
+}
+
+fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+// A conflict is held in the pending table for inspection. Do not silently
+// promote a replacement, remove its predecessor, or block other replays.
+fn finish(db: &Connection, store: &Store, path: &str) -> Result<bool> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    store.check_catalog(&tx)?;
+    let pending = tx
+        .query_row(
+            "SELECT camera,bytes,inode,modified,directory_inode,start_time,end_time
+         FROM main.kestrel_continuous_pending
+         WHERE path=?1 AND typeof(start_time)='real' AND typeof(end_time)='real'
+           AND start_time>=0 AND end_time>start_time AND end_time-start_time<=3600
+           AND NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+            [path],
+            |row| {
+                let identity = Identity {
+                    bytes: row.get(1)?,
+                    inode: row.get(2)?,
+                    modified: row.get(3)?,
+                    directory: row.get(4)?,
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    identity,
+                    row.get::<_, f64>(5)?,
+                    row.get::<_, f64>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((camera, identity, start, end)) = pending else {
+        return Ok(false);
+    };
+    let Some(target) = target(store, path, &camera) else {
+        return Ok(false);
+    };
+    let stage = target.with_extension("part");
+    let directory = File::open(&store.media)?;
+    let parent = directory.metadata()?;
+    match (inspect(&stage)?, inspect(&target)?) {
+        (Some(file), None) if identity.matches(&file, &parent) => {
+            store.check_catalog(&tx)?;
+            if !events::move_exclusive(&stage, &target)? {
+                return Ok(false);
+            }
+        }
+        (None, Some(file)) if identity.matches(&file, &parent) => (), // interrupted rename
+        _ => return Ok(false),
+    }
+    directory.sync_all()?;
+    store.check_catalog(&tx)?;
+    if inspect(&stage)?.is_some()
+        || !inspect(&target)?.is_some_and(|m| identity.matches(&m, &parent))
+    {
+        return Ok(false);
+    }
+    let inserted = tx.execute(
+        "INSERT INTO main.recordings(camera,path,start_time,end_time,bytes)
+         SELECT camera,path,start_time,end_time,bytes FROM main.kestrel_continuous_pending
+         WHERE path=?1",
+        [path],
+    )?;
+    ensure!(inserted == 1, "Continuous recording insert suppressed");
+    let deleted = tx.execute(
+        "DELETE FROM main.kestrel_continuous_pending WHERE path=?1",
+        [path],
+    )?;
+    ensure!(deleted == 1, "Continuous journal deletion suppressed");
+    // A trigger can silently change the row after a successful INSERT.
+    let published: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1 AND camera=?2
+            AND start_time=?3 AND end_time=?4 AND bytes=?5)
+         AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)",
+        (path, camera, start, end, identity.bytes),
+        |row| row.get(0),
+    )?;
+    ensure!(published, "Continuous index changed during publication");
+    tx.commit()?;
+    Ok(true)
+}
+
+pub(super) fn recover(db: &Connection, store: &Store) -> Result<()> {
+    match journal(db)? {
+        Journal::Absent => return Ok(()),
+        Journal::Present => (),
+        Journal::Unrecognized => {
+            eprintln!("Unrecognized continuous journal. Skipping continuous recovery and preserving existing files.");
+            return Ok(());
+        }
+    }
+    let paths = db
+        .prepare("SELECT path FROM main.kestrel_continuous_pending")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut held = 0;
+    for path in paths {
+        if !finish(db, store, &path)? {
+            held += 1;
+        }
+    }
+    if held != 0 {
+        eprintln!("Holding {held} continuous publication conflict(s). Inspect kestrel_continuous_pending before moving or replacing files.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use std::{os::unix::fs::symlink, time::SystemTime};
+
+    const CAMERA: &str = "motion-gate_2";
+
+    fn setup() -> Result<(tempfile::TempDir, Config, Store, Connection)> {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(tmp.path().join("store"));
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes);",
+        )?;
+        Ok((tmp, cfg, store, db))
+    }
+
+    fn part(store: &Store, index: u32) -> PathBuf {
+        store
+            .media
+            .join(format!("continuous-{CAMERA}-1-{index:08}.part"))
+    }
+
+    fn claim(db: &Connection, store: &Store, index: u32) -> Result<(PathBuf, PathBuf)> {
+        let file = part(store, index);
+        fs::write(&file, b"clip")?;
+        let stage = Stage::open(store, CAMERA, &file)?;
+        let start = 10.25 + f64::from(index) * 10.0;
+        stage.journal(db, store, start, start + 8.25)?;
+        Ok((file.clone(), file.with_extension("mp4")))
+    }
+
+    fn counts(db: &Connection) -> Result<(u64, u64)> {
+        Ok(db.query_row(
+            "SELECT (SELECT COUNT(*) FROM recordings),(SELECT COUNT(*) FROM kestrel_continuous_pending)",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    #[test]
+    fn interrupted_continuous_publication_replays_in_either_mode_without_claiming_legacy_files(
+    ) -> Result<()> {
+        for motion_only in [false, true] {
+            let (_temp, mut cfg, store, db) = setup()?;
+            db.execute_batch("INSERT INTO recordings VALUES('old','legacy.mp4',1.,2.,6)")?;
+            fs::write(store.media.join("legacy.mp4"), b"legacy")?;
+            // Even plausible names are not evidence of a finished mux.
+            fs::write(part(&store, 2), b"unknown")?;
+            fs::write(part(&store, 3).with_extension("mp4"), b"unknown")?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            assert!(matches!(journal(&db)?, Journal::Absent));
+            claim(&db, &store, 0)?;
+            let (stage, target) = claim(&db, &store, 1)?;
+            fs::rename(stage, target)?;
+            assert_eq!(counts(&db)?, (1, 2));
+            drop(db);
+            drop(store);
+            cfg.motion_only = motion_only;
+            for _ in 0..2 {
+                let reopened = Store::open(&cfg, false)?;
+                let _lock = reopened.lock()?;
+                let db = reopened.open_index()?;
+                assert_eq!(events::prepare(&db, &cfg, &reopened, 100)?, 100);
+                assert_eq!(counts(&db)?, (3, 0));
+                for index in 0..2 {
+                    let path = part(&reopened, index);
+                    let target = path.with_extension("mp4");
+                    assert!(!path.exists());
+                    assert_eq!(fs::read(&target)?, b"clip");
+                    let start = 10.25 + f64::from(index) * 10.;
+                    let published: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
+                         AND start_time=?3 AND end_time=?4 AND bytes=4)",
+                        (
+                            CAMERA,
+                            target.canonicalize()?.to_str().unwrap(),
+                            start,
+                            start + 8.25,
+                        ),
+                        |r| r.get(0),
+                    )?;
+                    assert!(published);
+                }
+                assert_eq!(fs::read(reopened.media.join("legacy.mp4"))?, b"legacy");
+                assert_eq!(fs::read(part(&reopened, 2))?, b"unknown");
+                assert_eq!(
+                    fs::read(part(&reopened, 3).with_extension("mp4"))?,
+                    b"unknown"
+                );
+                if motion_only {
+                    assert_eq!(
+                        db.query_row("SELECT COUNT(*) FROM motion_clips", [], |r| r
+                            .get::<_, u64>(0))?,
+                        0
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn divergent_files_are_held_without_blocking_valid_continuous_clips() -> Result<()> {
+        let (tmp, _cfg, store, db) = setup()?;
+        let (changed, _) = claim(&db, &store, 0)?;
+        fs::write(&changed, b"edit")?; // same inode and length
+        File::open(&changed)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        let (replaced, renamed) = claim(&db, &store, 1)?;
+        let timestamp = replaced.metadata()?.modified()?;
+        fs::rename(&replaced, tmp.path().join("original"))?;
+        fs::write(&renamed, b"fake")?; // same length and timestamp, different inode
+        File::open(&renamed)?.set_modified(timestamp)?;
+        let (contested, occupied) = claim(&db, &store, 2)?;
+        fs::write(&occupied, b"unrelated")?;
+        let (link, _) = claim(&db, &store, 3)?;
+        let other = tmp.path().join("outside");
+        fs::rename(&link, &other)?;
+        symlink(&other, &link)?;
+        let (aliased, _) = claim(&db, &store, 4)?;
+        fs::hard_link(&aliased, tmp.path().join("other-link"))?;
+        let (missing, _) = claim(&db, &store, 5)?;
+        fs::remove_file(missing)?;
+        let (_, good) = claim(&db, &store, 6)?;
+        for _ in 0..2 {
+            recover(&db, &store)?;
+            assert_eq!(counts(&db)?, (1, 6));
+            assert_eq!(fs::read(&changed)?, b"edit");
+            assert_eq!(fs::read(&renamed)?, b"fake");
+            assert_eq!(fs::read(&contested)?, b"clip");
+            assert_eq!(fs::read(&occupied)?, b"unrelated");
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(&other)?, b"clip");
+            assert_eq!(fs::read(&aliased)?, b"clip");
+            assert_eq!(fs::read(&good)?, b"clip");
+        }
+        assert!(Stage::open(&store, CAMERA, &link).is_err());
+        assert!(Stage::open(&store, CAMERA, &aliased).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_continuous_paths_are_never_rebased_or_renamed() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let (stage, target) = claim(&db, &store, 0)?;
+        let parent = store.root.to_str().unwrap();
+        let name = target.file_name().unwrap().to_str().unwrap();
+        for path in [
+            name.to_owned(),
+            format!("{parent}/./{name}"),
+            format!("{parent}//{name}"),
+            format!("{parent}/../store/{name}"),
+            format!("{parent}/{name}/"),
+            format!("{parent}/{name}\0"),
+            format!("{parent}/motion-{CAMERA}-1-00000000.mp4"),
+            format!("{parent}/continuous-{CAMERA}-a-00000000.mp4"),
+            format!("{parent}/continuous-{CAMERA}-1-0000000.mp4"),
+            format!("{parent}/continuous-another-1-00000000.mp4"),
+            format!("/former/{name}"),
+        ] {
+            assert!(super::target(&store, &path, CAMERA).is_none());
+            db.execute("UPDATE kestrel_continuous_pending SET path=?1", [&path])?;
+            recover(&db, &store)?;
+            assert_eq!(counts(&db)?, (0, 1));
+            assert_eq!(fs::read(&stage)?, b"clip");
+            assert!(!target.exists());
+        }
+        db.execute(
+            "UPDATE kestrel_continuous_pending SET path=?1",
+            [format!("{parent}/{name}")],
+        )?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_parent_does_not_inherit_a_continuous_claim_even_with_the_same_file_and_index(
+    ) -> Result<()> {
+        let (tmp, cfg, store, db) = setup()?;
+        let (stage, _) = claim(&db, &store, 0)?;
+        let old = tmp.path().join("old");
+        fs::rename(&store.root, &old)?;
+        let replacement = Store::open(&cfg, false)?;
+        assert!(recover(&db, &store).is_err());
+        drop(db);
+        for name in ["index.db", "index.db-wal", "index.db-shm"] {
+            let previous = old.join(name);
+            if previous.try_exists()? {
+                fs::rename(previous, replacement.media.join(name))?;
+            }
+        }
+        let relocated = part(&replacement, 0);
+        fs::rename(&stage, &relocated)?;
+        let db = replacement.open_index()?;
+        recover(&db, &replacement)?;
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(relocated)?, b"clip");
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_replay_requires_the_writer_lock_and_an_unclaimed_index_row() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let (stage, target) = claim(&db, &store, 0)?;
+        db.busy_timeout(Duration::from_millis(10))?;
+        let competing = Connection::open(store.root.join("index.db"))?;
+        competing.execute_batch("BEGIN IMMEDIATE")?;
+        assert!(recover(&db, &store).is_err());
+        assert!(!target.exists());
+        let path = store.root.join(target.file_name().unwrap());
+        competing.execute(
+            "INSERT INTO recordings VALUES('other',?1,1,2,44)",
+            [path.to_str().unwrap()],
+        )?;
+        competing.execute_batch("COMMIT")?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 1));
+        assert_eq!(fs::read(stage)?, b"clip");
+        assert!(!target.exists());
+        assert_eq!(
+            db.query_row(
+                "SELECT bytes FROM recordings WHERE camera='other'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )?,
+            44
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn suppressed_continuous_index_writes_leave_a_recoverable_intent() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let (_, target) = claim(&db, &store, 0)?;
+        for sql in [
+            "BEFORE INSERT ON recordings BEGIN SELECT RAISE(IGNORE); END;",
+            "BEFORE DELETE ON kestrel_continuous_pending BEGIN SELECT RAISE(IGNORE); END;",
+            "AFTER INSERT ON recordings BEGIN UPDATE recordings SET bytes=0; END;",
+        ] {
+            db.execute_batch(&format!("CREATE TEMP TRIGGER skip {sql}"))?;
+            assert!(recover(&db, &store).is_err());
+            assert_eq!(counts(&db)?, (0, 1));
+            assert_eq!(fs::read(&target)?, b"clip");
+            db.execute_batch("DROP TRIGGER temp.skip")?;
+        }
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_continuous_table_is_left_alone_in_motion_mode() -> Result<()> {
+        let (_temp, mut cfg, store, db) = setup()?;
+        db.execute_batch(
+            "CREATE TABLE kestrel_continuous_pending(path);
+             INSERT INTO kestrel_continuous_pending VALUES('legacy')",
+        )?;
+        cfg.motion_only = true;
+        events::prepare(&db, &cfg, &store, 100)?;
+        assert!(claim(&db, &store, 0).is_err());
+        assert_eq!(
+            db.query_row("SELECT path FROM kestrel_continuous_pending", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            "legacy"
+        );
+        Ok(())
+    }
+}

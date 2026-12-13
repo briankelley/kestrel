@@ -1,0 +1,307 @@
+//! Pause on a neighboring picture or the one covering a detector hit.
+//! Both operations share one worker and one cached timestamp table.
+use super::{reader::Reader, Archive, Clip, ClipList, Review};
+use anyhow::{ensure, Context, Result};
+use gst::prelude::*;
+use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
+
+mod times;
+
+/// A comparison target is a wall-clock instant, not necessarily a frame
+/// boundary on the other camera. Trim preroll only for a matching PTS.
+/// Allow one representable step near a modern Unix timestamp (238 ns).
+pub(super) fn near_frame(
+    file: &std::fs::File,
+    target: f64,
+    active: &dyn Fn() -> bool,
+) -> Option<f64> {
+    let times = times::read(file, active).ok()?;
+    let index = times.partition_point(|&t| t < target - 250e-9);
+    times.get(index).copied().filter(|&t| t <= target + 250e-9)
+}
+
+#[derive(Default)]
+pub(super) struct Steps {
+    reader: Reader,
+    cache: RefCell<Option<Table>>,
+    cursor: Cell<Option<f64>>,
+    // A hit can be well after the start of its frame. Remember which
+    // mark was requested so the next key never repeats or skips a hit.
+    marker: Cell<Option<f64>>,
+    loading: Cell<bool>,
+    queued: Cell<i32>,
+    failed: Cell<bool>,
+}
+
+impl Steps {
+    pub fn cancel(&self) {
+        self.reader.cancel();
+        self.loading.set(false);
+        self.cursor.set(None);
+        self.marker.set(None);
+        self.queued.set(0);
+        self.failed.set(false);
+    }
+
+    pub fn clear(&self) {
+        self.cancel();
+        self.cache.take();
+    }
+
+    pub fn cursor(&self) -> Option<f64> {
+        self.cursor.get()
+    }
+
+    pub fn settled_marker(&self) -> Option<f64> {
+        self.marker.get().filter(|_| !self.loading.get())
+    }
+
+    pub fn restore(&self, cursor: Option<f64>, marker: Option<f64>) {
+        self.cancel();
+        self.cursor.set(cursor);
+        self.marker.set(marker);
+    }
+
+    pub fn exact(&self, target: f64) -> bool {
+        self.cursor.get() == Some(target)
+    }
+
+    pub fn label(&self, seconds: f64, duration: f64) -> String {
+        if self.failed.get() {
+            return "Frame unavailable".into();
+        }
+        let mut position = super::stamp(seconds);
+        if self.cursor.get().is_some() {
+            let ms = (seconds * 1000.).round() as u64;
+            position = format!("{}.{:03}", super::stamp((ms / 1000) as f64), ms % 1000);
+        }
+        format!("{position}  /  {}", super::stamp(duration))
+    }
+}
+
+struct Table {
+    clip: Clip,
+    times: Vec<f64>,
+}
+
+impl Table {
+    fn load(db: &Archive, clip: &Clip, active: &dyn Fn() -> bool) -> Result<Self> {
+        let mut times = times::read(&db.open_clip(clip)?, active)?;
+        times.retain(|&pts| pts < clip.end - clip.start);
+        ensure!(!times.is_empty(), "No frames in recording interval");
+        Ok(Self {
+            clip: clip.clone(),
+            times,
+        })
+    }
+}
+
+fn at_or_before(times: &[f64], offset: f64) -> Option<usize> {
+    times.partition_point(|&v| v <= offset).checked_sub(1)
+}
+
+fn adjacent(times: &[f64], offset: f64, back: bool) -> Option<f64> {
+    let at = at_or_before(times, offset + 1e-9).unwrap_or(0);
+    let neighbor = if back { at.checked_sub(1)? } else { at + 1 };
+    times.get(neighbor).copied()
+}
+
+fn previous(intervals: impl Iterator<Item = (f64, f64)>, at: f64) -> Option<usize> {
+    // A nested recording should not roll the clock back past the final
+    // frames of an earlier, longer recording.
+    intervals
+        .enumerate()
+        .filter(|(_, (start, _))| *start < at)
+        .max_by(|(_, (_, a)), (_, (_, b))| a.total_cmp(b))
+        .map(|(i, _)| i)
+}
+
+enum Request {
+    Motion,
+    Step {
+        back: bool,
+        crossing: Option<(usize, f64)>,
+    },
+}
+
+impl Review {
+    pub fn jump_motion(&self, back: bool) {
+        self.timeline.cancel_seek();
+        let Some((i, offset)) = self.timeline.motion_target(back, self.frames.marker.get()) else {
+            return;
+        };
+        if !self.player.borrow().paused {
+            self.seek_clip(i, offset, false);
+        } else if self.clip_list.get() == ClipList::Ready && !self.compare.switching() {
+            self.find_frame(i, offset, Request::Motion);
+        }
+    }
+
+    pub fn step_frame(&self, back: bool) {
+        self.timeline.cancel_seek();
+        if self.clip_list.get() != ClipList::Ready || self.compare.switching() {
+            return;
+        }
+        let steps = &self.frames;
+        if steps.loading.get() {
+            let delta = if back { -1 } else { 1 };
+            steps
+                .queued
+                .set((steps.queued.get() + delta).clamp(-30, 30));
+            return;
+        }
+        let mut p = self.player.borrow_mut();
+        let Some(clip) = p.clips.get(p.active) else {
+            return;
+        };
+        let offset = steps.cursor.get().or(p.seek).or_else(|| {
+            let feed = p.feed.as_ref()?;
+            feed.displayed_time().or_else(|| feed.position())
+        });
+        let Some(offset) = offset else { return };
+        let i = p.active;
+        let mut crossing = None;
+        if back {
+            if let Some(j) = previous(p.clips[..i].iter().map(|c| (c.start, c.end)), clip.start) {
+                crossing = Some((j, clip.start - p.clips[j].start));
+            }
+        } else {
+            crossing = p.next_clip(self.compare.alternate(p.camera));
+        }
+        if !p.paused {
+            if let Some(feed) = &p.feed {
+                if feed.pipeline.set_state(gst::State::Paused).is_err() {
+                    return;
+                }
+            }
+            p.paused = true;
+            self.play.set_image(Some(&crate::widgets::icon("play", 17)));
+        }
+        drop(p);
+        self.find_frame(i, offset, Request::Step { back, crossing });
+    }
+
+    fn find_frame(&self, mut i: usize, offset: f64, request: Request) {
+        let db = self.archive.borrow();
+        let Some(index) = db.as_ref() else { return };
+        let clips = self.player.borrow().clips.clone();
+        let Some(clip) = clips.get(i) else { return };
+        let steps = &self.frames;
+        let marker = if matches!(request, Request::Motion) {
+            // A new mark supersedes the previous seek and any repeats.
+            steps.queued.set(0);
+            Some(clip.start - clips[0].start + offset)
+        } else {
+            None
+        };
+        let table = steps
+            .cache
+            .take()
+            .filter(|t| t.clip.same_recording(clip) && t.clip.end == clip.end);
+        steps.marker.set(marker);
+        steps.loading.set(true);
+        let weak = self.weak.clone();
+        steps.reader.request_active(
+            index,
+            move |archive, active| {
+                let mut table = match table {
+                    Some(t) => t,
+                    None => Table::load(archive, &clips[i], active)?,
+                };
+                let Request::Step { back, crossing } = request else {
+                    let at = at_or_before(&table.times, offset).context("No preceding picture")?;
+                    let target = table.times[at];
+                    return Ok((table, i, target));
+                };
+                let target = if let Some(t) = adjacent(&table.times, offset, back) {
+                    t
+                } else if let Some((j, boundary)) = crossing {
+                    // Skip empty wall time and any prefix already covered by the
+                    // previous file. Keep an overlapping last frame if necessary.
+                    table = Table::load(archive, &clips[j], active)?;
+                    i = j;
+                    let cut = table.times.partition_point(|&t| t < boundary - 1e-6);
+                    let k = if back {
+                        cut.saturating_sub(1)
+                    } else {
+                        cut.min(table.times.len() - 1)
+                    };
+                    table.times[k]
+                } else if back {
+                    table.times[0]
+                } else {
+                    table.times[table.times.len() - 1]
+                };
+                Ok((table, i, target))
+            },
+            move |result| {
+                let Some(review) = weak.upgrade() else { return };
+                let steps = &review.frames;
+                steps.loading.set(false);
+                let queued = steps.queued.take();
+                if !review.open.get()
+                    || !review.player.borrow().paused
+                    || review.clip_list.get() != ClipList::Ready
+                    || review.compare.switching()
+                {
+                    steps.marker.set(None);
+                    return;
+                }
+                if let Some((table, i, target)) = result {
+                    review.seek_clip(i, target, true);
+                    steps.cache.replace(Some(table));
+                    steps.restore(Some(target), marker);
+                } else if marker.is_some() {
+                    // Oversized or unsupported clips still have the
+                    // ordinary accurate seek used while playing.
+                    review.seek_clip(i, offset, false);
+                    steps.restore(None, marker);
+                } else {
+                    steps.failed.set(true);
+                    review.time.set_text("Frame unavailable");
+                    return;
+                }
+                if queued != 0 {
+                    steps.queued.set(queued - queued.signum());
+                    review.step_frame(queued < 0);
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_detector_hit_selects_the_picture_covering_it() {
+        let times = [0.12, 0.44, 0.56, 0.8, 0.92];
+        assert_eq!(at_or_before(&times, 0.1), None);
+        assert_eq!(at_or_before(&times, 0.559999999), Some(1));
+        assert_eq!(at_or_before(&times, 0.56), Some(2));
+        assert_eq!(at_or_before(&times, 0.6), Some(2));
+        assert_eq!(at_or_before(&times, 0.799), Some(2));
+        assert_eq!(at_or_before(&times, 0.8), Some(3));
+        assert_eq!(at_or_before(&times, 1.1), Some(4));
+    }
+
+    #[test]
+    fn follows_variable_picture_timing_after_an_inexact_seek() {
+        let times = [0., 0.04, 0.12, 0.14, 0.48];
+        assert_eq!(adjacent(&times, 0., true), None);
+        assert_eq!(adjacent(&times, 0., false), Some(0.04));
+        assert_eq!(adjacent(&times, 0.128, true), Some(0.04));
+        assert_eq!(adjacent(&times, 0.128, false), Some(0.14));
+        assert_eq!(adjacent(&times, 0.48, false), None);
+        assert_eq!(adjacent(&times, 0.51, true), Some(0.14));
+    }
+    #[test]
+    fn previous_segment_skips_nested_results_and_equal_starts() {
+        let clips = [(10., 19.), (12., 13.), (30., 39.), (30., 44.)];
+        assert_eq!(previous(clips.into_iter(), 30.), Some(0));
+        assert_eq!(previous(clips.into_iter(), 40.), Some(3));
+        assert_eq!(previous(clips.into_iter(), 10.), None);
+    }
+}

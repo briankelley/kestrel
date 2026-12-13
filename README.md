@@ -1,6 +1,6 @@
 # Kestrel
 
-Kestrel is a native Linux camera wall and recorder written in Rust. Open it to watch RTSP cameras, double-click a tile to focus, or switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
+Kestrel is a native Linux camera wall and recorder written in Rust. Click a tile to see that camera full screen. Scroll over a detail to zoom in, or click again to return to the wall. Switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
 
 The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording.
 
@@ -12,20 +12,25 @@ Use a current stable Rust toolchain. On Ubuntu 24.04 or Linux Mint 22, install t
 sudo apt install build-essential pkg-config libgtk-3-dev libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-tools webp-pixbuf-loader \
+  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-tools librsvg2-common webp-pixbuf-loader \
   python3-gi gir1.2-gst-rtsp-server-1.0 ffmpeg
 cargo build --locked
 /usr/bin/python3 tools/demo.py
 ```
 
-The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install both programs in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
+The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install all three programs in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
 
 ## Connect cameras
 
-Copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` with file mode 600. Edit it before opening Kestrel.
+On first launch, enter a camera name and RTSP stream address and choose H.264 or H.265. **Add camera** lets you set up more than one. **Save and open** creates a private file at `~/.config/kestrel/cameras.toml` and connects the viewer. Setup makes no camera connections while you edit. Recording stays off until you configure storage and launch the recorder.
 
-- Give each camera a unique ID using letters, digits, hyphens or underscores. The order in the file determines the grid order.
+Choose **Settings → Camera setup** to add cameras, rename them, correct their video format or adjust pixel shape. When the profile uses a shared login, only add trusted addresses. The new cameras will receive that login. Existing stream addresses, IDs and credentials stay private and unchanged. Changes apply the next time each program starts. Saving a camera profile never restarts the recorder or changes settings on a camera.
+
+You can also run `kestrel --setup [CONFIG]`, or copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` and edit it directly. Use a private directory and file mode 600. The graphical editor requires a separate `[[camera]]` table per camera. Open the file directly to edit it if the default path is a symbolic link. The default viewer and setup accept files up to 1 MiB.
+
+- Give each camera a unique ID using letters, digits, hyphens or underscores. The file sets the initial grid order and number shortcuts.
 - Set the RTSP URL and codec (`h264` or `h265`) for each camera. Use the stream you want to see and record.
+- If a camera reports the wrong pixel shape and its picture looks squeezed or stretched, set `force_square_pixels = true` in that camera's section. This uses the frame's width and height for live viewing and playback. Recordings keep their original video.
 - Set the shared username and literal password in the top-level fields. Keep credentials out of URLs. If authentication fails, correct the config and restart the affected program.
 - Prefer `rtsps://` for authenticated streams. With plain `rtsp://`, Basic authentication can expose the password to anyone who can observe the connection. If a camera only supports plain RTSP on a trusted network, explicitly set `allow_insecure_rtsp = true` above the first camera. This setting applies to the whole configuration.
 
@@ -34,33 +39,179 @@ kestrel                         # Live wall with the default config
 kestrel /path/to/cameras.toml   # Use another config
 ```
 
-GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. The footer reports the decoder in use. Check NVIDIA support with `gst-inspect-1.0 nvh264dec` and `gst-inspect-1.0 nvh265dec`. Software decoding is available when the plugins are absent.
+GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. The footer reports the decoder in use. Check NVIDIA support with `gst-inspect-1.0 nvh264dec` and `gst-inspect-1.0 nvh265dec`. GPU zoom needs `gltransformation`. Without that plugin the GPU still shows the full picture. With software decoding, GTK can zoom the displayed frame even when playback is paused or the stream stalls.
+
+For a wall using software decoding, check the **Version** line from `gst-inspect-1.0 avdec_h264`. The upstream gst-libav 1.24.0 and 1.24.1 video decoders retain memory with each frame. [GStreamer fixed packet cleanup in 1.24.2](https://github.com/GStreamer/gstreamer/blob/1.24.2/subprojects/gst-libav/ext/libav/gstavviddec.c#L2240-L2290). Use a distribution package with the fix. **Cameras** flags affected version numbers when a tile uses software decoding. A distribution may already have applied the fix under an older version number.
+
+Zoom follows the pointer in both the grid and full screen. Drag a magnified picture to pan, including when a recording is paused. Each camera keeps its own zoom while you switch views. Scroll down to return to the whole frame. Zoom only changes the picture in the viewer. Recordings keep the entire frame.
 
 | Control | Action |
 | --- | --- |
-| Double-click a tile | Focus or return to the grid |
+| Click a tile | Open that camera full screen or return to the grid |
+| Scroll up / down | Zoom the camera under the pointer in or out (1× to 8×) |
+| Drag a zoomed picture | Pan without switching views or interrupting playback |
+| + / − / Backspace on a focused live camera | Zoom in, zoom out or reset to the full picture |
+| Shift + arrows on a zoomed live camera | Pan in the direction of the arrow |
+| Right-click a tile, or Z on the wall | Draw zones on that camera. Z uses the focused or first camera |
+| Z during review | Test zones on the current recording segment |
 | 1–9, 0 | Focus cameras 1–10 |
 | G | Switch between two ten-camera layouts |
+| M | Arrange the camera wall |
 | H | Show or hide camera labels |
 | L, R, E | Wall, Recordings, Events |
+| A | Open recorder status and choose motion alerts |
+| I | Check live frame size, decoder, frame rate and [saved device details](docs/devices.md) |
+| W | Manage permissions for the optional browser companion when installed |
+| C | Compare cameras at the current playback time |
+| D | See indexed video for the day across all cameras |
+| T | Jump to a date and time in the current archive |
+| F5 | Refresh Events or Recordings |
+| Ctrl+S | Save a copy of the selected result, or save zones in the editor |
 | Left / Right | Change focused camera or seek ten seconds |
-| Space | Pause or resume playback |
+| Comma / period | Pause and step back or forward one recorded frame |
+| Shift + Left / Right | Jump back or forward between motion marks |
+| Click the recording or press Space | Pause or resume playback |
+| `[` / `]` / Backspace | Slow down, speed up or return to normal playback |
+| Scroll on a recording | Zoom into the video, even while paused. Click the zoom level to reset |
 | F11, Esc | Toggle full screen, exit full screen or go back |
+| Ctrl+, | Open wall settings |
+| F1 or ? | Open the keyboard shortcut guide |
 | Ctrl+Q | Close the viewer |
 
-The default configuration remembers layout and label choices in `view.toml`. Each launch starts on the wall with the desktop accessible.
+To put a camera in a large tile, choose **Arrange** or press **M** on the wall. Click the camera, then click the tile you want it to occupy. You can swap any pair, including cameras that are offline. **Undo** or **Ctrl+Z** reverses a change. **Restore order** returns to the camera file order. Choose **Done** or press **Enter** to keep the arrangement. **Cancel** or **Esc** discards the changes.
+
+The arrow keys follow the visible order. Number shortcuts stay with the cameras in the configuration file. With the default configuration, Kestrel saves the layout, confirmed camera order, labels and alert settings to `view.toml` in the background as you work. If another viewer has changed the file, **View not saved** appears in the footer. Reopen the viewer before making further changes. Sample mode leaves your preferences alone. Each launch starts on the wall with the desktop accessible.
+
+Choose **Settings** in the footer or press **Ctrl+,** to change the grid and camera labels. To bring back the wall after a restart, open the installed viewer with the default camera file and select **Open the wall when I sign in**. This adds a desktop login item for this user. It opens only the viewer, once the graphical session starts. On a desktop with a session bus, launching the default live profile again brings its existing window forward. Custom configurations and sample sessions open separately. The recorder has its own startup configuration. Clear the checkbox to remove the login item. If another program has edited the item, manage it through your desktop’s Startup Applications instead.
 
 ## Record
 
-Set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
+Choose **Settings → Recording setup** to check the recording disk or prepare a change for the next launch. Start the recorder separately. Saving a profile leaves the running wall, recorder, web companion and existing files alone. Reopen the viewer after saving. Each program uses the new profile when it next starts.
+
+1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
+2. Choose **Motion only** or **Continuous**. For motion, you can opt into automatic deletion after 1 to 8,760 hours. The editor defaults to motion with deletion off for a new store.
+3. Choose **Check folder** to review the policy. A new location uses the detected filesystem UUID when available. An existing disk check stays in place. Without a UUID, a missing drive can send recordings to the system disk.
+4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording leaves retention off.
+
+For manual setup, set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
 ```sh
+kestrel-record --check-store
 KESTREL_LIMIT_GIB=30 kestrel-record
 ```
 
-The recorder copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. It never deletes older footage. Reopen Recordings to refresh the list.
+For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `findmnt -no UUID -T /path/to/store`. Use a direct path to a pre-created private directory on that disk. Keep the underlying mount point root-owned and unwritable by the recorder. The recorder checks the device before creating files and monitors the mount while running. Media writes use an open directory handle. If the mount disappears, the recorder stops. Without a UUID, a normal launch can create the directory on any filesystem.
 
-This is an early build. Test on your cameras before relying on it for coverage. There is no automatic retention, audio recording, or native event detection yet. A viewer and recorder running together each open a connection per camera.
+`--check-store` verifies the existing directory, mount and free-space reserve without recording, creating files or opening cameras. Install the viewer and recorder together before adding new configuration keys. Older builds reject unknown settings.
+
+By default the recorder continuously copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Choose **Refresh** or press **F5** to update the list while keeping your place.
+
+If video arrives but no segment closes for a minute, Kestrel drains and reconnects that camera. If the recorder cannot establish a start time or length for a segment, it also reconnects that camera. It drops the untimed motion segment or leaves an unfinished continuous file for inspection. Other cameras continue independently. Check the camera's keyframe interval and the recording disk if this happens repeatedly. A camera that intentionally sends keyframes more than a minute apart can hit this limit.
+
+### Motion events
+
+To keep only motion clips, put these settings before the first camera.
+
+```toml
+motion_only = true
+retention_hours = 72
+```
+
+The recorder samples three small grayscale frames per second from the same RTSP connection. Repeated pixel changes trigger recording. It keeps the complete segments that overlap five seconds before and ten seconds after detected motion. Adjacent segments appear as one result in **Events**. The list loads in the background and builds previews for visible rows. Press **F5** to refresh. If a Frigate snapshot is also configured, use the source selector to switch archives.
+
+Open **Events** or **Recordings** from a focused live camera to see that camera’s latest footage. Return with **Live** or **Esc** to keep the camera and zoom. If the history view is full screen, **Esc** first exits full screen. The recorder panel also has a **Clips** button for each camera. Kestrel applies camera, date, hour and event type filters before the 5,000-result limit. A plus sign on the count means there are more matches. Narrow the search to see older results. The selectors list up to 400 recent dates and 256 event types.
+
+Use **↑** and **↓** to move between results, including across pages. Use **Refresh** or **F5** to pick up new clips in a growing recording. The player keeps your position, zoom and pause state while that part of the recording remains available. Switching to Live and back remembers the selected result for this session.
+
+An event spanning midnight or an hour boundary appears on both sides of it. When a filter lands partway through an event, the list shows the matching time in green. Hover over the time to check the original start. The timeline shows the local playback time. Hover to inspect any moment. The green marker shows the event start. Amber lines mark gaps with no recording. Playback skips gaps and avoids replaying sections where segments overlap.
+
+Use the speed menu next to Play to review at 0.25×, 0.5×, 1×, 2× or 4×. You can change speed while paused. Events and Recordings each keep their own speed until you close the viewer. Changing speed leaves the live wall, recording and saved copies alone.
+
+Press **comma** or **period** to pause and step one frame backward or forward. The clock shows milliseconds while you step. Kestrel reads the actual picture timestamps on demand, including on variable-rate cameras. Steps cross segment boundaries and skip gaps within the current selection. If a timestamp table is unavailable, ordinary playback and seeking still work.
+
+On new Kestrel motion recordings, blue lines under the timeline show when the detector fired. Choose **Next motion** or use **Shift + Left / Right** to move between bursts. If there is just one burst, **Motion** takes you to its start. Adjacent hits up to a second apart share a mark. The list wraps at either end.
+
+Kestrel saves the detector times available when it publishes each segment. Late detections can be missing. Earlier recordings, imports and continuous recordings have no marks. A segment kept for lead-in or tail footage can also have none.
+
+### Check a day at a glance
+
+From **Recordings** or **Events**, choose **Day** or press **D**. Each row shows one camera. Brighter squares mean more recorded time in that local hour. Totals count overlapping footage only once. The chart covers the selected archive across all cameras, even with filters applied. An empty hour can mean there was no motion.
+
+Hover or focus a colored square for the duration and first time. Select it to open that moment paused. Kestrel checks the file before playback. If a recording expired, choose **Refresh** to update the index. Use **Page Up** and **Page Down** to change dates. If an hour repeats, hover over the hour labels to see their UTC offsets.
+
+### Compare cameras
+
+Choose **Jump to time** or press **T** to look up a recording for a camera on a specific date. Enter local time as `HH:MM:SS`. If the clock repeats an hour, pick the UTC offset. The search checks the selected archive regardless of your list filters. A match opens paused. For a gap, you can choose an earlier or later recording without guessing its time.
+
+During playback, choose **Compare** or press **C**. Kestrel pins that recording time and shows which other cameras have footage. Select a camera, press **1–9** or **0** for the tenth camera, or use **↑** and **↓** to skip gaps. Comparisons use recording timestamps. Stream delays and differences between camera clocks can affect alignment.
+
+Kestrel checks the same archive even if the other camera had no event of its own. The second camera opens paused. Its **Nearby clips** include whole segments touching the 30 seconds on either side of the pinned moment, stopping at gaps longer than one second. **Save a copy** saves the displayed selection. Press **F5** to check for new footage, or **C** or **Results** to return to the original selection at the pinned time.
+
+### Keep a recording
+
+Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local folder you own outside the recording and configuration directories. Other users must not be able to rename your files there. Saving on the recording disk leaves the recorder’s 10 GiB reserve in place.
+
+By default Kestrel saves the entire selection in a new private folder. For long events you can narrow the copy to 30 seconds or two minutes on either side of the moment you chose **Save a copy**. Shorter options appear when they reduce the number of clips. Kestrel copies whole original MP4s, so the first and last clips can include extra footage. Zoom has no effect on the copy. The accompanying `index.txt` lists the camera ID, UTC times, gaps, overlaps and SHA-256 checksums.
+
+Choose **Frame** for one JPEG of the full recorded picture at the playhead, without controls or digital zoom. Use comma and period first to select a precise frame. Kestrel keeps that moment fixed while you choose a folder. The new folder contains `frame.jpg` and a private `index.txt` with the camera ID, UTC time and checksum. This option uses a software decoder and supports H.264 and H.265 pictures up to 4096 pixels per side.
+
+The copy runs in the background. You can return to the wall and watch progress or cancel at the bottom of the window. Quitting cancels unfinished copies. If a disk is slow, you can hide the cleanup window while Kestrel removes the incomplete copy. If cleanup fails, Kestrel warns you and shows the hidden partial folder when it can verify the location. If the folder already exists, choose another destination. Save to a filesystem with Linux permissions and atomic rename support. Keep these copies private and remove them yourself when you no longer need them. Recorder retention only applies to the originals.
+
+### Draw motion zones
+
+Right-click a camera or choose **Motion zones** on a focused camera. The editor temporarily restores the full picture on the existing video feed. Drag to draw a green **Watch** rectangle. Add as many as needed to cover a driveway or walkway. Choose **Ignore** and draw over trees or traffic. Ignored areas take priority. With no Watch rectangles, Kestrel monitors the whole frame except the areas you ignore.
+
+To draw with the keyboard, use **Tab** to reach **Watch** or **Ignore**. Press **Enter** to choose the tool and return focus to the picture. Press **Enter** on the picture to place a rectangle in the center. In the live editor, use **F11** or the full screen button to change window size while keeping your draft.
+
+Click a rectangle or choose **Edit** to move it. Drag a white corner to resize. With the picture selected, use the arrow keys to nudge, **Shift + arrows** to resize and **Page Up** or **Page Down** to select another rectangle. Right-click or press **Delete** to remove one. **Ctrl+Z** undoes the last rectangle or sensitivity change. Dragging the slider counts as one change. **Esc** cancels a drag or clears the selection before leaving the editor.
+
+Higher sensitivity requires fewer changed pixels. **Save zones** or **Ctrl+S** applies the settings to Kestrel's motion recorder within a few seconds. **Esc** cancels and restores the previous zoom. Sample mode lets you practice without saving. Zones only affect motion triggers. They never crop or obscure saved video or change camera settings.
+
+**Motion test** checks the current draft against the two most recent comparisons from the running recorder, including while you drag. **Would trigger** means both comparisons detected enough change. **Ignored** means movement fell outside the watched area. Choose **Latest** to see movement in green inside watched areas and orange elsewhere. Movement marks can trail the live video slightly. **No marks** hides the overlay.
+
+Choose **30 s trail** to see where motion recurs while the editor is open. Brighter areas moved more often. **Hold** keeps those observations in place while you redraw zones or adjust sensitivity. Compare **Saved** and **Draft** to see how many of the same checks would trigger. One event can include many checks. **Resume** starts a new trail. Closing the editor clears its history. The test needs a matching motion recorder. The live picture and recorder keep running throughout.
+
+The recorder and viewer follow the configuration file selected at startup, even if a symbolic link changes later. Restart both to switch configurations. Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. An ID and a digest of the stream URL identify the camera. Changing the URL starts with a fresh mask. If a second editor changes the zones, reopen them before saving your changes. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
+
+### Test zones on a recording
+
+Choose **Test zones** or press **Z** during review. Kestrel pauses playback and samples the current MP4 segment in memory. **Clip trail** shows where movement occurred. **Frame** shows the changes at the selected sample. Drag the slider, play the samples, or step with comma and period. **Next trigger** moves to the next sample that meets your draft settings.
+
+Draw a Watch or Ignore area and compare how many checks would trigger before and after the edit. The totals describe checks in this segment. They can differ from the live detector because sampling starts over at the segment boundary. If nothing moves in a lead-in segment, return to playback and choose a later moment.
+
+**Save zones** is available on motion recordings that match the current camera ID and stream address. Sample mode, imports, continuous recordings and older clips without a stream identity let you practice with defaults. **Esc** returns to playback after canceling any active edit. Testing leaves the recording intact.
+
+The test uses one software decoder and accepts H.264 or H.265 segments up to 30 seconds, 512 MiB and 4096 pixels per side. It stops if decoding takes longer than 12 seconds or preview images exceed 32 MiB.
+
+### Check recorder health
+
+Click the bell or press **A** to check each camera independently of the live viewer. **Watching** means the motion detector is receiving frames. **Recording** means continuous capture is receiving video. The panel reports reconnects, rejected credentials, missing frames and unreadable zones. It also shows the last movement seen during the recorder session. A motion indication can precede the appearance of a playable clip.
+
+Choose **Health history** to see up to 60 problems observed since you opened this viewer. Unresolved problems appear first. **Cleared** shows the next healthy report for that camera, the recorder or the disk. Choose **Refresh** to update the list. A missing status report alone cannot tell you whether any video was lost. Check **Recordings** for that time.
+
+The recorder also reports how much of its recording budget it has used and the free space on the disk. Disk figures stay on the desktop. Press **I** or choose **Cameras** to check the wall’s video format, frame dimensions, decoder, displayed frames per second and frames skipped by the player. Use the button at the end of a row to open that camera. The panel reads the existing streams.
+
+Select **Alert** next to a camera to highlight its label and the bell for eight seconds after movement. This is a silent, local indicator. **Wall alerts** defaults to **Always**. Choose **Scheduled** to limit highlights to a daily window in local time. Enter start and end as 24-hour times, such as `22:00` to `07:00` for overnight alerts. Use the arrows to adjust by 15 minutes. Recording and camera health warnings continue at all hours. The default desktop configuration saves selections automatically. Custom camera configurations keep selections for that session. Recorder status needs both programs running under the same Linux user with matching configurations.
+
+Open **Alerts** in the bell panel for up to 60 recent highlights seen by this viewer. Movement less than eight seconds apart on one camera stays together for up to five minutes. The list holds still while you read it. Choose **Refresh** to see changes. **Quiet for 15 min** pauses highlights and new entries until you choose **Resume** or the timer ends. **Clear list** and quitting the viewer clear this history. Neither affects the recordings.
+
+Choose **Review** beside an alert to open the first observed second paused. For recent alerts Kestrel checks again every three seconds for up to 30 seconds while the recorder finishes saving. You can edit the time or press **Esc** to cancel. The alert clock reflects when the recorder detected movement. Use the blue motion marks to find the exact recorded burst.
+
+### Storage and recovery
+
+Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes previously journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording never selects new clips for expiration. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
+
+If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
+
+Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+
+For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
+
+Before switching back to an older recorder, stop capture cleanly. Following an interrupted write or deletion, let the newer recorder recover on the original store first. An older release may ignore pending motion files or underestimate disk usage. A successful `--check-store` alone only verifies the storage location and free space.
+
+Use a local Linux filesystem with atomic no-overwrite renames. Leave the recorder’s private `.kestrel-expiring` directory in place. It holds files while the recorder verifies them before deletion. If a file or index entry conflicts with the journal, the recorder preserves the disputed files and reports the conflict in the `motion_disputes` table. Persistent I/O failures can still lose clips waiting in memory.
+
+This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. There is no audio recording or object classification. A viewer and recorder running together each open a connection per camera.
 
 ## Review a Frigate archive
 
@@ -84,8 +235,15 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 /usr/bin/python3 tools/demo.py --test-recorder
+/usr/bin/python3 tools/demo.py --test-motion
+/usr/bin/python3 tools/demo.py --test-zones
+/usr/bin/python3 tools/demo.py --test-restart
 ```
 
-The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop.
+The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop. The motion check uses eight moving and two still sources and verifies that the still sources leave no recordings. The zone check isolates moving pixels to one half of each frame and verifies that saved settings take effect without reconnecting.
+
+The restart check kills its own test recorder after the first motion clips are published. It restarts against the same temporary store and verifies the original checksums, new recordings, SQLite integrity and cleanup of the in-memory buffer.
+
+For an optional desktop check, run `/usr/bin/python3 tools/check_viewer.py` after a debug build. It creates a disposable Xvfb display and a two-clip sample archive. It checks timeline hover, seeking over a gap and cancelling a copy. See the script for the additional test packages.
 
 [MIT license](LICENSE)

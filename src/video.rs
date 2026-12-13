@@ -1,7 +1,13 @@
 use crate::model::{Camera, Config};
+use crate::zoom::{Adjustment, Zoom};
 use anyhow::{Context, Result};
 use gst::prelude::*;
+use gtk::prelude::{BoxExt, ContainerExt, WidgetExt};
+use std::cell::Cell;
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -13,65 +19,422 @@ pub enum Health {
     Unauthorized,
 }
 
+pub struct Observation {
+    pub width: i32,
+    pub height: i32,
+    pub hw: bool,
+    pub rendered: u64,
+    pub dropped: Option<u64>,
+}
+
 pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
     sink: gst::Element,
+    transform: Option<gst::Element>,
+    zoom: Rc<Cell<ZoomState>>,
+    square_pixels: bool,
+    // filesrc can open or reopen its location after the initial state change.
+    clip: Option<File>,
+    trim: Option<(gst::Pad, gst::PadProbeId)>,
     pub hw: bool,
+    watch: Option<gst::bus::BusWatchGuard>,
     live: bool,
     frames: u64,
     last: Instant,
     state: Health,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ZoomState {
+    zoom: Zoom,
+    editing: bool,
+}
+
+impl ZoomState {
+    fn visible(self) -> Zoom {
+        if self.editing {
+            Zoom::default()
+        } else {
+            self.zoom
+        }
+    }
+
+    fn apply_gl(self, filter: &gst::Element) {
+        let zoom = self.visible();
+        let scale = zoom.scale() as f32;
+        let (x, y) = zoom.translation();
+        filter.set_properties(&[
+            ("scale-x", &scale),
+            ("scale-y", &scale),
+            ("translation-x", &x),
+            ("translation-y", &y),
+        ]);
+    }
+}
+
+fn dimensions(sink: &gst::Element, square_pixels: bool) -> Option<(i32, i32, f64)> {
+    let caps = sink.static_pad("sink")?.current_caps()?;
+    let video = caps.structure(0)?;
+    let w = video.get::<i32>("width").ok()?;
+    let h = video.get::<i32>("height").ok()?;
+    if w < 1 || h < 1 {
+        return None;
+    }
+    let mut aspect = w as f64 / h as f64;
+    if !square_pixels {
+        if let Ok(par) = video.get::<gst::Fraction>("pixel-aspect-ratio") {
+            if par.numer() > 0 {
+                aspect *= par.numer() as f64 / par.denom() as f64;
+            }
+        }
+    }
+    Some((w, h, aspect))
+}
+
+// Clip to the same fitted picture as gtksink. Zooming must leave its black
+// bars in place, including when the camera uses non-square pixels.
+fn zoom_picture(
+    cr: &gtk::cairo::Context,
+    zoom: Zoom,
+    (w, h, aspect): (i32, i32, f64),
+    (tile_w, tile_h): (i32, i32),
+) {
+    // The sink centers on whole pixels but scales by the full fractional size.
+    let width = (tile_w as f64).min(tile_h as f64 * aspect);
+    let height = (tile_h as f64).min(tile_w as f64 / aspect);
+    let x = ((tile_w - width as i32) / 2) as f64;
+    let y = ((tile_h - height as i32) / 2) as f64;
+    cr.rectangle(x, y, width, height);
+    cr.clip();
+
+    let [left, right, top, bottom] = zoom.crop(w, h);
+    cr.translate(x, y);
+    cr.scale(
+        w as f64 / (w - left - right) as f64,
+        h as f64 / (h - top - bottom) as f64,
+    );
+    cr.translate(
+        -x - width * left as f64 / w as f64,
+        -y - height * top as f64 / h as f64,
+    );
+}
+
+fn software_view(
+    sink: &gst::Element,
+    child: gtk::Widget,
+    square_pixels: bool,
+    state: Rc<Cell<ZoomState>>,
+) -> gtk::Widget {
+    // Changing the upstream crop can make gtksink draw its previous buffer
+    // with the next frame's dimensions. Keep caps stable and transform the
+    // sink's existing Cairo draw instead, even on a paused or stalled frame.
+    let view = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    view.pack_start(&child, true, true, 0);
+    child.show();
+    let sink = sink.downgrade();
+    view.connect_draw(move |view, cr| {
+        let zoom = state.get().visible();
+        if zoom.scale() == 1. {
+            return glib::Propagation::Proceed;
+        }
+        let Some(video) = sink
+            .upgrade()
+            .and_then(|sink| dimensions(&sink, square_pixels))
+        else {
+            return glib::Propagation::Proceed;
+        };
+        let _ = cr.save();
+        cr.set_source_rgb(0., 0., 0.);
+        let _ = cr.paint();
+        zoom_picture(
+            cr,
+            zoom,
+            video,
+            (view.allocated_width(), view.allocated_height()),
+        );
+        view.propagate_draw(&child, cr);
+        let _ = cr.restore();
+        glib::Propagation::Stop
+    });
+    view.upcast()
+}
+
+fn live_source(source: &gst::Element, config: &Config, cam: &Camera) {
+    kestrel_wall::stream::configure(source, config, cam);
+    // Sink teardown stays on GTK. Give the viewer a short grace period to
+    // send RTSP TEARDOWN so a group of silent cameras doesn't add 100 ms
+    // apiece to a single UI update. The recorder has its own shutdown path.
+    source.set_property(
+        "teardown-timeout",
+        gst::ClockTime::from_mseconds(3).nseconds(),
+    );
+}
+
+// At a known presentation timestamp on a variable-rate stream, the
+// parser's nominal duration may extend a prior picture past the requested
+// frame. Keep those reference packets for decoding, but end them at the
+// seek boundary. Ordinary scrubs may intentionally land between pictures.
+pub(crate) fn trim_preroll(
+    pipeline: &gst::Pipeline,
+    target: gst::ClockTime,
+) -> Option<(gst::Pad, gst::PadProbeId)> {
+    let pad = pipeline.by_name("parsed")?.static_pad("src")?;
+    let id = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let trim = || {
+            let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+            let segment = segment.segment().downcast_ref::<gst::ClockTime>()?;
+            let buffer = info.buffer()?;
+            if segment.time()? != target {
+                return None;
+            }
+            let remaining = segment.start()?.checked_sub(buffer.pts()?)?;
+            (!remaining.is_zero() && buffer.duration().is_none_or(|d| d > remaining))
+                .then_some(remaining)
+        };
+        if let Some(limit) = trim() {
+            if let Some(buffer) = info.buffer_mut() {
+                buffer.make_mut().set_duration(limit);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    })?;
+    Some((pad, id))
+}
+
+// A pipeline parsed with a delayed m.video_0 link loses it after its
+// first trip back to READY. Attach only the first video track on every open.
+fn link_video(pipeline: &gst::Pipeline) -> Result<()> {
+    let inlet = pipeline
+        .by_name("inlet")
+        .and_then(|queue| queue.static_pad("sink"))
+        .context("Missing video queue")?;
+    let demux = pipeline.by_name("m").context("Missing MP4 reader")?;
+    demux.connect_pad_added(move |_, pad| {
+        if pad.name() == "video_0" {
+            let _ = pad.link(&inlet);
+        }
+    });
+    Ok(())
+}
+
 impl Feed {
-    pub fn new(config: &Config, cam: &Camera, file: Option<&Path>) -> Result<Self> {
+    pub fn live(config: &Config, cam: &Camera, zoom: Zoom) -> Result<Self> {
+        Self::new(config, cam, None, zoom, true)
+    }
+
+    pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let mut feed = Self::new(config, cam, Some(Path::new(&path)), zoom, true)?;
+        feed.clip = Some(file);
+        // Keep a single sample for the review player only. A paused sink may
+        // be showing a preroll frame ahead of the pipeline's clock.
+        feed.sink.set_property("enable-last-sample", true);
+        Ok(feed)
+    }
+
+    // Keep the GL sink and decoder context across files from the same
+    // selection. READY closes the input. Discard old stream messages and
+    // timing probes before opening a new verified descriptor.
+    pub fn park(&mut self) -> bool {
+        if self.clip.is_none() {
+            return false;
+        }
+        self.watch.take();
+        let Some(bus) = self.pipeline.bus() else {
+            return false;
+        };
+        bus.set_flushing(true);
+        if !matches!(
+            self.pipeline.set_state(gst::State::Ready),
+            Ok(gst::StateChangeSuccess::Success)
+        ) {
+            return false;
+        }
+        if let Some((pad, id)) = self.trim.take() {
+            pad.remove_probe(id);
+        }
+        self.clip.take();
+        true
+    }
+
+    pub fn reopen(&mut self, file: File) {
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        self.pipeline
+            .by_name("source")
+            .unwrap()
+            .set_property("location", path);
+        self.clip = Some(file);
+        self.pipeline.bus().unwrap().set_flushing(false);
+        self.state = Health::Waiting;
+        self.frames = 0;
+    }
+
+    fn new(
+        config: &Config,
+        cam: &Camera,
+        file: Option<&Path>,
+        initial: Zoom,
+        gl_zoom: bool,
+    ) -> Result<Self> {
         let codec = &cam.codec;
         let hw = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
             && gst::ElementFactory::find("gtkglsink").is_some()
             && gst::ElementFactory::find("glcolorconvert").is_some();
+        let gl_zoom = hw && gl_zoom && gst::ElementFactory::find("gltransformation").is_some();
         let input = if file.is_some() {
-            "filesrc name=source ! qtdemux name=m m.video_0 ! queue".to_string()
+            "filesrc name=source ! qtdemux name=m queue name=inlet".to_string()
         } else {
             kestrel_wall::stream::input(cam, false)
         };
         let decode = if hw {
-            format!("nv{codec}dec max-display-delay=0 ! video/x-raw(memory:GLMemory) ! glcolorconvert ! gtkglsink")
+            let transform = if gl_zoom {
+                "gltransformation name=zoom ! "
+            } else {
+                ""
+            };
+            let delay = kestrel_wall::stream::low_delay(codec);
+            format!("nv{codec}dec{delay} ! video/x-raw(memory:GLMemory) ! glcolorconvert ! {transform}gtkglsink")
         } else {
-            format!("avdec_{codec} ! videoconvert ! gtksink")
+            let decoder = if file.is_none() {
+                kestrel_wall::stream::software_live(codec)
+            } else {
+                format!("avdec_{codec}")
+            };
+            format!("{decoder} ! videoconvert ! gtksink")
         };
         let description = format!(
-            "{input} ! {codec}parse ! {decode} name=output sync={} enable-last-sample=false",
+            "{input} ! {codec}parse name=parsed ! {decode} name=output sync={} enable-last-sample=false",
             file.is_some()
         );
-        let pipeline = gst::parse_launch(&description)?
-            .downcast::<gst::Pipeline>()
-            .ok()
-            .context("No pipeline")?;
+        let pipeline = match gst::parse_launch(&description) {
+            Err(_) if gl_zoom => return Self::new(config, cam, file, initial, false),
+            other => other?,
+        }
+        .downcast::<gst::Pipeline>()
+        .ok()
+        .context("No pipeline")?;
         let source = pipeline.by_name("source").context("No source")?;
         if let Some(path) = file {
             // Never substitute a different path after the archive checked containment.
             let location = path.to_str().context("Video path must use UTF-8")?;
             source.set_property("location", location);
+            link_video(&pipeline)?;
         } else {
-            kestrel_wall::stream::configure(&source, config, cam);
+            live_source(&source, config, cam);
+            kestrel_wall::stream::wait_for_keyframe(
+                &pipeline.by_name("parsed").context("Missing parser")?,
+            )?;
         }
         let sink = pipeline.by_name("output").context("No video widget")?;
+        if cam.force_square_pixels {
+            // Correct the pixel shape, keeping the entire frame fitted to its tile.
+            sink.set_property("video-aspect-ratio-override", gst::Fraction::new(1, 1));
+        }
         let widget = sink.property::<gtk::Widget>("widget");
+        let transform = pipeline.by_name("zoom");
+        let zoom = Rc::new(Cell::new(ZoomState {
+            zoom: if hw && transform.is_none() {
+                Zoom::default()
+            } else {
+                initial
+            },
+            editing: false,
+        }));
+        let widget = if hw {
+            if let Some(filter) = &transform {
+                zoom.get().apply_gl(filter);
+            }
+            widget
+        } else {
+            software_view(&sink, widget, cam.force_square_pixels, zoom.clone())
+        };
         Ok(Self {
+            transform,
+            zoom,
+            square_pixels: cam.force_square_pixels,
+            clip: None,
+            trim: None,
             pipeline,
             widget,
             sink,
             hw,
+            watch: None,
             live: file.is_none(),
             frames: 0,
             last: Instant::now(),
             state: Health::Waiting,
         })
     }
+    fn dimensions(&self) -> Option<(i32, i32, f64)> {
+        let source = self.transform.as_ref().unwrap_or(&self.sink);
+        dimensions(source, self.square_pixels)
+    }
+
+    pub fn aspect(&self) -> Option<f64> {
+        self.dimensions().map(|(_, _, aspect)| aspect)
+    }
+
+    pub fn observation(&self) -> Option<Observation> {
+        if self.state != Health::Running {
+            return None;
+        }
+        let (width, height, _) = self.dimensions()?;
+        let stats = self.sink.property::<gst::Structure>("stats");
+        Some(Observation {
+            width,
+            height,
+            hw: self.hw,
+            rendered: self.frames,
+            dropped: stats.get("dropped").ok(),
+        })
+    }
+
+    fn set_zoom(&self, state: ZoomState) {
+        self.zoom.set(state);
+        if let Some(filter) = &self.transform {
+            state.apply_gl(filter);
+        } else {
+            self.widget.queue_draw();
+        }
+    }
+
+    /// Editing uses the whole picture without losing the operator's zoom.
+    pub fn editing(&mut self, editing: bool) {
+        let state = self.zoom.get();
+        if state.editing != editing {
+            self.set_zoom(ZoomState { editing, ..state });
+        }
+    }
+
+    pub fn current_zoom(&self) -> Zoom {
+        self.zoom.get().zoom
+    }
+
+    pub fn zoom(&mut self, change: Adjustment) -> Option<f64> {
+        let mut state = self.zoom.get();
+        if state.editing || (self.hw && self.transform.is_none()) {
+            return None;
+        }
+        let size = (
+            self.widget.allocated_width(),
+            self.widget.allocated_height(),
+        );
+        if !state.zoom.adjust(change, size, self.aspect()?) {
+            return None;
+        }
+        self.set_zoom(state);
+        Some(state.zoom.scale())
+    }
     pub fn start(&mut self) {
         self.last = Instant::now();
-        if self.pipeline.set_state(gst::State::Playing).is_err() {
+        if kestrel_wall::stream::play(&self.pipeline).is_err() {
+            self.state = Health::Failed;
+        }
+    }
+    pub fn preroll(&mut self) {
+        self.last = Instant::now();
+        if kestrel_wall::stream::preroll(&self.pipeline).is_err() {
             self.state = Health::Failed;
         }
     }
@@ -79,11 +442,28 @@ impl Feed {
         self.state == Health::Waiting
     }
     pub fn seek(&mut self, seconds: f64) -> bool {
+        self.seek_at_rate(seconds, 1., false)
+    }
+    pub fn seek_at_rate(&mut self, seconds: f64, rate: f64, frame: bool) -> bool {
+        if let Some((pad, id)) = self.trim.take() {
+            pad.remove_probe(id);
+        }
+        let target = gst::ClockTime::from_nseconds((seconds.max(0.) * 1e9).round() as u64);
+        if frame {
+            let Some(trim) = trim_preroll(&self.pipeline, target) else {
+                return false;
+            };
+            self.trim = Some(trim);
+        }
         let accepted = self
             .pipeline
-            .seek_simple(
+            .seek(
+                rate,
                 gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                gst::ClockTime::from_mseconds((seconds.max(0.) * 1000.) as u64),
+                gst::SeekType::Set,
+                target,
+                gst::SeekType::None,
+                gst::ClockTime::NONE,
             )
             .is_ok();
         if accepted {
@@ -91,35 +471,75 @@ impl Feed {
         }
         accepted
     }
-    pub fn position(&self) -> f64 {
+    pub fn displayed_time(&self) -> Option<f64> {
+        let sample = self.sink.property::<Option<gst::Sample>>("last-sample")?;
+        let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
+        let pts = segment.to_stream_time(sample.buffer()?.pts()?)?;
+        Some(pts.nseconds() as f64 / 1e9)
+    }
+    pub fn position(&self) -> Option<f64> {
         self.pipeline
             .query_position::<gst::ClockTime>()
-            .map(|p| p.mseconds() as f64 / 1000.)
-            .unwrap_or(0.)
+            .map(|p| p.nseconds() as f64 / 1e9)
     }
+    // Wake just the active player as soon as the next clip can seek or
+    // the current one ends. A wall with many cameras keeps its shared timer.
+    pub fn watch_playback(&mut self, notify: impl Fn(&gst::MessageRef) + 'static) {
+        self.watch = self.pipeline.bus().and_then(|bus| {
+            bus.add_watch_local(move |_, message| {
+                if matches!(
+                    message.type_(),
+                    gst::MessageType::AsyncDone | gst::MessageType::Eos | gst::MessageType::Error
+                ) {
+                    notify(message);
+                }
+                glib::ControlFlow::Continue
+            })
+            .ok()
+        });
+    }
+
+    fn terminal(&mut self, msg: &gst::MessageRef) -> bool {
+        match msg.view() {
+            gst::MessageView::Eos(_) => {
+                self.state = Health::Ended;
+                return true;
+            }
+            gst::MessageView::Error(e) => {
+                // Error details can contain private RTSP URLs.
+                eprintln!(
+                    "Video error from {} ({:?})",
+                    msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
+                    e.error().domain()
+                );
+                self.state = if e.error().matches(gst::ResourceError::NotAuthorized) {
+                    Health::Unauthorized
+                } else {
+                    Health::Failed
+                };
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
     pub fn check(&mut self) -> Health {
-        let bus = self.pipeline.bus().unwrap();
-        while let Some(msg) = bus.pop() {
-            match msg.view() {
-                gst::MessageView::Eos(_) => {
-                    self.state = Health::Ended;
+        self.check_message(None)
+    }
+
+    pub fn check_message(&mut self, message: Option<&gst::MessageRef>) -> Health {
+        if message.is_some_and(|m| self.terminal(m)) {
+            return self.state;
+        }
+        // Only one reader per bus. If installing the watch failed, periodic
+        // checks can still handle preroll, failures and clip changes.
+        if self.watch.is_none() {
+            let bus = self.pipeline.bus().unwrap();
+            while let Some(msg) = bus.pop() {
+                if self.terminal(&msg) {
                     return self.state;
                 }
-                gst::MessageView::Error(e) => {
-                    // Error details can contain private RTSP URLs.
-                    eprintln!(
-                        "Video error from {} ({:?})",
-                        msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
-                        e.error().domain()
-                    );
-                    self.state = if e.error().matches(gst::ResourceError::NotAuthorized) {
-                        Health::Unauthorized
-                    } else {
-                        Health::Failed
-                    };
-                    return self.state;
-                }
-                _ => {}
             }
         }
         let frames = self
@@ -145,6 +565,168 @@ impl Feed {
 }
 impl Drop for Feed {
     fn drop(&mut self) {
+        self.watch.take();
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_bounds_teardown_without_changing_the_connection_deadline() -> Result<()> {
+        gst::init()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[0];
+        let description = kestrel_wall::stream::input(cam, false);
+        let pipeline = gst::parse_launch(&format!("{description} ! fakesink"))?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let source = pipeline.by_name("source").unwrap();
+        let timeout = source.property::<u64>("tcp-timeout");
+        live_source(&source, &cfg, cam);
+        assert_eq!(source.property::<u64>("tcp-timeout"), timeout);
+        let grace = source.property::<u64>("teardown-timeout");
+        assert!((1..=5_000_000).contains(&grace));
+        assert_eq!(pipeline.current_state(), gst::State::Null);
+        Ok(())
+    }
+
+    fn viewport(
+        state: ZoomState,
+        video: (i32, i32, f64),
+        tile: (i32, i32),
+    ) -> Result<(f64, f64, f64, f64)> {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let surface = ImageSurface::create(Format::Rgb24, tile.0, tile.1)?;
+        let cr = Context::new(&surface)?;
+        zoom_picture(&cr, state.visible(), video, tile);
+        Ok(cr.clip_extents()?)
+    }
+
+    #[test]
+    fn software_zoom_redraws_the_same_paused_frame_without_seeking() -> Result<()> {
+        gst::init()?;
+        let mut state = ZoomState::default();
+        state.zoom.scroll(4., (0.75, 0.25));
+        let pipeline = gst::parse_launch(
+            "videotestsrc num-buffers=60 ! video/x-raw,format=BGRx,width=640,height=480,framerate=10/1 ! \
+             fakesink name=output sync=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = pipeline.by_name("output").unwrap();
+        let wait_for_preroll = || -> Result<()> {
+            let (result, actual, _) = pipeline.state(gst::ClockTime::from_seconds(3));
+            result?;
+            anyhow::ensure!(actual == gst::State::Paused);
+            Ok(())
+        };
+        let result = (|| {
+            pipeline.set_state(gst::State::Paused)?;
+            wait_for_preroll()?;
+            let at = gst::ClockTime::from_seconds(1);
+            pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, at)?;
+            wait_for_preroll()?;
+            let frame = || {
+                sink.property::<Option<gst::Sample>>("last-sample")
+                    .context("No preroll")
+            };
+            let original = frame()?;
+            let video = dimensions(&sink, false).context("No dimensions")?;
+            let visible = |state| viewport(state, video, (640, 480));
+            anyhow::ensure!(visible(state)? == (240., 60., 560., 300.));
+            state.zoom.scroll(4., (0.25, 0.75));
+            anyhow::ensure!(visible(state)? == (280., 150., 440., 270.));
+            state.zoom.scroll(-12., (0., 0.));
+            anyhow::ensure!(visible(state)? == (0., 0., 640., 480.));
+            anyhow::ensure!(original.buffer() == frame()?.buffer());
+            anyhow::ensure!(pipeline.query_position::<gst::ClockTime>() == Some(at));
+            Ok::<_, anyhow::Error>(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+
+    #[test]
+    fn restored_gl_zoom_sets_scale_and_offsets_before_playback() -> Result<()> {
+        gst::init()?;
+        let filter = gst::ElementFactory::make("gltransformation").build()?;
+        let mut zoom = Zoom::default();
+        zoom.scroll(4., (0.75, 0.25));
+        let mut state = ZoomState {
+            zoom,
+            editing: false,
+        };
+        state.apply_gl(&filter);
+        state.editing = true;
+        state.apply_gl(&filter);
+        assert_eq!(filter.property::<f32>("scale-x"), 1.);
+        assert_eq!(filter.property::<f32>("translation-x"), 0.);
+        state.editing = false;
+        state.apply_gl(&filter);
+        assert_eq!(state.zoom, zoom);
+        assert_eq!(filter.property::<f32>("scale-x"), 2.);
+        assert_eq!(filter.property::<f32>("scale-y"), 2.);
+        assert_eq!(filter.property::<f32>("translation-x"), -0.25);
+        assert_eq!(filter.property::<f32>("translation-y"), 0.25);
+        Ok(())
+    }
+
+    #[test]
+    fn software_zoom_refits_after_resize_and_restores_after_editing() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch(
+            "videotestsrc is-live=true ! capsfilter name=size caps=video/x-raw,width=640,height=480,pixel-aspect-ratio=2/1 ! \
+             videoconvert ! video/x-raw,format=BGRx ! fakesink name=output sync=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let size = pipeline.by_name("size").unwrap();
+        let sink = pipeline.by_name("output").unwrap();
+        let mut state = ZoomState::default();
+        state.zoom.scroll(8., (0.5, 0.5));
+        state.editing = true;
+        pipeline.set_state(gst::State::Playing)?;
+        let bus = pipeline.bus().unwrap();
+        let wait = |width| -> Result<_> {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if bus.pop_filtered(&[gst::MessageType::Error]).is_some() {
+                    anyhow::bail!("GStreamer rejected the stream");
+                }
+                if let Some(video) = dimensions(&sink, false).filter(|v| v.0 == width) {
+                    return Ok(video);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("Timed out waiting for source dimensions")
+        };
+        let visible = |state, video| viewport(state, video, (800, 600));
+        let result = (|| {
+            let wide = wait(640)?;
+            // Reconnect while editing. Show the entire letterboxed frame.
+            anyhow::ensure!(visible(state, wide)? == (0., 150., 800., 450.));
+            state.editing = false;
+            anyhow::ensure!(visible(state, wide)? == (300., 262.5, 500., 337.5));
+            let square = dimensions(&sink, true).context("No dimensions")?;
+            anyhow::ensure!(visible(state, square)? == (300., 225., 500., 375.));
+            size.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 128)
+                    .field("height", 96)
+                    .field("pixel-aspect-ratio", gst::Fraction::new(1, 2))
+                    .build(),
+            );
+            let tall = wait(128)?;
+            anyhow::ensure!(visible(state, tall)? == (350., 225., 450., 375.));
+            state.editing = true;
+            anyhow::ensure!(visible(state, tall)? == (200., 0., 600., 600.));
+            Ok::<_, anyhow::Error>(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
     }
 }

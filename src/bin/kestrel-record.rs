@@ -2,29 +2,46 @@
 use anyhow::{bail, ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{
+    activity::{Address, CameraStatus, Snapshot, State as CameraState},
     model::{Camera, Config},
-    stream,
+    mp4, stream,
+    zones::{self, Settings},
 };
 use nix::sys::stat::{umask, Mode};
-use nix::unistd::Uid;
-use rusqlite::Connection;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+#[path = "kestrel-record/buffer.rs"]
+mod buffer;
+#[path = "kestrel-record/continuous.rs"]
+mod continuous;
+#[path = "kestrel-record/events.rs"]
+mod events;
+#[path = "kestrel-record/motion.rs"]
+mod motion;
+#[path = "kestrel-record/publish.rs"]
+mod publish;
+use publish::{Closed, Finalized, Output};
+#[path = "kestrel-record/store.rs"]
+mod store;
+#[path = "kestrel-record/timing.rs"]
+mod timing;
 use std::{
     collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use store::Store;
 
 const GIB: u64 = 1 << 30;
-const RESERVE: u64 = 10 * GIB;
+const RESERVE: u64 = kestrel_wall::RECORDING_RESERVE_BYTES;
 const SEGMENT_SECS: u64 = 10;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 const STALL_TIMEOUT: Duration = Duration::from_secs(90);
+const MUX_TIMEOUT: Duration = Duration::from_secs(6 * SEGMENT_SECS);
+const RETRY: Duration = Duration::from_secs(10);
+const MAX_MUX_RETRY: Duration = Duration::from_secs(60);
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -32,22 +49,196 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
+// splitmuxsink splits at keyframes. One IDR followed by an endless stream
+// of delta frames keeps the input and detector alive but never closes an MP4.
+// Track actual fragment completion, before any motion selection is applied.
+#[derive(Default)]
+struct MuxWatch {
+    progress: Option<Instant>,
+    turned_over: bool,
+    timed_out: bool,
+    invalid_timing: bool,
+}
+
+impl MuxWatch {
+    fn closed(&mut self, now: Instant) {
+        self.progress = Some(now);
+        self.turned_over = true;
+    }
+
+    fn stalled(&mut self, now: Instant, receiving: bool, oldest: Option<Instant>) -> bool {
+        if !receiving && oldest.is_none() {
+            return false;
+        }
+        let last = *self.progress.get_or_insert(now);
+        // Finalization is asynchronous. A newer fragment can finish while
+        // an older one is still holding a buffer and a file descriptor.
+        self.timed_out = now.saturating_duration_since(last) >= MUX_TIMEOUT
+            || oldest.is_some_and(|at| now.saturating_duration_since(at) >= MUX_TIMEOUT);
+        self.timed_out
+    }
+
+    fn retry_delay(&self, next: &mut Duration) -> Duration {
+        let failed = self.timed_out || self.invalid_timing;
+        let delay = if failed && !self.turned_over {
+            *next
+        } else {
+            RETRY
+        };
+        *next = if failed {
+            (delay * 2).min(MAX_MUX_RETRY)
+        } else {
+            RETRY
+        };
+        delay
+    }
+}
+
+struct Fragment {
+    // An untimed open still owns a file until the matching close arrives.
+    timing: Option<(Duration, f64)>,
+    opened: Instant,
+}
+
+impl Fragment {
+    fn span(
+        &self,
+        end: Option<Duration>,
+        movie: Option<Duration>,
+        frame_ns: u64,
+    ) -> Option<(Duration, f64, Duration)> {
+        let (start, wall) = self.timing?;
+        let length = movie.or_else(|| {
+            let end = end?;
+            // A single frame has identical first and last timestamps.
+            Some(if end == start {
+                Duration::from_nanos(frame_ns)
+            } else {
+                end.checked_sub(start)?
+            })
+        })?;
+        (!length.is_zero()
+            && length < Duration::from_secs(3600)
+            && wall + length.as_secs_f64() > wall)
+            .then_some((start, wall, length))
+    }
+}
+
+// One lease per configured input. Capture, its EOS callback and its NULL
+// transition all keep a reference. A blocked teardown holds just this slot
+// and the store pins, even after the recorder's shutdown deadline.
+struct Session {
+    store: Arc<Store>,
+    _lock: Arc<store::StoreLock>,
+    failed: AtomicBool,
+}
+
+impl Session {
+    fn new(store: &Arc<Store>, lock: &Arc<store::StoreLock>) -> Arc<Self> {
+        Arc::new(Self {
+            store: store.clone(),
+            _lock: lock.clone(),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    fn reap(slot: &mut Option<Arc<Self>>) -> Result<bool> {
+        let Some(session) = slot else { return Ok(true) };
+        // Only the poller can create a new callback. Once it is the sole
+        // owner, both asynchronous operations have definitively returned.
+        let Some(done) = Arc::get_mut(session) else {
+            return Ok(false);
+        };
+        let failed = *done.failed.get_mut();
+        *slot = None;
+        ensure!(!failed, "Video pipeline failed to shut down");
+        Ok(true)
+    }
+}
+
+// An EOS sent to a never-started splitmuxsink can open an empty fragment
+// without ever closing it. Decide atomically between admitting the first
+// frame and closing an empty input. A late buffer cannot race that decision.
+#[derive(Default)]
+struct InputActivity {
+    last_ms: AtomicU64,
+    first_wall: OnceLock<f64>,
+}
+
+impl InputActivity {
+    const EMPTY_DRAIN: u64 = u64::MAX;
+
+    fn admit(&self, elapsed: Duration) -> bool {
+        let stamp = (elapsed.as_millis() as u64).clamp(1, Self::EMPTY_DRAIN - 1);
+        let Ok(previous) = self
+            .last_ms
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                (last != Self::EMPTY_DRAIN).then_some(stamp)
+            })
+        else {
+            return false;
+        };
+        if previous == 0 {
+            // Anchor to the first accepted picture. The mux may wait for
+            // several more pictures to reconstruct decode timestamps.
+            self.first_wall.get_or_init(now);
+        }
+        true
+    }
+
+    fn close_if_empty(&self) -> bool {
+        matches!(
+            self.last_ms.compare_exchange(
+                0,
+                Self::EMPTY_DRAIN,
+                Ordering::Relaxed,
+                Ordering::Relaxed
+            ),
+            Ok(_) | Err(Self::EMPTY_DRAIN)
+        )
+    }
+
+    fn empty_drain(&self) -> bool {
+        self.last_ms.load(Ordering::Relaxed) == Self::EMPTY_DRAIN
+    }
+
+    fn last(&self) -> Duration {
+        match self.last_ms.load(Ordering::Relaxed) {
+            Self::EMPTY_DRAIN => Duration::ZERO,
+            ms => Duration::from_millis(ms),
+        }
+    }
+}
+
 struct Capture {
+    session: Arc<Session>,
     pipeline: gst::Pipeline,
+    finalizing: Vec<std::sync::mpsc::Receiver<Finalized>>,
+    motion: Option<motion::Motion>,
     start: Option<f64>,
-    fragments: HashMap<PathBuf, (f64, f64)>,
+    fragments: HashMap<PathBuf, Fragment>,
+    mux: MuxWatch,
     writer: gst::Element,
     ingress: gst::Element,
     origin: Instant,
-    last_buffer_ms: Arc<AtomicU64>,
+    activity: Arc<InputActivity>,
     frame_duration_ns: Arc<AtomicU64>,
     incomplete: bool,
     drain_until: Option<Instant>,
     eos: bool,
+    denied: bool,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        // Even after the drain timeout, NULL can wait indefinitely on a
+        // sink's streaming thread. Never do this on the shared poller.
+        let session = self.session.clone();
+        session.failed.store(true, Ordering::Relaxed);
+        self.pipeline.call_async(move |pipeline| {
+            if pipeline.set_state(gst::State::Null).is_ok() {
+                session.failed.store(false, Ordering::Relaxed);
+            }
+        });
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,7 +246,6 @@ enum State {
     Running,
     Closed,
     TimedOut { unfinished: bool },
-    Denied,
 }
 
 impl State {
@@ -76,19 +266,48 @@ impl State {
         }
     }
 }
+
+fn recording_branch(codec: &str) -> String {
+    // RTP carries presentation times. MP4 also needs decode times when B
+    // frames arrive out of presentation order. Reconstruct them only on
+    // the mux branch so any lookahead cannot delay motion detection.
+    let name = format!("{codec}timestamper");
+    let timing = if gst::ElementFactory::find(&name)
+        .and_then(|factory| factory.load().ok())
+        .is_some()
+    {
+        format!("{name} name=timing ! ")
+    } else {
+        // Older plugin sets can still record cameras without reordering.
+        String::new()
+    };
+    format!(
+        "queue ! {timing}splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux max-size-time={}",
+        SEGMENT_SECS * 1_000_000_000
+    )
+}
+
 impl Capture {
-    fn connect(cfg: &Config, cam: &Camera, directory: &Path) -> Result<Self> {
+    fn connect(
+        cfg: &Config,
+        cam: &Camera,
+        session: Arc<Session>,
+        settings: &Settings,
+    ) -> Result<Self> {
         let source = stream::input(cam, true);
         let parse = match cam.codec.as_str() {
             "h264" => "h264parse",
             "h265" => "h265parse",
             _ => bail!("Unknown codec"),
         };
-        let desc = format!(
-            "{source} ! {parse} ! queue name=ingress ! splitmuxsink name=writer \
-             async-finalize=true muxer-factory=mp4mux max-size-time={}",
-            SEGMENT_SECS * 1_000_000_000
-        );
+        let analyze = if cfg.motion_only {
+            motion::branch(&cam.codec)
+        } else {
+            String::new()
+        };
+        let writer = recording_branch(&cam.codec);
+        let desc =
+            format!("{source} ! {parse} name=parsed ! queue name=ingress ! {analyze}{writer}");
         let pipe = gst::parse_launch(&desc)?
             .downcast::<gst::Pipeline>()
             .ok()
@@ -98,51 +317,85 @@ impl Capture {
             cfg,
             cam,
         );
-        Self::start(pipe, cam, directory)
+        stream::wait_for_keyframe(&pipe.by_name("parsed").context("Missing parser")?)?;
+        Self::start(pipe, cam, session, settings)
     }
-    fn start(pipe: gst::Pipeline, cam: &Camera, directory: &Path) -> Result<Self> {
-        let prefix = directory.to_str().context("Store path must use UTF-8")?;
-        ensure!(!prefix.contains('%'), "Unsupported store path");
-        let pattern = format!(
-            "{prefix}/{}-{}-%08d.part",
+    fn start(
+        pipe: gst::Pipeline,
+        cam: &Camera,
+        session: Arc<Session>,
+        settings: &Settings,
+    ) -> Result<Self> {
+        timing::attach(&pipe)?;
+        let directory = &session.store.media;
+        let stem = format!(
+            "{}-{}",
             cam.id,
-            chrono::Utc::now()
-                .timestamp_nanos_opt()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .context("Clock outside range")?
+                .as_nanos()
         );
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
-        writer.set_property("location", pattern);
+        let motion = if let Some(sink) = pipe.by_name("detector") {
+            Some(motion::Motion::attach(&sink, &writer, stem, settings)?)
+        } else {
+            let prefix = directory.to_str().context("Store path must use UTF-8")?;
+            ensure!(!prefix.contains('%'), "Unsupported store path");
+            // Keep the continuous recovery namespace distinct even when a
+            // camera ID itself starts with "motion-".
+            writer.set_property("location", format!("{prefix}/continuous-{stem}-%08d.part"));
+            None
+        };
         let ingress = pipe.by_name("ingress").context("Missing queue")?;
         let origin = Instant::now();
-        let last_buffer_ms = Arc::new(AtomicU64::new(0));
-        let activity = last_buffer_ms.clone();
+        let activity = Arc::new(InputActivity::default());
+        let input = activity.clone();
         let frame_duration_ns = Arc::new(AtomicU64::new(0));
         let duration = frame_duration_ns.clone();
         ingress
             .static_pad("sink")
             .context("Missing queue input")?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                activity.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
-                if let Some(d) = info.buffer().and_then(|b| b.duration()) {
-                    duration.store(d.nseconds(), Ordering::Relaxed);
-                }
-                gst::PadProbeReturn::Ok
-            })
+            .add_probe(
+                gst::PadProbeType::BUFFER
+                    | gst::PadProbeType::BUFFER_LIST
+                    | gst::PadProbeType::EVENT_DOWNSTREAM,
+                move |_, info| {
+                    if let Some(event) = info.event() {
+                        if event.type_() == gst::EventType::Eos && input.close_if_empty() {
+                            return gst::PadProbeReturn::Drop;
+                        }
+                        return gst::PadProbeReturn::Ok;
+                    }
+                    if !input.admit(origin.elapsed()) {
+                        return gst::PadProbeReturn::Drop;
+                    }
+                    if let Some(d) = info.buffer().and_then(|b| b.duration()) {
+                        duration.store(d.nseconds(), Ordering::Relaxed);
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            )
             .context("Cannot monitor incoming video")?;
         let stream = Self {
+            session,
             pipeline: pipe,
+            finalizing: vec![],
+            motion,
             start: None,
             fragments: HashMap::new(),
+            mux: MuxWatch::default(),
             writer,
             ingress,
             origin,
-            last_buffer_ms,
+            activity,
             frame_duration_ns,
             incomplete: false,
             drain_until: None,
             eos: false,
+            denied: false,
         };
-        stream.pipeline.set_state(gst::State::Playing)?;
+        stream::play(&stream.pipeline)?;
         Ok(stream)
     }
     fn drain(&mut self) {
@@ -150,23 +403,51 @@ impl Capture {
             return;
         }
         self.drain_until = Some(Instant::now() + DRAIN_TIMEOUT);
+        if self.activity.close_if_empty() {
+            return;
+        }
         // Send EOS downstream of the failed RTSP source. Neither a stalled input
         // nor another camera's muxer should block this thread.
-        self.ingress.call_async(|queue| {
+        let session = self.session.clone();
+        self.ingress.call_async(move |queue| {
             queue.send_event(gst::event::Eos::new());
+            drop(session);
         });
     }
     fn stalled(&self) -> bool {
-        let last = Duration::from_millis(self.last_buffer_ms.load(Ordering::Relaxed));
-        self.origin.elapsed().saturating_sub(last) >= STALL_TIMEOUT
+        self.origin.elapsed().saturating_sub(self.activity.last()) >= STALL_TIMEOUT
     }
-    fn poll(&mut self, db: &Connection, cam: &Camera) -> Result<State> {
+    fn invalid_timing(&mut self, cam: &Camera) {
+        if self.mux.invalid_timing {
+            return;
+        }
+        self.mux.invalid_timing = true;
+        if self.motion.is_some() {
+            eprintln!("{}: unusable video timestamps. Discarding untimed motion fragments and draining this camera.", cam.id);
+        } else {
+            self.incomplete = true;
+            eprintln!("{}: unusable video timestamps. Preserving unfinished files and draining this camera.", cam.id);
+        }
+        self.drain();
+    }
+    fn poll(&mut self, output: &Output, cam: &Camera) -> Result<State> {
         let bus = self.pipeline.bus().context("Missing message bus")?;
         while let Some(m) = bus.pop() {
+            if self
+                .motion
+                .as_ref()
+                .is_some_and(|motion| !motion.accept(&m))
+            {
+                break;
+            }
             match m.view() {
                 gst::MessageView::Error(e) => {
                     if e.error().matches(gst::ResourceError::NotAuthorized) {
-                        return Ok(State::Denied);
+                        // An established camera can reject reauthentication
+                        // after delivering frames. Drain once, then stay off.
+                        self.denied = true;
+                        self.drain();
+                        continue;
                     }
                     let output = m.src().is_some_and(|s| {
                         s == self.writer.upcast_ref::<gst::Object>()
@@ -193,54 +474,134 @@ impl Capture {
                         continue;
                     }
                     let path = PathBuf::from(s.get::<String>("location")?);
-                    let stamp = s.get::<u64>("running-time")? as f64 / 1e9;
-                    let base = *self.start.get_or_insert_with(|| now() - stamp);
+                    let stamp = s
+                        .get::<u64>("running-time")
+                        .ok()
+                        .filter(|&ns| ns != u64::MAX)
+                        .map(Duration::from_nanos);
                     if opened {
-                        self.fragments.insert(path, (stamp, base + stamp));
-                    } else {
-                        let &(start, wall) = self
-                            .fragments
-                            .get(&path)
-                            .context("Unexpected fragment closure")?;
-                        // With one frame the first and last timestamps coincide.
-                        // Fall back to the frame period reported by this input.
-                        let length = if stamp == start {
-                            self.frame_duration_ns.load(Ordering::Relaxed) as f64 / 1e9
-                        } else {
-                            stamp - start
-                        };
-                        if !(length > 0. && length < 3600.) {
-                            eprintln!("{}: invalid timing. Preserving unfinished segment.", cam.id);
-                            self.incomplete = true;
-                            self.fragments.remove(&path);
-                            continue;
+                        let timing = stamp.map(|start| {
+                            let seconds = start.as_secs_f64();
+                            let base = *self.start.get_or_insert_with(|| {
+                                self.activity.first_wall.get().copied().unwrap_or_else(now)
+                                    - seconds
+                            });
+                            (start, base + seconds)
+                        });
+                        if timing.is_none() {
+                            self.invalid_timing(cam);
                         }
-                        let final_path = path.with_extension("mp4");
-                        ensure!(!final_path.exists(), "File already exists");
-                        fs::rename(&path, &final_path)?;
-                        db.execute(
-                            "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
-                                 VALUES (?1,?2,?3,?4,?5)",
-                            (
+                        self.fragments.insert(
+                            path,
+                            Fragment {
+                                timing,
+                                opened: Instant::now(),
+                            },
+                        );
+                    } else {
+                        let fragment = self
+                            .fragments
+                            .remove(&path)
+                            .context("Unexpected fragment closure")?;
+                        let frame_ns = self.frame_duration_ns.load(Ordering::Relaxed);
+                        if let Some(motion) = &mut self.motion {
+                            // Only anonymous tmpfs files may be inspected here.
+                            let movie = std::fs::File::open(&path)
+                                .and_then(|file| mp4::duration(&file))
+                                .context("Cannot read a closed motion fragment")?;
+                            let Some((start, wall, length)) = fragment.span(stamp, movie, frame_ns)
+                            else {
+                                motion.discard_untimed(&path)?;
+                                self.invalid_timing(cam);
+                                continue;
+                            };
+                            // Several close messages can arrive together after
+                            // a stall. Process older candidates before admission.
+                            motion.flush(output.motion()?, cam, false)?;
+                            motion.push(
+                                start,
+                                length,
+                                motion::Segment {
+                                    path,
+                                    start: wall,
+                                    end: wall + length.as_secs_f64(),
+                                    triggers: None,
+                                },
+                            )?;
+                        } else {
+                            self.finalizing.push(output.close(
                                 &cam.id,
-                                final_path.to_str().context("Invalid recording path")?,
-                                wall,
-                                wall + length,
-                                fs::metadata(&final_path)?.len(),
-                            ),
-                        )?;
-                        self.fragments.remove(&path);
+                                Closed {
+                                    path,
+                                    fragment,
+                                    stamp,
+                                    frame_ns,
+                                },
+                            )?);
+                        }
+                        // Forced EOS can close a stalled GOP. It does not
+                        // demonstrate that the camera can split unaided.
+                        if self.drain_until.is_none() {
+                            self.mux.closed(Instant::now());
+                        }
                     }
                 }
                 _ => {}
             }
         }
+        for i in (0..self.finalizing.len()).rev() {
+            match self.finalizing[i].try_recv() {
+                Ok(Finalized::Indexed) => (),
+                Ok(Finalized::Untimed) => self.invalid_timing(cam),
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    bail!("Continuous finalization failed")
+                }
+            }
+            self.finalizing.swap_remove(i);
+        }
+        if let Some(m) = &mut self.motion {
+            if m.cut_off() {
+                // A partially written MP4 must never enter the publication
+                // queue. Give already selected complete clips a final drain.
+                m.flush(output.motion()?, cam, true)?;
+                ensure!(
+                    m.awaiting_writer(),
+                    "Cannot reserve motion buffer space on tmpfs"
+                );
+                return Ok(State::Running);
+            }
+            m.flush(
+                output.motion()?,
+                cam,
+                self.eos || self.activity.empty_drain(),
+            )?;
+            if self.drain_until.is_none() && !m.healthy(self.origin) {
+                eprintln!("{}: no motion analysis frames, reconnecting", cam.id);
+                self.drain();
+            }
+        }
+        if self.drain_until.is_none()
+            && self.mux.stalled(
+                Instant::now(),
+                !self.activity.last().is_zero(),
+                self.fragments.values().map(|f| f.opened).min(),
+            )
+        {
+            eprintln!(
+                "{}: no video fragment finished within {} seconds. Check camera keyframes and storage.",
+                cam.id, MUX_TIMEOUT.as_secs()
+            );
+            self.drain();
+        }
         if !self.eos && self.stalled() {
             self.drain();
         }
         Ok(State::drain_status(
-            self.eos,
-            !self.fragments.is_empty(),
+            self.eos || self.activity.empty_drain(),
+            !self.fragments.is_empty()
+                || !self.finalizing.is_empty()
+                || self.motion.as_ref().is_some_and(motion::Motion::pending),
             self.drain_until
                 .is_some_and(|until| Instant::now() >= until),
         ))
@@ -249,34 +610,64 @@ impl Capture {
 
 struct Source {
     cam: Camera,
+    zone_path: PathBuf,
     feed: Option<Capture>,
+    session: Option<Arc<Session>>,
     retry: Instant,
+    mux_retry: Duration,
     denied: bool,
-}
-fn prepare_store(root: &Path) -> Result<PathBuf> {
-    ensure!(root.is_absolute(), "Use an absolute store path");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(root)?;
-    let root = root.canonicalize()?;
-    let info = root.metadata()?;
-    ensure!(
-        info.uid() == Uid::effective().as_raw() && info.mode() & 0o077 == 0,
-        "Use a dedicated store owned by the recorder user with mode 700"
-    );
-    Ok(root)
+    settings: Settings,
+    invalid_settings: bool,
+    last_motion: Option<u64>,
 }
 
-fn check_storage(db: &Connection, root: &Path, limit: u64) -> Result<()> {
-    let used: u64 = db.query_row("SELECT COALESCE(SUM(bytes),0) FROM recordings", [], |r| {
-        r.get(0)
-    })?;
-    ensure!(
-        used < limit && fs2::available_space(root)? >= RESERVE,
-        "Recording limit or free-space reserve reached. No files were deleted."
-    );
-    Ok(())
+impl Source {
+    fn status(&mut self) -> CameraStatus {
+        let state = match &self.feed {
+            _ if self.denied => CameraState::Denied,
+            None if self.session.is_some() && Instant::now() >= self.retry => CameraState::Stalled,
+            None => CameraState::Retry,
+            Some(f) if f.drain_until.is_some() => CameraState::Retry,
+            Some(f) => {
+                let last = f.activity.last();
+                if f.origin.elapsed().saturating_sub(last) > Duration::from_secs(5) {
+                    CameraState::Stalled
+                } else if let Some(m) = &f.motion {
+                    m.status().0
+                } else if last.is_zero() {
+                    CameraState::Connecting
+                } else {
+                    CameraState::Recording
+                }
+            }
+        };
+        CameraStatus {
+            state,
+            last_motion: self.last_motion,
+            invalid_zones: self.invalid_settings,
+        }
+    }
+
+    fn reload(&mut self) {
+        match zones::load(&self.zone_path) {
+            Ok(settings) => {
+                if let Some(m) = self.feed.as_ref().and_then(|f| f.motion.as_ref()) {
+                    m.configure(&settings);
+                }
+                self.settings = settings;
+                self.invalid_settings = false;
+            }
+            Err(_) => {
+                if !self.invalid_settings {
+                    eprintln!(
+                        "{}: invalid motion zones, keeping previous settings",
+                        self.cam.id
+                    );
+                }
+                self.invalid_settings = true;
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -285,51 +676,86 @@ fn main() -> Result<()> {
     let Some(options) = kestrel_wall::options::Program::Recorder.options()? else {
         return Ok(());
     };
-    let path = options.path;
+    let path = Config::resolve(&options.path)?;
     let cfg = Config::load(&path)?;
+    if options.check_store {
+        let store = Store::open(&cfg, true)?;
+        let free = store.check_space()?;
+        let guard = if cfg.store_uuid.is_some() {
+            "verified filesystem UUID"
+        } else {
+            "no UUID configured"
+        };
+        println!(
+            "Store directory checked ({guard}), {} GiB available",
+            free / GIB
+        );
+        return Ok(());
+    }
     cfg.check_transport()?;
     let limit_gib: u64 = std::env::var("KESTREL_LIMIT_GIB")
         .unwrap_or_else(|_| "30".into())
         .parse()?;
     let limit = limit_gib.checked_mul(GIB).context("Invalid limit")?;
     ensure!(limit > 0, "Use a positive limit");
+    let store = Arc::new(Store::open(&cfg, false)?);
+    // Capture and publication can finish independently. The last writer
+    // out of the store releases both the directory and legacy file locks.
+    let lock = Arc::new(store.lock()?);
+    store.verify(&cfg)?;
+    let db = store.open_index()?;
     gst::init()?;
-    let root = cfg
-        .store
-        .as_ref()
-        .context("Set store to a dedicated output directory before recording")?;
-    let root = prepare_store(root)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join("recorder.lock"))?;
-    lock.try_lock()
-        .context("A recorder is already active in this directory")?;
-    let db = Connection::open(root.join("index.db"))?;
-    db.execute_batch("PRAGMA journal_mode=WAL;
- CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
- CREATE INDEX IF NOT EXISTS camera_time ON recordings(camera,start_time);
+    db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
+    store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
+    let limit = events::prepare(&db, &cfg, &store, limit)?;
     let mut sources = cfg
         .camera
         .iter()
         .map(|c| Source {
             cam: c.clone(),
+            zone_path: zones::camera_path(&path, c),
             feed: None,
+            session: None,
             retry: Instant::now(),
+            mux_retry: RETRY,
             denied: false,
+            settings: Settings::default(),
+            invalid_settings: false,
+            last_motion: None,
         })
         .collect::<Vec<_>>();
     let stop = Arc::new(AtomicBool::new(false));
     let sig = stop.clone();
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
+    let output = Output::new(db, &cfg, store.clone(), lock.clone(), limit, stop.clone())?;
+    // A status channel failure never interferes with recording.
+    let address = Address::new(&path, &cfg).ok();
+    let status = address.as_ref().and_then(|a| a.listen().ok());
+    let probes = if cfg.motion_only {
+        (0..sources.len())
+            .map(|i| {
+                address
+                    .as_ref()
+                    .and_then(|a| a.probe(i).and_then(|p| p.listen()).ok())
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    if status.is_none() {
+        eprintln!("Local recorder status unavailable");
+    }
     let mut check = Instant::now();
     let mut exit = None;
     let mut reason: Option<anyhow::Error> = None;
     while exit.is_none_or(|t| Instant::now() < t) {
-        if !stop.load(Ordering::Relaxed) && Instant::now() >= check {
-            if let Err(error) = check_storage(&db, &root, limit) {
+        if output.failed() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let refresh = !stop.load(Ordering::Relaxed) && Instant::now() >= check;
+        if refresh {
+            if let Err(error) = output.refresh(&cfg, &store) {
                 reason = Some(error);
                 stop.store(true, Ordering::Relaxed);
             }
@@ -344,11 +770,31 @@ fn main() -> Result<()> {
             }
         }
         for s in &mut sources {
+            if s.feed.is_none() {
+                match Session::reap(&mut s.session) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        reason.get_or_insert_with(|| {
+                            error.context(format!("{}: teardown failed", s.cam.id))
+                        });
+                        stop.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            }
             if s.denied {
                 continue;
             }
-            if s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry {
-                match Capture::connect(&cfg, &s.cam, &root) {
+            let connecting =
+                s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
+            if cfg.motion_only && (refresh || connecting) {
+                s.reload();
+            }
+            if connecting {
+                let session = Session::new(&store, &lock);
+                s.session = Some(session.clone());
+                match Capture::connect(&cfg, &s.cam, session, &s.settings) {
                     Ok(feed) => s.feed = Some(feed),
                     Err(error) => {
                         reason =
@@ -359,11 +805,17 @@ fn main() -> Result<()> {
                 }
             }
             let Some(f) = &mut s.feed else { continue };
-            let state = match f.poll(&db, &s.cam) {
+            let poll = f.poll(&output, &s.cam);
+            if let Some(m) = &f.motion {
+                s.last_motion = m.status().1.or(s.last_motion);
+            }
+            let state = match poll {
                 Ok(state) => state,
                 Err(error) => {
                     // Give the other inputs their normal shutdown path on an output failure.
-                    reason = Some(error.context(format!("{}: recording failed", s.cam.id)));
+                    reason.get_or_insert_with(|| {
+                        error.context(format!("{}: recording failed", s.cam.id))
+                    });
                     s.feed = None;
                     stop.store(true, Ordering::Relaxed);
                     continue;
@@ -375,7 +827,15 @@ fn main() -> Result<()> {
                 ));
             }
             if state.lost_finalization(stop.load(Ordering::Relaxed)) {
-                eprintln!("{}: video finalization timed out", s.cam.id);
+                eprintln!(
+                    "{}: video finalization timed out (received video {}, EOS {}, open fragments {}, awaiting index {}, buffered motion {})",
+                    s.cam.id,
+                    !f.activity.last().is_zero(),
+                    f.eos,
+                    f.fragments.len(),
+                    f.finalizing.len(),
+                    f.motion.as_ref().is_some_and(motion::Motion::pending)
+                );
                 reason.get_or_insert_with(|| {
                     anyhow::anyhow!(
                         "Video finalization timed out. Check the store for unfinished segments."
@@ -384,41 +844,207 @@ fn main() -> Result<()> {
             }
             match state {
                 State::Running => {}
-                State::Denied => {
+                State::Closed | State::TimedOut { .. } if f.denied => {
                     eprintln!("{}: authentication refused. Stopping this input.", s.cam.id);
                     s.denied = true;
                     s.feed = None;
                 }
                 State::Closed | State::TimedOut { .. } => {
+                    let delay = f.mux.retry_delay(&mut s.mux_retry);
                     s.feed = None;
-                    s.retry = Instant::now() + Duration::from_secs(10);
+                    s.retry = Instant::now() + delay;
                     if exit.is_none() {
-                        eprintln!("{}: stream ended. Retrying in 10 seconds.", s.cam.id);
+                        eprintln!(
+                            "{}: stream ended. Retrying once cleanup finishes, in at least {} seconds.",
+                            s.cam.id,
+                            delay.as_secs()
+                        );
                     }
                 }
             }
         }
-        if sources.iter().all(|s| s.denied) {
-            bail!("No camera accepted the configured credentials");
+        for (s, probe) in sources.iter().zip(&probes) {
+            if let Some(probe) = probe {
+                let _ = probe.publish(|| {
+                    let feed = s.feed.as_ref()?;
+                    if feed.drain_until.is_some() {
+                        return None;
+                    }
+                    feed.motion.as_ref()?.sample()
+                });
+            }
         }
-        if exit.is_some() && sources.iter().all(|s| s.feed.is_none()) {
+        if let Some(server) = &status {
+            let cameras = sources.iter_mut().map(Source::status).collect();
+            let _ = server.publish(&Snapshot {
+                cameras,
+                pending: output.pending(),
+                storage: output.storage(),
+            });
+        }
+        if sources.iter().all(|s| s.denied) {
+            reason.get_or_insert_with(|| {
+                anyhow::anyhow!("No camera accepted the configured credentials")
+            });
+            stop.store(true, Ordering::Relaxed);
+            exit.get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
+        }
+        if exit.is_some() && sources.iter().all(|s| s.session.is_none()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if let Some(problem) = reason {
-        return Err(problem);
+    if sources.iter().any(|s| s.session.is_some()) {
+        reason.get_or_insert_with(|| {
+            anyhow::anyhow!("Some streams did not finish within eight seconds.")
+        });
     }
-    if sources.iter().any(|s| s.feed.is_some()) {
-        bail!("Some streams did not finish within eight seconds.");
+    drop(sources);
+    shutdown_result(reason, output.finish())
+}
+
+// A lost mount may also leave the writer blocked. Preserve the initiating
+// failure and the final drain result so operators can distinguish both.
+fn shutdown_result(reason: Option<anyhow::Error>, drain: Result<()>) -> Result<()> {
+    match (reason, drain) {
+        (None, result) => result,
+        (Some(problem), Ok(())) => Err(problem),
+        (Some(problem), Err(error)) => Err(error.context(format!("{problem:#}"))),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use rusqlite::Connection;
+    use std::{fs, path::Path};
+
+    fn session(cfg: &Config, root: &Path) -> Result<Arc<Session>> {
+        let mut cfg = cfg.clone();
+        cfg.store = Some(root.join("store"));
+        let store = Arc::new(Store::open(&cfg, false)?);
+        Ok(Session::new(&store, &Arc::new(store.lock()?)))
+    }
+
+    fn continuous(lease: &Arc<Session>) -> Result<(Output, Connection)> {
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(lease.store.root.clone());
+        let db = lease.store.open_index()?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera,path PRIMARY KEY,start_time,end_time,bytes);")?;
+        // Bypass the startup disk-size requirement on small test filesystems.
+        let output = Output::new(
+            db,
+            &cfg,
+            lease.store.clone(),
+            lease._lock.clone(),
+            1024,
+            Arc::new(AtomicBool::new(true)),
+        )?;
+        Ok((output, Connection::open(lease.store.root.join("index.db"))?))
+    }
+
+    #[test]
+    fn writer_timeout_does_not_hide_mount_loss() {
+        let mount = || anyhow::anyhow!("mount changed").context("recording stopped");
+        let timeout = || anyhow::anyhow!("writer timeout");
+        let both = shutdown_result(Some(mount()), Err(timeout())).unwrap_err();
+        let report = format!("{both:#}");
+        assert!(report.contains("recording stopped") && report.contains("mount changed"));
+        assert!(report.contains("writer timeout"));
+        assert_eq!(
+            shutdown_result(None, Err(timeout()))
+                .unwrap_err()
+                .to_string(),
+            "writer timeout"
+        );
+        assert_eq!(
+            shutdown_result(Some(mount()), Ok(()))
+                .unwrap_err()
+                .root_cause()
+                .to_string(),
+            "mount changed"
+        );
+        assert!(shutdown_result(None, Ok(())).is_ok());
+    }
+
+    #[test]
+    fn mux_progress_is_per_camera_and_independent_of_motion_selection() {
+        let start = Instant::now();
+        let mut quiet = MuxWatch::default();
+        let mut stuck = MuxWatch::default();
+        // Waiting for the first frame is the input watchdog's job.
+        assert!(!stuck.stalled(start, false, None));
+        let first = start + MUX_TIMEOUT;
+        assert!(!stuck.stalled(first, true, None));
+        assert!(!quiet.stalled(first, true, None));
+        for step in 1..=12 {
+            let now = first + Duration::from_secs(step * SEGMENT_SECS);
+            quiet.closed(now);
+            assert!(!quiet.stalled(now, true, None));
+        }
+        assert!(!stuck.stalled(first + MUX_TIMEOUT - Duration::from_millis(1), true, None));
+        // Missing even the first open message must not disable the timeout.
+        assert!(stuck.stalled(first + MUX_TIMEOUT, true, None));
+        // Later async finalizers can complete around a stuck older one.
+        assert!(quiet.stalled(first + MUX_TIMEOUT * 2, true, Some(first)));
+    }
+
+    #[test]
+    fn mux_reconnect_backoff_is_bounded_and_normal_turnover_resets_it() {
+        let mut delay = RETRY;
+        for expected in [10, 20, 40, 60, 60] {
+            let mut mux = MuxWatch::default();
+            let now = Instant::now();
+            assert!(!mux.stalled(now, true, None));
+            assert!(mux.stalled(now + MUX_TIMEOUT, true, None));
+            assert_eq!(mux.retry_delay(&mut delay), Duration::from_secs(expected));
+        }
+        let mut recovered = MuxWatch::default();
+        let now = Instant::now();
+        recovered.closed(now);
+        assert!(recovered.stalled(now + MUX_TIMEOUT, true, None));
+        assert_eq!(recovered.retry_delay(&mut delay), RETRY);
+        assert_eq!(MuxWatch::default().retry_delay(&mut delay), RETRY);
+        assert_eq!(delay, RETRY);
+    }
+
+    #[test]
+    fn invalid_timing_backs_off_and_metadata_errors_remain_distinct() -> Result<()> {
+        let mut delay = RETRY;
+        for expected in [10, 20, 40, 60, 60] {
+            let watch = MuxWatch {
+                invalid_timing: true,
+                ..MuxWatch::default()
+            };
+            assert_eq!(watch.retry_delay(&mut delay), Duration::from_secs(expected));
+        }
+        let start = Duration::from_secs(10);
+        let fragment = Fragment {
+            timing: Some((start, 110.)),
+            opened: Instant::now(),
+        };
+        let movie = Duration::from_millis(1250);
+        assert_eq!(
+            fragment.span(None, Some(movie), 0),
+            Some((start, 110., movie))
+        );
+        assert_eq!(
+            fragment.span(Some(start), None, 100_000_000),
+            Some((start, 110., Duration::from_millis(100)))
+        );
+        assert!(fragment.span(Some(start), None, 0).is_none());
+        assert!(fragment
+            .span(Some(Duration::from_secs(9)), None, 0)
+            .is_none());
+        assert!(fragment.span(None, None, 0).is_none());
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("file");
+        let write_only = fs::File::create(&path)?;
+        write_only.set_len(8)?;
+        assert!(mp4::duration(&write_only).is_err());
+        assert_eq!(mp4::duration(&fs::File::open(&path)?)?, None);
+        Ok(())
+    }
 
     #[test]
     fn timeout_is_not_a_clean_shutdown() {
@@ -436,14 +1062,268 @@ mod tests {
     }
 
     #[test]
-    fn existing_store_must_be_private() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = dir.path().join("media");
-        prepare_store(&store)?;
-        assert_eq!(store.metadata()?.mode() & 0o077, 0);
-        fs::set_permissions(&store, fs::Permissions::from_mode(0o755))?;
-        assert!(prepare_store(&store).is_err());
-        assert_eq!(store.metadata()?.mode() & 0o777, 0o755);
+    fn first_frame_and_empty_input_shutdown_are_mutually_exclusive() {
+        let opened = InputActivity::default();
+        assert!(opened.admit(Duration::ZERO));
+        assert!(!opened.close_if_empty());
+        assert_eq!(opened.last(), Duration::from_millis(1));
+        let first = *opened.first_wall.get().unwrap();
+        assert!(opened.admit(Duration::from_secs(1)));
+        assert_eq!(opened.first_wall.get(), Some(&first));
+        let closed = InputActivity::default();
+        assert!(closed.close_if_empty());
+        assert!(closed.close_if_empty());
+        assert!(!closed.admit(Duration::from_millis(50)));
+        assert!(closed.last().is_zero());
+        assert!(closed.first_wall.get().is_none());
+
+        for _ in 0..8 {
+            let input = InputActivity::default();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let frame = s.spawn(|| {
+                    barrier.wait();
+                    input.admit(Duration::from_millis(100))
+                });
+                barrier.wait();
+                let closed = input.close_if_empty();
+                assert_ne!(closed, frame.join().unwrap());
+                assert_eq!(input.empty_drain(), closed);
+                assert_ne!(closed, input.admit(Duration::from_millis(101)));
+            });
+        }
+    }
+
+    #[test]
+    fn empty_inputs_close_without_opening_a_fragment_or_waiting_for_the_mux() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[0];
+        let lease = session(&cfg, temp.path())?;
+        let store = lease.store.clone();
+        let (output, reader) = continuous(&lease)?;
+        for error in [
+            None,
+            Some(gst::ResourceError::NotFound),
+            Some(gst::ResourceError::NotAuthorized),
+        ] {
+            let pipe = gst::parse_launch(
+                "appsrc name=source is-live=true ! queue name=ingress ! \
+                 splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux",
+            )?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let mut capture = Capture::start(
+                pipe,
+                cam,
+                Session::new(&store, &lease._lock),
+                &Settings::default(),
+            )?;
+            if let Some(code) = error {
+                let source = capture.pipeline.by_name("source").unwrap();
+                capture.pipeline.bus().unwrap().post(
+                    gst::message::Error::builder(code, "No input")
+                        .src(&source)
+                        .build(),
+                )?;
+            } else {
+                // Upstream EOS with no video must never reach splitmuxsink.
+                capture.ingress.send_event(gst::event::Eos::new());
+            }
+            assert_eq!(capture.poll(&output, cam)?, State::Closed);
+            assert_eq!(
+                capture.denied,
+                error == Some(gst::ResourceError::NotAuthorized)
+            );
+            assert!(capture.activity.empty_drain());
+            assert!(capture.fragments.is_empty());
+            let mut slot = Some(capture.session.clone());
+            drop(capture);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !Session::reap(&mut slot)? {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        output.finish()?;
+        assert_eq!(
+            reader.query_row("SELECT COUNT(*) FROM recordings", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        for file in store.media.read_dir()? {
+            assert!(!file?
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "part" || ext == "mp4"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_sink_teardown_cannot_stall_peers_or_reopen_the_camera() -> Result<()> {
+        blocked_sink(false)?;
+        blocked_sink(true)
+    }
+
+    fn blocked_sink(shutdown_timeout: bool) -> Result<()> {
+        use std::sync::{mpsc, Mutex};
+
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let lease = session(&cfg, temp.path())?;
+        let store = lease.store.clone();
+        let peer = Session::new(&store, &lease._lock);
+        let mut slot = Some(lease.clone());
+        let pipe = gst::parse_launch(
+            "videotestsrc is-live=true ! video/x-raw,width=160,height=90,framerate=5/1 ! \
+             queue name=ingress ! filesink name=writer sync=false async=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let weak = pipe.downgrade();
+        let (blocked, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        pipe.by_name("writer")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                // Hold a real streaming thread until the peer finishes.
+                // Bound even the failing path if NULL ever becomes synchronous.
+                let _ = blocked.send(());
+                if let Ok(wait) = wait.lock() {
+                    let _ = wait.recv_timeout(Duration::from_secs(8));
+                }
+                gst::PadProbeReturn::Remove
+            })
+            .context("Missing test probe")?;
+        let (output, _) = continuous(&lease)?;
+        let mut capture = Capture::start(pipe, &cfg.camera[0], lease, &Settings::default())?;
+        entered.recv_timeout(Duration::from_secs(3))?;
+        capture.mux.progress = Some(Instant::now() - MUX_TIMEOUT);
+        assert_eq!(capture.poll(&output, &cfg.camera[0])?, State::Running);
+        assert!(capture.mux.timed_out);
+        capture.drain_until = Some(Instant::now());
+        assert!(matches!(
+            capture.poll(&output, &cfg.camera[0])?,
+            State::TimedOut { .. }
+        ));
+        drop(capture);
+        output.finish()?;
+
+        // A different input still reaches EOS and indexes a real MP4 while
+        // the first camera's retry slot remains occupied.
+        record_single_frame(&cfg.camera[1], peer)?;
+        for _ in 0..100 {
+            assert!(!Session::reap(&mut slot)?);
+        }
+        if shutdown_timeout {
+            // The main loop's deadline can expire before the streaming
+            // thread returns. The callback alone must keep both locks.
+            drop(slot.take());
+        }
+        assert!(store.lock().is_err());
+        release.send(())?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !Session::reap(&mut slot)? || weak.upgrade().is_some() || store.lock().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "teardown leaked a pipeline or callback"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(slot.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_continuous_writer_cannot_block_peer_poll_or_its_deadline() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let lease = session(&cfg, temp.path())?;
+        let (output, reader) = continuous(&lease)?;
+        let cam = &cfg.camera[1];
+        let first = lease.store.media.join("continuous-first-1-00000000.part");
+        let second = lease
+            .store
+            .media
+            .join(format!("continuous-{}-1-00000000.part", cam.id));
+        fs::write(&first, b"first")?;
+        // Keep the first publication waiting at the journal insertion.
+        reader.execute_batch("BEGIN IMMEDIATE")?;
+        let blocked = output.close(
+            "first",
+            Closed {
+                path: first.clone(),
+                fragment: Fragment {
+                    timing: Some((Duration::ZERO, 1.)),
+                    opened: Instant::now(),
+                },
+                stamp: Some(Duration::from_secs(1)),
+                frame_ns: 0,
+            },
+        )?;
+        assert!(matches!(
+            blocked.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(first.try_exists()? && !first.with_extension("mp4").try_exists()?);
+
+        let pipe = gst::parse_launch(
+            "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false",
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let bus = capture.pipeline.bus().unwrap();
+        for (event, stamp) in [
+            ("splitmuxsink-fragment-opened", 0u64),
+            ("splitmuxsink-fragment-closed", 2_000_000_000u64),
+        ] {
+            bus.post(
+                gst::message::Element::builder(
+                    gst::Structure::builder(event)
+                        .field("location", second.to_str().unwrap())
+                        .field("running-time", stamp)
+                        .build(),
+                )
+                .src(&capture.writer)
+                .build(),
+            )?;
+        }
+        // The second file does not yet exist. Even opening it on the poller
+        // would fail this step. Both the deadline and status remain usable.
+        capture.eos = true;
+        capture.drain_until = Some(Instant::now());
+        assert_eq!(
+            capture.poll(&output, cam)?,
+            State::TimedOut { unfinished: true }
+        );
+        assert_eq!(output.pending(), 2);
+        drop(capture);
+        let mut movie = [0u8; 48];
+        movie[..8].copy_from_slice(b"\0\0\x000moov");
+        movie[8..16].copy_from_slice(b"\0\0\x00(mvhd");
+        movie[28..32].copy_from_slice(&1000u32.to_be_bytes());
+        movie[32..36].copy_from_slice(&1250u32.to_be_bytes());
+        fs::write(second, movie)?;
+        reader.execute_batch("ROLLBACK")?;
+        assert_eq!(
+            blocked.recv_timeout(Duration::from_secs(2))?,
+            Finalized::Indexed
+        );
+        // A dropped camera cannot cancel the accepted job. The movie header
+        // wins over the two-second estimate from splitmuxsink.
+        output.finish()?;
+        let length: f64 = reader.query_row(
+            "SELECT end_time-start_time FROM recordings WHERE camera=?1",
+            [&cam.id],
+            |row| row.get(0),
+        )?;
+        assert!((length - 1.25).abs() < 0.001);
         Ok(())
     }
 
@@ -452,59 +1332,195 @@ mod tests {
         gst::init()?;
         let temp = tempfile::tempdir()?;
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
-        let cam = &cfg.camera[1];
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time,bytes);")?;
-        let pipe = gst::parse_launch(
+        record_single_frame(&cfg.camera[1], session(&cfg, temp.path())?)
+    }
+
+    fn record_single_frame(cam: &Camera, lease: Arc<Session>) -> Result<()> {
+        let writer = recording_branch("h264");
+        let pipe = gst::parse_launch(&format!(
             "videotestsrc num-buffers=1 ! video/x-raw,width=160,height=90,framerate=10/1 ! \
              x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
-             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
-        )?.downcast::<gst::Pipeline>().unwrap();
-        let mut capture = Capture::start(pipe, cam, temp.path())?;
+             queue name=ingress ! {writer}"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let (output, db) = continuous(&lease)?;
+        let mut slot = Some(lease.clone());
+        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
-        while capture.poll(&db, cam)? == State::Running {
+        while capture.poll(&output, cam)? == State::Running {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!capture.incomplete);
-        let duration: f64 =
-            db.query_row("SELECT end_time-start_time FROM recordings", [], |r| {
-                r.get(0)
-            })?;
+        let (start, duration): (f64, f64) = db.query_row(
+            "SELECT start_time,end_time-start_time FROM recordings",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!((start - capture.activity.first_wall.get().unwrap()).abs() < 0.001);
         assert!((duration - 0.1).abs() < 0.001);
+        drop(capture);
+        output.finish()?;
+        while !Session::reap(&mut slot)? {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         Ok(())
     }
 
     #[test]
-    fn transport_write_error_finishes_the_open_fragment() -> Result<()> {
+    fn reordered_rtp_frames_keep_their_duration_through_a_split_and_short_tail() -> Result<()> {
+        gst::init()?;
+        for (codec, encoder) in [
+            ("h264", "x264enc threads=1 bframes=2 b-adapt=false"),
+            (
+                "h265",
+                "x265enc option-string=pools=none:frame-threads=1:bframes=2:b-adapt=0:open-gop=0",
+            ),
+        ] {
+            if gst::ElementFactory::find(&format!("{codec}timestamper")).is_none() {
+                continue;
+            }
+            for fps in [1, 2, 5, 15] {
+                reordered_clip(codec, encoder, fps)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reordered_clip(codec: &str, encoder: &str, fps: u64) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let writer = recording_branch(codec);
+        let count = 10 + 10 * fps + 3;
+        let pipe = gst::parse_launch(&format!(
+            "videotestsrc num-buffers={count} pattern=ball ! \
+             video/x-raw,width=160,height=90,framerate={fps}/1,format=I420 ! \
+             {encoder} speed-preset=ultrafast key-int-max=10 ! {codec}parse name=parsed ! {writer}"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        timing::attach(&pipe)?;
+        pipe.by_name("writer")
+            .unwrap()
+            .set_property("location", temp.path().join("%d.mp4").to_str().unwrap());
+        // Join mid-GOP with no decode timestamps, just as on RTP. The
+        // keyframe gate should discard all of the first ten pictures.
+        let parsed = pipe.by_name("parsed").unwrap();
+        let first = AtomicBool::new(true);
+        parsed
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if first.swap(false, Ordering::Relaxed) {
+                    return gst::PadProbeReturn::Drop;
+                }
+                info.buffer_mut()
+                    .unwrap()
+                    .make_mut()
+                    .set_dts(gst::ClockTime::NONE);
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
+        stream::wait_for_keyframe(&parsed)?;
+        pipe.set_state(gst::State::Playing)?;
+        let done = pipe.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(8),
+            &[gst::MessageType::Error, gst::MessageType::Eos],
+        );
+        pipe.set_state(gst::State::Null)?;
+        assert!(done.is_some_and(|m| m.type_() == gst::MessageType::Eos));
+        for (i, ms) in [(0, 10000), (1, 3000 / fps)] {
+            let file = fs::File::open(temp.path().join(format!("{i}.mp4")))?;
+            assert_eq!(
+                mp4::duration(&file)?,
+                Some(Duration::from_millis(ms)),
+                "{codec} at {fps} fps, clip {i}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn last_fragment_includes_the_entire_last_frame() -> Result<()> {
         gst::init()?;
         let temp = tempfile::tempdir()?;
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
         let cam = &cfg.camera[1];
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time,bytes);")?;
+        let pipe = gst::parse_launch(
+            "videotestsrc num-buffers=7 ! video/x-raw,width=160,height=90,framerate=5/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let lease = session(&cfg, temp.path())?;
+        let (output, db) = continuous(&lease)?;
+        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while capture.poll(&output, cam)? == State::Running {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (path, duration): (String, f64) =
+            db.query_row("SELECT path,end_time-start_time FROM recordings", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        assert_eq!(
+            mp4::duration(&fs::File::open(path)?)?,
+            Some(Duration::from_millis(1400))
+        );
+        assert!((duration - 1.4).abs() < 0.001);
+        output.finish()
+    }
+
+    #[test]
+    fn transport_write_error_finishes_the_open_fragment() -> Result<()> {
+        interrupted_capture(Some(gst::ResourceError::Write))
+    }
+
+    #[test]
+    fn reauthentication_failure_preserves_the_open_fragment_and_disables_retry() -> Result<()> {
+        interrupted_capture(Some(gst::ResourceError::NotAuthorized))
+    }
+
+    #[test]
+    fn no_keyframe_turnover_drains_the_open_gop_without_a_transport_error() -> Result<()> {
+        interrupted_capture(None)
+    }
+
+    fn interrupted_capture(reason: Option<gst::ResourceError>) -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[1];
         // Keyframes every two minutes. The first fragment stays open until EOS.
         let pipe = gst::parse_launch(
             "videotestsrc name=source is-live=true ! video/x-raw,width=160,height=90,framerate=10/1 ! \
-             x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1200 ! h264parse ! \
-             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
+             x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1200 option-string=scenecut=0 ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux max-size-time=10000000000"
         )?.downcast::<gst::Pipeline>().unwrap();
-        let mut capture = Capture::start(pipe, cam, temp.path())?;
+        let lease = session(&cfg, temp.path())?;
+        let (output, db) = continuous(&lease)?;
+        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
-        while capture.last_buffer_ms.load(Ordering::Relaxed) < 600 || capture.fragments.is_empty() {
+        while capture.activity.last() < Duration::from_millis(600) || capture.fragments.is_empty() {
             assert!(Instant::now() < deadline, "Missing video input");
-            assert!(matches!(capture.poll(&db, cam)?, State::Running));
+            assert!(matches!(capture.poll(&output, cam)?, State::Running));
             std::thread::sleep(Duration::from_millis(30));
         }
         assert!(!capture.stalled());
         let src = capture.pipeline.by_name("source").unwrap();
         let bus = capture.pipeline.bus().unwrap();
-        bus.post(
-            gst::message::Error::builder(gst::ResourceError::Write, "Connection dropped")
-                .src(&src)
-                .build(),
-        )?;
-        while matches!(capture.poll(&db, cam)?, State::Running) {
+        if let Some(error) = reason {
+            bus.post(
+                gst::message::Error::builder(error, "Connection dropped")
+                    .src(&src)
+                    .build(),
+            )?;
+        } else {
+            // Advance only the mux clock. Parser buffers continue to arrive.
+            capture.mux.progress = Some(Instant::now() - MUX_TIMEOUT);
+        }
+        while matches!(capture.poll(&output, cam)?, State::Running) {
             assert!(Instant::now() < deadline, "Pipeline did not drain");
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -515,12 +1531,18 @@ mod tests {
         assert!(size > 0 && path.ends_with(".mp4"));
         assert_eq!(fs::metadata(path)?.len(), size);
         assert!(capture.fragments.is_empty());
+        assert_eq!(
+            capture.denied,
+            reason == Some(gst::ResourceError::NotAuthorized)
+        );
+        assert_eq!(capture.mux.timed_out, reason.is_none());
+        assert!(!capture.mux.turned_over);
         bus.post(
             gst::message::Error::builder(gst::ResourceError::Write, "Storage failed")
                 .src(&capture.writer)
                 .build(),
         )?;
-        assert!(capture.poll(&db, cam).is_err());
-        Ok(())
+        assert!(capture.poll(&output, cam).is_err());
+        output.finish()
     }
 }

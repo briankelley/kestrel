@@ -1,0 +1,594 @@
+//! The desktop camera list never opens a stream while a user is editing.
+//! It is also the first-run screen for an empty default profile.
+mod profile;
+mod recording;
+
+use crate::{model::Config, session::Launch, widgets::*};
+use gtk::{
+    gdk, prelude::*, Button, CheckButton, ComboBoxText, Dialog, Entry, Label, ListBox,
+    ResponseType, Stack, Window,
+};
+use profile::{Login, Profile, Row, Saved};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+fn text(value: &str, style: &str) -> Label {
+    let l = label(value, style);
+    l.set_xalign(0.);
+    l.set_line_wrap(true);
+    l.set_max_width_chars(56);
+    l
+}
+
+fn input(title: &str, placeholder: &str) -> Entry {
+    let e = Entry::new();
+    e.set_placeholder_text(Some(placeholder));
+    e.set_width_chars(12);
+    e.set_hexpand(true);
+    e.set_tooltip_text(Some(title));
+    if let Some(accessible) = e.accessible() {
+        accessible.set_name(title);
+    }
+    e
+}
+
+struct Card {
+    panel: gtk::Box,
+    title: Label,
+    name: Entry,
+    address: Option<Entry>,
+    codec: ComboBoxText,
+    square: CheckButton,
+}
+
+impl Card {
+    fn new(row: &Row, consent: &CheckButton) -> Self {
+        let title = label("", "evtitle");
+        title.set_xalign(0.);
+        title.set_width_chars(15);
+        title.set_max_width_chars(19);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let panel = col(7);
+        let name = input("Camera name", "Front door");
+        let caption = title.clone();
+        name.connect_changed(move |e| {
+            let value = e.text();
+            let trimmed = value.trim();
+            caption.set_text(if trimmed.is_empty() {
+                "New camera"
+            } else {
+                trimmed
+            });
+        });
+        title.set_text("New camera");
+        name.set_text(&row.name);
+        let line = crate::widgets::row(14);
+        let left = col(6);
+        left.add(&text("Camera name", "zone-copy"));
+        left.add(&name);
+        line.pack_start(&left, true, true, 0);
+        let format = col(6);
+        format.add(&text("Video format", "zone-copy"));
+        let codec = ComboBoxText::new();
+        codec.append_text("H.264");
+        codec.append_text("H.265");
+        codec.set_active(Some(u32::from(row.h265)));
+        if let Some(accessible) = codec.accessible() {
+            accessible.set_name("Video format");
+        }
+        format.add(&codec);
+        line.add(&format);
+        panel.add(&line);
+        let address = row.url.as_ref().map(|url| {
+            let address = input("Stream address", "rtsps://camera/stream");
+            address.set_text(url);
+            address.set_input_purpose(gtk::InputPurpose::Url);
+            let check = consent.downgrade();
+            address.connect_changed(move |_| {
+                if let Some(check) = check.upgrade() {
+                    check.set_active(false);
+                }
+            });
+            panel.add(&text("Stream address", "zone-copy"));
+            panel.add(&address);
+            panel.add(&text(
+                "Use rtsp:// or rtsps:// without a username or password.",
+                "dim",
+            ));
+            address
+        });
+        if address.is_none() {
+            panel.add(&text("The stream address and camera ID stay unchanged. Match the video format to the camera.","dim"));
+        }
+        let square = CheckButton::with_label("Use square pixels for a stretched picture");
+        square.set_active(row.square);
+        panel.add(&square);
+        Self {
+            panel,
+            title,
+            name,
+            address,
+            codec,
+            square,
+        }
+    }
+    fn collect(&self) -> Row {
+        Row {
+            name: self.name.text().into(),
+            url: self.address.as_ref().map(|e| e.text().into()),
+            h265: self.codec.active() == Some(1),
+            square: self.square.is_active(),
+        }
+    }
+}
+
+struct Forms {
+    cards: RefCell<Vec<Card>>,
+    list: ListBox,
+    pages: Stack,
+    add: Button,
+    discard: Button,
+    consent: CheckButton,
+    shared_login: bool,
+    initial_count: usize,
+}
+
+impl Forms {
+    fn new(profile: &Profile) -> Rc<Self> {
+        let list = ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::Browse);
+        let pages = Stack::new();
+        pages.set_homogeneous(false);
+        let add = button("plus", "Add camera", "Add another camera to this profile");
+        let discard = button("minus", "Discard", "Remove this unsaved camera");
+        class(&discard, "history-link");
+        discard.set_no_show_all(true);
+        for b in [&add, &discard] {
+            b.set_can_focus(true);
+        }
+        class(&add, "outline");
+        let consent = CheckButton::with_label("Share the saved login with the new cameras");
+        consent.set_no_show_all(true);
+        let rows = profile.rows();
+        let forms = Rc::new(Self {
+            cards: RefCell::new(Vec::new()),
+            list,
+            pages,
+            add,
+            discard,
+            consent,
+            shared_login: profile.uses_login(),
+            initial_count: if profile.is_new() { 0 } else { rows.len() },
+        });
+        for r in &rows {
+            forms.push(r);
+        }
+        let weak = Rc::downgrade(&forms);
+        forms.list.connect_row_selected(move |_, row| {
+            if let (Some(row), Some(forms)) = (row, weak.upgrade()) {
+                forms.choose(row.index() as usize);
+            }
+        });
+        let weak = Rc::downgrade(&forms);
+        forms.add.connect_clicked(move |_| {
+            let Some(forms) = weak.upgrade() else { return };
+            let i = forms.cards.borrow().len();
+            if i < 36 {
+                forms.push(&Row::default());
+                forms.consent.set_active(false);
+                forms.select(i);
+            }
+        });
+        let weak = Rc::downgrade(&forms);
+        forms.discard.connect_clicked(move |_| {
+            let Some(forms) = weak.upgrade() else { return };
+            let Some(row) = forms.list.selected_row() else {
+                return;
+            };
+            let i = row.index() as usize;
+            let len = forms.cards.borrow().len();
+            if i >= forms.initial_count && i < len && len > 1 {
+                let card = forms.cards.borrow_mut().remove(i);
+                forms.pages.remove(&card.panel);
+                forms.list.remove(&row);
+                forms.consent.set_active(false);
+                forms.select(i.min(len - 2));
+            }
+        });
+        forms
+    }
+
+    fn push(&self, row: &Row) {
+        let card = Card::new(row, &self.consent);
+        card.panel.show_all();
+        self.pages.add(&card.panel);
+        self.list.add(&card.title);
+        self.cards.borrow_mut().push(card);
+        self.list.show_all();
+    }
+    fn choose(&self, i: usize) {
+        let cards = self.cards.borrow();
+        if let Some(card) = cards.get(i) {
+            self.pages.set_visible_child(&card.panel);
+            self.add.set_sensitive(cards.len() < 36);
+            self.discard
+                .set_visible(i >= self.initial_count && cards.len() > 1);
+            self.consent
+                .set_visible(self.shared_login && cards.len() > self.initial_count);
+        }
+    }
+    fn select(&self, i: usize) {
+        if let Some(row) = self.list.row_at_index(i as i32) {
+            self.list.select_row(Some(&row));
+            row.grab_focus();
+            self.choose(i);
+            if let Some(card) = self.cards.borrow().get(i) {
+                card.name.grab_focus();
+            }
+        }
+    }
+}
+
+struct Credentials {
+    user: Entry,
+    password: Entry,
+    plain: CheckButton,
+}
+impl Credentials {
+    fn new(form: &gtk::Box) -> Self {
+        form.add(&text("Shared login   ·   Optional", "zone-camera"));
+        let fields = row(12);
+        let user = input("Shared username", "Username");
+        let password = input("Shared password", "Password");
+        password.set_visibility(false);
+        password.set_input_purpose(gtk::InputPurpose::Password);
+        fields.pack_start(&user, true, true, 0);
+        fields.pack_start(&password, true, true, 0);
+        form.add(&fields);
+        let plain = CheckButton::with_label("Allow an unencrypted login on a trusted network");
+        plain.set_sensitive(false);
+        let check = plain.downgrade();
+        user.connect_changed(move |entry| {
+            if let Some(check) = check.upgrade() {
+                check.set_sensitive(!entry.text().trim().is_empty());
+                if !check.is_sensitive() {
+                    check.set_active(false);
+                }
+            }
+        });
+        form.add(&plain);
+        form.add(&text(
+            "All cameras use this login. Prefer rtsps:// to keep it private.",
+            "dim",
+        ));
+        Self {
+            user,
+            password,
+            plain,
+        }
+    }
+    fn input(&self) -> Login {
+        Login {
+            user: self.user.text().into(),
+            password: self.password.text().into(),
+            allow_plain: self.plain.is_active(),
+            share_existing: false,
+        }
+    }
+}
+
+fn heading(dialog: &Dialog, body: &gtk::Box, new: bool) {
+    let top = row(10);
+    top.add(&icon("logo", 27));
+    let group = col(2);
+    group.add(&text(
+        if new {
+            "Set up your camera wall"
+        } else {
+            "Camera setup"
+        },
+        "heading",
+    ));
+    group.add(&text(
+        if new {
+            "Start with one camera. Add others whenever you like."
+        } else {
+            "Your changes take effect the next time each program starts."
+        },
+        "dim",
+    ));
+    top.add(&group);
+    spacer(&top);
+    let cancel = button("close", "Cancel  ·  Esc", "Discard changes and close setup");
+    cancel.set_can_focus(true);
+    let weak = dialog.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.response(ResponseType::Cancel);
+        }
+    });
+    top.add(&cancel);
+    body.add(&top);
+}
+
+fn editor(profile: &Profile, parent: Option<&Window>) -> Option<Saved> {
+    let dialog = Dialog::new();
+    dialog.set_title("Kestrel · Camera setup");
+    dialog.set_transient_for(parent);
+    dialog.set_position(if parent.is_some() {
+        gtk::WindowPosition::CenterOnParent
+    } else {
+        gtk::WindowPosition::Center
+    });
+    dialog.set_resizable(false);
+    dialog.set_modal(true);
+    dialog.set_decorated(false);
+    dialog.set_type_hint(gdk::WindowTypeHint::Dialog);
+    dialog.set_icon(icon("logo", 64).pixbuf().as_ref());
+    class(&dialog, "sharing");
+    class(&dialog, "setup");
+    let body = col(14);
+    body.set_border_width(20);
+    dialog.content_area().add(&body);
+    heading(&dialog, &body, profile.is_new());
+    body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    let forms = Forms::new(profile);
+    let columns = row(20);
+    let left = col(8);
+    let list_head = row(3);
+    list_head.set_height_request(26);
+    list_head.add(&text("Cameras", "zone-camera"));
+    spacer(&list_head);
+    list_head.add(&forms.discard);
+    left.add(&list_head);
+    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_min_content_height((forms.initial_count.min(10) as i32 * 30).max(140));
+    scroll.add(&forms.list);
+    left.pack_start(&scroll, true, true, 0);
+    left.add(&forms.add);
+    columns.add(&left);
+    columns.add(&gtk::Separator::new(gtk::Orientation::Vertical));
+    let right = col(8);
+    right.set_width_request(430);
+    right.add(&forms.pages);
+    right.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let login = profile.is_new().then(|| Credentials::new(&right));
+    if !profile.is_new() {
+        right.add(&text("Existing profile", "zone-camera"));
+        right.add(&text(
+            if profile.uses_login() {
+                "Uses the saved shared login. Add only trusted camera addresses."
+            } else {
+                "Uses streams without a shared login."
+            },
+            "dim",
+        ));
+        right.add(&forms.consent);
+    }
+    columns.add(&right);
+    body.add(&columns);
+    body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let bottom = row(12);
+    let message = text(
+        if profile.is_new() {
+            "Saves a private camera file and opens the live viewer."
+        } else {
+            "The recorder and camera devices stay unchanged."
+        },
+        "dim",
+    );
+    message.set_max_width_chars(52);
+    bottom.pack_start(&message, true, true, 0);
+    let save = button(
+        "check",
+        if profile.is_new() {
+            "Save and open"
+        } else {
+            "Save changes"
+        },
+        "Save camera profile  (Ctrl+S)",
+    );
+    class(&save, "primary");
+    save.set_can_focus(true);
+    let weak = dialog.downgrade();
+    save.connect_clicked(move |_| {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.response(ResponseType::Accept);
+        }
+    });
+    bottom.add(&save);
+    body.add(&bottom);
+
+    dialog.connect_key_press_event(|dialog, event| {
+        use gdk::keys::constants as key;
+        let ctrl = event.state().contains(gdk::ModifierType::CONTROL_MASK);
+        match event.keyval() {
+            key::Escape => dialog.response(ResponseType::Cancel),
+            key::s | key::S if ctrl => dialog.response(ResponseType::Accept),
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    dialog.show_all();
+    forms.select(0);
+    let result = loop {
+        if dialog.run() != ResponseType::Accept {
+            break None;
+        }
+        let login = login
+            .as_ref()
+            .map(Credentials::input)
+            .unwrap_or_else(|| Login {
+                share_existing: forms.consent.is_active(),
+                ..Default::default()
+            });
+        let rows = forms
+            .cards
+            .borrow()
+            .iter()
+            .map(Card::collect)
+            .collect::<Vec<_>>();
+        match profile.save(&rows, &login) {
+            Ok(saved) => break Some(saved),
+            Err(error) => {
+                class(&message, "zone-warning");
+                message.set_text(&error.to_string());
+            }
+        }
+    };
+    dialog.hide();
+    dialog.close();
+    result
+}
+
+fn note(parent: Option<&Window>, message: &str) {
+    let dialog = Dialog::new();
+    dialog.set_title("Kestrel · Camera setup");
+    dialog.set_transient_for(parent);
+    dialog.set_position(if parent.is_some() {
+        gtk::WindowPosition::CenterOnParent
+    } else {
+        gtk::WindowPosition::Center
+    });
+    dialog.set_resizable(false);
+    dialog.set_modal(true);
+    dialog.set_decorated(false);
+    class(&dialog, "sharing");
+    let body = col(14);
+    body.set_border_width(20);
+    let top = row(10);
+    top.add(&icon("camera", 20));
+    top.add(&text("Camera setup", "heading"));
+    body.add(&top);
+    let copy = text(message, "zone-copy");
+    copy.set_max_width_chars(48);
+    body.add(&copy);
+    let close = button("check", "Close  ·  Esc", "Close message");
+    close.set_halign(gtk::Align::End);
+    close.set_can_focus(true);
+    class(&close, "primary");
+    let weak = dialog.downgrade();
+    close.connect_clicked(move |_| {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.response(ResponseType::Close);
+        }
+    });
+    dialog.connect_key_press_event(|dialog, event| {
+        use gdk::keys::constants as key;
+        if matches!(event.keyval(), key::Escape | key::Return | key::KP_Enter) {
+            dialog.response(ResponseType::Close);
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    body.add(&close);
+    dialog.content_area().add(&body);
+    dialog.show_all();
+    dialog.run();
+    dialog.close();
+}
+
+fn read(path: &Path, parent: Option<&Window>) -> Option<Profile> {
+    match Profile::read(path) {
+        Ok(profile) => Some(profile),
+        Err(error) => {
+            note(parent, &format!("Couldn’t edit this camera file. {error}"));
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Section {
+    Cameras,
+    Recording,
+}
+
+pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
+    let Some(profile) = read(path, Some(parent)) else {
+        return;
+    };
+    if Config::resolve(path).ok().as_deref() != Some(loaded) || !profile.matches(running) {
+        note(
+            Some(parent),
+            "The saved profile has changed. Close and reopen Kestrel before editing it.",
+        );
+        return;
+    }
+    match section {
+        Section::Cameras => {
+            edit(&profile, Some(parent));
+        }
+        Section::Recording => recording::open(profile, parent, running),
+    }
+}
+
+fn edit(profile: &Profile, parent: Option<&Window>) -> bool {
+    match editor(profile, parent) {
+        Some(Saved::Done) if profile.is_new() => true,
+        Some(Saved::Done) => {
+            note(parent,"Profile saved. Close and reopen the viewer to see the changes. The recorder and web companion will use them on their next start.");
+            false
+        }
+        Some(Saved::NotSynced) => {
+            note(parent,"The profile was saved, but the disk couldn’t confirm the write. Check your camera file before opening it.");
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Only an explicit edit of an existing file bypasses the desktop session.
+/// The ordinary launcher claims the wall before inspecting the default file,
+/// even when that file was moved or damaged while the wall was running.
+pub fn start(
+    path: &Path,
+    explicit: bool,
+    default_live: bool,
+) -> anyhow::Result<Option<(Launch, PathBuf, Config)>> {
+    let mut new = None;
+    if explicit {
+        let Some(profile) = read(path, None) else {
+            return Ok(None);
+        };
+        if !profile.is_new() {
+            edit(&profile, None);
+            return Ok(None);
+        }
+        new = Some(profile);
+    }
+    let launch = Launch::acquire(path, default_live);
+    if matches!(launch, Launch::Existing) {
+        return Ok(None);
+    }
+    if !explicit
+        && path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        let Some(profile) = read(path, None) else {
+            return Ok(None);
+        };
+        if profile.is_new() {
+            new = Some(profile);
+        }
+    }
+    if new.is_some_and(|profile| !edit(&profile, None)) {
+        return Ok(None);
+    }
+    let (path, cfg) = profile::load_live(path).inspect_err(|error| {
+        let title = if default_live {
+            "Couldn’t open the default camera file (kestrel/cameras.toml)."
+        } else {
+            "Couldn’t open the camera file."
+        };
+        note(None, &format!("{title}\n\n{error}"));
+    })?;
+    Ok(Some((launch, path, cfg)))
+}

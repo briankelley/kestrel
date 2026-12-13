@@ -1,0 +1,475 @@
+//! Edit a single part of the private profile, verify the parsed result and
+//! publish atomically. No networking or camera probes here.
+pub(super) mod recording;
+use crate::model::{Camera, Config};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    fs::{DirBuilder, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::io::AsRawFd,
+    path::{Path, PathBuf},
+};
+use toml_edit::{value, ArrayOfTables, Document, Item, Table};
+
+const MAX_BYTES: u64 = 1024 * 1024;
+
+pub(super) struct Row {
+    pub name: String,
+    pub h265: bool,
+    pub square: bool,
+    // Existing stream addresses never enter the UI, even in hidden entries.
+    pub url: Option<String>,
+}
+
+impl Default for Row {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            h265: false,
+            square: false,
+            url: Some(String::new()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Login {
+    pub user: String,
+    pub password: String,
+    pub allow_plain: bool,
+    pub share_existing: bool,
+}
+
+#[derive(PartialEq)]
+struct Original {
+    data: String,
+    device: u64,
+    inode: u64,
+}
+
+fn contents(file: File) -> Result<String> {
+    let mut data = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut data)?;
+    ensure!(data.len() as u64 <= MAX_BYTES, "Camera file is too large.");
+    Ok(data)
+}
+
+// The viewer can still read linked profiles, but must never block on a
+// pipe, follow a new link after resolution, or read an unbounded device.
+pub(super) fn load_live(path: &Path) -> Result<(PathBuf, Config)> {
+    let path = Config::resolve(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)
+        .context("Cannot open the camera file.")?;
+    ensure!(file.metadata()?.is_file(), "Use a regular camera file.");
+    let cfg = Config::parse(&contents(file)?)?;
+    cfg.check_transport()?;
+    Ok((path, cfg))
+}
+
+struct Folder {
+    dir: File,
+    file: PathBuf,
+}
+
+impl Folder {
+    fn open(path: &Path, create: bool) -> Result<Option<Self>> {
+        let name = path.file_name().context("Invalid profile name")?;
+        let parent = path.parent().context("Invalid profile folder")?;
+        if create {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        let dir = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(parent)
+        {
+            Err(e) if e.kind() == ErrorKind::NotFound && !create => return Ok(None),
+            other => other.context("Use a direct path to your camera folder.")?,
+        };
+        let info = dir.metadata()?;
+        ensure!(
+            info.uid() == nix::unistd::geteuid().as_raw() && info.mode() & 0o022 == 0,
+            "Choose a private folder owned by your account."
+        );
+        let file = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+        Ok(Some(Self { dir, file }))
+    }
+
+    fn read(&self) -> Result<Option<Original>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&self.file)
+        {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+                bail!("Open the camera file directly to edit it. This path is a link.");
+            }
+            other => other?,
+        };
+        let info = file.metadata()?;
+        ensure!(
+            info.is_file()
+                && info.nlink() == 1
+                && info.uid() == nix::unistd::geteuid().as_raw()
+                && info.mode() & 0o077 == 0,
+            "Use a private camera file owned by your account with mode 600."
+        );
+        Ok(Some(Original {
+            data: contents(file)?,
+            device: info.dev(),
+            inode: info.ino(),
+        }))
+    }
+
+    fn check(&self, path: &Path, original: &Option<Original>) -> Result<()> {
+        let pinned = self.dir.metadata()?;
+        let current = path.parent().unwrap().symlink_metadata()?;
+        ensure!(
+            current.is_dir()
+                && current.dev() == pinned.dev()
+                && current.ino() == pinned.ino()
+                && current.uid() == nix::unistd::geteuid().as_raw()
+                && current.mode() & 0o022 == 0,
+            "The camera folder changed. Reopen setup."
+        );
+        ensure!(
+            &self.read()? == original,
+            "The camera file changed. Reopen setup before saving."
+        );
+        Ok(())
+    }
+
+    fn replace(
+        &self,
+        path: &Path,
+        original: &Option<Original>,
+        data: &str,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<Saved> {
+        let mut temp = tempfile::NamedTempFile::new_in(self.file.parent().unwrap())?;
+        temp.write_all(data.as_bytes())?;
+        temp.as_file().sync_all()?;
+        // A profile can remain open after an error or successful save.
+        // Take the lock on a separate open file description so every return
+        // releases it, even while the editor retains its original folder.
+        let lock = File::open(self.file.parent().unwrap())?;
+        fs2::FileExt::try_lock_exclusive(&lock).context("Someone else is saving. Try again.")?;
+        verify()?;
+        self.check(path, original)?;
+        if original.is_none() {
+            temp.persist_noclobber(&self.file)
+                .map_err(|_| anyhow::anyhow!("Could not create a new camera file."))?;
+        } else {
+            temp.persist(&self.file)
+                .map_err(|_| anyhow::anyhow!("Could not replace the camera file."))?;
+        }
+        Ok(if self.dir.sync_all().is_ok() {
+            Saved::Done
+        } else {
+            Saved::NotSynced
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Saved {
+    Unchanged,
+    Done,
+    NotSynced,
+}
+
+pub(super) struct Profile {
+    path: PathBuf,
+    // Pin an existing directory even on first launch with no file yet.
+    folder: Option<Folder>,
+    original: Option<Original>,
+    config: Option<Config>,
+}
+
+const BAD_FORMAT: &str = "Use a separate [[camera]] table for each camera in the file.";
+
+impl Profile {
+    pub fn read(path: &Path) -> Result<Self> {
+        let path = std::env::current_dir()?.join(path);
+        let folder = Folder::open(&path, false)?;
+        let original = folder.as_ref().map(Folder::read).transpose()?.flatten();
+        let config = original
+            .as_ref()
+            .map(|raw| Config::parse(&raw.data))
+            .transpose()?;
+        let profile = Self {
+            path,
+            folder,
+            original,
+            config,
+        };
+        profile.document()?;
+        Ok(profile)
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.config.is_none()
+    }
+
+    pub fn uses_login(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| !c.username.is_empty())
+    }
+
+    pub fn matches(&self, running: &Config) -> bool {
+        self.config.as_ref() == Some(running)
+    }
+
+    pub fn rows(&self) -> Vec<Row> {
+        match &self.config {
+            None => vec![Row::default()],
+            Some(c) => c
+                .camera
+                .iter()
+                .map(|cam| Row {
+                    name: cam.name.clone(),
+                    h265: cam.codec == "h265",
+                    square: cam.force_square_pixels,
+                    url: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn document(&self) -> Result<Document> {
+        if let Some(original) = &self.original {
+            let document = original
+                .data
+                .parse::<Document>()
+                .map_err(|_| anyhow::anyhow!(BAD_FORMAT))?;
+            ensure!(
+                document.get("camera").is_some_and(Item::is_array_of_tables),
+                BAD_FORMAT
+            );
+            Ok(document)
+        } else {
+            let mut doc = Document::new();
+            doc["camera"] = Item::ArrayOfTables(ArrayOfTables::new());
+            Ok(doc)
+        }
+    }
+
+    fn render(&self, rows: &[Row], login: &Login) -> Result<String> {
+        ensure!((1..=36).contains(&rows.len()), "Choose 1 to 36 cameras.");
+        let mut doc = self.document()?;
+        if self.is_new() {
+            ensure!(
+                !login.user.contains(char::is_control)
+                    && !login.password.contains(char::is_control),
+                "Remove line breaks and control characters from the shared login."
+            );
+            ensure!(
+                login.password.is_empty() || !login.user.trim().is_empty(),
+                "Enter a username for the shared password."
+            );
+            ensure!(
+                login.user.is_empty() || !login.user.trim().is_empty(),
+                "Enter a username or leave the login blank."
+            );
+            if !login.user.is_empty() {
+                doc["username"] = value(&login.user);
+                doc["password"] = value(&login.password);
+                if login.allow_plain
+                    && rows.iter().any(|r| {
+                        r.url
+                            .as_deref()
+                            .is_some_and(|s| s.trim().starts_with("rtsp://"))
+                    })
+                {
+                    doc["allow_insecure_rtsp"] = value(true);
+                }
+            }
+        }
+        let tables = doc["camera"].as_array_of_tables_mut().context(BAD_FORMAT)?;
+        let mut expected = self
+            .config
+            .as_ref()
+            .map(|c| c.camera.clone())
+            .unwrap_or_default();
+        let existing = expected.len();
+        ensure!(
+            existing == tables.len() && rows.len() >= existing,
+            "Reopen setup to check the camera list."
+        );
+        if rows.len() > existing && self.uses_login() {
+            ensure!(
+                login.share_existing,
+                "Confirm the new cameras can receive the existing login."
+            );
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let n = index + 1;
+            let name = row.name.trim();
+            let codec = if row.h265 { "h265" } else { "h264" };
+            if index < existing {
+                ensure!(
+                    row.url.is_none(),
+                    "The stream for camera {n} cannot be replaced here."
+                );
+                let camera = &mut expected[index];
+                let table = tables.get_mut(index).context(BAD_FORMAT)?;
+                if camera.name != row.name {
+                    check_name(&row.name, n)?;
+                    camera.name = name.into();
+                    replace(table, "name", value(name));
+                }
+                if camera.codec != codec {
+                    camera.codec = codec.into();
+                    replace(table, "codec", value(codec));
+                }
+                if camera.force_square_pixels != row.square {
+                    camera.force_square_pixels = row.square;
+                    replace(table, "force_square_pixels", value(row.square));
+                }
+            } else {
+                check_name(&row.name, n)?;
+                let url = row.url.as_deref().unwrap_or_default().trim();
+                check_url(url, n)?;
+                ensure!(
+                    !expected.iter().any(|c| c.url == url),
+                    "Camera {n} repeats another stream address."
+                );
+                let id = unique_id(&expected, name);
+                let mut table = Table::new();
+                table.decor_mut().set_prefix("\n");
+                table["id"] = value(&id);
+                table["name"] = value(name);
+                table["url"] = value(url);
+                table["codec"] = value(codec);
+                if row.square {
+                    table["force_square_pixels"] = value(true);
+                }
+                tables.push(table);
+                expected.push(Camera {
+                    id,
+                    name: name.into(),
+                    url: url.into(),
+                    codec: codec.into(),
+                    force_square_pixels: row.square,
+                });
+            }
+        }
+
+        let data = doc.to_string();
+        ensure!(
+            data.len() as u64 <= MAX_BYTES,
+            "Camera file is too large to save."
+        );
+        let parsed = Config::parse(&data)?;
+        ensure!(
+            parsed.camera == expected,
+            "Could not verify the new camera list."
+        );
+        if let Some(cfg) = &self.config {
+            let mut updated = cfg.clone();
+            updated.camera = expected;
+            ensure!(
+                updated == parsed,
+                "Other settings changed unexpectedly. No changes saved."
+            );
+        }
+        if !parsed.username.is_empty()
+            && !parsed.allow_insecure_rtsp
+            && parsed.camera.iter().any(|c| c.url.starts_with("rtsp://"))
+        {
+            if self.is_new() {
+                bail!(
+                    "Use rtsps:// or explicitly allow an unencrypted login on a trusted network."
+                );
+            }
+            bail!("This profile requires rtsps:// for cameras with a shared login.");
+        }
+        Ok(data)
+    }
+
+    pub fn save(&self, rows: &[Row], login: &Login) -> Result<Saved> {
+        let data = self.render(rows, login)?;
+        let created;
+        let folder = match &self.folder {
+            Some(folder) => folder,
+            None => {
+                created = Folder::open(&self.path, true)?.context("Camera folder disappeared.")?;
+                &created
+            }
+        };
+        folder.check(&self.path, &self.original)?;
+        if self.config.as_ref() == Some(&Config::parse(&data)?) {
+            return Ok(Saved::Unchanged);
+        }
+        folder.replace(&self.path, &self.original, &data, || Ok(()))
+    }
+}
+
+fn check_name(name: &str, n: usize) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && name.chars().count() <= 80 && !name.contains(char::is_control),
+        "Enter a name up to 80 characters for camera {n}."
+    );
+    Ok(())
+}
+
+fn check_url(url: &str, n: usize) -> Result<()> {
+    let message =
+        format!("Enter a valid rtsp:// or rtsps:// address for camera {n} without login details.");
+    ensure!(
+        (url.starts_with("rtsp://") || url.starts_with("rtsps://"))
+            && url.len() <= 4096
+            && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\'),
+        message
+    );
+    let parsed = glib::Uri::parse(url, glib::UriFlags::ENCODED)
+        .map_err(|_| anyhow::anyhow!(message.clone()))?;
+    ensure!(
+        parsed.host().is_some_and(|h| !h.is_empty())
+            && parsed.port() != 0
+            && parsed.userinfo().is_none()
+            && parsed.fragment().is_none(),
+        message
+    );
+    Ok(())
+}
+
+fn replace(table: &mut Table, key: &str, mut field: Item) {
+    if let (Some(old), Some(new)) = (
+        table.get(key).and_then(Item::as_value),
+        field.as_value_mut(),
+    ) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table[key] = field;
+}
+
+fn unique_id(cameras: &[Camera], name: &str) -> String {
+    let mut id = String::new();
+    for ch in name.chars().take(48) {
+        if ch.is_ascii_alphanumeric() {
+            id.push(ch.to_ascii_lowercase());
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let stem = id.trim_end_matches('-');
+    let stem = if stem.is_empty() { "camera" } else { stem };
+    let mut number = 1;
+    let mut candidate = stem.to_string();
+    while cameras.iter().any(|cam| cam.id == candidate) {
+        number += 1;
+        candidate = format!("{stem}-{number}");
+    }
+    candidate
+}
+
+#[cfg(test)]
+mod tests;

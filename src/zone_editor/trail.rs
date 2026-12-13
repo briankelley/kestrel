@@ -1,0 +1,193 @@
+//! An editor-local history of change masks, never frames. Use exactly the
+//! same checks for the original and the draft, even while moving a zone.
+use kestrel_wall::{
+    changes::{CompiledMask, Sample},
+    zones::{Settings, HEIGHT, WIDTH},
+};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+const SPAN: Duration = Duration::from_secs(30);
+const LIMIT: usize = 101; // One poll every 300 ms, plus one boundary sample.
+
+struct Check {
+    at: Instant,
+    sample: Sample,
+    saved: bool,
+}
+
+pub(super) struct Trail {
+    saved: CompiledMask,
+    recent: VecDeque<Check>,
+    counts: Vec<u8>,
+    held: bool,
+}
+
+impl Trail {
+    pub fn new(saved: &Settings) -> Self {
+        Self {
+            saved: CompiledMask::new(saved),
+            recent: VecDeque::new(),
+            counts: vec![0; WIDTH * HEIGHT],
+            held: false,
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    pub fn toggle(&mut self) {
+        if self.held {
+            self.held = false;
+            self.reset();
+        } else if !self.recent.is_empty() {
+            self.held = true;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.recent.clear();
+        self.counts.fill(0);
+    }
+
+    pub fn update(&mut self, at: Instant, sample: Option<Sample>) {
+        if self.held {
+            return;
+        }
+        let Some(sample) = sample else {
+            self.reset();
+            return;
+        };
+        while self.recent.len() >= LIMIT
+            || self
+                .recent
+                .front()
+                .is_some_and(|c| at.saturating_duration_since(c.at) >= SPAN)
+        {
+            let old = self.recent.pop_front().unwrap();
+            self.accumulate(&old.sample, false);
+        }
+        self.accumulate(&sample, true);
+        self.recent.push_back(Check {
+            at,
+            saved: self.saved.score(&sample).triggered,
+            sample,
+        });
+    }
+
+    fn accumulate(&mut self, sample: &Sample, increment: bool) {
+        // Visit only changed cells. The 101-check bound also keeps the
+        // accumulators below u8::MAX in the full-frame lighting case.
+        for (i, &byte) in sample.current.iter().enumerate() {
+            let mut bits = byte;
+            while bits != 0 {
+                let count = &mut self.counts[i * 8 + bits.trailing_zeros() as usize];
+                *count = if increment { *count + 1 } else { *count - 1 };
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    pub fn strength(&self, x: usize, y: usize) -> u8 {
+        match self.counts[y * WIDTH + x] {
+            0 => 0,
+            1 => 1,
+            2..=4 => 2,
+            _ => 3,
+        }
+    }
+
+    pub fn summary(&self, settings: &Settings) -> Option<(usize, usize, usize)> {
+        if self.recent.is_empty() {
+            return None;
+        }
+        let draft = CompiledMask::new(settings);
+        let original = self.recent.iter().filter(|c| c.saved).count();
+        let after = self
+            .recent
+            .iter()
+            .filter(|c| draft.would_trigger(&c.sample))
+            .count();
+        Some((original, after, self.recent.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_wall::zones::Zone;
+
+    fn sample() -> Sample {
+        let mut data = Sample::default();
+        for y in 0..5 {
+            data.current[y * WIDTH / 8] = u8::MAX;
+        }
+        data.previous = data.current;
+        data
+    }
+
+    #[test]
+    fn rescore_the_same_checks_without_mutating_the_original() {
+        let now = Instant::now();
+        let mut trail = Trail::new(&Settings::default());
+        let ignored = Settings {
+            zones: vec![Zone {
+                x: 0.,
+                y: 0.,
+                w: 0.5,
+                h: 1.,
+                exclude: true,
+            }],
+            ..Settings::default()
+        };
+        assert!(trail.summary(&ignored).is_none());
+        trail.update(now, Some(sample()));
+        trail.update(now + Duration::from_secs(1), Some(Sample::default()));
+        assert_eq!(trail.summary(&ignored), Some((1, 0, 2)));
+        assert_eq!(trail.summary(&Settings::default()), Some((1, 1, 2)));
+        assert_eq!(trail.strength(7, 4), 1);
+        assert_eq!(trail.strength(8, 4), 0);
+        trail.update(now + SPAN, Some(Sample::default()));
+        assert_eq!(trail.strength(7, 4), 0);
+        assert_eq!(trail.summary(&ignored), Some((0, 0, 2)));
+    }
+
+    #[test]
+    fn only_an_explicit_hold_survives_an_outage_and_resume_starts_fresh() {
+        let mut trail = Trail::new(&Settings::default());
+        let now = Instant::now();
+        trail.toggle();
+        assert!(!trail.held());
+        trail.update(now, Some(sample()));
+        trail.update(now, None);
+        assert!(trail.summary(&Settings::default()).is_none());
+        trail.update(now, Some(sample()));
+        trail.toggle();
+        trail.update(now + SPAN, None);
+        trail.update(now + SPAN, Some(Sample::default()));
+        assert_eq!(trail.summary(&Settings::default()), Some((1, 1, 1)));
+        trail.toggle();
+        assert!(!trail.held());
+        assert_eq!(trail.strength(7, 4), 0);
+        assert!(trail.summary(&Settings::default()).is_none());
+    }
+
+    #[test]
+    fn dense_updates_never_overflow_or_leave_ghost_cells() {
+        let mut trail = Trail::new(&Settings::default());
+        let now = Instant::now();
+        for _ in 0..400 {
+            trail.update(now, Some(sample()));
+        }
+        assert_eq!(trail.strength(0, 0), 3);
+        assert_eq!(trail.recent.len(), LIMIT);
+        for _ in 0..LIMIT {
+            trail.update(now, Some(Sample::default()));
+        }
+        assert_eq!(trail.strength(0, 0), 0);
+        assert!(trail.counts.iter().all(|&n| n == 0));
+    }
+}

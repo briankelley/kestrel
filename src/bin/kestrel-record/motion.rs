@@ -1,0 +1,1233 @@
+//! Motion analysis runs on a low-resolution branch of the same camera stream.
+//! Unselected fragments have no directory entries and disappear on process exit.
+use super::{buffer::Buffers, publish::Publisher, Camera};
+use anyhow::{ensure, Context, Result};
+use gst::prelude::*;
+use kestrel_wall::{
+    changes::{CompiledMask, Sample},
+    model::MAX_MARKS,
+    stream,
+    zones::{self, Settings},
+};
+
+use std::{
+    collections::VecDeque,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const BEFORE: Duration = Duration::from_secs(5);
+const AFTER: Duration = Duration::from_secs(10);
+const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
+const SAMPLE_LIFETIME: Duration = Duration::from_secs(2);
+// Two B pictures and their reference may leave the decoder together.
+// The queue's default one-second limit discards slow samples even when
+// there is room. Keep the byte limit and drop stale work on overload.
+const SAMPLE_QUEUE: &str = "queue leaky=downstream max-size-buffers=3 max-size-time=0";
+const STREAM_BREAK: &str = "kestrel-motion-break";
+const INVALID_FRAME: gst::BufferFlags = gst::BufferFlags::CORRUPTED.union(gst::BufferFlags::GAP);
+// Bound fragments retained outside the writer, even on a burst of unusually
+// short segments. Give the writer time to drain during the six-second EOS wait.
+const MAX_WAITING: usize = 4;
+const WRITER_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Detector {
+    previous: Vec<u8>,
+    changes: Sample,
+    comparisons: u8,
+    hits: VecDeque<Duration>,
+    last_frame: Option<Instant>,
+    analyzed_through: Option<Duration>,
+    last_motion: Option<u64>,
+    settings: Settings,
+    mask: CompiledMask,
+}
+
+impl Default for Detector {
+    fn default() -> Self {
+        let settings = Settings::default();
+        Self {
+            previous: Vec::new(),
+            changes: Sample::default(),
+            comparisons: 0,
+            hits: VecDeque::new(),
+            last_frame: None,
+            analyzed_through: None,
+            last_motion: None,
+            mask: CompiledMask::new(&settings),
+            settings,
+        }
+    }
+}
+
+impl Detector {
+    fn configure(&mut self, settings: Settings) {
+        if settings == self.settings {
+            return;
+        }
+        self.mask = CompiledMask::new(&settings);
+        self.settings = settings;
+        self.reset_comparisons();
+    }
+
+    fn reset_comparisons(&mut self) {
+        // Preserve earlier hits across zone edits and stream discontinuities.
+        self.previous.clear();
+        self.changes = Sample::default();
+        self.comparisons = 0;
+    }
+
+    fn attach(sink: &gst::Element, state: Arc<Mutex<Self>>) -> Result<()> {
+        let rate = sink
+            .parent()
+            .and_downcast::<gst::Bin>()
+            .and_then(|bin| bin.by_name("motion_rate"))
+            .context("Missing motion sampler")?;
+        let output = rate.static_pad("src").context("Missing sampler output")?;
+        let probes = gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM;
+        // videorate can consume GAP events and clear DISCONT and GAP flags.
+        // Send a serialized marker through the downstream queue so that older
+        // frames waiting there are still scored before we reset the baseline.
+        rate.static_pad("sink")
+            .context("Missing sampler input")?
+            .add_probe(probes, move |_, info| {
+                let flags = info
+                    .buffer()
+                    .map_or(gst::BufferFlags::empty(), |b| b.flags());
+                let gap = info
+                    .event()
+                    .is_some_and(|e| e.type_() == gst::EventType::Gap);
+                if gap || flags.intersects(INVALID_FRAME | gst::BufferFlags::DISCONT) {
+                    output.push_event(gst::event::CustomDownstream::new(
+                        gst::Structure::new_empty(STREAM_BREAK),
+                    ));
+                }
+                if flags.intersects(INVALID_FRAME) {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
+                }
+            })
+            .context("Could not monitor motion continuity")?;
+
+        // A gap can be a serialized event with no corresponding buffer.
+        let pad = sink.static_pad("sink").context("Missing detector input")?;
+        pad.add_probe(probes, move |pad, info| {
+            if let Ok(mut detector) = state.lock() {
+                if let Some(buf) = info.buffer() {
+                    detector.observe_buffer(pad, buf);
+                } else if info.event().is_some_and(|e| {
+                    e.type_() == gst::EventType::Gap
+                        || e.structure().is_some_and(|s| s.name() == STREAM_BREAK)
+                }) {
+                    detector.reset_comparisons();
+                }
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .context("Could not attach motion detector")?;
+        Ok(())
+    }
+
+    // Use the pipeline's running time, like splitmuxsink's fragment messages.
+    // Wall-clock jumps and decode latency must not shift hits to a different clip.
+    fn observe_buffer(&mut self, pad: &gst::Pad, buf: &gst::BufferRef) {
+        let read = || {
+            // A gap or damaged frame followed by a clean image can otherwise
+            // look like two consecutive changes, even on a static scene.
+            if buf.flags().intersects(INVALID_FRAME) {
+                return None;
+            }
+            let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+            let segment = segment.segment().downcast_ref::<gst::ClockTime>()?;
+            let stamp = segment.to_running_time(buf.pts()?)?;
+            Some((
+                buf.map_readable().ok()?,
+                Duration::from_nanos(stamp.nseconds()),
+            ))
+        };
+        if let Some((data, time)) = read() {
+            // A clean first frame after a break is a new baseline. Do not
+            // compare it to an unrelated image from before the interruption.
+            if buf.flags().contains(gst::BufferFlags::DISCONT) {
+                self.reset_comparisons();
+            }
+            self.observe(&data, time);
+        } else {
+            self.reset_comparisons();
+        }
+    }
+
+    fn observe(&mut self, frame: &[u8], time: Duration) {
+        if frame.len() != PIXELS {
+            self.reset_comparisons();
+            return;
+        }
+        self.last_frame = Some(Instant::now());
+        self.analyzed_through = Some(time);
+        if self.previous.is_empty() {
+            self.previous.extend_from_slice(frame);
+            return;
+        }
+        if !self.changes.advance(&self.previous, frame) {
+            self.reset_comparisons();
+            return;
+        }
+        self.previous.copy_from_slice(frame);
+        self.comparisons = (self.comparisons + 1).min(2);
+        if self.comparisons == 2 && self.mask.score(&self.changes).triggered {
+            self.hits.push_back(time);
+            self.last_motion = Some(super::now() as u64);
+            if self.hits.len() > MAX_MARKS {
+                self.hits.pop_front();
+            }
+        }
+    }
+
+    fn overlaps(&self, start: Duration, end: Duration) -> bool {
+        let earliest = start.saturating_sub(AFTER);
+        let latest = end + BEFORE;
+        self.hits.iter().any(|&t| t >= earliest && t <= latest)
+    }
+}
+
+pub(super) fn branch(codec: &str) -> String {
+    let cuda = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
+        && gst::ElementFactory::find("cudadownload").is_some();
+    let caps = stream::motion_caps(cuda);
+    let decode = if cuda {
+        let delay = stream::low_delay(codec);
+        format!(
+            "nv{codec}dec{delay} ! video/x-raw(memory:CUDAMemory) ! \
+            videorate name=motion_rate drop-only=true ! {caps} ! cudadownload ! video/x-raw"
+        )
+    } else {
+        let decode = stream::software_live(codec);
+        format!("{decode} ! videorate name=motion_rate drop-only=true ! {caps}")
+    };
+    format!(
+        "tee name=encoded encoded. ! queue ! {decode} ! {SAMPLE_QUEUE} ! \
+        videoscale add-borders=false ! video/x-raw,width=160,height=90 ! videoconvert ! \
+        video/x-raw,format=GRAY8 ! fakesink name=detector sync=false async=false encoded. ! "
+    )
+}
+
+pub(super) struct Segment {
+    pub path: PathBuf,
+    pub start: f64,
+    pub end: f64,
+    pub triggers: Option<TriggerWindow>,
+}
+
+pub(super) struct TriggerWindow {
+    detector: Arc<Mutex<Detector>>,
+    start: Duration,
+    end: Duration,
+}
+
+impl TriggerWindow {
+    // Snapshot on the storage worker. Include hits that arrived during the
+    // copy, but never wait for analysis to catch up before publishing a clip.
+    pub fn packed(&self) -> Option<Vec<u8>> {
+        let mut millis: Vec<u32> = self
+            .detector
+            .lock()
+            .ok()?
+            .hits
+            .iter()
+            .copied()
+            .filter(|stamp| (self.start..self.end).contains(stamp))
+            .filter_map(|stamp| (stamp - self.start).as_millis().try_into().ok())
+            .collect();
+        // Arrival order can change across a discontinuity. Sort outside the
+        // detector lock and collapse hits falling in the same millisecond.
+        millis.sort_unstable();
+        millis.dedup();
+        Some(
+            millis
+                .into_iter()
+                .take(MAX_MARKS)
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+        )
+    }
+}
+
+struct Pending {
+    retry_since: Option<Instant>,
+    start: Duration,
+    end: Duration,
+    segment: Segment,
+    file: File,
+}
+
+pub(super) struct Motion {
+    buffers: Buffers,
+    detector: Arc<Mutex<Detector>>,
+    waiting: VecDeque<Pending>,
+}
+
+impl Motion {
+    pub fn attach(
+        sink: &gst::Element,
+        writer: &gst::Element,
+        stem: String,
+        settings: &Settings,
+    ) -> Result<Self> {
+        let buffers = Buffers::attach(writer, stem)?;
+        let mut d = Detector::default();
+        d.configure(settings.clone());
+        let detector = Arc::new(Mutex::new(d));
+        Detector::attach(sink, detector.clone())?;
+        Ok(Self {
+            buffers,
+            detector,
+            waiting: VecDeque::new(),
+        })
+    }
+
+    pub fn configure(&self, settings: &Settings) {
+        if let Ok(mut d) = self.detector.lock() {
+            d.configure(settings.clone());
+        }
+    }
+
+    pub fn sample(&self) -> Option<Sample> {
+        let d = self.detector.lock().ok()?;
+        // Expire the editor's view only. Slow cameras must still trigger
+        // on consecutive changes even when frames arrive seconds apart.
+        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some(d.changes)
+    }
+
+    fn take_closed(&self, path: &Path) -> Result<(File, PathBuf)> {
+        self.buffers
+            .files
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Motion buffer failed"))?
+            .remove(path)
+            .context("Missing motion fragment")
+    }
+
+    pub fn discard_untimed(&self, path: &Path) -> Result<()> {
+        // Drop only the matching closed anonymous file. Earlier selected
+        // fragments still have to reach the publisher during this drain.
+        self.take_closed(path).map(drop)
+    }
+
+    pub fn push(
+        &mut self,
+        start: Duration,
+        duration: Duration,
+        mut segment: Segment,
+    ) -> Result<()> {
+        ensure!(
+            self.waiting.len() < MAX_WAITING,
+            "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
+        );
+        let (file, name) = self.take_closed(&segment.path)?;
+        segment.path = name;
+        self.waiting.push_back(Pending {
+            retry_since: None,
+            start,
+            end: start + duration,
+            segment,
+            file,
+        });
+        Ok(())
+    }
+
+    pub fn pending(&self) -> bool {
+        self.awaiting_writer()
+            || self
+                .buffers
+                .files
+                .lock()
+                .map_or(true, |open| !open.is_empty())
+    }
+
+    pub fn awaiting_writer(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    pub fn accept(&self, message: &gst::MessageRef) -> bool {
+        self.buffers.accept(message)
+    }
+
+    pub fn cut_off(&self) -> bool {
+        self.buffers.cut_off()
+    }
+
+    pub fn flush(&mut self, writer: &Publisher, camera: &Camera, eos: bool) -> Result<()> {
+        self.flush_to(eos, |segment, file| writer.save(camera, segment, file))
+    }
+
+    fn flush_to(
+        &mut self,
+        eos: bool,
+        mut enqueue: impl FnMut(Segment, File) -> Result<Option<(Segment, File)>>,
+    ) -> Result<()> {
+        let mut i = 0;
+        while let Some(front) = self.waiting.get(i) {
+            // Fragment closure follows the muxer. A delayed decoder can still
+            // report motion within the pre-roll window long after that close.
+            // Compare timestamps from the same stream, never host elapsed time.
+            // Wall timestamps lose sub-microsecond precision at modern epochs.
+            let end = front.end;
+            let (hit, analyzed) = {
+                let detector = self
+                    .detector
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
+                (
+                    front.retry_since.is_some() || detector.overlaps(front.start, end),
+                    detector.analyzed_through.is_some_and(|t| t > end + BEFORE),
+                )
+            };
+            // Don't let a clip awaiting analysis block later confirmed hits.
+            if !hit && !eos && !analyzed {
+                i += 1;
+                continue;
+            }
+            let mut clip = self.waiting.remove(i).context("Missing buffered clip")?;
+            if hit {
+                clip.segment.triggers = Some(TriggerWindow {
+                    detector: self.detector.clone(),
+                    start: clip.start,
+                    end: clip.end,
+                });
+                if let Some((segment, file)) = enqueue(clip.segment, clip.file)? {
+                    clip.segment = segment;
+                    clip.file = file;
+                    let elapsed = clip.retry_since.get_or_insert_with(Instant::now).elapsed();
+                    self.waiting.insert(i, clip);
+                    ensure!(
+                        elapsed < WRITER_TIMEOUT,
+                        "Motion writer backlog timed out. Check storage performance."
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> (kestrel_wall::activity::State, Option<u64>) {
+        use kestrel_wall::activity::State;
+        let Ok(d) = self.detector.lock() else {
+            return (State::Stalled, None);
+        };
+        let state = match d.last_frame {
+            Some(at) if at.elapsed() > Duration::from_secs(5) => State::Stalled,
+            Some(_) => State::Watching,
+            None => State::Connecting,
+        };
+        (state, d.last_motion)
+    }
+
+    pub fn healthy(&self, since: Instant) -> bool {
+        self.detector
+            .lock()
+            .is_ok_and(|d| d.last_frame.unwrap_or(since).elapsed() < Duration::from_secs(30))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    impl TriggerWindow {
+        pub fn fixture() -> Self {
+            let detector = Detector {
+                hits: VecDeque::from([Duration::from_millis(500)]),
+                ..Default::default()
+            };
+            Self {
+                detector: Arc::new(Mutex::new(detector)),
+                start: Duration::ZERO,
+                end: Duration::from_secs(1),
+            }
+        }
+    }
+
+    fn secs(value: f64) -> Duration {
+        Duration::from_secs_f64(value)
+    }
+
+    fn synthetic() -> Motion {
+        Motion {
+            buffers: Buffers::default(),
+            detector: Arc::default(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn sample_queue_takes_a_slow_burst_and_stays_bounded() -> Result<()> {
+        gst::init()?;
+        let pipe = gst::parse_launch(&format!(
+            "fakesrc num-buffers=3 format=time sizetype=fixed sizemax=1 datarate=1 ! \
+             {SAMPLE_QUEUE} name=samples ! fakesink name=tail async=false sync=false"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let queue = pipe.by_name("samples").unwrap();
+        let out = queue.static_pad("src").unwrap();
+        // Hold the first sample until all three decoded pictures arrived.
+        let block = out
+            .add_probe(
+                gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER,
+                |_, _| gst::PadProbeReturn::Ok,
+            )
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        queue
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if info
+                    .event()
+                    .is_some_and(|e| e.type_() == gst::EventType::Eos)
+                {
+                    let _ = tx.send(());
+                }
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
+        pipe.set_state(gst::State::Playing)?;
+        let ready = rx.recv_timeout(Duration::from_secs(2));
+        out.remove_probe(block);
+        let done = pipe.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(2),
+            &[gst::MessageType::Error, gst::MessageType::Eos],
+        );
+        let stats = pipe
+            .by_name("tail")
+            .unwrap()
+            .property::<gst::Structure>("stats");
+        pipe.set_state(gst::State::Null)?;
+        ready?;
+        assert!(done.is_some_and(|m| m.type_() == gst::MessageType::Eos));
+        assert_eq!(stats.get::<u64>("rendered")?, 3);
+        assert_eq!(queue.property::<u32>("max-size-buffers"), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn unsaved_scores_do_not_change_hits_and_reload_needs_two_new_comparisons() {
+        let motion = synthetic();
+        let excluded = Settings {
+            zones: vec![zones::Zone {
+                x: 0.,
+                y: 0.,
+                w: 0.5,
+                h: 1.,
+                exclude: true,
+            }],
+            ..Settings::default()
+        };
+        let all = Settings::default();
+        let dark = vec![10; PIXELS];
+        let mut patch = dark.clone();
+        patch[..35].fill(34); // exactly the default threshold and minimum contrast
+        patch[35..].fill(33); // just below the contrast cutoff
+        let observe =
+            |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, secs(time));
+        motion.configure(&excluded);
+        assert!(motion.sample().is_none());
+        observe(&dark, 0.);
+        observe(&patch, 1.);
+        assert!(motion.sample().is_none());
+        observe(&dark, 2.);
+        let sample = motion.sample().unwrap();
+        let saved = sample.score(&excluded);
+        let draft = sample.score(&all);
+        assert_eq!(
+            (saved.changed, saved.ignored, saved.triggered),
+            (0, 35, false)
+        );
+        assert_eq!(
+            (draft.changed, draft.ignored, draft.triggered),
+            (35, 0, true)
+        );
+        assert_eq!(&sample.current[..6], &[255, 255, 255, 255, 7, 0]);
+        assert_eq!(sample.current, sample.previous);
+        assert!(motion.detector.lock().unwrap().hits.is_empty());
+        motion.configure(&excluded);
+        assert_eq!(motion.sample(), Some(sample));
+        motion.configure(&all);
+        assert!(motion.sample().is_none());
+        observe(&patch, 3.);
+        observe(&dark, 4.);
+        assert!(motion.sample().is_none());
+        assert!(motion.detector.lock().unwrap().hits.is_empty());
+        observe(&patch, 5.);
+        assert!(motion.sample().unwrap().score(&all).triggered);
+        motion.configure(&excluded);
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(5.)]);
+    }
+
+    #[test]
+    fn expiring_the_preview_does_not_interrupt_slow_camera_detection() {
+        let motion = synthetic();
+        for (i, value) in [0, 255, 0, 255].into_iter().enumerate() {
+            let mut detector = motion.detector.lock().unwrap();
+            detector.observe(&[value; PIXELS], secs(i as f64 * 3.));
+            drop(detector);
+            assert_eq!(motion.sample().is_some(), i >= 2);
+            motion.detector.lock().unwrap().last_frame =
+                Some(Instant::now() - Duration::from_secs(3));
+            assert!(motion.sample().is_none());
+        }
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.), secs(9.)]);
+    }
+
+    #[test]
+    fn invalid_or_failed_detectors_have_no_sample() {
+        let motion = synthetic();
+        let observe = |value, time| {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[value; PIXELS], secs(time))
+        };
+        observe(0, 0.);
+        observe(255, 1.);
+        observe(0, 2.);
+        assert!(motion.sample().is_some());
+        motion.detector.lock().unwrap().observe(&[], secs(3.));
+        assert!(motion.sample().is_none());
+        observe(0, 4.);
+        observe(255, 5.);
+        assert!(motion.sample().is_none());
+        observe(0, 6.);
+        assert!(motion.sample().is_some());
+        let detector = motion.detector.clone();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = detector.lock().unwrap();
+            panic!("synthetic detector failure");
+        });
+        assert!(motion.detector.is_poisoned());
+        assert!(motion.sample().is_none());
+    }
+
+    #[test]
+    fn packed_scores_match_the_original_per_pixel_hit_rule() {
+        for settings in [
+            Settings::default(),
+            Settings {
+                zones: vec![],
+                sensitivity: 1,
+            },
+            Settings {
+                zones: vec![zones::Zone {
+                    x: 0.,
+                    y: 0.,
+                    w: 7. / zones::WIDTH as f64,
+                    h: 1. / zones::HEIGHT as f64,
+                    exclude: false,
+                }],
+                sensitivity: 50,
+            },
+            Settings {
+                zones: vec![zones::Zone {
+                    x: 0.75,
+                    y: 0.,
+                    w: 0.25,
+                    h: 1.,
+                    exclude: false,
+                }],
+                sensitivity: 100,
+            },
+        ] {
+            let mut detector = Detector::default();
+            detector.configure(settings.clone());
+            let watched = settings.mask();
+            let active = watched.iter().filter(|&&on| on).count();
+            let threshold = settings.threshold().min(active.div_ceil(4).max(1));
+            let mut frame = vec![80u8; PIXELS];
+            detector.observe(&frame, secs(0.));
+            let mut previous = false;
+            let mut hits = Vec::new();
+            for (i, count) in [0, 1, 2, 3, 34, 35, 35, 34, 68, 69, 68, PIXELS, 0]
+                .into_iter()
+                .enumerate()
+            {
+                let stamp = (i + 1) as f64;
+                for value in &mut frame[..count] {
+                    *value = 240 - *value;
+                }
+                let changed = detector
+                    .previous
+                    .iter()
+                    .zip(&frame)
+                    .zip(&watched)
+                    .filter(|((a, b), enabled)| **enabled && a.abs_diff(**b) >= 24)
+                    .take(threshold)
+                    .count()
+                    == threshold;
+                if changed && previous {
+                    hits.push(secs(stamp));
+                }
+                previous = changed;
+                detector.observe(&frame, secs(stamp));
+                assert_eq!(detector.hits, hits);
+            }
+        }
+    }
+
+    fn pending(start: f64) -> Result<Pending> {
+        Ok(Pending {
+            retry_since: None,
+            start: secs(start),
+            end: secs(start + 10.),
+            segment: Segment {
+                path: format!("synthetic-{start}.part").into(),
+                start: start + 100.,
+                end: start + 110.,
+                triggers: None,
+            },
+            file: tempfile::tempfile()?,
+        })
+    }
+
+    #[test]
+    fn marks_use_half_open_running_time_and_include_late_hits_known_at_publication() -> Result<()> {
+        let mut motion = synthetic();
+        let start = Duration::from_nanos(233_333_333);
+        let end = start + Duration::from_millis(2250);
+        let tick = Duration::from_nanos(1);
+        let mut clip = pending(0.)?;
+        clip.start = start;
+        clip.end = end;
+        clip.segment.start = 1_800_000_000.;
+        clip.segment.end = clip.segment.start + 2.25;
+        motion.waiting.push_back(clip);
+        motion.detector.lock().unwrap().hits.extend([
+            start - tick,
+            end,
+            end - tick,
+            start,
+            start + tick,
+            start + Duration::from_millis(2) - tick,
+            end + tick,
+        ]);
+        let mut window = None;
+        motion.flush_to(false, |segment, _| {
+            window = segment.triggers;
+            Ok(None)
+        })?;
+        // Analysis finishes another comparison after enqueue. The camera
+        // can then disconnect before the writer commits the segment.
+        motion
+            .detector
+            .lock()
+            .unwrap()
+            .hits
+            .push_back(start + Duration::from_millis(1234));
+        drop(motion);
+        let expected = [0u32, 1, 1234, 2249].map(u32::to_le_bytes).concat();
+        assert_eq!(window.unwrap().packed(), Some(expected));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_marks_are_bounded_and_never_wrap() {
+        let mut window = TriggerWindow::fixture();
+        window.end = Duration::from_millis(u64::from(u32::MAX) + 2);
+        window.detector.lock().unwrap().hits =
+            VecDeque::from([window.end - Duration::from_millis(1)]);
+        assert_eq!(window.packed(), Some(vec![]));
+        window
+            .detector
+            .lock()
+            .unwrap()
+            .hits
+            .extend((0..=MAX_MARKS as u64).map(Duration::from_millis));
+        let bytes = window.packed().unwrap();
+        assert_eq!(bytes.len(), MAX_MARKS * 4);
+        assert_eq!(
+            bytes.last_chunk::<4>().unwrap(),
+            &((MAX_MARKS - 1) as u32).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn bad_timestamps_drain_only_that_input_and_keep_other_confirmed_motion() -> Result<()> {
+        use super::super::{events, Capture, Config, Output, Session, State, Store};
+        use std::{
+            fs,
+            io::Write,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("store"));
+        cfg.motion_only = true;
+        let store = Arc::new(Store::open(&cfg, false)?);
+        let lock = Arc::new(store.lock()?);
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
+        )?;
+        events::init(&db)?;
+        // Fixture mode skips the host disk reserve check. Exercise the real
+        // worker and use the stop flag to detect any global writer failure.
+        let stop = Arc::new(AtomicBool::new(true));
+        let output = Output::new(db, &cfg, store.clone(), lock.clone(), 1024, stop.clone())?;
+        stop.store(false, Ordering::Relaxed);
+        let feed = |cam: &Camera, name: &str| -> Result<Capture> {
+            // The idle appsrc supplies a real asynchronous EOS path. Drive
+            // the mux notifications explicitly to model malformed clocks.
+            let pipe = gst::parse_launch(
+                "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+            )?.downcast::<gst::Pipeline>().unwrap();
+            let mut capture =
+                Capture::start(pipe, cam, Session::new(&store, &lock), &Settings::default())?;
+            let mut motion = synthetic();
+            let mut clip = pending(0.)?;
+            clip.segment.path = format!("{name}.part").into();
+            clip.file.write_all(b"selected")?;
+            motion.waiting.push_back(clip);
+            motion.detector.lock().unwrap().hits.push_back(secs(2.));
+            capture.motion = Some(motion);
+            Ok(capture)
+        };
+        let mut bad = feed(&cfg.camera[0], "earlier")?;
+        let mut peer = feed(&cfg.camera[1], "peer")?;
+        let bus = bad.pipeline.bus().unwrap();
+        for (name, start, end) in [
+            ("backwards", Some(10_000_000_000u64), Some(9_000_000_000u64)),
+            ("unknown", Some(u64::MAX), None),
+            ("later", Some(11_000_000_000), Some(12_000_000_000)),
+        ] {
+            let mut file = tempfile::tempfile_in(temp.path())?;
+            file.write_all(b"data")?; // no movie duration
+            let location = format!("/proc/self/fd/{}", file.as_raw_fd());
+            bad.motion
+                .as_ref()
+                .unwrap()
+                .buffers
+                .files
+                .lock()
+                .unwrap()
+                .insert(
+                    PathBuf::from(&location),
+                    (file, format!("{name}.part").into()),
+                );
+            for (event, time) in [
+                ("splitmuxsink-fragment-opened", start),
+                ("splitmuxsink-fragment-closed", end),
+            ] {
+                let mut fields = gst::Structure::builder(event)
+                    .field("location", &location)
+                    .build();
+                if let Some(time) = time {
+                    fields.set("running-time", time);
+                }
+                bus.post(
+                    gst::message::Element::builder(fields)
+                        .src(&bad.writer)
+                        .build(),
+                )?;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bad.poll(&output, &cfg.camera[0])? == State::Running {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(bad.mux.invalid_timing && !bad.mux.turned_over);
+        assert!(!bad.motion.as_ref().unwrap().pending());
+        assert_eq!(peer.poll(&output, &cfg.camera[1])?, State::Running);
+        assert!(peer.drain_until.is_none());
+        peer.drain();
+        while peer.poll(&output, &cfg.camera[1])? == State::Running {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        output.finish()?;
+        assert!(!stop.load(Ordering::Relaxed));
+        let index = store.open_index()?;
+        let marks = |name| {
+            index.query_row(
+                "SELECT kestrel_trigger_ms FROM motion_origins WHERE path=?1",
+                [store
+                    .root
+                    .join(format!("motion-{name}.mp4"))
+                    .to_str()
+                    .unwrap()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+        };
+        for name in ["earlier", "peer"] {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-{name}.mp4")))?,
+                b"selected"
+            );
+            assert_eq!(marks(name)?, 2000u32.to_le_bytes());
+        }
+        assert_eq!(fs::read(store.media.join("motion-later.mp4"))?, b"data");
+        // Kept only as post-roll. Distinguish no hits from missing history.
+        assert!(marks("later")?.is_empty());
+        assert!(!store.media.join("motion-backwards.mp4").exists());
+        assert!(!store.media.join("motion-unknown.mp4").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pre_roll_waits_for_detector_time_even_with_a_late_hit_on_the_boundary() -> Result<()> {
+        let mut motion = synthetic();
+        motion.waiting.push_back(pending(0.)?);
+        motion.waiting.push_back(pending(30.)?);
+        let mut saved = vec![];
+        let mut collect = |segment: Segment, _: File| {
+            saved.push(segment.start);
+            Ok(None)
+        };
+        // Decoder has reached 14 s. The first segment ends at 10 s.
+        for (time, pixel) in [(13., 0), (14., 255)] {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[pixel; PIXELS], secs(time));
+            motion.flush_to(false, &mut collect)?;
+            assert_eq!(motion.waiting.len(), 2);
+        }
+        motion
+            .detector
+            .lock()
+            .unwrap()
+            .observe(&[0; PIXELS], secs(15.));
+        motion.flush_to(false, &mut collect)?;
+        assert_eq!(motion.waiting.len(), 1);
+        motion
+            .detector
+            .lock()
+            .unwrap()
+            .observe(&[0; PIXELS], secs(45.1));
+        motion.flush_to(false, &mut collect)?;
+        assert!(!motion.pending());
+        assert_eq!(saved, [100.]);
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_pre_roll_boundary_is_not_rounded_by_epoch_time() -> Result<()> {
+        let mut motion = synthetic();
+        let mut clip = pending(0.)?;
+        clip.segment.start = 1_800_000_000.;
+        clip.segment.end = clip.segment.start + 10.1;
+        assert!(clip.segment.end - clip.segment.start < 10.1);
+        motion.buffers.files.lock().unwrap().insert(
+            clip.segment.path.clone(),
+            (clip.file, clip.segment.path.clone()),
+        );
+        motion.push(secs(0.), secs(10.1), clip.segment)?;
+        let mut saved = Vec::new();
+        for (time, pixel) in [(13.1, 0), (14.1, 255), (15.1, 0)] {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[pixel; PIXELS], secs(time));
+            motion.flush_to(false, |segment, _| {
+                saved.push(segment.start);
+                Ok(None)
+            })?;
+        }
+        assert_eq!(saved, [1_800_000_000.]);
+        assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_running_time_keeps_the_exact_last_nanosecond_of_pre_roll() -> Result<()> {
+        let start = Duration::from_nanos(233_333_333);
+        let duration = Duration::from_millis(10_100);
+        // Adding these as floating-point seconds rounds the boundary down.
+        for (stamp, expected) in [
+            (15_333_333_332, true),
+            (15_333_333_333, true),
+            (15_333_333_334, false),
+        ] {
+            let mut motion = synthetic();
+            let clip = pending(0.)?;
+            motion.buffers.files.lock().unwrap().insert(
+                clip.segment.path.clone(),
+                (clip.file, clip.segment.path.clone()),
+            );
+            motion.push(start, duration, clip.segment)?;
+            let mut selected = false;
+            for (time, pixel) in [
+                (secs(13.), 0),
+                (secs(14.), 255),
+                (Duration::from_nanos(stamp), 0),
+            ] {
+                motion
+                    .detector
+                    .lock()
+                    .unwrap()
+                    .observe(&[pixel; PIXELS], time);
+                motion.flush_to(false, |_, _| {
+                    selected = true;
+                    Ok(None)
+                })?;
+            }
+            assert_eq!(selected, expected);
+            assert!(!motion.pending());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_poll_can_drain_a_burst_of_analyzed_fragments() -> Result<()> {
+        let mut motion = synthetic();
+        motion
+            .detector
+            .lock()
+            .unwrap()
+            .observe(&[0; PIXELS], secs(140.));
+        for i in 0..12 {
+            let start = 10. * f64::from(i);
+            let clip = pending(start)?;
+            motion.buffers.files.lock().unwrap().insert(
+                clip.segment.path.clone(),
+                (clip.file, clip.segment.path.clone()),
+            );
+            motion.flush_to(false, |_, _| panic!("Still image"))?;
+            motion.push(secs(start), secs(10.), clip.segment)?;
+        }
+        assert_eq!(motion.waiting.len(), 1);
+        motion.flush_to(false, |_, _| panic!("Still image"))?;
+        assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
+    fn a_selected_clip_survives_backpressure_and_drain_until_accepted() -> Result<()> {
+        let selected = pending(20.)?;
+        let fd = selected.file.as_raw_fd();
+        let mut motion = Motion {
+            buffers: Buffers::default(),
+            detector: Arc::default(),
+            waiting: VecDeque::from([pending(0.)?, selected]),
+        };
+        motion.detector.lock().unwrap().hits.push_back(secs(22.));
+        // The earlier clip still awaits decoder EOS. It must not hold up
+        // the later confirmed hit, even if fragments close out of order.
+        motion.flush_to(false, |segment, file| {
+            assert_eq!(file.as_raw_fd(), fd);
+            Ok(Some((segment, file)))
+        })?;
+        assert!(motion.waiting[1].retry_since.is_some());
+        // Selection is sticky even if the detector no longer retains the hit.
+        motion.detector.lock().unwrap().hits.clear();
+        motion.flush_to(true, |segment, file| Ok(Some((segment, file))))?;
+        assert_eq!(motion.waiting.len(), 1);
+        assert!(motion.pending());
+        let mut saved = Vec::new();
+        motion.flush_to(true, |segment, file| {
+            saved.push((segment.start, file.as_raw_fd()));
+            Ok(None)
+        })?;
+        assert_eq!(saved, [(120., fd)]);
+        assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_backpressure_is_bounded_and_never_reports_a_clean_drain() -> Result<()> {
+        let mut clip = pending(0.)?;
+        clip.retry_since = Some(Instant::now() - WRITER_TIMEOUT);
+        let mut motion = Motion {
+            buffers: Buffers::default(),
+            detector: Arc::default(),
+            waiting: VecDeque::from([clip]),
+        };
+        let err = motion
+            .flush_to(true, |segment, file| Ok(Some((segment, file))))
+            .unwrap_err();
+        assert!(err.to_string().contains("backlog timed out"));
+        assert!(motion.pending());
+        for i in 1..MAX_WAITING {
+            motion.waiting.push_back(pending(i as f64)?);
+        }
+        let error = motion
+            .push(secs(50.), secs(10.), pending(50.)?.segment)
+            .unwrap_err();
+        assert!(error.to_string().contains("buffer full"));
+        assert_eq!(motion.waiting.len(), MAX_WAITING);
+        Ok(())
+    }
+
+    #[test]
+    fn exclusion_wins_and_edits_keep_prior_hits() {
+        let mut d = Detector::default();
+        let top = zones::Zone {
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 0.5,
+            exclude: false,
+        };
+        d.configure(Settings {
+            zones: vec![
+                top.clone(),
+                zones::Zone {
+                    w: 0.5,
+                    exclude: true,
+                    ..top
+                },
+            ],
+            ..Default::default()
+        });
+        let mut frame = vec![0; PIXELS];
+        for i in 0..3 {
+            frame[..80].fill(if i == 1 { 255 } else { 0 });
+            frame[PIXELS / 2..].fill(if i == 1 { 255 } else { 0 });
+            d.observe(&frame, secs(i as f64));
+        }
+        assert!(d.hits.is_empty());
+        frame[80..160].fill(255);
+        d.observe(&frame, secs(3.));
+        frame[80..160].fill(0);
+        d.observe(&frame, secs(4.));
+        d.configure(Settings::default());
+        assert_eq!(d.hits, [secs(4.)]);
+        assert_eq!(d.comparisons, 0);
+    }
+
+    #[test]
+    fn stream_breaks_reset_the_motion_test_without_losing_earned_hits() {
+        gst::init().unwrap();
+        let motion = synthetic();
+        let caps = stream::motion_caps(false);
+        let pipe = gst::parse_launch(&format!(
+            "videorate name=motion_rate drop-only=true ! {caps} ! \
+             videoscale ! videoconvert ! fakesink name=detector sync=false async=false",
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        Detector::attach(&pipe.by_name("detector").unwrap(), motion.detector.clone()).unwrap();
+        let pad = pipe
+            .by_name("motion_rate")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap();
+        pipe.set_state(gst::State::Playing).unwrap();
+        assert!(pad.send_event(gst::event::StreamStart::new("test")));
+        let caps = "video/x-raw,framerate=15/1,format=GRAY8,width=160,height=90"
+            .parse()
+            .unwrap();
+        assert!(pad.send_event(gst::event::Caps::new(&caps)));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        assert!(pad.send_event(gst::event::Segment::new(&segment)));
+        let frame = |second, value, flags| {
+            let mut buf = gst::Buffer::from_slice(vec![value as u8; PIXELS]);
+            let data = buf.get_mut().unwrap();
+            data.set_pts(gst::ClockTime::from_seconds(second));
+            data.set_flags(flags);
+            pad.chain(buf).unwrap();
+        };
+        let clean = gst::BufferFlags::empty();
+        frame(0, 0, clean);
+        frame(1, 255, clean);
+        frame(2, 0, clean);
+        assert!(motion.sample().is_some());
+
+        frame(3, 255, gst::BufferFlags::DISCONT);
+        assert!(motion.sample().is_none());
+        frame(4, 0, clean);
+        assert!(motion.sample().is_none());
+        frame(5, 255, clean);
+        assert!(motion.sample().is_some());
+
+        assert!(pad.send_event(gst::event::Gap::new(
+            gst::ClockTime::from_seconds(6),
+            gst::ClockTime::from_seconds(1),
+        )));
+        assert!(motion.sample().is_none());
+        assert_eq!(
+            motion.detector.lock().unwrap().analyzed_through,
+            Some(secs(5.))
+        );
+        frame(7, 0, clean);
+        frame(8, 255, clean);
+        assert!(motion.sample().is_none());
+        frame(9, 0, clean);
+        assert!(motion.sample().is_some());
+        frame(10, 255, gst::BufferFlags::GAP);
+        assert!(motion.sample().is_none());
+        pipe.set_state(gst::State::Null).unwrap();
+        assert_eq!(
+            motion.detector.lock().unwrap().analyzed_through,
+            Some(secs(9.))
+        );
+        assert_eq!(
+            motion.detector.lock().unwrap().hits,
+            [secs(2.), secs(5.), secs(9.)]
+        );
+    }
+
+    #[test]
+    fn movement_uses_running_time_even_with_a_nonzero_pts_origin() {
+        gst::init().unwrap();
+        let pad = gst::Pad::builder(gst::PadDirection::Sink).build();
+        pad.set_active(true).unwrap();
+        assert!(pad.send_event(gst::event::StreamStart::new("test")));
+        let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        segment.set_start(gst::ClockTime::from_seconds(400));
+        assert!(pad.send_event(gst::event::Segment::new(&segment)));
+        let mut detector = Detector::default();
+        for (second, value) in [(400, 10), (401, 150), (402, 10)] {
+            let mut buf = gst::Buffer::from_slice(vec![value as u8; PIXELS]);
+            buf.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_seconds(second));
+            detector.observe_buffer(&pad, &buf);
+        }
+        assert_eq!(detector.hits, [secs(2.0)]);
+        assert!(detector.overlaps(secs(0.), secs(10.)));
+        assert!(!detector.overlaps(secs(400.), secs(410.)));
+        for flag in [gst::BufferFlags::CORRUPTED, gst::BufferFlags::GAP] {
+            let mut buf = gst::Buffer::from_slice(vec![255u8; PIXELS]);
+            let frame = buf.get_mut().unwrap();
+            frame.set_pts(gst::ClockTime::from_seconds(403));
+            frame.set_flags(flag);
+            detector.observe_buffer(&pad, &buf);
+            assert_eq!(detector.comparisons, 0);
+            assert_eq!(detector.hits, [secs(2.0)]);
+        }
+        pad.set_active(false).unwrap();
+    }
+
+    #[test]
+    fn noise_is_ignored_and_a_moving_patch_keeps_pre_and_post_roll() {
+        let mut d = Detector::default();
+        let mut frame = vec![80; PIXELS];
+        d.observe(&frame, secs(0.));
+        frame.fill(85);
+        d.observe(&frame, secs(1.));
+        frame.fill(110);
+        d.observe(&frame, secs(2.));
+        d.observe(&frame, secs(3.));
+        assert!(d.hits.is_empty());
+        frame[100..170].fill(230);
+        d.observe(&frame, secs(19.));
+        frame[100..170].fill(110);
+        d.observe(&frame, secs(20.));
+        assert!(!d.overlaps(secs(1.), secs(14.9)));
+        assert!(d.overlaps(secs(5.), secs(15.)));
+        assert!(d.overlaps(secs(30.), secs(40.)));
+        assert!(!d.overlaps(secs(30.1), secs(40.)));
+    }
+}

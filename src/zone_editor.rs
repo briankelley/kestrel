@@ -1,0 +1,904 @@
+//! An editor on top of the existing wall feed. The camera continues to play at
+//! its original framing and the recorder only sees a new mask after Save.
+use crate::widgets::*;
+mod history;
+mod interaction;
+mod labels;
+mod preview;
+mod trail;
+use gtk::{cairo, gdk, gdk::keys::constants as key, prelude::*, Button, Label};
+use history::{Change, Slider};
+use interaction::{Corner, Drag, Tool};
+use kestrel_wall::activity::Probe;
+use kestrel_wall::zones::{self, SaveOutcome, Settings, Zone};
+use preview::{Layer, Preview};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
+
+type Point = (f64, f64);
+const EDIT_TIP: &str = "In Watch or Ignore, press Enter on the picture to add a centered zone.\nDrag a zone to move it or a corner to resize it.\nPage Up and Page Down select zones. Arrows move. Shift + arrows resize.\nDelete removes the selection. Esc cancels a drag or leaves Edit.";
+
+/// Install before the window shortcuts. One Escape should cancel a drag or
+/// clear the selection without auto-repeat also discarding the draft.
+pub fn guard_escape(window: &gtk::Window, panel: &gtk::Box) {
+    let held = Rc::new(Cell::new(false));
+    let down = held.clone();
+    let panel = panel.clone();
+    window.connect_key_press_event(move |_, event| {
+        if event.keyval() != key::Escape || (!down.get() && !panel.is_mapped()) {
+            return glib::Propagation::Proceed;
+        }
+        down.replace(true).into()
+    });
+    let down = held.clone();
+    window.connect_key_release_event(move |_, event| {
+        if event.keyval() == key::Escape {
+            down.set(false);
+        }
+        glib::Propagation::Proceed
+    });
+    window.connect_focus_out_event(move |_, _| {
+        held.set(false);
+        glib::Propagation::Proceed
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Frame {
+    left: f64,
+    top: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Frame {
+    fn fit((w, h): (i32, i32), aspect: f64) -> Option<Self> {
+        if w < 1 || h < 1 || !aspect.is_finite() || aspect <= 0. {
+            return None;
+        }
+        let (w, h) = (f64::from(w), f64::from(h));
+        let width = w.min(h * aspect);
+        let height = h.min(w / aspect);
+        Some(Self {
+            left: (w - width) / 2.,
+            top: (h - height) / 2.,
+            w: width,
+            h: height,
+        })
+    }
+
+    fn point(&self, (x, y): Point, clamp: bool) -> Option<Point> {
+        let x = (x - self.left) / self.w;
+        let y = (y - self.top) / self.h;
+        if !clamp && (!(0.0..=1.).contains(&x) || !(0.0..=1.).contains(&y)) {
+            return None;
+        }
+        Some((x.clamp(0., 1.), y.clamp(0., 1.)))
+    }
+}
+
+fn rect((x, y): Point, (u, v): Point, exclude: bool) -> Zone {
+    Zone {
+        x: x.min(u),
+        y: y.min(v),
+        w: (u - x).abs(),
+        h: (v - y).abs(),
+        exclude,
+    }
+}
+
+fn usable(z: &Zone) -> bool {
+    z.w >= 1. / zones::WIDTH as f64 && z.h >= 1. / zones::HEIGHT as f64
+}
+
+#[derive(Default)]
+struct Draft {
+    path: PathBuf,
+    original: Settings,
+    settings: Settings,
+    history: Vec<Change>,
+    slider: Slider,
+    drag: Option<Drag>,
+    selected: Option<usize>,
+    exclude: bool,
+    invalid_file: bool,
+    outcome: Option<SaveOutcome>,
+}
+
+impl Draft {
+    fn load(path: PathBuf) -> Self {
+        let loaded = zones::load(&path);
+        let invalid_file = loaded.is_err();
+        let settings = loaded.unwrap_or_default();
+        Self {
+            path,
+            original: settings.clone(),
+            settings,
+            invalid_file,
+            ..Self::default()
+        }
+    }
+
+    fn save(&mut self) -> anyhow::Result<SaveOutcome> {
+        anyhow::ensure!(!self.invalid_file, "Invalid motion settings file");
+        anyhow::ensure!(self.drag.is_none(), "Finish drawing the zone first");
+        let outcome = zones::save_checked(&self.path, &self.original, &self.settings)?;
+        self.outcome = Some(outcome);
+        if outcome == SaveOutcome::VisibleNotSynced {
+            // The rename already succeeded. A retry must compare against the
+            // newly visible settings and still detect another writer.
+            self.original.clone_from(&self.settings);
+        }
+        Ok(outcome)
+    }
+}
+
+pub struct Editor {
+    pub panel: gtk::Box,
+    pub surface: gtk::EventBox,
+    pub save: Button,
+    pub cancel: Button,
+    title: Label,
+    watch: Button,
+    ignore: Button,
+    edit: Button,
+    hint: Label,
+    undo: Button,
+    clear: Button,
+    summary: Label,
+    feedback: Label,
+    sensitivity: gtk::Scale,
+    controls: gtk::ScrolledWindow,
+    test: Preview,
+    draft: RefCell<Draft>,
+    cursor: Cell<Option<&'static str>>,
+    aspect: Cell<Option<f64>>,
+    sample: bool,
+}
+
+fn copy(text: &str, style: &str) -> Label {
+    let w = label(text, style);
+    w.set_xalign(0.);
+    w.set_line_wrap(true);
+    w.set_max_width_chars(30);
+    w
+}
+
+impl Editor {
+    pub fn new(sample: bool, motion: bool) -> Rc<Self> {
+        Self::build(sample, motion, None)
+    }
+
+    pub fn for_clip(practice: bool, motion: bool, next: &Button) -> Rc<Self> {
+        Self::build(practice, motion, Some(next))
+    }
+
+    fn build(sample: bool, motion: bool, next: Option<&Button>) -> Rc<Self> {
+        let surface = gtk::EventBox::new();
+        surface.set_visible_window(false);
+        surface.set_above_child(true);
+        surface.set_hexpand(true);
+        surface.set_vexpand(true);
+        surface.set_no_show_all(true);
+        surface.set_can_focus(true);
+        if let Some(accessible) = surface.accessible() {
+            accessible.set_description(EDIT_TIP);
+        }
+        surface.add_events(
+            gdk::EventMask::BUTTON_PRESS_MASK
+                | gdk::EventMask::BUTTON_RELEASE_MASK
+                | gdk::EventMask::POINTER_MOTION_MASK
+                | gdk::EventMask::SCROLL_MASK,
+        );
+        let panel = col(10);
+        class(&panel, "zone-panel");
+        let header = row(10);
+        let title = copy("", "zone-camera");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_single_line_mode(true);
+        let close = button("close", "", "Cancel and go back  (Esc)");
+        header.add(&label("Motion zones", "heading"));
+        spacer(&header);
+        if next.is_none() {
+            header.add(&close);
+        }
+        panel.add(&header);
+        panel.add(&title);
+        panel.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        // Keep actions and warnings reachable even at a short window height
+        // or with large desktop fonts. Only the tools can scroll.
+        let controls = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        // Wrap changing hints and coverage in the available width. Propagating
+        // their natural width can resize the picture and cancel an active drag.
+        controls.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        let body = col(10);
+        controls.add(&body);
+        panel.pack_start(&controls, true, true, 0);
+        let hint = copy("", "zone-copy");
+        body.add(&hint);
+        let tools = row(6);
+        tools.set_homogeneous(true);
+        let watch = Button::with_label("Watch");
+        watch.set_tooltip_text(Some(
+            "Drag anywhere to add an area to watch, even over another zone.",
+        ));
+        let ignore = Button::with_label("Ignore");
+        ignore.set_tooltip_text(Some(
+            "Drag anywhere to exclude movement, even inside a watched area.",
+        ));
+        let edit = Button::with_label("Edit");
+        edit.set_tooltip_text(Some(EDIT_TIP));
+        for b in [&watch, &ignore, &edit] {
+            class(b, "outline");
+            tools.add(b);
+        }
+        class(&ignore, "ignore");
+        body.add(&tools);
+        let summary = copy("", "footstrong");
+        body.add(&summary);
+        let actions = row(8);
+        let undo = button(
+            "undo",
+            "Undo",
+            "Undo last zone or sensitivity change  (Ctrl+Z)",
+        );
+        let clear = button("clear", "Clear all", "Restore full-frame detection");
+        actions.add(&undo);
+        spacer(&actions);
+        actions.add(&clear);
+        body.add(&actions);
+        body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let line = row(8);
+        line.add(&label("Sensitivity", "evtitle"));
+        spacer(&line);
+        let value = label("", "zone-camera");
+        line.add(&value);
+        body.add(&line);
+        let sensitivity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1., 100., 1.);
+        sensitivity.set_draw_value(false);
+        sensitivity.set_can_focus(true);
+        sensitivity.set_round_digits(0);
+        body.add(&sensitivity);
+        let explanation = copy("Higher values detect smaller changes.", "zone-copy");
+        body.add(&explanation);
+        sensitivity.set_tooltip_text(Some(
+            "Higher values detect smaller changes. Use ← and → to adjust.",
+        ));
+        let test = Preview::new(next, sample);
+        body.add(&test.panel);
+        body.pack_start(&col(0), true, true, 0);
+        let feedback = copy("", "zone-warning");
+
+        let description = copy(
+            if sample && next.is_some() {
+                "Practice only. Changes are discarded when you close."
+            } else if sample {
+                "Sample preview only. Live settings stay unchanged."
+            } else if motion {
+                "Saves take effect in a few seconds. Clips keep the full picture."
+            } else {
+                "Saved zones apply when motion recording is enabled."
+            },
+            "zone-copy",
+        );
+        body.add(&description);
+        panel.connect_size_allocate(move |panel, rect| {
+            let small = rect.height() < 600;
+            panel.set_spacing(if small { 6 } else { 10 });
+            body.set_spacing(if small { 6 } else { 10 });
+            explanation.set_visible(!small);
+            description.set_visible(!small || sample || !motion);
+            if small {
+                class(panel, "compact")
+            } else {
+                panel.style_context().remove_class("compact")
+            }
+        });
+        panel.add(&feedback);
+        let buttons = row(6);
+        let cancel = button(
+            "back",
+            if sample { "Back" } else { "Cancel" },
+            "Close without saving  (Esc)",
+        );
+        let save = button("check", "Save zones", "Apply to this camera  (Ctrl+S)");
+        for control in [
+            &close, &watch, &ignore, &edit, &undo, &clear, &cancel, &save,
+        ] {
+            control.set_can_focus(true);
+        }
+        class(&save, "primary");
+        buttons.add(&cancel);
+        spacer(&buttons);
+        if !sample {
+            buttons.add(&save);
+        }
+        panel.add(&buttons);
+        panel.show_all();
+        panel.hide();
+        panel.set_no_show_all(true);
+        let e = Rc::new(Self {
+            panel,
+            surface,
+            save,
+            cancel,
+            title,
+            watch,
+            ignore,
+            edit,
+            hint,
+            undo,
+            clear,
+            summary,
+            feedback,
+            sensitivity,
+            controls,
+            test,
+            draft: RefCell::new(Draft::default()),
+            cursor: Cell::new(None),
+            aspect: Cell::new(None),
+            sample,
+        });
+        let cancel = e.cancel.clone();
+        close.connect_clicked(move |_| cancel.emit_clicked());
+        for (button, tool) in [
+            (&e.watch, Tool::Watch),
+            (&e.ignore, Tool::Ignore),
+            (&e.edit, Tool::Edit),
+        ] {
+            let weak = Rc::downgrade(&e);
+            button.connect_clicked(move |_| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.draft.borrow_mut().choose(tool);
+                    editor.refresh();
+                    editor.surface.grab_focus();
+                }
+            });
+        }
+        e.connect_history(value);
+        let weak = Rc::downgrade(&e);
+        e.clear.connect_clicked(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                {
+                    let mut draft = editor.draft.borrow_mut();
+                    draft.remember();
+                    draft.selected = None;
+                    draft.drag = None;
+                    draft.settings.zones.clear();
+                }
+                editor.refresh();
+            }
+        });
+        e.connect_keys();
+        for (button, layer) in e
+            .test
+            .modes
+            .iter()
+            .zip([Layer::Off, Layer::Live, Layer::Trail])
+        {
+            let weak = Rc::downgrade(&e);
+            button.connect_clicked(move |_| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.test.choose(layer);
+                    editor.update_test();
+                    editor.surface.queue_draw();
+                }
+            });
+        }
+        let weak = Rc::downgrade(&e);
+        e.test.hold.connect_clicked(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.test.toggle_hold();
+                editor.update_test();
+            }
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_size_allocate(move |_, _| {
+            if let Some(editor) = weak.upgrade() {
+                if editor.draft.borrow_mut().cancel_resized(editor.frame()) {
+                    editor.refresh();
+                }
+            }
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_draw(move |_, cr| {
+            if let Some(editor) = weak.upgrade() {
+                if let Some(frame) = editor.frame() {
+                    editor.draw(cr, frame);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_button_press_event(move |_, event| {
+            if let Some(editor) = weak.upgrade() {
+                if event.event_type() == gdk::EventType::ButtonPress {
+                    editor.press(event.position(), event.button());
+                }
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_motion_notify_event(move |_, event| {
+            if let Some(editor) = weak.upgrade() {
+                if editor.draft.borrow().drag.is_some() {
+                    editor.drag(event.position(), false);
+                }
+                let name = editor.frame().and_then(|frame| {
+                    let point = frame.point(event.position(), false)?;
+                    editor.draft.borrow().cursor(frame, point)
+                });
+                if editor.cursor.replace(name) != name {
+                    if let Some(window) = event.window() {
+                        let cursor =
+                            name.and_then(|n| gdk::Cursor::from_name(&window.display(), n));
+                        window.set_cursor(cursor.as_ref());
+                    }
+                }
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_button_release_event(move |_, event| {
+            if let Some(editor) = weak.upgrade() {
+                if event.button() == 1 {
+                    editor.drag(event.position(), true);
+                }
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&e);
+        e.surface.connect_grab_broken_event(move |_, event| {
+            // A menu or window switch can take the pointer grab. In that case
+            // GTK may never deliver the matching release to this surface.
+            if let Some(editor) = weak.upgrade() {
+                if !event.is_keyboard() && editor.draft.borrow_mut().drag.take().is_some() {
+                    editor.refresh();
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        e
+    }
+
+    pub fn open(&self, name: &str, path: PathBuf, probe: Option<Probe>, aspect: Option<f64>) {
+        let draft = Draft::load(path);
+        self.test.start(probe, &draft.original);
+        self.begin(name, draft, aspect);
+    }
+
+    pub fn recorded<'a>(
+        &self,
+        name: &str,
+        path: Option<PathBuf>,
+        samples: impl Iterator<Item = &'a kestrel_wall::changes::Sample>,
+    ) {
+        let draft = path.map(Draft::load).unwrap_or_default();
+        self.test.recorded(samples, &draft.original);
+        self.begin(name, draft, None);
+    }
+
+    pub fn replay_frame(&self, aspect: f64, sample: Option<kestrel_wall::changes::Sample>) {
+        self.test.show_sample(sample);
+        self.set_aspect(Some(aspect));
+        self.update_test();
+        self.surface.queue_draw();
+    }
+
+    pub fn draft_mask(&self) -> kestrel_wall::changes::CompiledMask {
+        kestrel_wall::changes::CompiledMask::new(&self.draft.borrow().preview())
+    }
+
+    pub fn paint_still(&self, cr: &cairo::Context, image: &gtk::gdk_pixbuf::Pixbuf) {
+        let Some(frame) = self.frame() else { return };
+        let _ = cr.save();
+        cr.translate(frame.left, frame.top);
+        cr.scale(
+            frame.w / f64::from(image.width()),
+            frame.h / f64::from(image.height()),
+        );
+        cr.set_source_pixbuf(image, 0., 0.);
+        let _ = cr.paint();
+        let _ = cr.restore();
+    }
+
+    fn begin(&self, name: &str, draft: Draft, aspect: Option<f64>) {
+        let sensitivity = draft.settings.sensitivity;
+        *self.draft.borrow_mut() = draft;
+        self.title.set_text(name);
+        if !self.sample {
+            self.cancel.set_label("Cancel");
+            self.cancel
+                .set_tooltip_text(Some("Close without saving  (Esc)"));
+        }
+        self.sensitivity.set_value(sensitivity as f64);
+        self.aspect.set(aspect);
+        self.controls.vadjustment().set_value(0.);
+        self.panel.show();
+        self.surface.show();
+        self.cursor.set(None);
+        self.refresh();
+        self.surface.grab_focus();
+    }
+
+    pub fn close(&self) {
+        self.test.stop();
+        self.panel.hide();
+        self.surface.hide();
+        self.aspect.set(None);
+        *self.draft.borrow_mut() = Draft::default();
+    }
+
+    pub fn escape(&self) -> bool {
+        if self.cancel_slider() {
+            return true;
+        }
+        let handled = self.draft.borrow_mut().cancel_interaction();
+        if handled {
+            self.refresh();
+        }
+        handled
+    }
+
+    pub fn commit(&self) -> bool {
+        let mut d = self.draft.borrow_mut();
+        if self.sample || d.invalid_file || d.drag.is_some() {
+            return false;
+        }
+        if let Err(error) = d.settings.validate() {
+            self.feedback.set_text(&error.to_string());
+            self.feedback.show();
+            return false;
+        }
+        let result = d.save();
+        drop(d);
+        match result {
+            Ok(SaveOutcome::Saved) => true,
+            Ok(outcome) => {
+                if outcome == SaveOutcome::VisibleNotSynced {
+                    self.cancel.set_label("Close");
+                    self.cancel
+                        .set_tooltip_text(Some("Close this editor  (Esc)"));
+                }
+                self.refresh();
+                false
+            }
+            Err(_) => {
+                self.feedback
+                    .set_text("Could not save zones. Check the settings directory.");
+                self.feedback.show();
+                false
+            }
+        }
+    }
+
+    pub fn set_aspect(&self, aspect: Option<f64>) {
+        if self.aspect.replace(aspect) != aspect {
+            self.draft.borrow_mut().drag = None;
+            self.refresh();
+        }
+        if self.test.poll() {
+            self.update_test();
+        }
+    }
+
+    fn update_test(&self) {
+        self.test
+            .score(&self.draft.borrow().preview(), self.aspect.get().is_some());
+        if self.test.marking() {
+            self.surface.queue_draw();
+        }
+    }
+
+    fn frame(&self) -> Option<Frame> {
+        Frame::fit(
+            (
+                self.surface.allocated_width(),
+                self.surface.allocated_height(),
+            ),
+            self.aspect.get()?,
+        )
+    }
+
+    fn connect_keys(self: &Rc<Self>) {
+        // GTK can activate a held tool button before key-up. Track Enter
+        // through the focus transfer so auto-repeat can't draw a new zone.
+        let held = Rc::new(Cell::new(false));
+        let picture = self.surface.upcast_ref::<gtk::Widget>();
+        for widget in [
+            picture,
+            self.watch.upcast_ref(),
+            self.ignore.upcast_ref(),
+            self.edit.upcast_ref(),
+        ] {
+            let weak = Rc::downgrade(self);
+            let on_picture = widget == picture;
+            let down = held.clone();
+            widget.connect_key_press_event(move |_, event| {
+                let repeat =
+                    matches!(event.keyval(), key::Return | key::KP_Enter) && down.replace(true);
+                (on_picture && (repeat || weak.upgrade().is_some_and(|editor| editor.key(event))))
+                    .into()
+            });
+            let down = held.clone();
+            widget.connect_key_release_event(move |_, event| {
+                if matches!(event.keyval(), key::Return | key::KP_Enter) {
+                    down.set(false);
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        self.surface.connect_focus_out_event(move |_, _| {
+            held.set(false);
+            glib::Propagation::Proceed
+        });
+    }
+
+    fn key(&self, event: &gdk::EventKey) -> bool {
+        if event
+            .state()
+            .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::MOD1_MASK)
+        {
+            return false;
+        }
+        let k = event.keyval();
+        let mut d = self.draft.borrow_mut();
+        match k {
+            key::Return | key::KP_Enter => {
+                if event
+                    .state()
+                    .intersects(gtk::accelerator_get_default_mod_mask())
+                {
+                    return false;
+                }
+                if self.frame().is_none() || !d.add_centered() {
+                    return true;
+                }
+            }
+            key::Page_Up | key::Page_Down => d.cycle(k == key::Page_Down),
+            _ if d.selected.is_none() => return false,
+            key::Delete | key::KP_Delete => {
+                if let Some(i) = d.selected {
+                    d.remove(i);
+                }
+            }
+            _ => {
+                let (dx, dy) = match k {
+                    key::Left => (-1, 0),
+                    key::Right => (1, 0),
+                    key::Up => (0, -1),
+                    key::Down => (0, 1),
+                    _ => return false,
+                };
+                d.nudge(
+                    dx,
+                    dy,
+                    event.state().contains(gdk::ModifierType::SHIFT_MASK),
+                );
+            }
+        }
+        drop(d);
+        self.refresh();
+        true
+    }
+
+    fn refresh(&self) {
+        let d = self.draft.borrow();
+        let zones = &d.settings.zones;
+        let tool = d.tool();
+        active(&self.watch, tool == Tool::Watch);
+        active(&self.ignore, tool == Tool::Ignore);
+        active(&self.edit, tool == Tool::Edit);
+        self.edit.set_sensitive(!zones.is_empty());
+        self.hint.set_text(if d.drag.is_some() {
+            "Release to finish. Press Esc to cancel this change."
+        } else if tool == Tool::Edit {
+            "Drag or use arrows to move. Pull a corner or use Shift + arrows to resize."
+        } else {
+            "Drag to draw or press Enter on the picture. Click to edit. Right-click to remove."
+        });
+        if let Some(accessible) = self.surface.accessible() {
+            let name = if let Some(i) = d.selected {
+                let kind = if zones[i].exclude { "Ignore" } else { "Watch" };
+                format!("{kind} zone {} of {}", i + 1, zones.len())
+            } else {
+                format!("Motion zones, {} drawn", zones.len())
+            };
+            accessible.set_name(&name);
+        }
+        let coverage = self.update_summary(&d.settings);
+        self.update_undo();
+        self.clear
+            .set_sensitive(d.drag.is_none() && !zones.is_empty());
+        let warning = if d.invalid_file {
+            "The saved file is unreadable. It will be preserved."
+        } else if self.aspect.get().is_none() {
+            "Waiting for the camera image…"
+        } else if coverage == 0. {
+            "Leave some of the picture active."
+        } else {
+            ""
+        };
+        self.feedback.set_text(match (warning, d.outcome) {
+            ("", Some(SaveOutcome::VisibleNotSynced)) =>
+                "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry.",
+            ("", Some(SaveOutcome::Conflict)) =>
+                "Another save is in progress or the settings changed. Try Save again. If this persists, reopen Motion zones to reload.",
+            _ => warning
+        });
+        self.feedback.set_visible(!self.feedback.text().is_empty());
+        self.save
+            .set_sensitive(!self.sample && d.drag.is_none() && warning.is_empty());
+        self.update_test();
+        self.surface.queue_draw();
+    }
+
+    fn update_summary(&self, settings: &Settings) -> f64 {
+        let zones = &settings.zones;
+        let included = zones.iter().filter(|z| !z.exclude).count();
+        let coverage = settings.mask().into_iter().filter(|p| *p).count() as f64
+            / (zones::WIDTH * zones::HEIGHT) as f64
+            * 100.;
+        let desc = if zones.is_empty() {
+            "Watching the full frame".to_string()
+        } else {
+            format!(
+                "{included} watch · {} ignore · {coverage:.1}% active",
+                zones.len() - included
+            )
+        };
+        if self.summary.text().as_str() != desc {
+            self.summary.set_text(&desc);
+        }
+        coverage
+    }
+
+    fn press(&self, pos: Point, button: u32) {
+        let Some(f) = self.frame() else { return };
+        let Some(point) = f.point(pos, false) else {
+            return;
+        };
+        self.surface.grab_focus();
+        self.draft.borrow_mut().press(f, point, button);
+        self.refresh();
+    }
+
+    fn drag(&self, pos: Point, finish: bool) {
+        let Some(f) = self.frame() else { return };
+        let Some(point) = f.point(pos, true) else {
+            return;
+        };
+        self.draft.borrow_mut().drag_to(f, point, finish);
+        if finish {
+            self.refresh();
+        } else {
+            let d = self.draft.borrow();
+            let draft = d.preview();
+            self.update_summary(&draft);
+            self.test.score(&draft, true);
+            self.surface.queue_draw();
+        }
+    }
+
+    fn draw(&self, cr: &cairo::Context, f: Frame) {
+        let d = self.draft.borrow();
+        let _ = cr.save();
+        cr.translate(f.left, f.top);
+        cr.rectangle(0., 0., f.w, f.h);
+        cr.clip();
+        let draft = d.preview();
+        self.test.draw(cr, f, &draft);
+        for z in &draft.zones {
+            let (r, g, b) = labels::color(z);
+            let (x, y, w, h) = (f.w * z.x, f.h * z.y, f.w * z.w, f.h * z.h);
+            cr.rectangle(x, y, w, h);
+            cr.set_source_rgba(r, g, b, 0.18);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(0., 0., 0., 0.55);
+            cr.set_line_width(4.);
+            let _ = cr.stroke_preserve();
+            if z.exclude {
+                cr.set_dash(&[7., 4.], 0.);
+            }
+            cr.set_source_rgb(r, g, b);
+            cr.set_line_width(2.);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.);
+        }
+        labels::draw(cr, f, &draft.zones, d.selected);
+        if let Some(i) = d.selected {
+            let zone = &draft.zones[i];
+            for corner in Corner::ALL {
+                let (x, y, half) = corner.handle(zone, f);
+                cr.rectangle(x - half, y - half, half * 2., half * 2.);
+                cr.set_source_rgb(0.98, 1., 1.);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(0.03, 0.06, 0.08, 0.96);
+                cr.set_line_width(1.5);
+                let _ = cr.stroke();
+            }
+        }
+        let _ = cr.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drag_can_be_scored_without_committing_the_zone() {
+        let mut draft = Draft::default();
+        let f = Frame::fit((800, 450), 16. / 9.).unwrap();
+        draft.press(f, (0., 0.), 1);
+        draft.drag_to(f, (0.5, 1.), false);
+        let mut sample = kestrel_wall::changes::Sample::default();
+        sample.current[..10].fill(255);
+        sample.previous = sample.current;
+        assert!(sample.score(&draft.preview()).triggered);
+        draft.choose(Tool::Ignore);
+        draft.press(f, (0., 0.), 1);
+        draft.drag_to(f, (0.5, 1.), false);
+        assert!(!sample.score(&draft.preview()).triggered);
+        assert!(draft.settings.zones.is_empty());
+        draft.drag_to(f, (0.0001, 0.0001), false);
+        assert!(draft.preview().zones.is_empty());
+    }
+    #[test]
+    fn a_busy_save_preserves_the_draft_and_can_be_retried() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("zones/gate.toml");
+        let mut draft = Draft::load(path.clone());
+        assert_eq!(draft.save()?, SaveOutcome::Saved);
+        draft.settings.sensitivity = 79;
+        draft.press(Frame::fit((800, 450), 16. / 9.).unwrap(), (0., 0.), 1);
+        assert!(draft.save().is_err());
+        draft.drag = None;
+        let lock = std::fs::File::open(path.parent().unwrap())?;
+        lock.lock()?;
+        assert_eq!(draft.save()?, SaveOutcome::Conflict);
+        assert_eq!(zones::load(&path)?, draft.original);
+        drop(lock);
+        assert_eq!(draft.save()?, SaveOutcome::Saved);
+        assert_eq!(zones::load(&path)?.sensitivity, 79);
+        Ok(())
+    }
+
+    #[test]
+    fn old_drafts_cannot_replace_changes_from_another_editor() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("zones/gate.toml");
+        let mut first = Draft::load(path.clone());
+        let mut other = Draft::load(path.clone());
+        first.settings.sensitivity = 24;
+        other.settings.sensitivity = 75;
+        assert_eq!(other.save()?, SaveOutcome::Saved);
+        assert_eq!(first.save()?, SaveOutcome::Conflict);
+        assert_eq!(zones::load(&path)?, other.settings);
+        let mut reopened = Draft::load(path.clone());
+        assert_eq!(reopened.original, other.settings);
+        reopened.settings.sensitivity = 60;
+        assert_eq!(reopened.save()?, SaveOutcome::Saved);
+        assert_eq!(first.save()?, SaveOutcome::Conflict);
+        assert_eq!(zones::load(&path)?, reopened.settings);
+        Ok(())
+    }
+
+    #[test]
+    fn bars_are_outside_the_editor_and_drags_clamp_to_the_picture() {
+        let f = Frame::fit((1000, 800), 2.).unwrap();
+        assert!(f.point((500., 149.), false).is_none());
+        assert_eq!(f.point((250., 150.), false), Some((0.25, 0.)));
+        assert_eq!(f.point((1100., 751.), true), Some((1., 1.)));
+        let f = Frame::fit((1000, 500), 1.).unwrap();
+        assert!(f.point((249., 300.), false).is_none());
+        assert_eq!(f.point((250., 250.), false), Some((0., 0.5)));
+        let z = rect((0.75, 1.), (0., 0.5), true);
+        assert_eq!((z.x, z.y, z.w, z.h), (0., 0.5, 0.75, 0.5));
+        assert!(z.exclude);
+    }
+}

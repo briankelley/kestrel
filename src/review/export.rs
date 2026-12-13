@@ -1,0 +1,1212 @@
+//! The copy worker owns a fixed local selection. Original clips are copied
+//! verbatim. A still request decodes one picture from a verified recording.
+mod still;
+use crate::model::{Archive, Clip, Config};
+use kestrel_wall::RECORDING_RESERVE_BYTES;
+use nix::{
+    errno::Errno,
+    fcntl::{
+        openat, openat2, renameat2, AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, AT_FDCWD,
+    },
+    sys::{
+        stat::{fstatat, mkdirat, Mode},
+        statvfs::fstatvfs,
+    },
+    unistd::{unlinkat, Uid, UnlinkatFlags},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    thread::{self, JoinHandle},
+};
+use still::Still;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const CANCELLED: &str = "Copy cancelled";
+const SOURCE: &str = "The recording changed or expired. Refresh the archive and try again.";
+const DESTINATION: &str = "Choose a writable local folder without symbolic links.";
+const PRIVATE: &str = "Choose a folder outside the recording and configuration folders.";
+const WRITE: &str = "Could not save the copy. Check the destination and available space.";
+const SPACE: &str = "There is not enough free space for this copy.";
+const INVALID: &str = "Choose an available recording to copy.";
+const EXISTS: &str = "A copy already exists. Choose another folder.";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Status {
+    Copying { copied: u64, total: u64 },
+    Complete(PathBuf),
+    SavedUnsynced(PathBuf),
+    CleanupFailed(Option<PathBuf>),
+    Cancelled,
+    Failed(&'static str),
+}
+
+#[derive(Default)]
+struct Control {
+    cancelled: AtomicBool,
+    copied: AtomicU64,
+    result: OnceLock<Status>,
+    #[cfg(test)]
+    available: Option<fn(&Control, &File, usize) -> u64>,
+}
+
+impl Control {
+    fn check(&self) -> Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            Err(CANCELLED)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// A detached worker still owns its slot until all staging cleanup finishes.
+static BUSY: AtomicBool = AtomicBool::new(false);
+struct Permit;
+impl Drop for Permit {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub(super) struct Selection {
+    pub clips: Vec<Clip>,
+    // Offset within the sole selected clip and whether it was frame-stepped.
+    pub frame: Option<(f64, bool)>,
+}
+
+pub(super) struct Job {
+    pub still: bool,
+    total: u64,
+    control: Arc<Control>,
+    worker: JoinHandle<()>,
+}
+
+impl Job {
+    pub(super) fn start(
+        cfg: &Config,
+        config_path: &Path,
+        native: bool,
+        camera: usize,
+        selection: Selection,
+        destination: PathBuf,
+    ) -> Result<Self> {
+        let mut request = Request::new(
+            cfg,
+            config_path,
+            native,
+            camera,
+            selection.clips,
+            destination,
+        )?;
+        if let Some((offset, exact)) = selection.frame {
+            request.select_frame(&cfg.camera[camera], offset, exact)?;
+        }
+        Self::launch(request, Control::default())
+    }
+
+    fn launch(request: Request, control: Control) -> Result<Self> {
+        if BUSY.swap(true, Ordering::Acquire) {
+            return Err("A copy is already in progress.");
+        }
+        let permit = Permit;
+        let total = request.total;
+        let still = request.still.is_some();
+        let control = Arc::new(control);
+        let worker_control = control.clone();
+        let worker = thread::Builder::new()
+            .name("save-copy".into())
+            .spawn(move || {
+                let _permit = permit;
+                let status = match request.save(&worker_control) {
+                    Ok(status) => status,
+                    Err(CANCELLED) => Status::Cancelled,
+                    Err(message) => Status::Failed(message),
+                };
+                let _ = worker_control.result.set(status);
+            })
+            .map_err(|_| "Could not start the copy.")?;
+        Ok(Self {
+            still,
+            total,
+            control,
+            worker,
+        })
+    }
+
+    pub(super) fn status(&self) -> Status {
+        if self.worker.is_finished() {
+            self.control
+                .result
+                .get()
+                .cloned()
+                .unwrap_or(Status::Failed("The copy stopped unexpectedly."))
+        } else {
+            Status::Copying {
+                copied: self.control.copied.load(Ordering::Relaxed),
+                total: self.total,
+            }
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.control.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[derive(Clone)]
+struct Request {
+    still: Option<Still>,
+    config: Config,
+    config_path: PathBuf,
+    native: bool,
+    id: String,
+    clips: Vec<Clip>,
+    destination: PathBuf,
+    total: u64,
+}
+
+impl Request {
+    fn new(
+        cfg: &Config,
+        config_path: &Path,
+        native: bool,
+        camera: usize,
+        clips: Vec<Clip>,
+        destination: PathBuf,
+    ) -> Result<Self> {
+        let id = &cfg.camera.get(camera).ok_or(INVALID)?.id;
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || clips.is_empty()
+            || clips.len() > 999_999
+            || clips.windows(2).any(|pair| pair[0].start > pair[1].start)
+        {
+            return Err(INVALID);
+        }
+        let total = clips.iter().try_fold(0_u64, |sum, clip| {
+            let bytes = clip.metadata().len();
+            if bytes == 0
+                || !clip.start.is_finite()
+                || !clip.end.is_finite()
+                || clip.start >= clip.end
+            {
+                return Err(INVALID);
+            }
+            sum.checked_add(bytes).ok_or(INVALID)
+        })?;
+
+        // Construct the reader's config explicitly so that logins and camera
+        // URLs are never copied into the thread's input.
+        let config = Config {
+            camera: Vec::new(),
+            username: String::new(),
+            password: String::new(),
+            allow_insecure_rtsp: false,
+            archive_db: cfg.archive_db.clone(),
+            store: cfg.store.clone(),
+            store_uuid: cfg.store_uuid.clone(),
+            motion_only: cfg.motion_only,
+            retention_hours: None,
+            thumbnails: cfg.thumbnails.clone(),
+            recordings: cfg.recordings.clone(),
+        };
+        Ok(Self {
+            still: None,
+            config,
+            config_path: config_path.to_owned(),
+            native,
+            id: id.clone(),
+            clips,
+            destination,
+            total,
+        })
+    }
+
+    fn select_frame(
+        &mut self,
+        camera: &crate::model::Camera,
+        offset: f64,
+        exact: bool,
+    ) -> Result<()> {
+        let [clip] = self.clips.as_slice() else {
+            return Err(INVALID);
+        };
+        if offset >= clip.end - clip.start {
+            return Err(INVALID);
+        }
+        self.still = Some(Still::new(camera, offset, exact)?);
+        self.total = still::MAX_BYTES;
+        Ok(())
+    }
+
+    fn archive(&self) -> Result<Archive> {
+        if self.native {
+            Archive::motion_reader(&self.config)
+        } else {
+            Archive::imported_reader(&self.config)
+        }
+        .map_err(|_| SOURCE)
+    }
+
+    fn parent(&self) -> Result<File> {
+        let path = &self.destination;
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(DESTINATION);
+        }
+        let how = OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let dir = File::from(openat2(AT_FDCWD, path, how).map_err(|_| DESTINATION)?);
+        let config = self.config_path.canonicalize().map_err(|_| PRIVATE)?;
+        let parent = config.parent().ok_or(PRIVATE)?;
+        // A loose cameras.toml need not prevent saving in a sibling folder.
+        // Keep dedicated configuration trees and private sidecars off limits.
+        let dedicated = parent.file_name().is_some_and(|name| {
+            [".config", "config", "kestrel", ".kestrel", ".secrets"]
+                .iter()
+                .any(|&n| name == n)
+        });
+        if path == parent
+            || (dedicated && path.starts_with(parent))
+            || path.starts_with(glib::user_config_dir())
+            || path.starts_with(glib::home_dir().join(".secrets"))
+        {
+            return Err(PRIVATE);
+        }
+        for suffix in [".motion-zones", ".web-access", ".web-keys"] {
+            let mut sidecar = config.as_os_str().to_owned();
+            sidecar.push(suffix);
+            if path.starts_with(sidecar) {
+                return Err(PRIVATE);
+            }
+        }
+        let cfg = &self.config;
+        for root in [&cfg.store, &cfg.recordings, &cfg.thumbnails]
+            .into_iter()
+            .flatten()
+        {
+            match root.canonicalize() {
+                Ok(real) if path.starts_with(&real) => return Err(PRIVATE),
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(PRIVATE),
+            }
+        }
+        let info = dir.metadata().map_err(|_| DESTINATION)?;
+        // Other accounts must not be able to rename a stage in a public folder.
+        if !trusted_parent(info.uid(), info.mode()) {
+            return Err("Choose a folder you own where other users cannot rename files.");
+        }
+        Ok(dir)
+    }
+
+    fn reserve(&self, parent: &File) -> Result<u64> {
+        let Some(store) = self.config.store.as_ref() else {
+            return Ok(0);
+        };
+        // UUID verifies the configured mount. The recording reserve applies
+        // on *any* shared device, including an ordinary home filesystem.
+        let dest = parent.metadata().map_err(|_| DESTINATION)?.dev();
+        match store.metadata() {
+            Ok(m) if m.dev() != dest => Ok(0),
+            // Do not spend the reserve if the store went away mid-copy.
+            _ => Ok(RECORDING_RESERVE_BYTES),
+        }
+    }
+
+    fn save(&self, control: &Control) -> Result<Status> {
+        control.check()?;
+        let archive = self.archive()?;
+        let parent = self.parent()?;
+        let start = self.clips[0].start;
+        let (first, suffix) = match self.still {
+            Some(frame) => (still::timestamp(start + frame.offset)?, "-frame"),
+            None => (utc(start)?, ""),
+        };
+        let slug = &self.id[..self.id.len().min(64)];
+        let folder = format!("Kestrel-{slug}-{}{suffix}", first.replace(':', "-"));
+        // Avoid recopying a long selection when the name is taken. Atomic
+        // no-replace rename below is authoritative if another writer races us.
+        match fstatat(&parent, folder.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(EXISTS),
+            Err(Errno::ENOENT) => (),
+            Err(_) => return Err(DESTINATION),
+        }
+        let reserve = self.reserve(&parent)?;
+        control.space(&parent, self.total, self.clips.len(), reserve)?;
+        let mut stage = Stage::new(parent)?;
+        let outcome = self.write_bundle(control, &archive, &mut stage, reserve, &folder);
+        if outcome.is_err() && !stage.cleanup() {
+            return Ok(Status::CleanupFailed(stage.location()));
+        }
+        outcome
+    }
+
+    fn write_bundle(
+        &self,
+        control: &Control,
+        archive: &Archive,
+        stage: &mut Stage,
+        reserve: u64,
+        folder: &str,
+    ) -> Result<Status> {
+        if let Some(still) = self.still {
+            let clip = &self.clips[0];
+            still.write(
+                &source(archive, clip)?,
+                control,
+                stage,
+                &self.id,
+                clip.start,
+            )?;
+        } else {
+            self.write_clips(control, archive, stage, reserve)?;
+        }
+        stage.dir.sync_all().map_err(|_| WRITE)?;
+        self.publish(control, archive, stage, folder)
+    }
+
+    fn write_clips(
+        &self,
+        control: &Control,
+        archive: &Archive,
+        stage: &mut Stage,
+        reserve: u64,
+    ) -> Result<()> {
+        let mut index = stage.create("index.txt")?;
+        writeln!(
+            index,
+            "Kestrel original recordings\nCamera ID  {}\nClips  {}\nAll times in UTC",
+            self.id,
+            self.clips.len()
+        )
+        .map_err(|_| WRITE)?;
+        let mut buffer = vec![0_u8; 256 * 1024];
+        let mut through = self.clips[0].start;
+        for (n, clip) in self.clips.iter().enumerate() {
+            control.check()?;
+            if n != 0 {
+                let remaining = self.total - control.copied.load(Ordering::Relaxed);
+                control.space(&stage.dir, remaining, self.clips.len() - n, reserve)?;
+            }
+            let name = filename(n);
+            let mut input = source(archive, clip)?;
+            let mut output = stage.create(&name)?;
+            let bytes = clip.metadata().len();
+            let digest = copy_clip(
+                &mut input,
+                &mut output,
+                &mut buffer,
+                bytes,
+                control,
+                reserve,
+            )?;
+            if clip.start > through {
+                writeln!(
+                    index,
+                    "\nGap  {} to {}  ({:.9} seconds)",
+                    utc(through)?,
+                    utc(clip.start)?,
+                    clip.start - through
+                )
+                .map_err(|_| WRITE)?;
+            } else if clip.start < through {
+                writeln!(
+                    index,
+                    "\nOverlap  {} to {}",
+                    utc(clip.start)?,
+                    utc(through.min(clip.end))?
+                )
+                .map_err(|_| WRITE)?;
+            }
+            through = through.max(clip.end);
+            writeln!(
+                index,
+                "\n{name}\nStart  {}\nEnd    {}\nBytes  {bytes}\nSHA-256  {digest}",
+                utc(clip.start)?,
+                utc(clip.end)?
+            )
+            .map_err(|_| WRITE)?;
+        }
+        index.sync_all().map_err(|_| WRITE)
+    }
+
+    fn publish(
+        &self,
+        control: &Control,
+        archive: &Archive,
+        stage: &mut Stage,
+        folder: &str,
+    ) -> Result<Status> {
+        // Retention can retire an earlier file while we copy a later one.
+        // Check every identity and journal row again before making the bundle visible.
+        control.check()?;
+        let current = self.archive()?;
+        if !archive.same_archive(&current) {
+            return Err(SOURCE);
+        }
+        for clip in &self.clips {
+            control.check()?;
+            source(&current, clip)?;
+        }
+        if !same(&self.parent()?, &stage.parent) || !stage.in_place() {
+            return Err(DESTINATION);
+        }
+        control.check()?;
+        control.space(&stage.dir, 0, 0, self.reserve(&stage.dir)?)?;
+        stage.publish(folder, control)?;
+        let path = self.destination.join(folder);
+        Ok(if stage.parent.sync_all().is_ok() {
+            Status::Complete(path)
+        } else {
+            Status::SavedUnsynced(path)
+        })
+    }
+}
+
+fn source(archive: &Archive, clip: &Clip) -> Result<File> {
+    let file = archive.open_clip(clip).map_err(|_| SOURCE)?;
+    let now = file.metadata().map_err(|_| SOURCE)?;
+    let was = clip.metadata();
+    if (now.ctime(), now.ctime_nsec()) != (was.ctime(), was.ctime_nsec()) {
+        return Err(SOURCE);
+    }
+    Ok(file)
+}
+
+fn copy_clip(
+    input: &mut File,
+    output: &mut File,
+    buffer: &mut [u8],
+    mut left: u64,
+    control: &Control,
+    reserve: u64,
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut since_check = 0;
+    while left != 0 {
+        control.check()?;
+        if reserve != 0 && since_check >= 8 << 20 {
+            control.space(output, left, 1, reserve)?;
+            since_check = 0;
+        }
+        let n = left.min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..n]).map_err(|_| SOURCE)?;
+        output.write_all(&buffer[..n]).map_err(|_| WRITE)?;
+        hash.update(&buffer[..n]);
+        control.copied.fetch_add(n as u64, Ordering::Relaxed);
+        left -= n as u64;
+        since_check += n;
+    }
+    if input.read(&mut [0]).map_err(|_| SOURCE)? != 0 {
+        return Err(SOURCE);
+    }
+    control.check()?;
+    output.sync_all().map_err(|_| WRITE)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn utc(seconds: f64) -> Result<String> {
+    let nanos = (seconds.fract().abs() * 1e9).round() as i64;
+    let nanos = if seconds < 0.0 { -nanos } else { nanos };
+    let secs = (seconds as i64)
+        .checked_add(nanos.div_euclid(1_000_000_000))
+        .ok_or(INVALID)?;
+    let time = glib::DateTime::from_unix_utc(secs)
+        .and_then(|d| d.format("%Y-%m-%dT%H:%M:%S"))
+        .map_err(|_| INVALID)?;
+    Ok(format!("{time}.{:09}Z", nanos.rem_euclid(1_000_000_000)))
+}
+
+fn filename(index: usize) -> String {
+    format!("{:06}.mp4", index + 1)
+}
+
+impl Control {
+    fn space(&self, dir: &File, bytes: u64, files: usize, reserve: u64) -> Result<()> {
+        let stats = fstatvfs(dir).map_err(|_| DESTINATION)?;
+        let available = stats
+            .blocks_available()
+            .saturating_mul(stats.fragment_size());
+        #[cfg(test)]
+        let available = self
+            .available
+            .map_or(available, |read| read(self, dir, files));
+        // Allow for the index, the last partial block of each file and some
+        // headroom. Quota and write failures still abort the entire copy.
+        let overhead = (16 << 20) + files as u64 * (stats.fragment_size() + 512);
+        if bytes
+            .checked_add(overhead)
+            .and_then(|n| n.checked_add(reserve))
+            .is_none_or(|n| n > available)
+        {
+            return Err(SPACE);
+        }
+        Ok(())
+    }
+}
+
+fn trusted_parent(owner: u32, mode: u32) -> bool {
+    // Sticky directories prevent other writers from moving our entries,
+    // except for the directory owner. Trust only root and this account.
+    (owner == Uid::effective().as_raw() || owner == 0) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+}
+
+fn same(left: &File, right: &File) -> bool {
+    matches!((left.metadata(), right.metadata()), (Ok(a), Ok(b)) if (a.dev(),a.ino()) == (b.dev(), b.ino()))
+}
+
+// Hold both directory descriptors through publication. All generated names
+// have a single component. Never remove a replacement directory recursively.
+struct Stage {
+    parent: File,
+    name: String,
+    dir: File,
+    created: Vec<(String, u64, u64)>,
+    finished: bool,
+}
+
+impl Stage {
+    fn open(parent: &File, name: &str) -> Result<File> {
+        let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        Ok(File::from(
+            openat(parent, name, flags, Mode::empty()).map_err(|_| DESTINATION)?,
+        ))
+    }
+
+    fn new(parent: File) -> Result<Self> {
+        Self::create_directory(parent, Self::open)
+    }
+
+    fn create_directory(
+        parent: File,
+        open: impl FnOnce(&File, &str) -> Result<File>,
+    ) -> Result<Self> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| WRITE)?;
+        let name = format!(".kestrel-{:032x}.partial", u128::from_be_bytes(random));
+        mkdirat(&parent, name.as_str(), Mode::S_IRWXU).map_err(|_| DESTINATION)?;
+        let identity = || {
+            let info = fstatat(&parent, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
+            Some((info.st_dev, info.st_ino))
+        };
+        let created = identity().ok_or(DESTINATION)?;
+        let dir = match open(&parent, &name) {
+            Ok(dir) => dir,
+            Err(error) => {
+                // fstatat and rmdir still work at the file descriptor limit.
+                // Never recurse or remove a replacement after a failed open.
+                if identity() == Some(created) {
+                    let _ = unlinkat(&parent, name.as_str(), UnlinkatFlags::RemoveDir);
+                }
+                return Err(error);
+            }
+        };
+        let info = dir.metadata().map_err(|_| DESTINATION)?;
+        if (info.dev(), info.ino()) != created {
+            return Err(DESTINATION);
+        }
+        let stage = Self {
+            parent,
+            name,
+            dir,
+            created: Vec::new(),
+            finished: false,
+        };
+        Self::private(&stage.dir, 0o700)?;
+        Ok(stage)
+    }
+
+    fn private(file: &File, mode: u32) -> Result<()> {
+        let info = file.metadata().map_err(|_| DESTINATION)?;
+        if info.uid() != Uid::effective().as_raw() || info.mode() & 0o777 != mode {
+            return Err("Choose a folder on a disk that supports private file permissions.");
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, name: &str) -> Result<File> {
+        let flags =
+            OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+        let fd =
+            openat(&self.dir, name, flags, Mode::S_IRUSR | Mode::S_IWUSR).map_err(|_| WRITE)?;
+        let file = File::from(fd);
+        let info = file.metadata().map_err(|_| WRITE)?;
+        self.created.push((name.to_owned(), info.dev(), info.ino()));
+        Self::private(&file, 0o600)?;
+        Ok(file)
+    }
+
+    fn in_place(&self) -> bool {
+        Self::open(&self.parent, &self.name).is_ok_and(|d| same(&d, &self.dir))
+    }
+
+    fn publish(&mut self, folder: &str, control: &Control) -> Result<()> {
+        if !self.in_place() {
+            return Err(DESTINATION);
+        }
+        // A slow final space or identity check can outlive a cancellation.
+        control.check()?;
+        renameat2(
+            &self.parent,
+            self.name.as_str(),
+            &self.parent,
+            folder,
+            RenameFlags::RENAME_NOREPLACE,
+        )
+        .map_err(|error| match error {
+            Errno::EEXIST => EXISTS,
+            _ => WRITE,
+        })?;
+        self.finished = true;
+        Ok(())
+    }
+
+    // Resolve only the already-open directory. Never offer the user a path
+    // that now identifies a different directory with the same name.
+    fn location(&self) -> Option<PathBuf> {
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", self.dir.as_raw_fd())).ok()?;
+        let current = std::fs::symlink_metadata(&path).ok()?;
+        let pinned = self.dir.metadata().ok()?;
+        (current.is_dir() && (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()))
+            .then_some(path)
+    }
+
+    fn cleanup(&mut self) -> bool {
+        if std::mem::replace(&mut self.finished, true) {
+            return true;
+        }
+        // Work under the pinned descriptor, even if the directory was
+        // renamed. Never delete a file someone substituted in our stage.
+        let mut clean = true;
+        for (name, dev, ino) in &self.created {
+            match fstatat(&self.dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(stat) if (stat.st_dev, stat.st_ino) == (*dev, *ino) => {
+                    clean &= unlinkat(&self.dir, name.as_str(), UnlinkatFlags::NoRemoveDir).is_ok();
+                }
+                Err(Errno::ENOENT) => (),
+                _ => clean = false,
+            }
+        }
+        clean
+            && self.in_place()
+            && unlinkat(&self.parent, self.name.as_str(), UnlinkatFlags::RemoveDir).is_ok()
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // Best effort during unwinding. Normal failure paths observe the
+        // result of cleanup and report incomplete footage to the viewer.
+        self.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        time::{Duration, Instant},
+    };
+
+    fn ample() -> Control {
+        // Exercise the real reserve and overhead arithmetic without
+        // requiring 10 GiB of free space on a test runner.
+        Control {
+            available: Some(|_, _, _| 64 << 30),
+            ..Control::default()
+        }
+    }
+
+    struct Fixture {
+        temp: tempfile::TempDir,
+        config: Config,
+        path: PathBuf,
+        destination: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let media = temp.path().join("archive");
+            let destination = temp.path().join("copies");
+            fs::create_dir(&media).unwrap();
+            fs::create_dir(&destination).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = temp.path().join("demo.toml");
+            fs::write(
+                &path,
+                r#"
+                username="private-user"
+                password="private-password"
+                [[camera]]
+                id="gate-1"
+                name="Private label"
+                url="rtsp://127.0.0.1/private"
+                codec="h265"
+            "#,
+            )
+            .unwrap();
+            let mut config = Config::load(&path).unwrap();
+            config.archive_db = Some(media.join("index.db"));
+            config.store = Some(media.clone());
+            config.recordings = Some(media.clone());
+            let db = Connection::open(media.join("index.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE recordings(camera,path,start_time,end_time);
+                 CREATE TABLE motion_clips(camera,path,start_time,end_time,state,bytes,inode,modified);"
+            ).unwrap();
+            for (name, start, end, data) in [
+                ("private-1.mp4", 1.25, 3.5, "abc"),
+                ("private-2.mp4", 4.0, 9.25, "defgh"),
+            ] {
+                let file = media.join(name);
+                fs::write(&file, data).unwrap();
+                let info = file.metadata().unwrap();
+                let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+                db.execute(
+                    "INSERT INTO recordings VALUES ('gate-1', ?1, ?2, ?3)",
+                    (name, start, end),
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO motion_clips VALUES ('gate-1', ?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                    (name, start, end, info.len(), info.ino(), stamp),
+                )
+                .unwrap();
+            }
+            Self {
+                temp,
+                config,
+                path,
+                destination,
+            }
+        }
+
+        fn request(&self, native: bool) -> Request {
+            let archive = if native {
+                Archive::motion_reader(&self.config)
+            } else {
+                Archive::imported_reader(&self.config)
+            }
+            .unwrap();
+            let clips = archive.clips(&self.config.camera[0], 0, 20).unwrap();
+            assert_eq!(clips.len(), 2);
+            Request::new(
+                &self.config,
+                &self.path,
+                native,
+                0,
+                clips,
+                self.destination.clone(),
+            )
+            .unwrap()
+        }
+
+        fn empty(&self) -> bool {
+            fs::read_dir(&self.destination).unwrap().next().is_none()
+        }
+    }
+
+    #[test]
+    fn one_verified_jpeg_uses_the_frame_clock_and_preserves_its_source() {
+        use gst::prelude::*;
+        gst::init().unwrap();
+        let f = Fixture::new();
+        let source = f.config.store.as_ref().unwrap().join("private-1.mp4");
+        let pipe = gst::parse_launch(
+            "videotestsrc num-buffers=10 pattern=blink ! \
+             video/x-raw,width=160,height=90,framerate=5/1,format=I420 ! \
+             x265enc option-string=pools=none:frame-threads=1 tune=zerolatency speed-preset=ultrafast ! \
+             h265parse ! mp4mux ! filesink name=output",
+        ).unwrap().downcast::<gst::Pipeline>().unwrap();
+        pipe.by_name("output")
+            .unwrap()
+            .set_property("location", source.to_str().unwrap());
+        pipe.set_state(gst::State::Playing).unwrap();
+        let done = pipe.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Error, gst::MessageType::Eos],
+        );
+        pipe.set_state(gst::State::Null).unwrap();
+        assert!(done.is_some_and(|m| m.type_() == gst::MessageType::Eos));
+        let original = fs::read(&source).unwrap();
+        let m = source.metadata().unwrap();
+        Connection::open(f.config.archive_db.as_ref().unwrap())
+            .unwrap()
+            .execute(
+                "UPDATE motion_clips SET bytes=?,inode=?,modified=? WHERE path='private-1.mp4'",
+                (
+                    m.len(),
+                    m.ino(),
+                    format!("{}-{}", m.mtime(), m.mtime_nsec()),
+                ),
+            )
+            .unwrap();
+
+        let mut request = f.request(true);
+        let camera = &f.config.camera[0];
+        assert_eq!(request.select_frame(camera, 0.2, true), Err(INVALID));
+        request.clips.truncate(1);
+        for offset in [f64::NAN, 2.25, -0.2] {
+            assert_eq!(request.select_frame(camera, offset, false), Err(INVALID));
+        }
+        let mut colors = Vec::new();
+        for offset in [0.6, 0.8] {
+            request.select_frame(camera, offset, true).unwrap();
+            let Status::Complete(path) = request.save(&ample()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o700);
+            let jpeg = path.join("frame.jpg");
+            assert_eq!(jpeg.metadata().unwrap().mode() & 0o777, 0o600);
+            let digest = format!("{:x}", Sha256::digest(fs::read(&jpeg).unwrap()));
+            let index = fs::read_to_string(path.join("index.txt")).unwrap();
+            assert!(
+                index.contains(&digest)
+                    && index.contains(&still::timestamp(1.25 + offset).unwrap())
+            );
+            assert!(!index.contains("private"));
+            let image = gtk::gdk_pixbuf::Pixbuf::from_file(jpeg).unwrap();
+            assert_eq!((image.width(), image.height()), (160, 90));
+            colors.push(image.read_pixel_bytes()[0]);
+            assert_eq!(request.save(&ample()), Err(EXISTS));
+            assert_eq!(fs::read(&source).unwrap(), original);
+        }
+        assert!(colors[0].abs_diff(colors[1]) > 200);
+        assert_eq!(
+            still::timestamp(1_800_000_000.56).unwrap(),
+            "2027-01-15T08:00:00.560Z"
+        );
+    }
+
+    #[test]
+    fn invalid_or_retired_frame_never_publishes_a_partial_folder() {
+        gst::init().unwrap();
+        let f = Fixture::new();
+        let mut request = f.request(true);
+        request.clips.truncate(1);
+        request
+            .select_frame(&f.config.camera[0], 0.25, false)
+            .unwrap();
+        assert_eq!(request.save(&ample()), Err(still::DECODE));
+        assert!(f.empty());
+        fs::remove_file(f.config.store.as_ref().unwrap().join("private-1.mp4")).unwrap();
+        assert_eq!(request.save(&ample()), Err(SOURCE));
+        assert!(f.empty());
+    }
+
+    #[test]
+    fn original_clips_and_private_utc_index_publish_together() {
+        let fixture = Fixture::new();
+        let request = fixture.request(true);
+        assert!(request.config.camera.is_empty());
+        assert!(request.config.username.is_empty() && request.config.password.is_empty());
+        let control = ample();
+        let Status::Complete(path) = request.save(&control).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            path,
+            fixture
+                .destination
+                .join("Kestrel-gate-1-1970-01-01T00-00-01.250000000Z")
+        );
+        assert_eq!(control.copied.load(Ordering::Relaxed), 8);
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o700);
+        for name in ["index.txt", "000001.mp4", "000002.mp4"] {
+            assert_eq!(path.join(name).metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read(path.join("000001.mp4")).unwrap(), b"abc");
+        assert_eq!(fs::read(path.join("000002.mp4")).unwrap(), b"defgh");
+        let index = fs::read_to_string(path.join("index.txt")).unwrap();
+        assert!(index.contains("1970-01-01T00:00:01.250000000Z"));
+        assert!(
+            index.contains("Gap  1970-01-01T00:00:03.500000000Z to 1970-01-01T00:00:04.000000000Z")
+        );
+        assert!(index
+            .contains("SHA-256  ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert!(index.find("000001.mp4").unwrap() < index.find("000002.mp4").unwrap());
+        assert!(!index.to_lowercase().contains("private") && !index.contains("rtsp"));
+        assert!(!index.contains(fixture.temp.path().to_str().unwrap()));
+
+        // Never replace an existing bundle, even when its name exactly matches.
+        fs::write(path.join("000001.mp4"), b"preserved").unwrap();
+        let duplicate = ample();
+        assert_eq!(request.save(&duplicate), Err(EXISTS));
+        assert_eq!(duplicate.copied.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read(path.join("000001.mp4")).unwrap(), b"preserved");
+        assert_eq!(fs::read_dir(fixture.destination).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn withdrawn_or_replaced_second_clip_discards_the_whole_copy() {
+        for native in [true, false] {
+            let fixture = Fixture::new();
+            let request = fixture.request(native);
+            let db = Connection::open(fixture.config.archive_db.as_ref().unwrap()).unwrap();
+            db.execute_batch(if native {
+                "UPDATE motion_clips SET state=2 WHERE path='private-2.mp4'"
+            } else {
+                "DELETE FROM recordings WHERE path='private-2.mp4'"
+            })
+            .unwrap();
+            let control = ample();
+            assert_eq!(request.save(&control), Err(SOURCE));
+            assert_eq!(control.copied.load(Ordering::Relaxed), 3);
+            assert!(fixture.empty());
+        }
+        let fixture = Fixture::new();
+        let request = fixture.request(false);
+        let path = &request.clips[1].path;
+        let other = path.with_extension("new");
+        fs::write(&other, "12345").unwrap();
+        fs::rename(other, path).unwrap();
+        assert_eq!(request.save(&ample()), Err(SOURCE));
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn no_copy_inside_recordings_config_or_linked_directories() {
+        let fixture = Fixture::new();
+        let mut request = fixture.request(false);
+        let root = fixture.temp.path();
+        for relative in [
+            "archive/nested",
+            "demo.toml.motion-zones",
+            "demo.toml.web-access",
+        ] {
+            request.destination = root.join(relative);
+            fs::create_dir_all(&request.destination).unwrap();
+            assert_eq!(request.save(&ample()), Err(PRIVATE));
+        }
+        let linked = root.join("alias");
+        symlink(root, &linked).unwrap();
+        request.destination = linked.join("copies");
+        assert_eq!(request.save(&ample()), Err(DESTINATION));
+        request.destination = root.join("config/nested");
+        fs::create_dir_all(&request.destination).unwrap();
+        request.config_path = root.join("config/cameras.toml");
+        fs::copy(fixture.path, &request.config_path).unwrap();
+        assert_eq!(request.save(&ample()), Err(PRIVATE));
+        assert_eq!(fs::read_dir(request.destination).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancellation_and_insufficient_space_leave_no_bundle() {
+        let fixture = Fixture::new();
+        let mut request = fixture.request(true);
+        let control = ample();
+        control.cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(request.save(&control), Err(CANCELLED));
+        request.total = u64::MAX;
+        assert_eq!(request.save(&ample()), Err(SPACE));
+        assert_eq!(
+            ample().space(&request.parent().unwrap(), 1, 1, u64::MAX),
+            Err(SPACE)
+        );
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn cancellation_during_the_final_space_probe_does_not_publish() {
+        let fixture = Fixture::new();
+        let request = fixture.request(true);
+        let mut control = ample();
+        control.available = Some(|control, _, files| {
+            if files == 0 {
+                control.cancelled.store(true, Ordering::Relaxed);
+            }
+            64 << 30
+        });
+        assert_eq!(request.save(&control), Err(CANCELLED));
+        assert_eq!(control.copied.load(Ordering::Relaxed), 8);
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn blocked_cleanup_returns_a_verified_directory_and_preserves_other_files() {
+        let fixture = Fixture::new();
+        let mut control = ample();
+        control.available = Some(|control, dir, files| {
+            if files == 0 {
+                let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+                fs::rename(path.join("000001.mp4"), path.join("moved")).unwrap();
+                fs::write(path.join("000001.mp4"), b"someone else's file").unwrap();
+                control.cancelled.store(true, Ordering::Relaxed);
+            }
+            64 << 30
+        });
+        let result = fixture.request(true).save(&control).unwrap();
+        let Status::CleanupFailed(Some(path)) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(
+            path.parent().unwrap(),
+            fixture.destination.canonicalize().unwrap()
+        );
+        assert_eq!(
+            fs::read(path.join("000001.mp4")).unwrap(),
+            b"someone else's file"
+        );
+        assert_eq!(fs::read(path.join("moved")).unwrap(), b"abc");
+        assert!(!path.join("000002.mp4").exists());
+        assert!(!path.join("index.txt").exists());
+    }
+
+    #[test]
+    fn shared_disk_reserve_applies_at_publish_time() {
+        let fixture = Fixture::new();
+        let mut control = ample();
+        control.available = Some(|_, _, files| {
+            if files == 0 {
+                RECORDING_RESERVE_BYTES
+            } else {
+                64 << 30
+            }
+        });
+        assert_eq!(fixture.request(false).save(&control), Err(SPACE));
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn reserve_applies_to_shared_storage_without_a_uuid() {
+        let fixture = Fixture::new();
+        for native in [true, false] {
+            let mut request = fixture.request(native);
+            let parent = request.parent().unwrap();
+            assert_eq!(request.reserve(&parent), Ok(10 << 30));
+            request.config.store_uuid = Some("fixture".into());
+            assert_eq!(request.reserve(&parent), Ok(10 << 30));
+            request.config.store = None;
+            assert_eq!(request.reserve(&parent), Ok(0));
+        }
+    }
+
+    #[test]
+    fn staging_requires_trusted_ownership_and_rename_protection() {
+        let uid = Uid::effective().as_raw();
+        assert!(trusted_parent(uid, 0o700));
+        assert!(trusted_parent(0, 0o1777));
+        assert!(!trusted_parent(uid, 0o775));
+        assert!(!trusted_parent(uid, 0o777));
+        assert!(!trusted_parent(uid.wrapping_add(1).max(1), 0o1777));
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        fs::set_permissions(&fixture.destination, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(fixture.request(false).parent().is_err());
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn failed_stage_open_cleans_up_only_its_original_empty_directory() {
+        let fixture = Fixture::new();
+        let dir = || File::open(&fixture.destination).unwrap();
+        assert!(Stage::create_directory(dir(), |_, _| Err(DESTINATION)).is_err());
+        assert!(fixture.empty());
+        let moved = fixture.destination.join("moved");
+        assert!(Stage::create_directory(dir(), |_, name| {
+            let path = fixture.destination.join(name);
+            fs::rename(&path, &moved).unwrap();
+            fs::create_dir(&path).unwrap();
+            Err(DESTINATION)
+        })
+        .is_err());
+        assert_eq!(fs::read_dir(&fixture.destination).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn publish_never_replaces_an_empty_directory_created_during_a_copy() {
+        let fixture = Fixture::new();
+        let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+        let path = fixture.destination.join("late");
+        fs::create_dir(&path).unwrap();
+        let ino = path.metadata().unwrap().ino();
+        assert_eq!(stage.publish("late", &ample()), Err(EXISTS));
+        drop(stage);
+        assert_eq!(path.metadata().unwrap().ino(), ino);
+        assert_eq!(fs::read_dir(fixture.destination).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cleanup_never_follows_a_replacement_stage() {
+        let fixture = Fixture::new();
+        let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+        stage.create("index.txt").unwrap();
+        let path = fixture.destination.join(&stage.name);
+        let moved = fixture.destination.join("moved");
+        fs::rename(&path, &moved).unwrap();
+        let replacement = fixture.temp.path().join("other");
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join("index.txt"), "untouched").unwrap();
+        symlink(&replacement, &path).unwrap();
+        assert!(!stage.in_place());
+        drop(stage);
+        assert!(path.is_symlink());
+        assert_eq!(fs::read(path.join("index.txt")).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn one_worker_cancels_cleanly_then_allows_another_imported_copy() {
+        let fixture = Fixture::new();
+        let req = fixture.request(false);
+        let start = || Job::launch(req.clone(), ample());
+        // Block the first source recheck after creating the stage, without
+        // depending on the speed of the test disk or copying large fixtures.
+        let db = Connection::open(fixture.config.archive_db.as_ref().unwrap()).unwrap();
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let active = start().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fixture.empty() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start().is_err());
+        active.cancel();
+        db.execute_batch("ROLLBACK").unwrap();
+        while matches!(active.status(), Status::Copying { .. }) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(active.status(), Status::Cancelled);
+        assert!(fixture.empty());
+
+        let job = start().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match job.status() {
+                Status::Copying { copied, total } => {
+                    assert!(copied <= total && total == 8);
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Status::Complete(path) => {
+                    assert_eq!(fs::read(path.join("000001.mp4")).unwrap(), b"abc");
+                    break;
+                }
+                status => panic!("{status:?}"),
+            }
+        }
+    }
+}
