@@ -9,7 +9,11 @@ use std::{
     sync::mpsc::{Receiver, TryRecvError},
 };
 
+mod copies;
+mod export;
 mod preview;
+mod timeline;
+pub use copies::Copies;
 use preview::{Previews, Scan};
 
 const PAGE: usize = 50;
@@ -70,6 +74,42 @@ struct Request {
     filters: Filters,
 }
 
+/// Choose a covered instant from time-ordered segments. A backward jump
+/// into a hole should land before it, or the left arrow can get stuck.
+fn seek_target(
+    intervals: impl Iterator<Item = (f64, f64)>,
+    when: f64,
+    backwards: bool,
+) -> Option<(usize, f64)> {
+    let mut previous = None;
+    let mut furthest = f64::NEG_INFINITY;
+    for (index, (start, end)) in intervals.enumerate() {
+        if end > when {
+            if backwards && start > when && previous.is_some() {
+                return previous;
+            }
+            let offset = (when - start).clamp(0., (end - start - 0.1).max(0.));
+            return Some((index, offset));
+        }
+        if end > furthest {
+            furthest = end;
+            previous = Some((index, (end - start - 0.1).max(0.)));
+        }
+    }
+    previous
+}
+
+/// Skip any nested segments, then skip the already-viewed prefix of
+/// a partial overlap. Gaps start at the first frame after the hole.
+fn next_unseen(
+    intervals: impl Iterator<Item = (f64, f64)>,
+    covered_to: f64,
+) -> Option<(usize, f64)> {
+    intervals.enumerate().find_map(|(i, (start, end))| {
+        (end > covered_to).then_some((i, (covered_to - start).max(0.)))
+    })
+}
+
 struct Playback {
     clips: Vec<Clip>,
     camera: usize,
@@ -80,6 +120,15 @@ struct Playback {
     paused: bool,
     finished: bool,
 }
+impl Playback {
+    fn next_clip(&self) -> Option<(usize, f64)> {
+        let rest = self.active + 1;
+        let intervals = self.clips[rest..].iter().map(|clip| (clip.start, clip.end));
+        let (delta, offset) = next_unseen(intervals, self.clips[self.active].end)?;
+        Some((rest + delta, offset))
+    }
+}
+
 pub struct Review {
     pub view: BoxUi,
     archive: RefCell<Option<Archive>>,
@@ -88,9 +137,12 @@ pub struct Review {
     holder: BoxUi,
     play: Button,
     reset: Button,
+    save: Button,
+    copies: Rc<Copies>,
     name: Label,
     time: Label,
     scale: Scale,
+    timeline: timeline::Timeline,
     count: Label,
     refresh: Button,
     scanning: RefCell<Option<Request>>,
@@ -117,7 +169,12 @@ pub struct Review {
     pub open: Cell<bool>,
 }
 impl Review {
-    pub fn new(cfg: Rc<Config>, archive: Option<Archive>, footage: bool) -> Rc<Self> {
+    pub fn new(
+        cfg: Rc<Config>,
+        archive: Option<Archive>,
+        footage: bool,
+        copies: Rc<Copies>,
+    ) -> Rc<Self> {
         let view = row(0);
         let side = col(0);
         class(&side, "side");
@@ -234,10 +291,19 @@ impl Review {
         reset.set_no_show_all(true);
         line.add(&reset);
         line.add(&time);
+        let save = button(
+            "save",
+            "Save a copy",
+            "Save the original clips for this result  (Ctrl+S)",
+        );
+        class(&save, "outline");
+        save.set_sensitive(false);
+        line.add(&save);
         let scale = Scale::with_range(Orientation::Horizontal, 0., 1., 0.1);
         scale.set_draw_value(false);
         scale.set_can_focus(false);
-        bar.add(&scale);
+        let timeline = timeline::Timeline::new(&scale);
+        bar.add(&timeline.widget);
         bar.add(&line);
         let r = Rc::new(Self {
             view,
@@ -247,9 +313,12 @@ impl Review {
             holder,
             play,
             reset,
+            save,
+            copies,
             name,
             time,
             scale,
+            timeline,
             count,
             refresh,
             scanning: RefCell::new(None),
@@ -285,6 +354,12 @@ impl Review {
             }),
         });
         r.update_days(None);
+        let weak = Rc::downgrade(&r);
+        r.save.connect_clicked(move |_| {
+            if let Some(review) = weak.upgrade() {
+                review.save_copy();
+            }
+        });
         let weak = Rc::downgrade(&r);
         surface.connect_scroll_event(move |_, event| {
             let steps = match event.direction() {
@@ -388,7 +463,7 @@ impl Review {
         let weak = Rc::downgrade(&r);
         r.scale.connect_change_value(move |_, _, value| {
             if let Some(r) = weak.upgrade() {
-                r.scrub(value);
+                r.scrub(value, false);
             }
             glib::Propagation::Stop
         });
@@ -713,6 +788,18 @@ impl Review {
     pub fn refresh(&self) {
         self.load_library(true);
     }
+    pub fn save_copy(&self) {
+        if self.copies.busy() {
+            return;
+        }
+        let p = self.player.borrow();
+        if p.clips.is_empty() {
+            return;
+        }
+        let native = self.source.active_id().as_deref() == Some("native");
+        self.copies
+            .choose(self.cfg.clone(), native, p.camera, p.clips.clone());
+    }
     pub fn enter(&self, camera: Option<usize>, from_recorder: bool) {
         if from_recorder && self.open.get() {
             self.leave();
@@ -761,6 +848,8 @@ impl Review {
         self.clear();
     }
     fn release_results(&self) {
+        self.timeline.clear();
+        self.save.set_sensitive(false);
         self.previews.replace(Previews::default());
         self.archive.take();
         self.player.borrow_mut().clips.clear();
@@ -777,6 +866,8 @@ impl Review {
         }
     }
     fn blank(&self, reason: &str) {
+        self.timeline.clear();
+        self.save.set_sensitive(false);
         self.clear();
         self.player.borrow_mut().clips.clear();
         self.name.set_text(reason);
@@ -815,14 +906,8 @@ impl Review {
             title(&e.label),
             local(e.start, "%b %-d, %Y   %H:%M:%S")
         ));
-        let to = clips.last().unwrap().end - clips[0].start;
-        self.scale.set_range(0., to.max(1.));
-        self.scale.clear_marks();
-        self.scale.add_mark(
-            (e.start as f64 - clips[0].start).max(0.),
-            gtk::PositionType::Bottom,
-            None,
-        );
+        self.timeline
+            .set(&clips, (!self.footage).then_some(e.start));
         self.play.set_sensitive(true);
         if refresh && self.reconcile(&mut clips) {
             return;
@@ -867,22 +952,23 @@ impl Review {
             return false;
         };
         let offset = position - clips[i].start;
-        let has_next = i + 1 < clips.len();
         p.active = i;
         let elapsed = (position - clips[0].start).max(0.);
         self.scale.set_value(elapsed);
         self.time.set_text(&format!(
             "{}  /  {}",
             stamp(elapsed),
-            stamp(clips.last().unwrap().end - clips[0].start)
+            stamp(self.timeline.duration())
         ));
         p.clips = std::mem::take(clips);
         if same.is_none() {
             drop(p);
             self.show_clip(i, offset);
-        } else if p.finished && has_next {
-            drop(p);
-            self.show_clip(i + 1, 0.);
+        } else if p.finished {
+            if let Some((index, offset)) = p.next_clip() {
+                drop(p);
+                self.show_clip(index, offset);
+            }
         }
         true
     }
@@ -968,22 +1054,23 @@ impl Review {
         }
     }
     pub fn jump(&self, delta: f64) {
-        self.scrub((self.scale.value() + delta).clamp(0., self.scale.adjustment().upper()));
+        self.scrub(
+            (self.scale.value() + delta).clamp(0., self.scale.adjustment().upper()),
+            delta < 0.,
+        );
     }
-    fn scrub(&self, value: f64) {
+    fn scrub(&self, value: f64, backwards: bool) {
         let mut p = self.player.borrow_mut();
         if p.clips.is_empty() {
             return;
         }
         let when = p.clips[0].start + value;
-        let i = p
-            .clips
-            .iter()
-            .position(|c| c.end > when)
-            .unwrap_or(p.clips.len() - 1);
-        let offset =
-            (when - p.clips[i].start).clamp(0., (p.clips[i].end - p.clips[i].start - 0.1).max(0.));
-        self.scale.set_value(value);
+        let intervals = p.clips.iter().map(|clip| (clip.start, clip.end));
+        let Some((i, offset)) = seek_target(intervals, when, backwards) else {
+            return;
+        };
+        self.scale
+            .set_value(p.clips[i].start - p.clips[0].start + offset);
         if i == p.active && !p.finished {
             if p.seek.is_some() || p.feed.as_ref().is_some_and(Feed::waiting) {
                 p.seek = Some(offset);
@@ -1007,6 +1094,8 @@ impl Review {
             return;
         }
         self.accept_results();
+        self.save
+            .set_sensitive(!self.copies.busy() && !self.player.borrow().clips.is_empty());
         // The wall's 125 ms health checks should not limit thumbnail delivery.
         // Stop the fast poll as soon as visible rows have been filled.
         if !self.preview_polling.get() && self.poll_previews() {
@@ -1051,10 +1140,9 @@ impl Review {
         }
         match health {
             Health::Ended => {
-                let i = p.active + 1;
-                if i < p.clips.len() {
+                if let Some((index, offset)) = p.next_clip() {
                     drop(p);
-                    self.show_clip(i, 0.);
+                    self.show_clip(index, offset);
                 } else {
                     p.finished = true;
                     self.play.set_image(Some(&icon("play", 17)));
@@ -1070,7 +1158,7 @@ impl Review {
                 self.time.set_text(&format!(
                     "{}  /  {}",
                     stamp(t),
-                    stamp(p.clips.last().unwrap().end - first)
+                    stamp(self.timeline.duration())
                 ));
             }
             Health::Waiting => {}
@@ -1086,6 +1174,22 @@ impl Review {
 mod tests {
     use super::*;
 
+    #[test]
+    fn playback_skips_overlaps_and_can_seek_both_ways_across_gaps() {
+        let parts = [(10., 20.), (11., 12.), (18., 23.), (35., 39.), (36., 37.)];
+        assert_eq!(next_unseen(parts[1..].iter().copied(), 20.), Some((1, 2.)));
+        assert_eq!(next_unseen(parts[3..].iter().copied(), 23.), Some((0, 0.)));
+        assert_eq!(next_unseen(parts[4..].iter().copied(), 39.), None);
+        assert_eq!(seek_target(parts.into_iter(), 14., false), Some((0, 4.)));
+        assert_eq!(seek_target(parts.into_iter(), 20., false), Some((2, 2.)));
+        assert_eq!(seek_target(parts.into_iter(), 25., false), Some((3, 0.)));
+        assert_eq!(seek_target(parts.into_iter(), 25., true), Some((2, 4.9)));
+        assert_eq!(seek_target(parts.into_iter(), 39., false), Some((3, 3.9)));
+        assert_eq!(
+            seek_target([(1., 1.04)].into_iter(), 1.04, false),
+            Some((0, 0.))
+        );
+    }
     #[test]
     fn long_recordings_and_local_date_filters_use_consistent_times() {
         assert_eq!(stamp(3599.9), "59:59");

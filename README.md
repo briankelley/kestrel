@@ -51,6 +51,7 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | A | Open recorder status and choose motion alerts |
 | I | Check live frame size, decoder and displayed frame rate |
 | F5 | Refresh Events or Recordings |
+| Ctrl+S | Save a copy of the selected result, or save zones in the editor |
 | Left / Right | Change focused camera or seek ten seconds |
 | Click the recording or press Space | Pause or resume playback |
 | Scroll on a recording | Zoom into the video, even while paused. Click the zoom level to reset |
@@ -88,6 +89,14 @@ The recorder samples three small grayscale frames per second from the same RTSP 
 Open **Events** or **Recordings** from a focused live camera to see that camera’s latest footage. Return with **Live** or **Esc** to keep the camera and zoom. If the history view is full screen, **Esc** first exits full screen. The recorder panel also has a **Clips** button for each camera. A camera filter applies before the 5,000-result limit, so busier cameras cannot crowd out a quieter one.
 
 Use **Refresh** or **F5** to pick up new clips in a growing recording. The player keeps your position, zoom and pause state while that part of the recording remains available. Switching to Live and back remembers the selected result for this session.
+
+Hover over the timeline to see the local date and time. The green marker shows the event start. Amber lines mark gaps with no recording. Playback skips gaps and avoids replaying sections where segments overlap.
+
+### Keep a recording
+
+Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local destination outside the recording and configuration directories. Kestrel saves the entire selection as original MP4 clips in a new private folder, including any lead-in and tail footage. Zoom and playback position have no effect on the copy. The accompanying `index.txt` lists the camera ID, UTC times, gaps, overlaps and SHA-256 checksums.
+
+The copy runs in the background. You can return to the wall and watch progress or cancel at the bottom of the window. If the folder already exists, choose another destination. Save to a filesystem with Linux permissions and atomic rename support. Keep these copies private and remove them yourself when you no longer need them. Recorder retention only applies to the originals.
 
 ### Draw motion zones
 

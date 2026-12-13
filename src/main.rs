@@ -181,11 +181,13 @@ fn main() -> anyhow::Result<()> {
     let pages = gtk::Stack::new();
     pages.set_homogeneous(false);
     pages.add_named(&wall.view, "live");
-    let review = review::Review::new(cfg.clone(), archive, false);
-    let library = review::Review::new(cfg.clone(), None, true);
+    let copies = review::Copies::new(&window, path.clone());
+    let review = review::Review::new(cfg.clone(), archive, false, copies.clone());
+    let library = review::Review::new(cfg.clone(), None, true, copies.clone());
     pages.add_named(&library.view, "recordings");
     pages.add_named(&review.view, "review");
     root.pack_start(&pages, true, true, 0);
+    root.pack_start(&copies.strip, false, false, 0);
     class(&bottom, "bottom");
     bottom.set_height_request(35);
     bottom.add(&wall.light);
@@ -341,6 +343,11 @@ fn main() -> anyhow::Result<()> {
             key::h | key::H => wa.toggle_labels(),
             key::z | key::Z if !rev.open.get() => wa.edit(wa.focus.get().unwrap_or(0)),
             key::F5 if rev.open.get() => rev.refresh(),
+            key::s | key::S
+                if rev.open.get() && e.state().contains(gdk::ModifierType::CONTROL_MASK) =>
+            {
+                rev.save_copy()
+            }
             key::space if rev.open.get() => rev.toggle(),
             key::Left if rev.open.get() => rev.jump(-10.),
             key::Right if rev.open.get() => rev.jump(10.),
@@ -374,6 +381,7 @@ fn main() -> anyhow::Result<()> {
     let status = monitor.clone();
     let r = review.clone();
     let lib = library.clone();
+    let progress = copies.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
         if let Ok(now) = glib::DateTime::now_local().and_then(|t| t.format("%H:%M:%S")) {
             if clock.text() != now {
@@ -382,6 +390,7 @@ fn main() -> anyhow::Result<()> {
         }
         wa.tick();
         status.borrow_mut().tick(&wa);
+        progress.tick();
         r.tick();
         lib.tick();
         glib::ControlFlow::Continue
@@ -394,5 +403,6 @@ fn main() -> anyhow::Result<()> {
     review.leave();
     library.leave();
     wall.stop();
+    copies.shutdown();
     Ok(())
 }

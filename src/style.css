@@ -74,3 +74,7 @@ button.attention { background:#392922; border-color:#8a5632; }
 .zone-panel.compact { padding:10px 16px; }
 .top.compact { padding:0 8px; }
 .top.compact button.tab { padding:7px 9px; }
+.copy-strip { background:#192a2c; border-top:1px solid #2c4e4b; padding:5px 17px; }
+.copy-strip progressbar trough { background:#394a4d; border:0; min-height:5px; }
+.copy-strip progressbar progress { background:#67dab2; border:0; min-height:5px; }
+.copy-info { padding:8px 0; }

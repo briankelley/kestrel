@@ -1,0 +1,397 @@
+//! Annotations for the native scrubber. The scale still owns input, the
+//! thumb and elapsed playback time. Hovering only reads the clip intervals.
+use crate::model::Clip;
+use gtk::{cairo, gdk, prelude::*, Overlay, Scale};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+struct Track {
+    start: f64,
+    span: f64,
+    event: Option<f64>,
+    gaps: Vec<(f64, f64)>,
+}
+
+impl Track {
+    // Archive queries order by start time. Carry the furthest covered end
+    // across overlaps, including an entire clip nested in an earlier one.
+    fn new(mut clips: impl Iterator<Item = (f64, f64)>, event: Option<i64>) -> Option<Self> {
+        let (start, mut end) = clips.next()?;
+        let mut gaps = Vec::new();
+        for (from, to) in clips {
+            // The MP4 timescale and recorder clock can round the same
+            // boundary differently. Ignore seams below one clock tick.
+            if from >= end + 0.001 {
+                gaps.push((end - start, from - start));
+            }
+            end = end.max(to);
+        }
+        let span = end - start;
+        (span.is_finite() && span > 0.).then_some(Self {
+            start,
+            span,
+            event: event.map(|t| t as f64 - start),
+            gaps,
+        })
+    }
+
+    fn in_gap(&self, elapsed: f64) -> bool {
+        let i = self.gaps.partition_point(|&(_, end)| end <= elapsed);
+        self.gaps.get(i).is_some_and(|&(from, _)| from <= elapsed)
+    }
+}
+
+fn timestamp(when: f64, zone: &glib::TimeZone) -> String {
+    let ms = (when * 1000.).round() as i64;
+    let stamp = super::in_zone(ms.div_euclid(1000), "%Y-%m-%d  %H:%M:%S", zone);
+    if stamp.is_empty() {
+        return String::new();
+    }
+    format!("{stamp}.{:03}", ms.rem_euclid(1000))
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+struct Pointer {
+    x: Option<f64>,
+    dragging: bool,
+    seek: Option<f64>,
+}
+
+impl Pointer {
+    fn update(&mut self, event: &gdk::Event, scale: &Scale) {
+        use gdk::EventType::*;
+        match event.event_type() {
+            ButtonPress if event.button() == Some(1) => self.dragging = true,
+            ButtonRelease if event.button() == Some(1) => {
+                self.dragging = false;
+                self.seek = None;
+            }
+            LeaveNotify if !self.dragging => *self = Self::default(),
+            GrabBroken => *self = Self::default(),
+            MotionNotify | EnterNotify => (),
+            _ => return,
+        }
+        if !matches!(event.event_type(), LeaveNotify | GrabBroken) {
+            self.x = event.coords().and_then(|(x, y)| {
+                (self.dragging
+                    || ((0.0..f64::from(scale.allocated_width())).contains(&x)
+                        && (0.0..f64::from(scale.allocated_height())).contains(&y)))
+                .then_some(x)
+            });
+        }
+    }
+}
+
+pub(super) struct Timeline {
+    pub widget: Overlay,
+    scale: Scale,
+    annotations: gtk::Box,
+    track: Rc<RefCell<Option<Track>>>,
+    pointer: Rc<Cell<Pointer>>,
+}
+
+impl Timeline {
+    pub fn new(scale: &Scale) -> Self {
+        let widget = Overlay::new();
+        // GTK maps a click to the trough's *inner* width, which differs by
+        // theme. Give this scale a borderless track and a centered 16 px
+        // thumb so the hover clock and actual seek use the same endpoints.
+        let geometry = gtk::CssProvider::new();
+        geometry
+            .load_from_data(b"
+                scale { padding-left: 12px; padding-right: 12px; }
+                scale trough { margin: 0; padding: 0; border-width: 0; }
+                scale slider { padding: 0; min-width: 14px; min-height: 14px; border-width: 1px; margin: -8px; }
+            ")
+            .expect("Built-in timeline CSS");
+        scale
+            .style_context()
+            .add_provider(&geometry, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        // Use the old scale mark's space above the trough for the clock.
+        scale.set_margin_top(11);
+        scale.set_height_request(28);
+        widget.add(scale);
+        // Use a windowless widget. GtkOverlay makes its own layer pass
+        // through, but a DrawingArea adds another GDK window that intercepts
+        // pointer events before they ever reach the native scrubber.
+        let annotations = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        widget.add_overlay(&annotations);
+        widget.set_overlay_pass_through(&annotations, true);
+        let track = Rc::new(RefCell::new(None::<Track>));
+        let pointer = Rc::new(Cell::new(Pointer::default()));
+        let data = track.clone();
+        let hover = pointer.clone();
+        let slider = scale.clone();
+        let zone = glib::TimeZone::local();
+        annotations.connect_draw(move |_, cr| {
+            if let Some(track) = data.borrow().as_ref() {
+                draw(cr, &slider, track, hover.get(), &zone);
+            }
+            glib::Propagation::Proceed
+        });
+        scale.add_events(
+            gdk::EventMask::POINTER_MOTION_MASK
+                | gdk::EventMask::ENTER_NOTIFY_MASK
+                | gdk::EventMask::LEAVE_NOTIFY_MASK,
+        );
+        let hover = pointer.clone();
+        let layer = annotations.downgrade();
+        scale.connect_event(move |scale, event| {
+            let mut next = hover.get();
+            next.update(event, scale);
+            if hover.replace(next) != next {
+                if let Some(layer) = layer.upgrade() {
+                    layer.queue_draw();
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        // Dragging a thumb off-center and GTK's fine adjustment mode both
+        // shift the requested seek away from the raw pointer coordinate.
+        let hover = pointer.clone();
+        let layer = annotations.downgrade();
+        scale.connect_change_value(move |_, _, value| {
+            let mut p = hover.get();
+            if p.dragging {
+                p.seek = Some(value);
+                hover.set(p);
+                if let Some(layer) = layer.upgrade() {
+                    layer.queue_draw();
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        let hover = pointer.clone();
+        scale.connect_unmap(move |_| hover.set(Pointer::default()));
+        Self {
+            widget,
+            scale: scale.clone(),
+            annotations,
+            track,
+            pointer,
+        }
+    }
+
+    pub fn set(&self, clips: &[Clip], event: Option<i64>) {
+        let Some(track) = Track::new(clips.iter().map(|c| (c.start, c.end)), event) else {
+            return self.clear();
+        };
+        self.scale.set_range(0., track.span);
+        self.track.replace(Some(track));
+        self.annotations.queue_draw();
+    }
+
+    pub fn clear(&self) {
+        self.pointer.set(Pointer::default());
+        self.track.take();
+        self.scale.set_range(0., 1.);
+        self.scale.set_value(0.);
+        self.annotations.queue_draw();
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.track.borrow().as_ref().map_or(0., |t| t.span)
+    }
+}
+
+// The scale's trough is centered within its symmetric theme padding.
+struct Axis {
+    origin: f64,
+    length: f64,
+    span: f64,
+}
+
+impl Axis {
+    fn new(width: f64, trough: f64, span: f64, reversed: bool) -> Self {
+        let left = (width - trough) / 2.;
+        let (origin, length) = if reversed {
+            (left + trough, -trough)
+        } else {
+            (left, trough)
+        };
+        Self {
+            origin,
+            length,
+            span,
+        }
+    }
+
+    fn x(&self, elapsed: f64) -> f64 {
+        self.origin + self.length * (elapsed / self.span).clamp(0., 1.)
+    }
+
+    fn elapsed(&self, x: f64) -> f64 {
+        self.span * ((x - self.origin) / self.length).clamp(0., 1.)
+    }
+}
+
+const MINT: (f64, f64, f64) = (0.49, 0.94, 0.77);
+const AMBER: (f64, f64, f64) = (1., 0.71, 0.44);
+
+fn caption(cr: &cairo::Context, text: &str, x: f64, width: f64) {
+    let Ok(size) = cr.text_extents(text) else {
+        return;
+    };
+    let left = (x - size.width() / 2.)
+        .min(width - size.width() - 2.)
+        .max(2.);
+    cr.move_to(left.round(), 12.);
+    let _ = cr.show_text(text);
+}
+
+fn draw(
+    cr: &cairo::Context,
+    scale: &Scale,
+    track: &Track,
+    pointer: Pointer,
+    zone: &glib::TimeZone,
+) {
+    let width = f64::from(scale.allocated_width());
+    let trough = f64::from(scale.range_rect().width());
+    if trough <= 0. || width <= 0. {
+        return;
+    }
+    let reversed = scale.is_inverted()
+        ^ (scale.is_flippable() && scale.direction() == gtk::TextDirection::Rtl);
+    let axis = Axis::new(width, trough, track.span, reversed);
+    let center = f64::from(scale.margin_top()) + f64::from(scale.allocated_height()) / 2.;
+    let _ = cr.save();
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.set_font_size(12.);
+    cr.set_source_rgb(AMBER.0, AMBER.1, AMBER.2);
+    for &(from, to) in &track.gaps {
+        let (a, b) = (axis.x(from), axis.x(to));
+        cr.rectangle(a.min(b), center.round() + 9., (a - b).abs(), 3.);
+    }
+    let _ = cr.fill();
+    if !track.gaps.is_empty() && pointer.x.is_none() && width >= 240. {
+        let text = match track.gaps.len() {
+            1 => "1 gap".into(),
+            n => format!("{n} gaps"),
+        };
+        let x = if track.event.is_some_and(|t| axis.x(t) > width / 2.) {
+            0.
+        } else {
+            width
+        };
+        caption(cr, &text, x, width);
+    }
+    if let Some(start) = track.event {
+        let x = axis.x(start);
+        cr.set_source_rgb(MINT.0, MINT.1, MINT.2);
+        cr.move_to(x - 4., 15.);
+        cr.line_to(x + 4., 15.);
+        cr.line_to(x, 21.);
+        cr.close_path();
+        let _ = cr.fill();
+        if pointer.x.is_none() {
+            let label = if start <= -1. {
+                "Event before clip"
+            } else if start > track.span {
+                "Event after clip"
+            } else {
+                "Event start"
+            };
+            caption(cr, label, x, width);
+        }
+    }
+    if let Some(x) = pointer.x {
+        let elapsed = pointer
+            .seek
+            .unwrap_or_else(|| axis.elapsed(x))
+            .clamp(0., track.span);
+        let x = axis.x(elapsed);
+        let mut text = timestamp(track.start + elapsed, zone);
+        if track.in_gap(elapsed) {
+            text.push_str("   ·   No recording");
+            cr.set_source_rgb(AMBER.0, AMBER.1, AMBER.2);
+        } else {
+            cr.set_source_rgb(0.91, 0.94, 0.98);
+        }
+        caption(cr, &text, x, width);
+        cr.rectangle(x.floor(), 15., 1., center - 11.);
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_merges_overlapping_nested_and_touching_intervals() {
+        let clips = [
+            (100.25, 140.25),
+            (102., 104.),
+            (125., 161.),
+            (161., 190.),
+            (192.5, 400.25),
+            (200., 300.),
+        ];
+        let t = Track::new(clips.into_iter(), Some(105)).unwrap();
+        assert_eq!(t.span, 300.);
+        assert_eq!(t.event, Some(4.75));
+        assert_eq!(t.gaps, [(89.75, 92.25)]);
+        for elapsed in [0., 4., 61., 89.749, 92.25, 150., 300.] {
+            assert!(!t.in_gap(elapsed));
+        }
+        for elapsed in [89.75, 90., 92.249] {
+            assert!(t.in_gap(elapsed));
+        }
+    }
+
+    #[test]
+    fn segment_clock_rounding_does_not_create_spurious_gaps() {
+        let base = 1_700_000_000.;
+        let clips = [
+            (base, base + 10.),
+            (base + 10.000_4, base + 20.),
+            (base + 20.125, base + 30.),
+        ];
+        let track = Track::new(clips.into_iter(), None).unwrap();
+        assert_eq!(track.gaps, [(20., 20.125)]);
+    }
+
+    #[test]
+    fn short_clips_and_long_recordings_keep_their_exact_wall_time() {
+        assert!(Track::new(std::iter::empty(), None).is_none());
+        let t = Track::new([(5., 5.125)].into_iter(), None).unwrap();
+        assert_eq!(t.span, 0.125);
+        assert!(t.event.is_none() && t.gaps.is_empty());
+        let clips = [(0., 10.), (100., 200.), (3600., 7300.), (86_390., 86_410.)];
+        let t = Track::new(clips.into_iter(), Some(3600)).unwrap();
+        assert_eq!(t.span, 86_410.);
+        assert_eq!(t.event, Some(3600.));
+        assert_eq!(t.gaps.len(), 3);
+        assert!(t.in_gap(10.) && t.in_gap(2599.) && t.in_gap(86_389.));
+        assert!(!t.in_gap(100.) && !t.in_gap(3600.) && !t.in_gap(86_390.));
+    }
+
+    #[test]
+    fn pointer_and_marks_use_the_same_padded_axis_in_either_direction() {
+        for reversed in [false, true] {
+            let axis = Axis::new(624., 600., 300., reversed);
+            assert_eq!(axis.x(0.), if reversed { 612. } else { 12. });
+            assert_eq!(axis.x(150.), 312.);
+            for t in [0., 0.5, 5., 60., 123.25, 300.] {
+                assert!((axis.elapsed(axis.x(t)) - t).abs() < 1e-9);
+            }
+            assert_eq!(axis.elapsed(-20.), if reversed { 300. } else { 0. });
+            assert_eq!(axis.elapsed(700.), if reversed { 0. } else { 300. });
+        }
+    }
+
+    #[test]
+    fn hover_time_uses_the_local_date_including_millisecond_rollover() {
+        let zone = glib::TimeZone::new(Some("-07:00"));
+        assert_eq!(timestamp(25_199.123, &zone), "1969-12-31  23:59:59.123");
+        assert_eq!(timestamp(25_199.999_9, &zone), "1970-01-01  00:00:00.000");
+        assert_eq!(
+            timestamp(-0.25, &glib::TimeZone::utc()),
+            "1969-12-31  23:59:59.750"
+        );
+    }
+}
