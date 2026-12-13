@@ -14,19 +14,55 @@ use std::{
     fs::File,
     io::SeekFrom,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
+    pin::Pin,
     sync::Mutex,
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf},
+    sync::OwnedSemaphorePermit,
+};
 use tokio_util::io::ReaderStream;
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
 #[derive(Default)]
 pub struct Catalog {
-    by_camera: Mutex<HashMap<usize, HashMap<String, Clip>>>,
+    by_camera: Mutex<HashMap<usize, Handles>>,
     compatible: Mutex<VecDeque<Conversion>>,
     converter: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Handles {
+    current: HashMap<String, Clip>,
+    recent: VecDeque<(String, Clip)>,
+}
+
+impl Handles {
+    // Retain one more page's worth of displaced handles. Repeated refreshes
+    // of the same page must not evict another viewer's in-progress playback.
+    fn publish(&mut self, index: HashMap<String, Clip>) {
+        self.recent.retain(|(id, _)| !index.contains_key(id));
+        self.recent.extend(
+            self.current
+                .drain()
+                .filter(|(id, _)| !index.contains_key(id)),
+        );
+        self.recent
+            .drain(..self.recent.len().saturating_sub(MAX_CLIPS));
+        self.current = index;
+    }
+
+    fn get(&self, id: &str) -> Option<&Clip> {
+        self.current.get(id).or_else(|| {
+            self.recent
+                .iter()
+                .find(|(key, _)| key == id)
+                .map(|(_, clip)| clip)
+        })
+    }
 }
 
 struct Conversion {
@@ -42,7 +78,13 @@ impl Catalog {
         }
     }
 
-    pub fn compatible(&self, cam: &Camera, id: &str, source: File) -> Result<Option<File>> {
+    pub fn compatible(
+        &self,
+        cam: &Camera,
+        id: &str,
+        source: File,
+        deadline: Instant,
+    ) -> Result<Option<File>> {
         // Called only after access and file identity are checked, even on
         // cache hits. Serialize fallbacks off the HTTP runtime. A browser can
         // then seek with byte ranges without repeating a costly conversion.
@@ -57,7 +99,7 @@ impl Catalog {
             m.mtime(),
             m.mtime_nsec()
         );
-        self.cached_or_convert(key, || super::compat::convert(&source, cam))
+        self.cached_or_convert(key, || super::compat::convert(&source, cam, deadline))
     }
 
     // A conversion can take seconds. Keep cached seeks and original clips
@@ -126,6 +168,13 @@ impl Catalog {
                 let mut hash = Sha256::new();
                 hash.update(cam.id.as_bytes());
                 hash.update(clip.start.to_be_bytes());
+                hash.update(clip.end.to_be_bytes());
+                let m = clip.metadata();
+                hash.update(m.dev().to_be_bytes());
+                hash.update(m.ino().to_be_bytes());
+                hash.update(m.len().to_be_bytes());
+                hash.update(m.mtime().to_be_bytes());
+                hash.update(m.mtime_nsec().to_be_bytes());
                 hash.update(clip.path.as_os_str().as_encoded_bytes());
                 let id = format!("{:x}", hash.finalize());
                 clips.push(json!({"id":id,"start":clip.start,"end":clip.end}));
@@ -134,13 +183,18 @@ impl Catalog {
             }
             if !clips.is_empty() {
                 clips.reverse();
-                events.push(json!({"start":event.start,"end":event.end,"clips":clips}));
+                events.push(json!({
+                    "id": event.id, "duration": event.duration,
+                    "start": event.start, "end": event.end, "clips": clips,
+                }));
             }
         }
         self.by_camera
             .lock()
             .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
-            .insert(camera, index);
+            .entry(camera)
+            .or_default()
+            .publish(index);
         Ok(json!({"events":events}))
     }
 
@@ -200,10 +254,28 @@ fn span(range: &str, len: u64) -> Option<(u64, u64)> {
     (first <= last).then_some((first, last))
 }
 
+// ReaderStream drops this on EOF, read error or client disconnect, even
+// when the client cancels without polling the body once.
+struct Download {
+    file: tokio::fs::File,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for Download {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.file).poll_read(cx, buf)
+    }
+}
+
 pub async fn stream(
     file: File,
     filename: &str,
     headers: &HeaderMap,
+    permit: OwnedSemaphorePermit,
 ) -> Result<Response, StatusCode> {
     let mut file = tokio::fs::File::from_std(file);
     let len = file
@@ -241,7 +313,11 @@ pub async fn stream(
     builder
         .header(header::CONTENT_LENGTH, size)
         .body(Body::from_stream(ReaderStream::with_capacity(
-            file.take(size),
+            Download {
+                file,
+                _permit: permit,
+            }
+            .take(size),
             64 * 1024,
         )))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
@@ -250,6 +326,70 @@ pub async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn downloads_hold_a_slot_until_eof_or_disconnect() -> Result<()> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), b"bytes")?;
+        let open = async |headers: &HeaderMap| {
+            stream(
+                file.reopen().unwrap(),
+                "clip.mp4",
+                headers,
+                slots.clone().try_acquire_owned().unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        let response = open(&HeaderMap::new()).await;
+        assert_eq!(slots.available_permits(), 0);
+        drop(response);
+        assert_eq!(slots.available_permits(), 1);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=2-".parse()?);
+        let body = open(&headers).await.into_body();
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(axum::body::to_bytes(body, 16).await?.as_ref(), b"tes");
+        assert_eq!(slots.available_permits(), 1);
+        headers.insert(header::RANGE, "bytes=99-".parse()?);
+        let response = open(&headers).await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_conversion_expires_the_request_but_keeps_its_slot() -> Result<()> {
+        let catalog = Arc::new(Catalog::default());
+        let worker = catalog.clone();
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let result = crate::open_before(Instant::now() + Duration::from_millis(20), move || {
+            let result = worker.cached_or_convert("slow".into(), || {
+                let _ = started.send(());
+                resume.recv_timeout(Duration::from_secs(5))?;
+                Ok(tempfile::tempfile()?)
+            });
+            let _ = finished.send(());
+            result.map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), StatusCode::GATEWAY_TIMEOUT);
+        start.await?;
+        assert!(catalog
+            .cached_or_convert("other".into(), || panic!("converter over capacity"))?
+            .is_none());
+        release.send(())?;
+        done.await?;
+        assert!(catalog
+            .cached_or_convert("other".into(), || Ok(tempfile::tempfile()?))?
+            .is_some());
+        Ok(())
+    }
 
     #[test]
     fn one_slow_conversion_does_not_hold_cached_seeks_or_queue_other_readers() -> Result<()> {
@@ -320,6 +460,11 @@ mod tests {
         for sample in [false, true] {
             let list = catalog.list(&cfg, 0, sample)?;
             let event = &list["events"][0];
+            assert_eq!(
+                event.get("id"),
+                Some(&if sample { json!("gate") } else { Value::Null })
+            );
+            assert_eq!(event["duration"], if sample { 7.0 } else { 10.0 });
             assert_eq!(event["start"], if sample { 103 } else { 100 });
             assert_eq!(event["clips"][0]["start"], 100.0);
             let id = event["clips"][0]["id"].as_str().unwrap();

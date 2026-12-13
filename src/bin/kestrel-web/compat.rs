@@ -21,7 +21,7 @@ use std::{
 const MAX_INPUT: u64 = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_SECONDS: f64 = 30.;
-const TIMEOUT: Duration = Duration::from_secs(20);
+pub const TIMEOUT: Duration = Duration::from_secs(20);
 const SOFTWARE: &str =
     "x264enc bitrate=1800 key-int-max=30 speed-preset=veryfast tune=zerolatency threads=2";
 
@@ -36,8 +36,8 @@ fn anonymous_file() -> Result<File> {
     )?))
 }
 
-pub fn convert(input: &File, cam: &Camera) -> Result<File> {
-    let deadline = Instant::now() + TIMEOUT;
+pub fn convert(input: &File, cam: &Camera, deadline: Instant) -> Result<File> {
+    ensure!(Instant::now() < deadline, "Conversion timed out");
     let meta = input.metadata()?;
     ensure!(
         meta.is_file() && (1..=MAX_INPUT).contains(&meta.len()),
@@ -286,7 +286,7 @@ mod tests {
                 codec: codec.into(),
                 force_square_pixels: square,
             };
-            let mut output = convert(&input, &cam)?;
+            let mut output = convert(&input, &cam, Instant::now() + TIMEOUT)?;
             check_output(&mut output, square)?;
         }
         Ok(())
@@ -312,10 +312,11 @@ mod tests {
             codec: "h264".into(),
             force_square_pixels: false,
         };
-        assert!(convert(&fixture("h264", 155)?, &cam).is_err());
+        assert!(convert(&input, &cam, Instant::now()).is_err());
+        assert!(convert(&fixture("h264", 155)?, &cam, Instant::now() + TIMEOUT).is_err());
         input.set_len(MAX_INPUT + 1)?;
-        assert!(convert(&input, &cam).is_err());
-        assert!(convert(&anonymous_file()?, &cam).is_err());
+        assert!(convert(&input, &cam, Instant::now() + TIMEOUT).is_err());
+        assert!(convert(&anonymous_file()?, &cam, Instant::now() + TIMEOUT).is_err());
         Ok(())
     }
 

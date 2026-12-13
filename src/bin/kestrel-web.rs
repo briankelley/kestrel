@@ -112,6 +112,7 @@ struct App {
     previews: preview::Previews,
     catalog: media::Catalog,
     readers: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
 }
 type Shared = Arc<App>;
 type WebResult<T> = Result<T, StatusCode>;
@@ -477,7 +478,13 @@ async fn clip(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let (file, filename) = tokio::task::spawn_blocking(move || {
+    let download = app
+        .downloads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let deadline = Instant::now() + compat::TIMEOUT;
+    let (file, filename, download) = open_before(deadline, move || {
         let _permit = permit;
         let (source, filename) = app
             .catalog
@@ -485,17 +492,29 @@ async fn clip(
             .map_err(|_| StatusCode::NOT_FOUND)?;
         let file = if route.as_str().ends_with("/compatible") {
             app.catalog
-                .compatible(&app.config.camera[index], &handle, source)
+                .compatible(&app.config.camera[index], &handle, source, deadline)
                 .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?
                 .ok_or(StatusCode::TOO_MANY_REQUESTS)?
         } else {
             source
         };
-        Ok::<_, StatusCode>((file, filename))
+        Ok((file, filename, download))
     })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    media::stream(file, &filename, &headers).await
+    .await?;
+    media::stream(file, &filename, &headers, download).await
+}
+
+// Synchronous disk reads or GStreamer teardown may wait indefinitely even
+// after the bus timed out. End the HTTP wait independently. A detached worker
+// still owns its permits and converter lock until the underlying I/O returns.
+async fn open_before<T: Send + 'static>(
+    deadline: Instant,
+    open: impl FnOnce() -> WebResult<T> + Send + 'static,
+) -> WebResult<T> {
+    tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(open))
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
 fn routes(app: Shared) -> Router {
@@ -563,12 +582,12 @@ async fn main() -> Result<()> {
     }
     let access = access::Access::load(dir, &cfg)?;
     let samples = if args.sample {
-        let archive = Archive::open(&cfg)?;
+        let archive = Archive::imported_reader(&cfg)?;
         Some(
             cfg.camera
                 .iter()
-                .map(|cam| archive.sample(cam))
-                .collect::<Result<Vec<_>>>()?,
+                .map(|cam| archive.sample_file(cam).ok())
+                .collect(),
         )
     } else {
         cfg.check_transport()?;
@@ -604,6 +623,7 @@ async fn main() -> Result<()> {
         sample: args.sample,
         catalog: media::Catalog::default(),
         readers: Arc::new(Semaphore::new(4)),
+        downloads: Arc::new(Semaphore::new(4)),
     });
     let cache = Arc::downgrade(&app);
     tokio::spawn(async move {

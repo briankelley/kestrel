@@ -3,11 +3,9 @@
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{model::Config, stream};
-use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag, AT_FDCWD};
 use std::{
     fs::File,
     os::fd::AsRawFd,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
@@ -39,16 +37,8 @@ pub struct Previews {
     slots: Vec<Arc<Mutex<Slot>>>,
 }
 
-fn open_sample(path: &Path) -> Option<Arc<File>> {
-    let how = OpenHow::new()
-        .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
-        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
-    let file = File::from(openat2(AT_FDCWD, path, how).ok()?);
-    file.metadata().ok()?.is_file().then(|| Arc::new(file))
-}
-
 impl Previews {
-    pub fn new(config: Arc<Config>, samples: Option<Vec<PathBuf>>) -> Self {
+    pub fn new(config: Arc<Config>, samples: Option<Vec<Option<File>>>) -> Self {
         let slots = config
             .camera
             .iter()
@@ -60,13 +50,8 @@ impl Previews {
                 }))
             })
             .collect();
-        let samples = samples.map(|paths| {
-            paths
-                .iter()
-                .take(config.camera.len())
-                .map(|path| open_sample(path))
-                .collect()
-        });
+        // Archive::sample_file already pinned and validated these descriptors.
+        let samples = samples.map(|files| files.into_iter().map(|f| f.map(Arc::new)).collect());
         Self {
             config,
             samples,
@@ -110,8 +95,13 @@ impl Previews {
         thread::Builder::new()
             .name(format!("preview-{camera}"))
             .spawn(move || {
-                let state = run(&cfg, camera, sample.as_deref(), &shared)
-                    .unwrap_or_else(|_| State::Retry(Instant::now() + RETRY));
+                let codec = &cfg.camera[camera].codec;
+                let hardware = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
+                    && gst::ElementFactory::find("cudadownload").is_some();
+                let state = try_decoders(hardware, |hw| {
+                    run(&cfg, camera, sample.as_deref(), &shared, hw)
+                })
+                .unwrap_or_else(|_| State::Retry(Instant::now() + RETRY));
                 if let Some(slot) = shared.upgrade() {
                     if let Ok(mut slot) = slot.lock() {
                         slot.frame = None;
@@ -122,6 +112,17 @@ impl Previews {
         slot.state = State::Running;
         Ok(None)
     }
+}
+
+// Fall back once, after the failed pipeline has shut down. A refused login,
+// disconnected camera or idle viewer must not trigger a second connection.
+fn try_decoders(hardware: bool, mut run: impl FnMut(bool) -> Result<State>) -> Result<State> {
+    if hardware {
+        if let Ok(state) = run(true) {
+            return Ok(state);
+        }
+    }
+    run(false)
 }
 
 struct Pipeline(gst::Pipeline);
@@ -136,6 +137,7 @@ fn run(
     camera: usize,
     sample: Option<&File>,
     shared: &Weak<Mutex<Slot>>,
+    hardware: bool,
 ) -> Result<State> {
     let cam = &cfg.camera[camera];
     let codec = match cam.codec.as_str() {
@@ -148,16 +150,15 @@ fn run(
     } else {
         stream::input(cam, false)
     };
-    let decode = if gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
-        && gst::ElementFactory::find("cudadownload").is_some()
-    {
+    let decode = if hardware {
         // Avoid downloading high resolution frames the web viewer never sees.
         format!(
-            "nv{codec}dec max-display-delay=0 ! video/x-raw(memory:CUDAMemory) ! \
-            videorate max-rate=4 ! video/x-raw(memory:CUDAMemory) ! cudadownload ! video/x-raw"
+            "nv{codec}dec{} ! video/x-raw(memory:CUDAMemory) ! \
+            videorate max-rate=4 ! video/x-raw(memory:CUDAMemory) ! cudadownload ! video/x-raw",
+            stream::low_delay(codec),
         )
     } else {
-        format!("avdec_{codec} ! videorate max-rate=4")
+        format!("avdec_{codec} max-threads=2 ! videorate max-rate=4")
     };
     // JPEG clients assume square pixels. Override incorrect camera metadata
     // before fitting both dimensions into the bounding box.
@@ -210,6 +211,12 @@ fn run(
                 {
                     return Ok(State::Refused)
                 }
+                gst::MessageView::Error(e)
+                    if msg.src() == Some(source.upcast_ref())
+                        && e.error().is::<gst::ResourceError>() =>
+                {
+                    return Ok(State::Retry(Instant::now() + RETRY));
+                }
                 gst::MessageView::Error(_) => anyhow::bail!("Preview failed"),
                 gst::MessageView::Eos(_) if sample.is_some() => {
                     thread::sleep(Duration::from_millis(250).saturating_sub(looped.elapsed()));
@@ -219,7 +226,7 @@ fn run(
                         gst::ClockTime::ZERO,
                     )?;
                 }
-                gst::MessageView::Eos(_) => anyhow::bail!("Camera disconnected"),
+                gst::MessageView::Eos(_) => return Ok(State::Retry(Instant::now() + RETRY)),
                 _ => (),
             }
         } else {
@@ -235,7 +242,11 @@ fn run(
             return Ok(State::Idle);
         }
         ensure!(
-            slot.frame.as_ref().map_or(start, |v| v.0).elapsed() < STALLED,
+            slot.frame
+                .as_ref()
+                .map_or(start, |v| v.0.max(start))
+                .elapsed()
+                < STALLED,
             "Preview stalled"
         );
     }
@@ -244,17 +255,40 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, path::Path};
+
+    #[test]
+    fn only_hardware_failures_retry_once_in_software() -> Result<()> {
+        let mut attempts = Vec::new();
+        let result = try_decoders(true, |hw| {
+            attempts.push(hw);
+            ensure!(!hw, "Unsupported decoder");
+            Ok(State::Idle)
+        })?;
+        assert!(matches!(result, State::Idle));
+        assert_eq!(attempts, [true, false]);
+        for state in [State::Refused, State::Idle, State::Retry(Instant::now())] {
+            let mut value = Some(state);
+            try_decoders(true, |hw| {
+                assert!(hw);
+                Ok(value.take().unwrap())
+            })?;
+        }
+        let mut attempts = 0;
+        assert!(try_decoders(false, |hw| {
+            assert!(!hw);
+            attempts += 1;
+            anyhow::bail!("Software decoding failed")
+        })
+        .is_err());
+        assert_eq!(attempts, 1);
+        Ok(())
+    }
 
     #[test]
     fn offline_samples_never_fall_back_to_a_camera() -> Result<()> {
         let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
-        let temp = tempfile::tempdir()?;
-        let target = temp.path().join("target");
-        let link = temp.path().join("sample");
-        fs::write(&target, b"data")?;
-        std::os::unix::fs::symlink(target, &link)?;
-        for samples in [vec![], vec![temp.path().join("missing")], vec![link]] {
+        for samples in [vec![], vec![None]] {
             let previews = Previews::new(cfg.clone(), Some(samples));
             assert!(previews.jpeg(0).is_err());
             assert!(previews.jpeg(usize::MAX).is_err());
@@ -322,7 +356,10 @@ mod tests {
             cam.codec = "h264".into();
             cam.force_square_pixels = i == 1;
         }
-        let previews = Previews::new(Arc::new(cfg), Some(vec![sample.clone(), sample.clone()]));
+        let previews = Previews::new(
+            Arc::new(cfg),
+            Some(vec![Some(File::open(&sample)?), Some(File::open(&sample)?)]),
+        );
         fs::rename(&sample, dir.path().join("original.mp4"))?;
         fs::write(&sample, b"replacement")?;
         for (camera, width) in [384, 352].into_iter().enumerate() {

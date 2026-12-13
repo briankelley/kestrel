@@ -112,6 +112,19 @@ fn check_directory(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn lock_directory(dir: &Path) -> Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY).bits())
+        .open(dir)?;
+    ensure!(
+        private(&file.metadata()?),
+        "Use a private web access directory owned by this account"
+    );
+    file.lock()?;
+    Ok(file)
+}
+
 fn grants(cfg: &Config, ids: &str) -> Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(vec![]);
@@ -155,13 +168,37 @@ pub fn issue(
         .mode(0o700)
         .recursive(true)
         .create(dir)?;
-    check_directory(dir)?;
+    // Serialize the capacity check and publication across CLI processes.
+    let profiles = lock_directory(dir)?;
     let target = dir.join(format!("{name}.toml"));
     ensure!(
         !target.try_exists()?,
         "Account already exists. Choose a new name or revoke the old one"
     );
+    let mut count = 0;
+    for entry in dir.read_dir()? {
+        if entry?.path().extension().is_some_and(|e| e == "toml") {
+            count += 1;
+            ensure!(count < MAX_USERS, "Too many web accounts");
+        }
+    }
     // Create the secret first. A failed write here must not enable the account.
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let key_dir = File::options()
+        .read(true)
+        .custom_flags(OFlag::O_DIRECTORY.bits())
+        .open(parent)?;
+    if output.extension().is_some_and(|e| e == "toml") {
+        let a = profiles.metadata()?;
+        let b = key_dir.metadata()?;
+        ensure!(
+            a.dev() != b.dev() || a.ino() != b.ino(),
+            "Choose a key file outside the access profiles"
+        );
+    }
     let mut dest = File::options()
         .write(true)
         .mode(0o600)
@@ -170,11 +207,12 @@ pub fn issue(
         .context("Choose a new file for the key")?;
     writeln!(dest, "{key}")?;
     dest.sync_all()?;
+    key_dir.sync_all()?;
     let mut profile = tempfile::NamedTempFile::new_in(dir)?;
     profile.write_all(body.as_bytes())?;
     profile.as_file().sync_all()?;
     profile.persist_noclobber(&target)?;
-    File::open(dir)?.sync_all()?;
+    profiles.sync_all()?;
     Ok(())
 }
 
@@ -204,11 +242,11 @@ fn read(path: &Path) -> Result<Profile> {
 
 pub fn revoke(dir: &Path, name: &str) -> Result<()> {
     ensure!(valid_name(name), "Invalid account name");
-    check_directory(dir)?;
+    let profiles = lock_directory(dir)?;
     let path = dir.join(format!("{name}.toml"));
     ensure!(read(&path)?.username == name, "Mismatched account");
     fs::remove_file(path)?;
-    File::open(dir)?.sync_all()?;
+    profiles.sync_all()?;
     Ok(())
 }
 
@@ -370,6 +408,53 @@ camera = [
             &["a".into(), "b".into(), "a".into()],
         )?;
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn concurrent_issuance_cannot_exceed_the_startup_limit_or_leave_an_extra_key() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let rights = ["a".into(), "".into(), "".into()];
+        let key = |i| root.path().join(format!("{i}.key"));
+        let grant = |i| issue(&cfg, &dir, &format!("user-{i}"), &key(i), &rights);
+        for i in 1..MAX_USERS - 1 {
+            grant(i)?;
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let race = |i| {
+            barrier.wait();
+            grant(i).is_ok()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| race(MAX_USERS - 1));
+            let b = scope.spawn(|| race(MAX_USERS));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a, b);
+        assert_eq!(key(MAX_USERS - 1).exists(), a);
+        assert_eq!(key(MAX_USERS).exists(), b);
+        assert_eq!(Access::load(dir, &cfg)?.users.len(), MAX_USERS);
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_cannot_be_mistaken_for_an_access_profile() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let alias = root.path().join("alias");
+        symlink(&dir, &alias)?;
+        let output = alias.join("key.toml");
+        assert!(issue(
+            &cfg,
+            &dir,
+            "new",
+            &output,
+            &["a".into(), "".into(), "".into()]
+        )
+        .is_err());
+        assert!(!output.exists());
+        assert_eq!(Access::load(dir, &cfg)?.users.len(), 1);
+        Ok(())
     }
 
     #[test]

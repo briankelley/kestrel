@@ -655,6 +655,8 @@ fn opaque_clips_support_ranges_and_reject_replacement() -> Result<()> {
     let all = server.login("all", &all)?;
     let limited = server.login("limited", &limited)?;
     let list = server.get("/api/cameras/a/events", &all)?.json()?;
+    assert_eq!(list["events"][0].get("id"), Some(&Value::Null));
+    assert_eq!(list["events"][0]["duration"], 10.0);
     let handle = list["events"][0]["clips"][0]["id"]
         .as_str()
         .context("Missing handle")?;
@@ -709,6 +711,65 @@ fn opaque_clips_support_ranges_and_reject_replacement() -> Result<()> {
 }
 
 #[test]
+fn another_viewers_refresh_preserves_displaced_handles_but_rejects_replacements() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let first = server.login("reader", &key)?;
+    let second = server.login("reader", &key)?;
+    let list = server.get("/api/cameras/a/events", &first)?.json()?;
+    let id = list["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing clip")?;
+    let path = format!("/api/cameras/a/clips/{id}");
+    let db = Connection::open(f.store.join("index.db"))?;
+    for n in 0..50 {
+        let start = 200 + 20 * n;
+        let file = format!("later-{n}.mp4");
+        fs::write(f.store.join(&file), b"new")?;
+        db.execute(
+            "INSERT INTO recordings VALUES('a',?1,?2,?2+10,3)",
+            (file, start),
+        )?;
+    }
+    for _ in 0..2 {
+        let fresh = server.get("/api/cameras/a/events", &second)?.json()?;
+        assert_eq!(fresh["events"].as_array().unwrap().len(), 50);
+        assert!(!fresh.to_string().contains(id));
+    }
+    assert_eq!(server.get(&path, &first)?.expect(200).body, b"0123456789");
+    let old = f.store.join("private-a.mp4");
+    // Retiring the original row removes access even if the file still
+    // exists. Reassigning that same file to another camera cannot restore it.
+    let name = old.to_str().unwrap();
+    db.execute("DELETE FROM recordings WHERE path=?1", [name])?;
+    server.get(&path, &first)?.expect(404);
+    db.execute("INSERT INTO recordings VALUES('b',?1,100,110,10)", [name])?;
+    server.get(&path, &first)?.expect(404);
+    db.execute("UPDATE recordings SET camera='a' WHERE path=?1", [name])?;
+    server.get(&path, &first)?.expect(200);
+
+    fs::rename(&old, f.store.join("original.mp4"))?;
+    fs::write(&old, "replacement")?;
+    server.get(&path, &first)?.expect(404);
+    db.execute("DELETE FROM recordings WHERE start_time>100", [])?;
+    let fresh = server.get("/api/cameras/a/events", &second)?.json()?;
+    let replacement = fresh["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing replacement")?;
+    assert_ne!(replacement, id);
+    assert_eq!(
+        server
+            .get(&format!("/api/cameras/a/clips/{replacement}"), &second)?
+            .expect(200)
+            .body,
+        b"replacement"
+    );
+    server.get(&path, &first)?.expect(404);
+    Ok(())
+}
+
+#[test]
 fn a_stream_change_hides_old_clips_even_with_a_cached_handle() -> Result<()> {
     let f = Fixture::new()?;
     let key = f.issue("user", &["--events", "a"])?;
@@ -750,13 +811,30 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
         msg.context("Timed out encoding sample")?.type_(),
         gst::MessageType::Eos
     );
-
+    // An archive-validated link can supply camera A. B is absent and C's
+    // clip is too short for sample mode. Neither may force a live connection.
+    std::os::unix::fs::symlink("private-a.mp4", f.store.join("alias.mp4"))?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "UPDATE recordings SET path='alias.mp4' WHERE camera='a';
+         DELETE FROM recordings WHERE camera='b';
+         UPDATE recordings SET end_time=105 WHERE camera='c';",
+    )?;
+    let missing = f.issue("missing", &["--live", "b,c"])?;
     let key = f.issue(
         "operator",
         &["--live", "a", "--zones", "a", "--events", "b"],
     )?;
     let server = f.server(true)?;
     let session = server.login("operator", &key)?;
+    let missing = server.login("missing", &missing)?;
+    for id in ["b", "c"] {
+        server
+            .get(&format!("/api/cameras/{id}/preview.jpg"), &missing)?
+            .expect(503);
+    }
+    fs::rename(&sample, f.store.join("moved.mp4"))?;
+    fs::write(&sample, "unrelated replacement")?;
     let list = server.get("/api/cameras", &session)?.json()?;
     assert_eq!(list["sample"], true);
     assert_eq!(list["cameras"][0]["zones"], false);
