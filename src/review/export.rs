@@ -225,11 +225,6 @@ impl Request {
             .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
             .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
         let dir = File::from(openat2(AT_FDCWD, path, how).map_err(|_| DESTINATION)?);
-        let info = dir.metadata().map_err(|_| DESTINATION)?;
-        // Other accounts must not be able to rename a stage in a public folder.
-        if !trusted_parent(info.uid(), info.mode()) {
-            return Err("Choose a folder you own where other users cannot rename files.");
-        }
         let config = self.config_path.canonicalize().map_err(|_| PRIVATE)?;
         let parent = config.parent().ok_or(PRIVATE)?;
         // A loose cameras.toml need not prevent saving in a sibling folder.
@@ -264,6 +259,11 @@ impl Request {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(_) => return Err(PRIVATE),
             }
+        }
+        let info = dir.metadata().map_err(|_| DESTINATION)?;
+        // Other accounts must not be able to rename a stage in a public folder.
+        if !trusted_parent(info.uid(), info.mode()) {
+            return Err("Choose a folder you own where other users cannot rename files.");
         }
         Ok(dir)
     }
