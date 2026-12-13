@@ -1,0 +1,1222 @@
+//! Black-box tests. Each test owns its process, accounts, camera fixtures and
+//! loopback port. Only sample mode ever requests an authorized live preview.
+use anyhow::{ensure, Context, Result};
+use gst::prelude::*;
+use kestrel_wall::{activity, model::Config, zones};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[path = "web/accounts.rs"]
+mod accounts;
+#[path = "web/events.rs"]
+mod events;
+
+const BIN: &str = env!("CARGO_BIN_EXE_kestrel-web");
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    store: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("test.toml");
+        let store = dir.path().join("private-media");
+        fs::create_dir(&store)?;
+        let db = Connection::open(store.join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time REAL,end_time REAL,bytes);
+             CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera TEXT,start_time REAL,end_time REAL,
+                bytes INTEGER,inode INTEGER,modified TEXT,state INTEGER);
+             CREATE TABLE motion_origins(path TEXT PRIMARY KEY,source TEXT NOT NULL);
+             CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM recordings;
+             CREATE VIEW event AS SELECT *,camera AS id,'test' AS label FROM motion_events;",
+        )?;
+        let mut text = format!(
+            "store = {store:?}\nrecordings = {store:?}\narchive_db = {:?}\n\
+             username = 'fixture-user'\npassword = 'fixture-password'\n",
+            store.join("index.db"),
+        );
+        for (id, data) in [("a", "0123456789"), ("b", "abcdefghij"), ("c", "hidden")] {
+            text.push_str(&format!(
+                "[[camera]]\nid='{id}'\nname='Camera {id}'\ncodec='h264'\nurl='rtsps://127.0.0.1:1/internal-{id}'\n"
+            ));
+            let path = store.join(format!("private-{id}.mp4"));
+            fs::write(&path, data)?;
+            db.execute(
+                "INSERT INTO recordings VALUES(?1,?2,100,110,?3)",
+                (id, path.to_str().unwrap(), data.len()),
+            )?;
+        }
+        fs::write(&config, text)?;
+        let cfg = Config::load(&config)?;
+        for cam in &cfg.camera {
+            let path = store.join(format!("private-{}.mp4", cam.id));
+            let info = path.metadata()?;
+            let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+            let file = path.to_str().unwrap();
+            db.execute(
+                "INSERT INTO motion_clips VALUES(?1,?2,100,110,?3,?4,?5,1)",
+                (file, &cam.id, info.len(), info.ino(), stamp),
+            )?;
+            db.execute(
+                "INSERT INTO motion_origins VALUES(?1,?2)",
+                (file, kestrel_wall::model::stream_identity(cam)),
+            )?;
+        }
+        Ok(Self { dir, config, store })
+    }
+
+    fn cli(&self) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.arg(&self.config)
+            .env("XDG_CONFIG_HOME", self.dir.path())
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn zone_path(&self, id: &str) -> Result<PathBuf> {
+        let cfg = Config::load(&self.config)?;
+        let cam = cfg
+            .camera
+            .iter()
+            .find(|cam| cam.id == id)
+            .context("Missing camera")?;
+        Ok(zones::camera_path(&self.config, cam))
+    }
+
+    fn issue(&self, name: &str, grants: &[&str]) -> Result<String> {
+        let keys = tempfile::tempdir()?;
+        let path = keys.path().join("one-time-key");
+        let output = self
+            .cli()
+            .args(["--issue", name, "--key-out"])
+            .arg(&path)
+            .args(grants)
+            .output()?;
+        ensure!(output.status.success(), "Key issuance failed");
+        let key = fs::read_to_string(&path)?.trim().to_owned();
+        let profile = self
+            .config
+            .with_file_name(format!("test.toml.web-access/{name}.toml"));
+        assert_eq!(key.len(), 64);
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+        assert_eq!(profile.metadata()?.mode() & 0o777, 0o600);
+        assert!(!fs::read_to_string(profile)?.contains(&key));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(&key));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(&key));
+        Ok(key)
+    }
+
+    fn server(&self, sample: bool) -> Result<Server> {
+        self.launch(sample, None)
+    }
+
+    fn launch(&self, sample: bool, viewer: Option<[u8; 32]>) -> Result<Server> {
+        let mut cmd = self.cli();
+        if sample {
+            cmd.arg("--sample");
+        }
+        if viewer.is_some() {
+            cmd.arg("--viewer-session").stdin(Stdio::piped());
+        }
+        let child = cmd.args(["--port", "0"]).stdout(Stdio::piped()).spawn()?;
+        // Install cleanup before any fallible startup checks.
+        let mut server = Server {
+            child,
+            addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        };
+        if let Some(stamp) = viewer {
+            server.child.stdin.as_mut().unwrap().write_all(&stamp)?;
+        }
+        let out = server.child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(BufReader::new(out).lines().next());
+        });
+        let banner = rx
+            .recv_timeout(TIMEOUT)?
+            .context("Server exited before startup")??;
+        server.addr = banner
+            .trim_end_matches('/')
+            .split_once("http://")
+            .context("Missing listener address")?
+            .1
+            .parse()?;
+        assert_eq!(server.addr.ip(), &Ipv4Addr::LOCALHOST);
+        assert_ne!(server.addr.port(), 0);
+        Ok(server)
+    }
+}
+
+struct Server {
+    child: Child,
+    addr: SocketAddrV4,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Response {
+    code: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    #[track_caller]
+    fn expect(self, code: u16) -> Self {
+        assert_eq!(self.code, code);
+        self
+    }
+
+    fn json(self) -> Result<Value> {
+        let reply = self.expect(200);
+        assert!(reply.headers["content-type"].starts_with("application/json"));
+        let text = std::str::from_utf8(&reply.body)?;
+        for forbidden in [
+            "rtsp:",
+            "rtsps:",
+            "internal-",
+            "fixture-",
+            "private-media",
+            ".mp4",
+            "key_sha256",
+        ] {
+            assert!(!text.contains(forbidden), "Private data in JSON");
+        }
+        Ok(serde_json::from_str(text)?)
+    }
+}
+
+impl Server {
+    // A fresh connection per request, with no automatic cookies or redirects.
+    fn request(
+        &self,
+        route: &str,
+        cookie: &str,
+        data: Option<&Value>,
+        extra: &[(&str, &str)],
+    ) -> Result<Response> {
+        let host = self.addr.to_string();
+        let origin = format!("http://{host}");
+        let mut headers = HashMap::from([("Host", host.as_str())]);
+        if !cookie.is_empty() {
+            headers.insert("Cookie", cookie);
+        }
+        if data.is_some() {
+            headers.insert("Content-Type", "application/json");
+            headers.insert("Origin", &origin);
+        }
+        for &(name, value) in extra {
+            if value.is_empty() {
+                headers.remove(name);
+            } else {
+                headers.insert(name, value);
+            }
+        }
+        let body = data.map(Value::to_string).unwrap_or_default();
+        let mut stream = TcpStream::connect_timeout(&self.addr.into(), TIMEOUT)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        write!(
+            stream,
+            "{route} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        )?;
+        for (name, value) in headers {
+            write!(stream, "{name}: {value}\r\n")?;
+        }
+        write!(stream, "\r\n{body}")?;
+        let mut bytes = Vec::new();
+        stream.take(3 * 1024 * 1024).read_to_end(&mut bytes)?;
+        let split = bytes
+            .windows(4)
+            .position(|b| b == b"\r\n\r\n")
+            .context("Missing HTTP headers")?;
+        let mut fields = std::str::from_utf8(&bytes[..split])?.lines();
+        let code = fields
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .context("Missing status")?
+            .parse()?;
+        let headers: HashMap<_, _> = fields
+            .filter_map(|h| h.split_once(':'))
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
+        assert!((code == 304 || !(300..400).contains(&code)) && !headers.contains_key("location"));
+        assert_eq!(headers["cache-control"], "private, no-store");
+        assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+        Ok(Response {
+            code,
+            headers,
+            body: bytes.split_off(split + 4),
+        })
+    }
+
+    fn get(&self, path: &str, cookie: &str) -> Result<Response> {
+        self.request(&format!("GET {path}"), cookie, None, &[])
+    }
+
+    fn login(&self, user: &str, key: &str) -> Result<String> {
+        let body = json!({"username":user, "key":key});
+        let res = self
+            .request("POST /api/login", "", Some(&body), &[])?
+            .expect(204);
+        let value = &res.headers["set-cookie"];
+        assert!(value.starts_with("kestrel_session=") && !value.contains(key));
+        for attribute in ["HttpOnly", "SameSite=Strict", "Path=/api"] {
+            assert!(value.split("; ").any(|a| a == attribute));
+        }
+        Ok(value.split(';').next().unwrap().to_owned())
+    }
+}
+
+#[test]
+fn switching_a_launch_link_cannot_revoke_another_site_or_restore_sessions() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let mut first = Fixture::new()?;
+    let second = Fixture::new()?;
+    let concrete = first.config.clone();
+    let key = first.issue("reader", &["--events", "a"])?;
+    let other_key = second.issue("reader", &["--events", "b"])?;
+    first.config = first.dir.path().join("current.toml");
+    let link = |dest: &std::path::Path| -> Result<()> {
+        let next = first.dir.path().join("new.toml");
+        symlink(dest, &next)?;
+        fs::rename(next, &first.config)?;
+        Ok(())
+    };
+    link(&concrete)?;
+    let server = first.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    server.get("/api/cameras", &cookie)?.expect(200);
+    link(&second.config)?;
+    let revoke = first.cli().args(["--revoke", "reader"]).output()?;
+    assert!(!revoke.status.success());
+    assert!(String::from_utf8_lossy(&revoke.stderr).contains("concrete configuration"));
+    let other = second.server(false)?;
+    let other_cookie = other.login("reader", &other_key)?;
+    server.get("/api/cameras", &cookie)?.expect(401);
+    link(&concrete)?;
+    server.get("/api/cameras", &cookie)?.expect(401);
+    let login = json!({"username":"reader","key":key});
+    server
+        .request("POST /api/login", "", Some(&login), &[])?
+        .expect(401);
+    drop(server);
+    let server = first.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    assert!(Command::new(BIN)
+        .arg(concrete)
+        .args(["--revoke", "reader"])
+        .output()?
+        .status
+        .success());
+    server.get("/api/cameras", &cookie)?.expect(401);
+    other.get("/api/cameras", &other_cookie)?.expect(200);
+    Ok(())
+}
+
+#[test]
+fn account_lifecycle_and_request_boundaries() -> Result<()> {
+    let f = Fixture::new()?;
+    let dest = f.store.join("key");
+    let create = || {
+        let mut cmd = f.cli();
+        cmd.args(["--issue", "reader", "--key-out"]).arg(&dest);
+        cmd
+    };
+    for grants in [["--live", "unknown"], ["--zones", "a"], ["--events", "a,a"]] {
+        assert!(!create().args(grants).output()?.status.success());
+        assert!(!dest.exists());
+    }
+    fs::write(&dest, "preserve")?;
+    assert!(!create().args(["--live", "a"]).output()?.status.success());
+    assert_eq!(fs::read(&dest)?, b"preserve");
+    let key = f.issue("reader", &["--events", "a"])?;
+    assert!(f.issue("reader", &["--live", "b"]).is_err());
+    assert!(f.issue("editor", &["--live", "b", "--zones", "a"]).is_err());
+    let server = f.server(false)?;
+    let landing = server.get("/", "")?.expect(200);
+    assert!(landing.headers["content-security-policy"].contains("frame-ancestors 'none'"));
+    let data = json!({"username":"reader","key":key});
+    let login =
+        |headers: &[(&str, &str)]| server.request("POST /api/login", "", Some(&data), headers);
+    for header in [
+        ("Host", "other.invalid"),
+        ("Origin", ""),
+        ("Origin", "http://other.invalid"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ] {
+        let res = login(&[header])?.expect(403);
+        assert!(!res.headers.contains_key("set-cookie"));
+    }
+    let wrong = json!({"username":"reader","key":"0".repeat(64)});
+    server
+        .request("POST /api/login", "", Some(&wrong), &[])?
+        .expect(401);
+    let cookie = server.login("reader", &key)?;
+    for invalid in [
+        "",
+        "kestrel_session=invalid",
+        &format!("kestrel_session={key}"),
+    ] {
+        server.get("/api/cameras", invalid)?.expect(401);
+    }
+    server
+        .request(
+            "GET /api/cameras",
+            &cookie,
+            None,
+            &[("Host", "other.invalid")],
+        )?
+        .expect(403);
+    server
+        .request("POST /api/logout", &cookie, None, &[])?
+        .expect(403);
+    server.get("/api/cameras", &cookie)?.expect(200);
+    let logout = server
+        .request("POST /api/logout", &cookie, Some(&json!({})), &[])?
+        .expect(204);
+    assert!(logout.headers["set-cookie"].contains("Max-Age=0"));
+    server.get("/api/cameras", &cookie)?.expect(401);
+
+    let old = server.login("reader", &key)?;
+    assert!(f
+        .cli()
+        .args(["--revoke", "reader"])
+        .output()?
+        .status
+        .success());
+    server.get("/api/cameras", &old)?.expect(401);
+    login(&[])?.expect(401);
+    let fresh = f.issue("reader", &["--live", "b"])?;
+    let replacement = server.login("reader", &fresh)?;
+    server.get("/api/cameras", &replacement)?.expect(200);
+    server.get("/api/cameras", &old)?.expect(401);
+    login(&[])?.expect(401);
+    drop(server);
+    let server = f.server(false)?;
+    server.get("/api/cameras", &old)?.expect(401);
+    server
+        .request("POST /api/login", "", Some(&data), &[])?
+        .expect(401);
+    let cookie = server.login("reader", &fresh)?;
+    let list = server.get("/api/cameras", &cookie)?.json()?;
+    assert_eq!(
+        list["cameras"],
+        json!([{"id":"b","name":"Camera b","live":true,"events":false,"zones":false}])
+    );
+    Ok(())
+}
+
+#[test]
+fn grants_are_checked_per_camera_and_action() -> Result<()> {
+    let f = Fixture::new()?;
+    let operator = f.issue(
+        "operator",
+        &["--live", "a", "--zones", "a", "--events", "b"],
+    )?;
+    let guest = f.issue("guest", &["--live", "a", "--events", "a"])?;
+    let server = f.server(false)?;
+    let op = server.login("operator", &operator)?;
+    let guest = server.login("guest", &guest)?;
+    let list = server.get("/api/cameras", &op)?.json()?;
+    assert_eq!(
+        list["cameras"],
+        json!([
+            {"id":"a","name":"Camera a","live":true,"events":false,"zones":true},
+            {"id":"b","name":"Camera b","live":false,"events":true,"zones":false},
+        ])
+    );
+    for path in [
+        "a/events",
+        "b/preview.jpg",
+        "b/zones",
+        "c/events",
+        "c/preview.jpg",
+        "c/zones",
+    ] {
+        server
+            .get(&format!("/api/cameras/{path}"), &op)?
+            .expect(404);
+    }
+    for path in ["a/events", "a/preview.jpg", "a/zones", "a/clips/unknown"] {
+        server.get(&format!("/api/cameras/{path}"), "")?.expect(401);
+    }
+    let zones = "/api/cameras/a/zones";
+    let saved =
+        json!({"sensitivity":73, "zones":[{"x":0.25,"y":0.5,"w":0.5,"h":0.5,"exclude":false}]});
+    server.get(zones, &guest)?.expect(404);
+    // A continuous recorder has no motion comparisons to test.
+    server
+        .request("POST /api/cameras/a/zone-test", &op, Some(&saved), &[])?
+        .expect(404);
+    let initial = server.get(zones, &op)?;
+    let tag = initial.headers["etag"].clone();
+    assert_eq!(initial.json()?["sensitivity"], 50);
+    let put = |cookie: &str, value: &Value, tag: &str| {
+        server.request(
+            &format!("PUT {zones}"),
+            cookie,
+            Some(value),
+            &[("If-Match", tag)],
+        )
+    };
+    put(&guest, &saved, "")?.expect(404);
+    put(&guest, &saved, &tag)?.expect(404);
+    put(&op, &saved, &tag)?.expect(204);
+    let updated = server.get(zones, &op)?;
+    let new_tag = updated.headers["etag"].clone();
+    assert_ne!(tag, new_tag);
+    assert_eq!(updated.json()?, saved);
+    put(&op, &json!({"sensitivity":0,"zones":[]}), &new_tag)?.expect(422);
+    assert_eq!(zones::load(&f.zone_path("a")?)?.sensitivity, 73);
+    assert!(!f.zone_path("b")?.exists());
+    server.get("/api/cameras/b/events", &op)?.expect(200);
+    let profile = f
+        .config
+        .with_file_name("test.toml.web-access/operator.toml");
+    let mut grant: toml::Value = toml::from_str(&fs::read_to_string(&profile)?)?;
+    grant["zones"] = toml::Value::Array(vec![]);
+    fs::write(&profile, toml::to_string(&grant)?)?;
+    server.get(zones, &op)?.expect(401);
+    server.get("/api/cameras", &guest)?.expect(200);
+    Ok(())
+}
+
+#[test]
+fn zone_test_scores_only_an_authorized_draft_and_never_publishes_it() -> Result<()> {
+    let f = Fixture::new()?;
+    let text = fs::read_to_string(&f.config)?;
+    fs::write(&f.config, format!("motion_only=true\n{text}"))?;
+    let editor = f.issue("editor", &["--live", "a,b", "--zones", "a"])?;
+    let guest = f.issue("guest", &["--live", "a", "--events", "a"])?;
+    let server = f.server(false)?;
+    let editor = server.login("editor", &editor)?;
+    let guest = server.login("guest", &guest)?;
+    let route = "POST /api/cameras/a/zone-test";
+    let test = |cookie, body: &Value| server.request(route, cookie, Some(body), &[]);
+    let full = json!({"sensitivity":50, "zones":[]});
+    test("", &full)?.expect(401);
+    test(&guest, &full)?.expect(404);
+    server
+        .request("POST /api/cameras/b/zone-test", &editor, Some(&full), &[])?
+        .expect(404);
+    server
+        .request(route, &editor, Some(&full), &[("Origin", "")])?
+        .expect(403);
+    test(&editor, &json!({"sensitivity":0, "zones":[]}))?.expect(422);
+    test(&editor, &full)?.expect(503);
+
+    let cfg = Config::load(&f.config)?;
+    let source = activity::Address::new(&f.config, &cfg)?
+        .probe(0)?
+        .listen()?;
+    let (stop, done) = mpsc::channel::<()>();
+    let publisher = thread::spawn(move || -> Result<()> {
+        let mut sample = kestrel_wall::changes::Sample::default();
+        sample.current[..5].fill(255);
+        sample.previous = sample.current;
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            done.recv_timeout(Duration::from_millis(10))
+        {
+            source.publish(|| Some(sample))?;
+        }
+        Ok(())
+    });
+    let zones = "/api/cameras/a/zones";
+    let tag = server.get(zones, &editor)?.expect(200).headers["etag"].clone();
+    assert_eq!(
+        test(&editor, &full)?.json()?,
+        json!({"changed":40,"ignored":0,"threshold":35,"triggered":true})
+    );
+    let ignore_left = json!({"sensitivity":50,"zones":[
+        {"x":0,"y":0,"w":0.5,"h":1,"exclude":true}
+    ]});
+    assert_eq!(
+        test(&editor, &ignore_left)?.json()?,
+        json!({"changed":0,"ignored":40,"threshold":35,"triggered":false})
+    );
+    assert_eq!(
+        test(&editor, &json!({"sensitivity":1,"zones":[]}))?.json()?,
+        json!({"changed":40,"ignored":0,"threshold":68,"triggered":false})
+    );
+    drop(stop);
+    publisher.join().unwrap()?;
+    test(&editor, &full)?.expect(503);
+    assert_eq!(server.get(zones, &editor)?.expect(200).headers["etag"], tag);
+    assert!(!f.zone_path("a")?.exists());
+    Ok(())
+}
+
+#[test]
+fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
+    let f = Fixture::new()?;
+    let a = f.issue("first", &["--live", "a", "--events", "b"])?;
+    let bc = f.issue("second", &["--live", "b,c"])?;
+    let history = f.issue("history", &["--events", "*"])?;
+    let server = f.server(false)?;
+    let route = "/api/activity";
+    server.get(route, "")?.expect(401);
+    let history = server.login("history", &history)?;
+    server.get(route, &history)?.expect(404);
+    let a = server.login("first", &a)?;
+    let bc = server.login("second", &bc)?;
+
+    let address = activity::Address::new(&f.config, &Config::load(&f.config)?)?;
+    let source = address.listen()?;
+    let (stop, done) = mpsc::channel::<()>();
+    let publisher = thread::spawn(move || -> Result<()> {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            done.recv_timeout(Duration::from_millis(10))
+        {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let status = |state, last_motion, invalid_zones| activity::CameraStatus {
+                state,
+                last_motion: Some(last_motion),
+                invalid_zones,
+            };
+            source.publish(&activity::Snapshot {
+                storage: None,
+                cameras: vec![
+                    status(activity::State::Watching, now, false),
+                    status(activity::State::Denied, now, false),
+                    status(activity::State::Recording, now - 60, true),
+                ],
+                pending: 1234,
+            })?;
+        }
+        Ok(())
+    });
+    let first = server.get(route, &a)?.json()?;
+    let remaining = first["cameras"][0]["motion_ms"]
+        .as_u64()
+        .context("Missing motion duration")?;
+    assert!((1..=8000).contains(&remaining));
+    assert_eq!(
+        first,
+        json!({"cameras":[
+            {"id":"a","state":"watching","invalid_zones":false,"motion_ms":remaining}
+        ]})
+    );
+    // Other sessions see only their own live cameras even on a shared cache hit.
+    assert_eq!(
+        server.get(route, &bc)?.json()?,
+        json!({"cameras":[
+            {"id":"b","state":"denied","invalid_zones":false,"motion_ms":0},
+            {"id":"c","state":"recording","invalid_zones":true,"motion_ms":0}
+        ]})
+    );
+    server.get(route, &history)?.expect(404);
+    fs::remove_file(f.config.with_file_name("test.toml.web-access/first.toml"))?;
+    server.get(route, &a)?.expect(401);
+    drop(stop);
+    publisher.join().unwrap()?;
+    thread::sleep(Duration::from_millis(1100));
+    let unavailable = server.get(route, &bc)?.expect(503);
+    assert!(unavailable.body.is_empty());
+    Ok(())
+}
+
+#[test]
+fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("operator", &["--live", "*", "--zones", "*"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("operator", &key)?;
+    let path = "/api/cameras/a/zones";
+    let file = f.zone_path("a")?;
+    let get_tag = |path| -> Result<String> {
+        Ok(server.get(path, &cookie)?.expect(200).headers["etag"].clone())
+    };
+    let put = |level: u8, tag: &str| {
+        server.request(
+            &format!("PUT {path}"),
+            &cookie,
+            Some(&json!({"sensitivity":level,"zones":[]})),
+            &[("If-Match", tag)],
+        )
+    };
+    let first = get_tag(path)?;
+    assert_eq!(first.len(), 66);
+    assert!(first.starts_with('"') && first.ends_with('"'));
+    assert!(first[1..65].bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(first, get_tag(path)?);
+    let other = get_tag("/api/cameras/b/zones")?;
+    assert_ne!(first, other);
+    put(10, "")?.expect(428);
+    for tag in [
+        "*",
+        &other,
+        &format!("W/{first}"),
+        &format!("{first}, {other}"),
+    ] {
+        put(10, tag)?.expect(412);
+    }
+    assert!(!file.exists());
+
+    // A different tab saves first, then a native editor changes the same file.
+    put(60, &first)?.expect(204);
+    put(20, &first)?.expect(412);
+    let second = get_tag(path)?;
+    let original = zones::load(&file)?;
+    assert_eq!(original.sensitivity, 60);
+    let mut native = original.clone();
+    native.sensitivity = 70;
+    assert_eq!(
+        zones::save_checked(&file, &original, &native)?,
+        zones::SaveOutcome::Saved
+    );
+    put(30, &second)?.expect(412);
+    assert_eq!(zones::load(&file)?, native);
+    let current = get_tag(path)?;
+    let lock = fs::File::open(file.parent().unwrap())?;
+    lock.try_lock()?;
+    put(40, &current)?.expect(409);
+    assert_eq!(zones::load(&file)?, native);
+    drop(lock);
+    put(40, &current)?.expect(204);
+    assert_eq!(zones::load(&file)?.sensitivity, 40);
+
+    // A malformed replacement is never treated as unconfigured.
+    let tag = get_tag(path)?;
+    fs::write(&file, "private fixture")?;
+    server.get(path, &cookie)?.expect(409);
+    put(90, &tag)?.expect(409);
+    assert_eq!(fs::read(&file)?, b"private fixture");
+    Ok(())
+}
+
+#[test]
+fn opaque_clips_support_ranges_and_reject_replacement() -> Result<()> {
+    let f = Fixture::new()?;
+    let all = f.issue("all", &["--events", "*"])?;
+    let limited = f.issue("limited", &["--events", "b"])?;
+    let server = f.server(false)?;
+    let all = server.login("all", &all)?;
+    let limited = server.login("limited", &limited)?;
+    let list = server.get("/api/cameras/a/events", &all)?.json()?;
+    assert_eq!(list["events"][0].get("id"), Some(&Value::Null));
+    assert_eq!(list["events"][0]["duration"], 10.0);
+    let handle = list["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing handle")?;
+    assert!(!handle.is_empty() && handle.bytes().all(|c| c.is_ascii_hexdigit()));
+    let clip = format!("/api/cameras/a/clips/{handle}");
+    server.get("/api/cameras/b/events", &all)?.expect(200);
+    for suffix in ["", "/compatible"] {
+        let requested = format!("{clip}{suffix}");
+        server.get(&requested, "")?.expect(401);
+        server.get(&requested, &limited)?.expect(404);
+        server
+            .get(&format!("/api/cameras/b/clips/{handle}{suffix}"), &all)?
+            .expect(404);
+    }
+    let res = server.get(&clip, &all)?.expect(200);
+    assert_eq!(res.body, b"0123456789");
+    assert_eq!(res.headers["accept-ranges"], "bytes");
+    assert_eq!(res.headers["content-type"], "video/mp4");
+    assert_eq!(
+        res.headers["content-disposition"],
+        r#"inline; filename="kestrel-a-19700101T000140.000Z.mp4""#
+    );
+    let head = server
+        .request(&format!("HEAD {clip}"), &all, None, &[])?
+        .expect(200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.headers["content-length"], "10");
+    let range = |span: &str| server.request(&format!("GET {clip}"), &all, None, &[("Range", span)]);
+    for (span, bounds, expected) in [
+        ("bytes=2-4", "2-4", "234"),
+        ("bytes=7-", "7-9", "789"),
+        ("bytes=-2", "8-9", "89"),
+        ("bytes=8-100", "8-9", "89"),
+    ] {
+        let res = range(span)?.expect(206);
+        assert_eq!(res.body, expected.as_bytes());
+        assert_eq!(res.headers["content-range"], format!("bytes {bounds}/10"));
+        assert_eq!(res.headers["content-length"], expected.len().to_string());
+    }
+    for span in ["bytes=10-", "bytes=6-3", "bytes=0-1,4-5"] {
+        assert_eq!(
+            range(span)?.expect(416).headers["content-range"],
+            "bytes */10"
+        );
+    }
+    let path = f.store.join("private-a.mp4");
+    fs::rename(&path, f.store.join("original.mp4"))?;
+    fs::write(&path, "0123456789")?;
+    server.get(&clip, &all)?.expect(404);
+    server.get(&format!("{clip}/compatible"), &all)?.expect(404);
+    Ok(())
+}
+
+#[test]
+fn another_viewers_refresh_preserves_displaced_handles_but_rejects_replacements() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let first = server.login("reader", &key)?;
+    let second = server.login("reader", &key)?;
+    let list = server.get("/api/cameras/a/events", &first)?.json()?;
+    let id = list["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing clip")?;
+    let path = format!("/api/cameras/a/clips/{id}");
+    // A separate sign-in for the same account has its own lookup history.
+    server.get(&path, &second)?.expect(404);
+    let db = Connection::open(f.store.join("index.db"))?;
+    for n in 0..50 {
+        let start = 200 + 20 * n;
+        let file = format!("later-{n}.mp4");
+        fs::write(f.store.join(&file), b"new")?;
+        db.execute(
+            "INSERT INTO recordings VALUES('a',?1,?2,?2+10,3)",
+            (file, start),
+        )?;
+    }
+    for _ in 0..2 {
+        let fresh = server.get("/api/cameras/a/events", &second)?.json()?;
+        assert_eq!(fresh["events"].as_array().unwrap().len(), 50);
+        assert!(!fresh.to_string().contains(id));
+    }
+    assert_eq!(server.get(&path, &first)?.expect(200).body, b"0123456789");
+    let old = f.store.join("private-a.mp4");
+    // Retiring the original row removes access even if the file still
+    // exists. Reassigning that same file to another camera cannot restore it.
+    let name = old.to_str().unwrap();
+    db.execute("DELETE FROM recordings WHERE path=?1", [name])?;
+    server.get(&path, &first)?.expect(404);
+    db.execute("INSERT INTO recordings VALUES('b',?1,100,110,10)", [name])?;
+    server.get(&path, &first)?.expect(404);
+    db.execute("UPDATE recordings SET camera='a' WHERE path=?1", [name])?;
+    server.get(&path, &first)?.expect(200);
+
+    fs::rename(&old, f.store.join("original.mp4"))?;
+    fs::write(&old, "replacement")?;
+    server.get(&path, &first)?.expect(404);
+    db.execute("DELETE FROM recordings WHERE start_time>100", [])?;
+    let fresh = server.get("/api/cameras/a/events", &second)?.json()?;
+    let replacement = fresh["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing replacement")?;
+    assert_ne!(replacement, id);
+    assert_eq!(
+        server
+            .get(&format!("/api/cameras/a/clips/{replacement}"), &second)?
+            .expect(200)
+            .body,
+        b"replacement"
+    );
+    server.get(&path, &first)?.expect(404);
+    Ok(())
+}
+
+#[test]
+fn a_stream_change_hides_old_clips_even_with_a_cached_handle() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("user", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("user", &key)?;
+    let list = server.get("/api/cameras/a/events", &cookie)?.json()?;
+    let handle = list["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing clip")?;
+    let path = format!("/api/cameras/a/clips/{handle}");
+    server.get(&path, &cookie)?.expect(200);
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute("UPDATE motion_origins SET source=?1", ["0".repeat(64)])?;
+    server.get(&path, &cookie)?.expect(404);
+    let list = server.get("/api/cameras/a/events", &cookie)?.json()?;
+    assert_eq!(list["events"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
+    let f = Fixture::new()?;
+    gst::init()?;
+    let pipe = gst::parse_launch(
+        "videotestsrc pattern=black num-buffers=12 ! video/x-raw,format=I420,width=1280,height=720,framerate=6/1 ! \
+         x264enc tune=zerolatency speed-preset=ultrafast threads=2 ! h264parse ! mp4mux ! filesink name=out",
+    )?.downcast::<gst::Pipeline>().unwrap();
+    let sample = f.store.join("private-a.mp4");
+    pipe.by_name("out")
+        .unwrap()
+        .set_property("location", sample.to_str().unwrap());
+    pipe.set_state(gst::State::Playing)?;
+    let msg = pipe.bus().unwrap().timed_pop_filtered(
+        gst::ClockTime::from_seconds(5),
+        &[gst::MessageType::Eos, gst::MessageType::Error],
+    );
+    pipe.set_state(gst::State::Null)?;
+    assert_eq!(
+        msg.context("Timed out encoding sample")?.type_(),
+        gst::MessageType::Eos
+    );
+    // An archive-validated link can supply camera A. B is absent and C's
+    // clip is too short for sample mode. Neither may force a live connection.
+    std::os::unix::fs::symlink("private-a.mp4", f.store.join("alias.mp4"))?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "UPDATE recordings SET path='alias.mp4' WHERE camera='a';
+         DELETE FROM recordings WHERE camera='b';
+         UPDATE recordings SET end_time=105 WHERE camera='c';",
+    )?;
+    let missing = f.issue("missing", &["--live", "b,c"])?;
+    let key = f.issue(
+        "operator",
+        &["--live", "a", "--zones", "a", "--events", "b"],
+    )?;
+    let server = f.server(true)?;
+    let session = server.login("operator", &key)?;
+    let missing = server.login("missing", &missing)?;
+    for id in ["b", "c"] {
+        server
+            .get(&format!("/api/cameras/{id}/preview.jpg"), &missing)?
+            .expect(503);
+    }
+    fs::rename(&sample, f.store.join("moved.mp4"))?;
+    fs::write(&sample, "unrelated replacement")?;
+    let list = server.get("/api/cameras", &session)?.json()?;
+    assert_eq!(list["sample"], true);
+    assert_eq!(list["cameras"][0]["zones"], false);
+    server.get("/api/activity", &session)?.expect(404);
+    let data = json!({"sensitivity":70, "zones":[]});
+    server
+        .request("POST /api/cameras/a/zone-test", &session, Some(&data), &[])?
+        .expect(404);
+    server
+        .request("PUT /api/cameras/a/zones", &session, Some(&data), &[])?
+        .expect(404);
+    assert!(!f.zone_path("a")?.exists());
+    server
+        .get("/api/cameras/b/preview.jpg", &session)?
+        .expect(404);
+    let deadline = Instant::now() + TIMEOUT;
+    let route = "GET /api/cameras/a/preview.jpg";
+    let full = loop {
+        let response = server.request(route, &session, None, &[])?;
+        if response.code == 200 {
+            assert_eq!(response.headers["content-type"], "image/jpeg");
+            assert!(
+                response.body.starts_with(&[0xff, 0xd8]) && response.body.ends_with(&[0xff, 0xd9])
+            );
+            break response;
+        }
+        response.expect(204);
+        ensure!(Instant::now() < deadline, "No web preview received");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let dimensions = |image: &Response| -> Result<(u16, u16)> {
+        let sof = image
+            .body
+            .windows(9)
+            .find(|w| w.starts_with(&[0xff, 0xc0]))
+            .context("Missing SOF0")?;
+        Ok((
+            u16::from_be_bytes([sof[7], sof[8]]),
+            u16::from_be_bytes([sof[5], sof[6]]),
+        ))
+    };
+    assert_eq!(dimensions(&full)?, (960, 540));
+    assert_eq!(full.headers["vary"], "X-Kestrel-Preview");
+    let small = ("X-Kestrel-Preview", "tile");
+    let tile = server
+        .request(
+            route,
+            &session,
+            None,
+            &[small, ("If-None-Match", &full.headers["etag"])],
+        )?
+        .expect(200);
+    assert_eq!(dimensions(&tile)?, (512, 288));
+    assert_ne!(tile.headers["etag"], full.headers["etag"]);
+    let headers = [small, ("If-None-Match", tile.headers["etag"].as_str())];
+    let unchanged = server.request(route, &session, None, &headers)?.expect(304);
+    assert!(unchanged.body.is_empty());
+    assert_eq!(unchanged.headers["etag"], tile.headers["etag"]);
+    // A validator is never an authorization token.
+    server.request(route, "", None, &headers)?.expect(401);
+    server.request(route, &missing, None, &headers)?.expect(404);
+    Ok(())
+}
+#[test]
+fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("viewer", &["--events", "a,b", "--live", "c"])?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "UPDATE recordings SET start_time=100.375,end_time=109.625 WHERE camera='b';
+         UPDATE motion_clips SET start_time=100.375,end_time=109.625 WHERE camera='b';",
+    )?;
+    for sample in [true, false] {
+        let server = f.server(sample)?;
+        let cookie = server.login("viewer", &key)?;
+        let route = "POST /api/cameras/b/compare";
+        let query = |body: Value| server.request(route, &cookie, Some(&body), &[]);
+        let at = |t| query(json!({"at":t,"from":"a"}))?.json();
+        let request = json!({"at":103.75,"from":"a"});
+        server.request(route, "", Some(&request), &[])?.expect(401);
+        server
+            .request(route, &cookie, Some(&request), &[("Origin", "")])?
+            .expect(403);
+        server
+            .request("POST /api/cameras/c/compare", &cookie, Some(&request), &[])?
+            .expect(404);
+        query(json!({"at":103.75,"from":"c"}))?.expect(404);
+        for bad in [
+            json!({"at":-0.01,"from":"a"}),
+            json!({"at":253402300800_i64,"from":"a"}),
+            json!({"at":103.75,"from":"a","other":true}),
+            json!({"at":103.75}),
+        ] {
+            query(bad)?.expect(422);
+        }
+        assert!(at(100.374)?["clip"].is_null());
+        assert!(at(109.625)?["clip"].is_null());
+        let found = at(100.375)?;
+        let clip = &found["clip"];
+        assert_eq!(found["username"], "viewer");
+        assert_eq!(clip["start"], 100.375);
+        assert_eq!(clip["end"], 109.625);
+        assert_eq!(at(109.624)?["clip"], *clip);
+        let id = clip["id"].as_str().context("Missing handle")?;
+        let path = format!("/api/cameras/b/clips/{id}");
+        assert_eq!(server.get(&path, &cookie)?.expect(200).body, b"abcdefghij");
+        server
+            .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
+            .expect(404);
+        let second = server.login("viewer", &key)?;
+        server.get(&path, &second)?.expect(404);
+        if sample {
+            // An imported MP4 without a listed event must stay unavailable.
+            db.execute_batch(
+                "DROP VIEW event;
+                 CREATE VIEW event AS SELECT *,camera AS id,'test' AS label
+                 FROM motion_events WHERE camera!='b';",
+            )?;
+            assert!(at(100.375)?["clip"].is_null());
+        } else {
+            db.execute("UPDATE motion_origins SET source=?1", ["0".repeat(64)])?;
+            assert!(at(100.375)?["clip"].is_null());
+            server.get(&path, &cookie)?.expect(404);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn comparison_handles_are_bounded_without_evicting_primary_playback() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let main = server.get("/api/cameras/a/events", &cookie)?.json()?;
+    let id = main["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing handle")?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    let mut paths = vec![];
+    for n in 0..6 {
+        let file = format!("more-{n}.mp4");
+        // At a cut, rounding this epoch time down by even one representable
+        // value during JSON parsing would exclude the requested clip.
+        let at = 1_765_000_000.000_002_1 + f64::from(n) * 20.;
+        fs::write(f.store.join(&file), b"sample")?;
+        db.execute(
+            "INSERT INTO recordings VALUES('b',?1,?2,?2+10,6)",
+            (file, at),
+        )?;
+        let data = json!({"from":"a","at":at});
+        let found = server
+            .request("POST /api/cameras/b/compare", &cookie, Some(&data), &[])?
+            .json()?;
+        let token = found["clip"]["id"].as_str().context("Missing comparison")?;
+        paths.push(format!("/api/cameras/b/clips/{token}"));
+    }
+    server.get(&paths[0], &cookie)?.expect(404);
+    server.get(&paths[5], &cookie)?.expect(200);
+    server
+        .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
+        .expect(200);
+    Ok(())
+}
+
+#[test]
+fn timed_lookup_filters_authorized_streams_before_the_event_limit() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    // The nearest event falls off the latest page, despite being in the
+    // same half-hour as all sixty newer entries.
+    db.execute_batch("BEGIN")?;
+    for i in 0..60 {
+        let path = f.store.join(format!("later-{i}.mp4"));
+        fs::write(&path, b"more")?;
+        let info = path.metadata()?;
+        let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+        let file = path.to_str().unwrap();
+        let start = 200 + i * 20;
+        db.execute(
+            "INSERT INTO recordings VALUES('a',?1,?2,?2+10,4)",
+            (file, start),
+        )?;
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'a',?2,?2+10,4,?3,?4,1)",
+            (file, start, info.ino(), stamp),
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT ?1,source FROM motion_origins WHERE path=?2",
+            (file, f.store.join("private-a.mp4").to_str().unwrap()),
+        )?;
+    }
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a", "--live", "b"])?;
+    for sample in [true, false] {
+        let server = f.server(sample)?;
+        let cookie = server.login("reader", &key)?;
+        let path = "/api/cameras/a/events";
+        let latest = server.get(path, &cookie)?.json()?;
+        assert_eq!(latest["events"][0]["start"], 1380);
+        assert_eq!(latest["events"][49]["start"], 400);
+        let route = "POST /api/cameras/a/events";
+        let query = |data: Value| server.request(route, &cookie, Some(&data), &[]);
+        let at = json!({"at":105});
+        server.request(route, "", Some(&at), &[])?.expect(401);
+        server
+            .request("POST /api/cameras/b/events", &cookie, Some(&at), &[])?
+            .expect(404);
+        server
+            .request(route, &cookie, Some(&at), &[("Origin", "")])?
+            .expect(403);
+        for data in [
+            json!({"at":-1}),
+            json!({"at":253402300800_i64}),
+            json!({"at":1.2}),
+            json!({"at":5, "camera":"b"}),
+        ] {
+            query(data)?.expect(422);
+        }
+        let around = query(at.clone())?.json()?;
+        let rows = around["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 50);
+        assert_eq!(rows[0]["start"], 1160);
+        assert_eq!(rows[49]["start"], 100);
+        let clip = rows[49]["clips"][0]["id"]
+            .as_str()
+            .context("Missing clip")?;
+        let media = format!("/api/cameras/a/clips/{clip}");
+        assert_eq!(server.get(&media, &cookie)?.expect(200).body, b"0123456789");
+        // A clip ending precisely at the left edge has no coverage inside it.
+        assert_eq!(query(json!({"at":3190}))?.json()?["events"], json!([]));
+        assert_eq!(
+            query(json!({"at":3189}))?.json()?["events"][0]["start"],
+            1380
+        );
+        if !sample {
+            db.execute(
+                "DELETE FROM motion_origins WHERE path=?1",
+                [f.store.join("private-a.mp4").to_str().unwrap()],
+            )?;
+            server.get(&media, &cookie)?.expect(404);
+            assert_eq!(query(at)?.json()?["events"][49]["start"], 200);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn timed_lookup_reaches_the_interior_of_a_long_motion_event() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    // Six hundred short segments and two long overlapping fragments beyond
+    // either edge of the search window. Force both the tail and count limits.
+    db.execute_batch("BEGIN")?;
+    let original = f.store.join("private-a.mp4");
+    for i in -1..=600 {
+        let path = f.store.join(format!("slice-{i}.mp4"));
+        fs::write(&path, b"clip")?;
+        let info = path.metadata()?;
+        let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+        let file = path.to_str().unwrap();
+        let start = if i == -1 { 2800 } else { 6000 + i * 5 };
+        let end = match i {
+            -1 => 6000,
+            600 => 12400,
+            _ => start + 5,
+        };
+        db.execute(
+            "INSERT INTO recordings VALUES('a',?1,?2,?3,4)",
+            (file, start, end),
+        )?;
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'a',?2,?3,4,?4,?5,1)",
+            (file, start, end, info.ino(), stamp),
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT ?1,source FROM motion_origins WHERE path=?2",
+            (file, original.to_str().unwrap()),
+        )?;
+    }
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let latest = server.get("/api/cameras/a/events", &cookie)?.json()?;
+    assert_eq!(latest["events"][0]["clips"][0]["start"], 8800.);
+    // Moving between disjoint pages must not evict a different browser's
+    // playing clip even when this account fills two complete pages.
+    let observer = server.login("reader", &key)?;
+    let initial = server.get("/api/cameras/a/events", &observer)?.json()?;
+    let initial_id = initial["events"][1]["clips"][0]["id"].as_str().unwrap();
+    let path = format!("/api/cameras/a/clips/{initial_id}");
+    let result = server
+        .request(
+            "POST /api/cameras/a/events",
+            &cookie,
+            Some(&json!({"at":7501})),
+            &[],
+        )?
+        .json()?;
+    let rows = result["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["start"], 2800);
+    assert_eq!(rows[0]["end"], 12400);
+    let clips = rows[0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 512);
+    assert!(clips.iter().any(|c| c["start"] == 7500.));
+    server
+        .request(
+            "POST /api/cameras/a/events",
+            &cookie,
+            Some(&json!({"at":20000})),
+            &[],
+        )?
+        .expect(200);
+    server.get(&path, &observer)?.expect(200);
+    assert!(clips
+        .windows(2)
+        .all(|pair| pair[0]["end"] == pair[1]["start"]));
+    Ok(())
+}

@@ -1,0 +1,672 @@
+//! On-demand JPEG previews. Authenticate and authorize each poll before calling
+//! jpeg(). A camera has at most one decoder. Each requested size keeps only
+//! its latest JPEG, shared across viewers until the next requested frame.
+use anyhow::{ensure, Context, Result};
+use axum::{body::Bytes, http::HeaderValue};
+use gst::prelude::*;
+use kestrel_wall::{model::Config, stream};
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    sync::{Arc, Mutex, Weak},
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+
+const IDLE: Duration = Duration::from_secs(10);
+const STALE: Duration = Duration::from_secs(2);
+const STALLED: Duration = Duration::from_secs(12);
+const RETRY: Duration = Duration::from_secs(10);
+const MAX_JPEG: usize = 2 * 1024 * 1024;
+const RECENT: Duration = Duration::from_millis(180);
+const WAIT: Duration = Duration::from_millis(450);
+const MAX_WAITERS: usize = 32;
+const CADENCE: Duration = Duration::from_millis(250);
+const EARLY: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy)]
+pub enum Size {
+    Full,
+    Tile,
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub jpeg: Bytes,
+    pub tag: HeaderValue,
+}
+
+struct Output {
+    pending: Option<Instant>,
+    frame: Option<(Instant, Frame)>,
+    updated: watch::Sender<()>,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self {
+            pending: None,
+            frame: None,
+            updated: watch::Sender::new(()),
+        }
+    }
+
+    fn current(&self, age: Duration) -> Option<Frame> {
+        self.frame
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < age)
+            .map(|(_, frame)| frame.clone())
+    }
+
+    fn publish(&mut self, jpeg: &[u8]) -> Option<()> {
+        // Identical pictures still prove the camera is producing fresh
+        // frames. Keep their validator and storage for conditional polls.
+        if let Some((at, _)) = self.frame.as_mut().filter(|(_, f)| f.jpeg == jpeg) {
+            *at = Instant::now();
+        } else {
+            let mut id = [0; 16];
+            getrandom::fill(&mut id).ok()?;
+            let frame = Frame {
+                jpeg: Bytes::copy_from_slice(jpeg),
+                tag: format!("\"{:032x}\"", u128::from_be_bytes(id))
+                    .parse()
+                    .ok()?,
+            };
+            self.frame = Some((Instant::now(), frame));
+        }
+        self.pending = None;
+        self.updated.send_replace(());
+        Some(())
+    }
+}
+
+enum State {
+    Idle,
+    Running,
+    Retry(Instant),
+    Refused,
+}
+
+struct Slot {
+    state: State,
+    requested: Instant,
+    next_frame: Instant,
+    outputs: [Output; 2],
+}
+
+impl Slot {
+    // Average four downloads per second under sustained demand. Borrow
+    // part of the next interval to get a newly focused camera on screen
+    // promptly. Quiet periods must not accumulate a burst of work.
+    fn admit(&mut self, now: Instant) -> bool {
+        if self.next_frame > now + EARLY || self.outputs.iter().all(|v| v.pending.is_none()) {
+            return false;
+        }
+        self.next_frame = self.next_frame.max(now) + CADENCE;
+        true
+    }
+}
+
+pub struct Previews {
+    config: Arc<Config>,
+    // None means live. Some always means offline, even if a file is missing.
+    samples: Option<Vec<Option<Arc<File>>>>,
+    slots: Vec<Arc<Mutex<Slot>>>,
+}
+
+impl Previews {
+    pub fn new(config: Arc<Config>, samples: Option<Vec<Option<File>>>) -> Self {
+        let slots = config
+            .camera
+            .iter()
+            .map(|_| {
+                Arc::new(Mutex::new(Slot {
+                    state: State::Idle,
+                    requested: Instant::now(),
+                    next_frame: Instant::now(),
+                    outputs: [Output::new(), Output::new()],
+                }))
+            })
+            .collect();
+        // Archive::sample_file already pinned and validated these descriptors.
+        let samples = samples.map(|files| files.into_iter().map(|f| f.map(Arc::new)).collect());
+        Self {
+            config,
+            samples,
+            slots,
+        }
+    }
+
+    pub async fn jpeg(
+        &self,
+        camera: usize,
+        size: Size,
+        seen: Option<&HeaderValue>,
+    ) -> Result<Option<Frame>> {
+        let slot = self.slots.get(camera).context("Unknown camera")?;
+        let shared = Arc::downgrade(slot);
+        let unavailable = |_| anyhow::anyhow!("Preview unavailable");
+        let mut updates = {
+            let mut slot = slot.lock().map_err(unavailable)?;
+            slot.requested = Instant::now();
+            match slot.state {
+                State::Running => (),
+                State::Refused => anyhow::bail!("Camera rejected preview credentials"),
+                State::Retry(at) if slot.requested < at => return Ok(None),
+                _ => {
+                    self.start(camera, shared)?;
+                    slot.state = State::Running;
+                    // Free this HTTP connection while the decoder waits
+                    // for its first keyframe. A browser may have only six
+                    // connections to start a wall of many more cameras.
+                    slot.outputs[size as usize].pending = Some(slot.requested);
+                    return Ok(None);
+                }
+            }
+            let output = &mut slot.outputs[size as usize];
+            if let Some(frame) = output.current(RECENT).filter(|f| Some(&f.tag) != seen) {
+                return Ok(Some(frame));
+            }
+            // Subscribe under the same lock as the demand flag. Concurrent
+            // viewers can all await one picture without blocking the decoder.
+            if output.updated.receiver_count() >= MAX_WAITERS {
+                return Ok(output.current(STALE));
+            }
+            output.pending.get_or_insert_with(Instant::now);
+            output.updated.subscribe()
+        };
+        let _ = tokio::time::timeout(WAIT, updates.changed()).await;
+        let slot = slot.lock().map_err(unavailable)?;
+        Ok(slot.outputs[size as usize].current(STALE))
+    }
+
+    fn start(&self, camera: usize, shared: Weak<Mutex<Slot>>) -> Result<()> {
+        let sample = self
+            .samples
+            .as_ref()
+            .map(|files| {
+                files
+                    .get(camera)
+                    .cloned()
+                    .flatten()
+                    .context("Preview sample unavailable")
+            })
+            .transpose()?;
+        let cfg = self.config.clone();
+        // Hold the slot lock through spawn so concurrent requests cannot start
+        // another worker. All media operations, including shutdown, run off it.
+        thread::Builder::new()
+            .name(format!("preview-{camera}"))
+            .spawn(move || {
+                let codec = &cfg.camera[camera].codec;
+                let hardware = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
+                    && gst::ElementFactory::find("cudadownload").is_some();
+                let state = try_decoders(hardware, |hw| {
+                    run(&cfg, camera, sample.as_deref(), &shared, hw)
+                })
+                .unwrap_or_else(|_| State::Retry(Instant::now() + RETRY));
+                if let Some(slot) = shared.upgrade() {
+                    if let Ok(mut slot) = slot.lock() {
+                        for output in &mut slot.outputs {
+                            output.frame = None;
+                            output.pending = None;
+                            output.updated.send_replace(());
+                        }
+                        slot.state = state;
+                    }
+                }
+            })?;
+        Ok(())
+    }
+}
+
+// Fall back once, after the failed pipeline has shut down. A refused login,
+// disconnected camera or idle viewer must not trigger a second connection.
+fn try_decoders(hardware: bool, mut run: impl FnMut(bool) -> Result<State>) -> Result<State> {
+    if hardware {
+        if let Ok(state) = run(true) {
+            return Ok(state);
+        }
+    }
+    run(false)
+}
+
+struct Pipeline(gst::Pipeline);
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
+// A shared decoder stays warm for quick navigation. Admit pictures before
+// downloading GPU memory and again before scaling each requested size.
+fn on_demand(
+    pipe: &gst::Pipeline,
+    shared: &Weak<Mutex<Slot>>,
+    element: &str,
+    pad: &str,
+    size: Option<Size>,
+) -> Result<()> {
+    let target = shared.clone();
+    pipe.by_name(element)
+        .and_then(|e| e.static_pad(pad))
+        .context("Missing preview stage")?
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_, _| {
+                let wanted = target.upgrade().is_some_and(|slot| {
+                    slot.lock().is_ok_and(|mut slot| match size {
+                        Some(size) => slot.outputs[size as usize].pending.is_some(),
+                        None => slot.admit(Instant::now()),
+                    })
+                });
+                if wanted {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
+                }
+            },
+        )
+        .context("Cannot monitor preview demand")?;
+    Ok(())
+}
+
+fn jpeg_encoder(side: u32) -> String {
+    // JPEG viewers expect full-range BT.601 YCbCr (1:4:16:4). Changing
+    // only the range on I420 can relabel limited-range pixels unchanged.
+    // Scale first so the RGB conversion only touches the requested preview.
+    format!(
+        "videoscale name=scale{side} add-borders=false ! \
+         video/x-raw,width=[1,{side}],height=[1,{side}],pixel-aspect-ratio=1/1 ! \
+         videoconvert ! video/x-raw,format=BGRx ! \
+         videoconvert ! video/x-raw,format=I420,colorimetry=1:4:16:4 ! jpegenc quality=76"
+    )
+}
+
+fn run(
+    cfg: &Config,
+    camera: usize,
+    sample: Option<&File>,
+    shared: &Weak<Mutex<Slot>>,
+    hardware: bool,
+) -> Result<State> {
+    let cam = &cfg.camera[camera];
+    let codec = match cam.codec.as_str() {
+        "h264" => "h264",
+        "h265" => "h265",
+        _ => anyhow::bail!("Unsupported preview codec"),
+    };
+    let input = if sample.is_some() {
+        "filesrc name=source ! qtdemux name=m m.video_0 ! queue max-size-buffers=4".to_owned()
+    } else {
+        stream::input(cam, false)
+    };
+    let (decode, download) = if hardware {
+        // Avoid downloading high resolution frames the web viewer never sees.
+        (
+            format!(
+                "nv{codec}dec{} ! video/x-raw(memory:CUDAMemory)",
+                stream::low_delay(codec)
+            ),
+            "video/x-raw(memory:CUDAMemory) ! cudadownload ! video/x-raw ! ",
+        )
+    } else {
+        (stream::software_live(codec), "")
+    };
+    // JPEG clients assume square pixels. Override incorrect camera metadata
+    // before fitting both dimensions into the bounding box.
+    let aspect = if cam.force_square_pixels {
+        r#"capssetter caps="video/x-raw,pixel-aspect-ratio=1/1" ! "#
+    } else {
+        ""
+    };
+    // Both branches consume in memory without waiting for a clock or an
+    // HTTP reader. Pace archived input upstream, even when both are idle.
+    let mut desc = format!(
+        "{input} ! {codec}parse name=parsed ! {decode} ! \
+         identity name=pace sync={} signal-handoffs=false ! {download}{aspect}tee name=views",
+        sample.is_some()
+    );
+    let sizes = [(Size::Full, 960), (Size::Tile, 512)];
+    for (_, side) in sizes {
+        let encoder = jpeg_encoder(side);
+        desc.push_str(&format!(
+            " views. ! {encoder} ! fakesink name=preview{side} sync=false async=false \
+             signal-handoffs=true enable-last-sample=false"
+        ));
+    }
+    let pipe = Pipeline(
+        gst::parse_launch(&desc)?
+            .downcast::<gst::Pipeline>()
+            .ok()
+            .context("Missing preview pipeline")?,
+    );
+    let source = pipe.0.by_name("source").context("Missing preview input")?;
+    if let Some(file) = sample {
+        source.set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
+    } else {
+        stream::configure(&source, cfg, cam);
+        stream::wait_for_keyframe(&pipe.0.by_name("parsed").context("Missing parser")?)?;
+    }
+    on_demand(&pipe.0, shared, "pace", "src", None)?;
+    for (size, side) in sizes {
+        on_demand(&pipe.0, shared, &format!("scale{side}"), "sink", Some(size))?;
+        let sink = pipe
+            .0
+            .by_name(&format!("preview{side}"))
+            .context("Missing preview sink")?;
+        let target = shared.clone();
+        sink.connect("handoff", false, move |values| {
+            let slot = target.upgrade()?;
+            let buffer = values.get(1)?.get::<gst::Buffer>().ok()?;
+            if (1..=MAX_JPEG).contains(&buffer.size()) {
+                let jpeg = buffer.map_readable().ok()?;
+                slot.lock().ok()?.outputs[size as usize].publish(&jpeg)?;
+            }
+            None
+        });
+    }
+    let bus = pipe.0.bus().context("Missing preview bus")?;
+    let start = Instant::now();
+    let mut looped = start;
+    let playing = stream::play(&pipe.0);
+    loop {
+        // A synchronous state change can fail after posting an authorization
+        // error. Check the bus before treating it as a retryable failure.
+        if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(150)) {
+            match msg.view() {
+                gst::MessageView::Error(e)
+                    if e.error().matches(gst::ResourceError::NotAuthorized) =>
+                {
+                    return Ok(State::Refused)
+                }
+                gst::MessageView::Error(e)
+                    if msg.src() == Some(source.upcast_ref())
+                        && e.error().is::<gst::ResourceError>() =>
+                {
+                    return Ok(State::Retry(Instant::now() + RETRY));
+                }
+                gst::MessageView::Error(_) => anyhow::bail!("Preview failed"),
+                gst::MessageView::Eos(_) if sample.is_some() => {
+                    thread::sleep(Duration::from_millis(250).saturating_sub(looped.elapsed()));
+                    looped = Instant::now();
+                    pipe.0.seek_simple(
+                        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                        gst::ClockTime::ZERO,
+                    )?;
+                }
+                gst::MessageView::Eos(_) => return Ok(State::Retry(Instant::now() + RETRY)),
+                _ => (),
+            }
+        } else {
+            ensure!(playing.is_ok(), "Preview could not start");
+        }
+        let Some(slot) = shared.upgrade() else {
+            return Ok(State::Idle);
+        };
+        let slot = slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
+        if slot.requested.elapsed() >= IDLE {
+            return Ok(State::Idle);
+        }
+        ensure!(
+            slot.outputs
+                .iter()
+                .filter_map(|output| output.pending)
+                .all(|since| since.max(start).elapsed() < STALLED),
+            "Preview stalled"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::Path};
+
+    #[test]
+    fn only_hardware_failures_retry_once_in_software() -> Result<()> {
+        let mut attempts = Vec::new();
+        let result = try_decoders(true, |hw| {
+            attempts.push(hw);
+            ensure!(!hw, "Unsupported decoder");
+            Ok(State::Idle)
+        })?;
+        assert!(matches!(result, State::Idle));
+        assert_eq!(attempts, [true, false]);
+        for state in [State::Refused, State::Idle, State::Retry(Instant::now())] {
+            let mut value = Some(state);
+            try_decoders(true, |hw| {
+                assert!(hw);
+                Ok(value.take().unwrap())
+            })?;
+        }
+        let mut attempts = 0;
+        assert!(try_decoders(false, |hw| {
+            assert!(!hw);
+            attempts += 1;
+            anyhow::bail!("Software decoding failed")
+        })
+        .is_err());
+        assert_eq!(attempts, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_samples_never_fall_back_to_a_camera() -> Result<()> {
+        let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
+        for samples in [vec![], vec![None]] {
+            let previews = Previews::new(cfg.clone(), Some(samples));
+            assert!(previews.jpeg(0, Size::Tile, None).await.is_err());
+            assert!(previews.jpeg(usize::MAX, Size::Full, None).await.is_err());
+            assert!(matches!(
+                previews.slots[0].lock().unwrap().state,
+                State::Idle
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn share_current_frame_but_suppress_stale_and_refused_inputs() -> Result<()> {
+        let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
+        let previews = Previews::new(cfg, Some(vec![]));
+        let slot = &previews.slots[0];
+        let frame = {
+            let mut slot = slot.lock().unwrap();
+            slot.state = State::Running;
+            slot.outputs[0].publish(&[1, 2]).unwrap();
+            slot.outputs[0].current(RECENT).unwrap()
+        };
+        let shared = previews.jpeg(0, Size::Full, None).await?.unwrap();
+        assert_eq!(frame.jpeg.as_ptr(), shared.jpeg.as_ptr());
+        assert_eq!(frame.tag, shared.tag);
+        slot.lock().unwrap().outputs[0].frame = Some((Instant::now() - STALE, frame));
+        assert!(previews.jpeg(0, Size::Full, None).await?.is_none());
+        slot.lock().unwrap().state = State::Retry(Instant::now() + RETRY);
+        assert!(previews.jpeg(0, Size::Full, None).await?.is_none());
+        slot.lock().unwrap().state = State::Refused;
+        assert!(previews.jpeg(0, Size::Full, None).await.is_err());
+        assert!(matches!(slot.lock().unwrap().state, State::Refused));
+        Ok(())
+    }
+
+    #[test]
+    fn one_frame_budget_covers_both_sizes_and_idle_does_not_bank_work() -> Result<()> {
+        let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
+        let previews = Previews::new(cfg, Some(vec![]));
+        let mut slot = previews.slots[0].lock().unwrap();
+        let now = Instant::now();
+        assert!(!slot.admit(now));
+        slot.outputs[1].pending = Some(now);
+        assert!(slot.admit(now));
+        slot.outputs[0].pending = Some(now);
+        assert!(!slot.admit(now));
+        // Permit a prompt first focused picture when leaving the wall.
+        assert!(slot.admit(now + Duration::from_millis(80)));
+        assert!(!slot.admit(now + CADENCE));
+        let long_after = now + Duration::from_secs(20);
+        let admitted = (0..10_000)
+            .filter(|ms| slot.admit(long_after + Duration::from_millis(*ms)))
+            .count();
+        assert_eq!(admitted, 41);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn simultaneous_polls_share_one_update_per_requested_size() -> Result<()> {
+        let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
+        let previews = Previews::new(cfg, Some(vec![]));
+        let slot = &previews.slots[0];
+        slot.lock().unwrap().state = State::Running;
+        let deliver = async {
+            // Let each request reach its first await before simulating the
+            // decoder handoffs. A small picture cannot satisfy a large poll.
+            tokio::task::yield_now().await;
+            let mut slot = slot.lock().unwrap();
+            let [full, tile] = &mut slot.outputs;
+            assert_eq!(full.updated.receiver_count(), 2);
+            assert_eq!(tile.updated.receiver_count(), 1);
+            tile.publish(&[3]).unwrap();
+            assert!(tile.pending.is_none());
+            assert!(full.pending.is_some());
+            full.publish(&[1, 2]).unwrap();
+        };
+        let (a, b, c, ()) = tokio::join!(
+            previews.jpeg(0, Size::Full, None),
+            previews.jpeg(0, Size::Full, None),
+            previews.jpeg(0, Size::Tile, None),
+            deliver
+        );
+        let (a, b, c) = (a?.unwrap(), b?.unwrap(), c?.unwrap());
+        assert_eq!(a.jpeg.as_ptr(), b.jpeg.as_ptr());
+        assert_eq!(a.tag, b.tag);
+        assert_ne!(a.tag, c.tag);
+        assert_eq!(c.jpeg.as_ref(), [3]);
+        let mut slot = slot.lock().unwrap();
+        let full = &mut slot.outputs[0];
+        full.frame.as_mut().unwrap().0 = Instant::now() - STALE;
+        full.publish(&[1, 2]).unwrap();
+        let same = full.current(RECENT).unwrap();
+        assert_eq!(same.tag, a.tag);
+        assert_eq!(same.jpeg.as_ptr(), a.jpeg.as_ptr());
+        full.publish(&[2, 1]).unwrap();
+        assert_ne!(full.current(RECENT).unwrap().tag, a.tag);
+        Ok(())
+    }
+
+    #[test]
+    fn jpeg_preserves_black_white_shadow_detail_and_red_across_video_ranges() -> Result<()> {
+        gst::init()?;
+        // The same four vertical bars in limited and full range, BT.601
+        // and BT.709. Read the decoded JPEG planes, not the negotiated caps.
+        for (color, luma, u, v) in [
+            ("bt601", [16u8, 235, 33, 81], 90, 240),
+            ("bt709", [16, 235, 33, 63], 102, 240),
+            ("1:4:16:4", [0, 255, 20, 76], 85, 255),
+            ("1:3:5:1", [0, 255, 20, 54], 99, 255),
+        ] {
+            let mut chart = luma.map(|y| [y; 32]).concat().repeat(32);
+            for chroma in [u, v] {
+                let mut row = [128; 64];
+                row[48..].fill(chroma);
+                chart.extend(row.repeat(16));
+            }
+            let encoder = jpeg_encoder(64);
+            let pipe = Pipeline(
+                gst::parse_launch(&format!(
+                    "appsrc name=chart format=time caps=\"video/x-raw,format=I420,width=128,\
+                     height=32,framerate=1/1,pixel-aspect-ratio=1/1,colorimetry={color}\" ! \
+                     {encoder} ! jpegdec ! video/x-raw,format=I420 ! fakesink name=frame sync=false"
+                ))?
+                .downcast::<gst::Pipeline>()
+                .unwrap(),
+            );
+            pipe.0.set_state(gst::State::Paused)?;
+            let source = pipe.0.by_name("chart").unwrap();
+            let frame = gst::Buffer::from_mut_slice(chart);
+            source
+                .emit_by_name::<gst::FlowReturn>("push-buffer", &[&frame])
+                .into_result()?;
+            pipe.0.state(gst::ClockTime::from_seconds(5)).0?;
+            let sample = pipe
+                .0
+                .by_name("frame")
+                .unwrap()
+                .property::<Option<gst::Sample>>("last-sample")
+                .context("No decoded preview")?;
+            let pixels = sample.buffer().unwrap().map_readable()?;
+            // 64 × 16 I420, Y then half-size U and V. Sample each bar's center.
+            let red_u = 64 * 16 + 28;
+            let red_v = red_u + 32 * 8;
+            let values = [8, 24, 40, 56, red_u, red_v].map(|i| pixels[i]);
+            for (actual, expected) in values.into_iter().zip([0, 255, 20, 76, 85, 255]) {
+                assert!(actual.abs_diff(expected) <= 4, "{color}: {values:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sample_previews_correct_pixel_aspect_and_pin_files() -> Result<()> {
+        gst::init()?;
+        let dir = tempfile::tempdir()?;
+        let sample = dir.path().join("sample.mp4");
+        let fixture = Pipeline(
+            gst::parse_launch(
+                "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=352,height=288,pixel-aspect-ratio=12/11,framerate=8/1 ! \
+                 x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! mp4mux ! filesink name=output",
+            )?.downcast::<gst::Pipeline>().unwrap(),
+        );
+        fixture
+            .0
+            .by_name("output")
+            .unwrap()
+            .set_property("location", sample.to_str().unwrap());
+        fixture.0.set_state(gst::State::Playing)?;
+        let msg = fixture
+            .0
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(5),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .context("Sample encoding timed out")?;
+        assert_eq!(msg.type_(), gst::MessageType::Eos);
+        drop(fixture);
+
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        for (i, cam) in cfg.camera.iter_mut().take(2).enumerate() {
+            cam.codec = "h264".into();
+            cam.force_square_pixels = i == 1;
+        }
+        let previews = Previews::new(
+            Arc::new(cfg),
+            Some(vec![Some(File::open(&sample)?), Some(File::open(&sample)?)]),
+        );
+        fs::rename(&sample, dir.path().join("original.mp4"))?;
+        fs::write(&sample, b"replacement")?;
+        for (camera, width) in [384, 352].into_iter().enumerate() {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let jpeg = loop {
+                if let Some(frame) = previews.jpeg(camera, Size::Full, None).await? {
+                    break frame.jpeg;
+                }
+                ensure!(Instant::now() < deadline, "No sample JPEG");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            };
+            assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+            // jpegenc produces baseline JPEG. Check the SOF0 header's height and width.
+            let sof = jpeg
+                .windows(9)
+                .find(|w| w.starts_with(&[0xff, 0xc0]))
+                .context("Missing SOF0")?;
+            assert_eq!(u16::from_be_bytes([sof[5], sof[6]]), 288);
+            assert_eq!(u16::from_be_bytes([sof[7], sof[8]]), width);
+        }
+        Ok(())
+    }
+}

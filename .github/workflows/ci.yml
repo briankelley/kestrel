@@ -45,7 +45,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked
-      - name: Build the viewer and recorder
+      - name: Build the viewer, recorder and web companion
         run: cargo build --locked
       - name: Verify desktop playback and timeline input on a private display
         run: /usr/bin/python3 -I tools/check_viewer.py
@@ -68,6 +68,7 @@ jobs:
           persist-credentials: false
       - run: python3 -I .github/check_tree.py
       - run: python3 -I .github/test_review.py
+      - run: python3 -I .github/test_web.py
 
   rustsec:
     runs-on: ubuntu-24.04
