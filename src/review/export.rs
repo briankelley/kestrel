@@ -1,6 +1,7 @@
 //! Explicit local copy only. The worker owns a fixed selection and never
 //! starts a decoder, requests a camera stream, or writes to either archive.
 use crate::model::{Archive, Clip, Config};
+use kestrel_wall::RECORDING_RESERVE_BYTES;
 use nix::{
     errno::Errno,
     fcntl::{
@@ -226,8 +227,8 @@ impl Request {
         let dir = File::from(openat2(AT_FDCWD, path, how).map_err(|_| DESTINATION)?);
         let info = dir.metadata().map_err(|_| DESTINATION)?;
         // Other accounts must not be able to rename a stage in a public folder.
-        if info.mode() & 0o002 != 0 && info.mode() & 0o1000 == 0 {
-            return Err(DESTINATION);
+        if !trusted_parent(info.uid(), info.mode()) {
+            return Err("Choose a folder you own where other users cannot rename files.");
         }
         let config = self.config_path.canonicalize().map_err(|_| PRIVATE)?;
         let parent = config.parent().ok_or(PRIVATE)?;
@@ -267,6 +268,20 @@ impl Request {
         Ok(dir)
     }
 
+    fn reserve(&self, parent: &File) -> Result<u64> {
+        let Some(store) = self.config.store.as_ref() else {
+            return Ok(0);
+        };
+        // UUID verifies the configured mount. The recording reserve applies
+        // on *any* shared device, including an ordinary home filesystem.
+        let dest = parent.metadata().map_err(|_| DESTINATION)?.dev();
+        match store.metadata() {
+            Ok(m) if m.dev() != dest => Ok(0),
+            // Do not spend the reserve if the store went away mid-copy.
+            _ => Ok(RECORDING_RESERVE_BYTES),
+        }
+    }
+
     fn save(&self, control: &Control) -> Result<Status> {
         control.check()?;
         let archive = self.archive()?;
@@ -281,16 +296,7 @@ impl Request {
             Err(Errno::ENOENT) => (),
             Err(_) => return Err(DESTINATION),
         }
-        // Leave the recorder's 10 GiB safety reserve alone on its pinned
-        // recording volume, even if the destination is outside its archive.
-        let device = parent.metadata().map_err(|_| DESTINATION)?.dev();
-        let recording_disk = self.config.store_uuid.is_some()
-            && self
-                .config
-                .store
-                .as_deref()
-                .is_some_and(|p| p.metadata().is_ok_and(|m| m.dev() == device));
-        let reserve = if recording_disk { 10 << 30 } else { 0 };
+        let reserve = self.reserve(&parent)?;
         space(&parent, self.total, self.clips.len(), reserve)?;
         let mut stage = Stage::new(parent)?;
         let mut index = stage.create("index.txt")?;
@@ -315,7 +321,14 @@ impl Request {
             let mut output = stage.create(&name)?;
             stage.files += 1;
             let bytes = clip.metadata().len();
-            let digest = copy_clip(&mut input, &mut output, &mut buffer, bytes, control)?;
+            let digest = copy_clip(
+                &mut input,
+                &mut output,
+                &mut buffer,
+                bytes,
+                control,
+                reserve,
+            )?;
             if clip.start > through {
                 writeln!(
                     index,
@@ -361,6 +374,7 @@ impl Request {
             return Err(DESTINATION);
         }
         control.check()?;
+        space(&stage.dir, 0, 0, self.reserve(&stage.dir)?)?;
         stage.publish(&folder)?;
         let path = self.destination.join(folder);
         Ok(if stage.parent.sync_all().is_ok() {
@@ -387,16 +401,23 @@ fn copy_clip(
     buffer: &mut [u8],
     mut left: u64,
     control: &Control,
+    reserve: u64,
 ) -> Result<String> {
     let mut hash = Sha256::new();
+    let mut since_check = 0;
     while left != 0 {
         control.check()?;
+        if reserve != 0 && since_check >= 8 << 20 {
+            space(output, left, 1, reserve)?;
+            since_check = 0;
+        }
         let n = left.min(buffer.len() as u64) as usize;
         input.read_exact(&mut buffer[..n]).map_err(|_| SOURCE)?;
         output.write_all(&buffer[..n]).map_err(|_| WRITE)?;
         hash.update(&buffer[..n]);
         control.copied.fetch_add(n as u64, Ordering::Relaxed);
         left -= n as u64;
+        since_check += n;
     }
     if input.read(&mut [0]).map_err(|_| SOURCE)? != 0 {
         return Err(SOURCE);
@@ -436,6 +457,12 @@ fn space(dir: &File, bytes: u64, files: usize, reserve: u64) -> Result<()> {
     Ok(())
 }
 
+fn trusted_parent(owner: u32, mode: u32) -> bool {
+    // Sticky directories prevent other writers from moving our entries,
+    // except for the directory owner. Trust only root and this account.
+    (owner == Uid::effective().as_raw() || owner == 0) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+}
+
 fn same(left: &File, right: &File) -> bool {
     matches!((left.metadata(), right.metadata()), (Ok(a), Ok(b)) if (a.dev(),a.ino()) == (b.dev(), b.ino()))
 }
@@ -460,11 +487,37 @@ impl Stage {
     }
 
     fn new(parent: File) -> Result<Self> {
+        Self::create_directory(parent, Self::open)
+    }
+
+    fn create_directory(
+        parent: File,
+        open: impl FnOnce(&File, &str) -> Result<File>,
+    ) -> Result<Self> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| WRITE)?;
         let name = format!(".kestrel-{:032x}.partial", u128::from_be_bytes(random));
         mkdirat(&parent, name.as_str(), Mode::S_IRWXU).map_err(|_| DESTINATION)?;
-        let dir = Self::open(&parent, &name)?;
+        let identity = || {
+            let info = fstatat(&parent, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
+            Some((info.st_dev, info.st_ino))
+        };
+        let created = identity().ok_or(DESTINATION)?;
+        let dir = match open(&parent, &name) {
+            Ok(dir) => dir,
+            Err(error) => {
+                // fstatat and rmdir still work at the file descriptor limit.
+                // Never recurse or remove a replacement after a failed open.
+                if identity() == Some(created) {
+                    let _ = unlinkat(&parent, name.as_str(), UnlinkatFlags::RemoveDir);
+                }
+                return Err(error);
+            }
+        };
+        let info = dir.metadata().map_err(|_| DESTINATION)?;
+        if (info.dev(), info.ino()) != created {
+            return Err(DESTINATION);
+        }
         let stage = Self {
             parent,
             name,
@@ -560,6 +613,8 @@ mod tests {
             let destination = temp.path().join("copies");
             fs::create_dir(&media).unwrap();
             fs::create_dir(&destination).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
             let path = temp.path().join("demo.toml");
             fs::write(
                 &path,
@@ -745,6 +800,52 @@ mod tests {
             Err(SPACE)
         );
         assert!(fixture.empty());
+    }
+
+    #[test]
+    fn reserve_applies_to_shared_storage_without_a_uuid() {
+        let fixture = Fixture::new();
+        for native in [true, false] {
+            let mut request = fixture.request(native);
+            let parent = request.parent().unwrap();
+            assert_eq!(request.reserve(&parent), Ok(10 << 30));
+            request.config.store_uuid = Some("fixture".into());
+            assert_eq!(request.reserve(&parent), Ok(10 << 30));
+            request.config.store = None;
+            assert_eq!(request.reserve(&parent), Ok(0));
+        }
+    }
+
+    #[test]
+    fn staging_requires_trusted_ownership_and_rename_protection() {
+        let uid = Uid::effective().as_raw();
+        assert!(trusted_parent(uid, 0o700));
+        assert!(trusted_parent(0, 0o1777));
+        assert!(!trusted_parent(uid, 0o775));
+        assert!(!trusted_parent(uid, 0o777));
+        assert!(!trusted_parent(uid.wrapping_add(1).max(1), 0o1777));
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        fs::set_permissions(&fixture.destination, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(fixture.request(false).parent().is_err());
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn failed_stage_open_cleans_up_only_its_original_empty_directory() {
+        let fixture = Fixture::new();
+        let dir = || File::open(&fixture.destination).unwrap();
+        assert!(Stage::create_directory(dir(), |_, _| Err(DESTINATION)).is_err());
+        assert!(fixture.empty());
+        let moved = fixture.destination.join("moved");
+        assert!(Stage::create_directory(dir(), |_, name| {
+            let path = fixture.destination.join(name);
+            fs::rename(&path, &moved).unwrap();
+            fs::create_dir(&path).unwrap();
+            Err(DESTINATION)
+        })
+        .is_err());
+        assert_eq!(fs::read_dir(&fixture.destination).unwrap().count(), 2);
     }
 
     #[test]

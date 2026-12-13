@@ -5,3 +5,6 @@ pub mod model;
 pub mod options;
 pub mod stream;
 pub mod zones;
+
+/// Free space to preserve on the recording volume, with or without a UUID.
+pub const RECORDING_RESERVE_BYTES: u64 = 10 << 30;

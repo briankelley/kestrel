@@ -32,7 +32,7 @@ use std::{
 use store::Store;
 
 const GIB: u64 = 1 << 30;
-const RESERVE: u64 = 10 * GIB;
+const RESERVE: u64 = kestrel_wall::RECORDING_RESERVE_BYTES;
 const SEGMENT_SECS: u64 = 10;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 const STALL_TIMEOUT: Duration = Duration::from_secs(90);
