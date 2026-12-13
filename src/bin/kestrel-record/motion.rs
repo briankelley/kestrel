@@ -18,8 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BEFORE: f64 = 5.;
-const AFTER: f64 = 10.;
+const BEFORE: Duration = Duration::from_secs(5);
+const AFTER: Duration = Duration::from_secs(10);
 const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
 const SAMPLE_LIFETIME: Duration = Duration::from_secs(2);
 // Bound fragments retained outside the writer, even on a burst of unusually
@@ -31,9 +31,9 @@ struct Detector {
     previous: Vec<u8>,
     changes: Sample,
     comparisons: u8,
-    hits: VecDeque<f64>,
+    hits: VecDeque<Duration>,
     last_frame: Option<Instant>,
-    analyzed_through: Option<f64>,
+    analyzed_through: Option<Duration>,
     last_motion: Option<u64>,
     settings: Settings,
     mask: CompiledMask,
@@ -88,7 +88,10 @@ impl Detector {
             let segment = pad.sticky_event::<gst::event::Segment>(0)?;
             let segment = segment.segment().downcast_ref::<gst::ClockTime>()?;
             let stamp = segment.to_running_time(buf.pts()?)?;
-            Some((buf.map_readable().ok()?, stamp.nseconds() as f64 / 1e9))
+            Some((
+                buf.map_readable().ok()?,
+                Duration::from_nanos(stamp.nseconds()),
+            ))
         };
         if let Some((data, time)) = read() {
             self.observe(&data, time);
@@ -97,7 +100,7 @@ impl Detector {
         }
     }
 
-    fn observe(&mut self, frame: &[u8], time: f64) {
+    fn observe(&mut self, frame: &[u8], time: Duration) {
         if frame.len() != PIXELS {
             self.reset_comparisons();
             return;
@@ -134,10 +137,10 @@ impl Detector {
         }
     }
 
-    fn overlaps(&self, start: f64, end: f64) -> bool {
-        self.hits
-            .iter()
-            .any(|&t| t >= start - AFTER && t <= end + BEFORE)
+    fn overlaps(&self, start: Duration, end: Duration) -> bool {
+        let earliest = start.saturating_sub(AFTER);
+        let latest = end + BEFORE;
+        self.hits.iter().any(|&t| t >= earliest && t <= latest)
     }
 }
 
@@ -166,8 +169,8 @@ type Buffers = Arc<Mutex<HashMap<PathBuf, (File, PathBuf)>>>;
 
 struct Pending {
     retry_since: Option<Instant>,
-    start: f64,
-    end: f64,
+    start: Duration,
+    end: Duration,
     segment: Segment,
     file: File,
 }
@@ -255,7 +258,12 @@ impl Motion {
         self.take_closed(path).map(drop)
     }
 
-    pub fn push(&mut self, start: f64, duration: f64, mut segment: Segment) -> Result<()> {
+    pub fn push(
+        &mut self,
+        start: Duration,
+        duration: Duration,
+        mut segment: Segment,
+    ) -> Result<()> {
         ensure!(
             self.waiting.len() < MAX_WAITING,
             "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
@@ -349,6 +357,10 @@ impl Motion {
 mod tests {
     use super::*;
 
+    fn secs(value: f64) -> Duration {
+        Duration::from_secs_f64(value)
+    }
+
     fn synthetic() -> Motion {
         Motion {
             buffers: Buffers::default(),
@@ -375,7 +387,8 @@ mod tests {
         let mut patch = dark.clone();
         patch[..35].fill(34); // exactly the default threshold and minimum contrast
         patch[35..].fill(33); // just below the contrast cutoff
-        let observe = |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, time);
+        let observe =
+            |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, secs(time));
         motion.configure(&excluded);
         assert!(motion.sample().is_none());
         observe(&dark, 0.);
@@ -408,7 +421,7 @@ mod tests {
         assert!(motion.sample().unwrap().score(&all).triggered);
         motion.configure(&excluded);
         assert!(motion.sample().is_none());
-        assert_eq!(motion.detector.lock().unwrap().hits, [5.]);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(5.)]);
     }
 
     #[test]
@@ -416,14 +429,14 @@ mod tests {
         let motion = synthetic();
         for (i, value) in [0, 255, 0, 255].into_iter().enumerate() {
             let mut detector = motion.detector.lock().unwrap();
-            detector.observe(&[value; PIXELS], i as f64 * 3.);
+            detector.observe(&[value; PIXELS], secs(i as f64 * 3.));
             drop(detector);
             assert_eq!(motion.sample().is_some(), i >= 2);
             motion.detector.lock().unwrap().last_frame =
                 Some(Instant::now() - Duration::from_secs(3));
             assert!(motion.sample().is_none());
         }
-        assert_eq!(motion.detector.lock().unwrap().hits, [6., 9.]);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.), secs(9.)]);
     }
 
     #[test]
@@ -434,13 +447,13 @@ mod tests {
                 .detector
                 .lock()
                 .unwrap()
-                .observe(&[value; PIXELS], time)
+                .observe(&[value; PIXELS], secs(time))
         };
         observe(0, 0.);
         observe(255, 1.);
         observe(0, 2.);
         assert!(motion.sample().is_some());
-        motion.detector.lock().unwrap().observe(&[], 3.);
+        motion.detector.lock().unwrap().observe(&[], secs(3.));
         assert!(motion.sample().is_none());
         observe(0, 4.);
         observe(255, 5.);
@@ -491,7 +504,7 @@ mod tests {
             let active = watched.iter().filter(|&&on| on).count();
             let threshold = settings.threshold().min(active.div_ceil(4).max(1));
             let mut frame = vec![80u8; PIXELS];
-            detector.observe(&frame, 0.);
+            detector.observe(&frame, secs(0.));
             let mut previous = false;
             let mut hits = Vec::new();
             for (i, count) in [0, 1, 2, 3, 34, 35, 35, 34, 68, 69, 68, PIXELS, 0]
@@ -512,10 +525,10 @@ mod tests {
                     .count()
                     == threshold;
                 if changed && previous {
-                    hits.push(stamp);
+                    hits.push(secs(stamp));
                 }
                 previous = changed;
-                detector.observe(&frame, stamp);
+                detector.observe(&frame, secs(stamp));
                 assert_eq!(detector.hits, hits);
             }
         }
@@ -524,8 +537,8 @@ mod tests {
     fn pending(start: f64) -> Result<Pending> {
         Ok(Pending {
             retry_since: None,
-            start,
-            end: start + 10.,
+            start: secs(start),
+            end: secs(start + 10.),
             segment: Segment {
                 path: format!("synthetic-{start}.part").into(),
                 start: start + 100.,
@@ -573,7 +586,7 @@ mod tests {
             clip.segment.path = format!("{name}.part").into();
             clip.file.write_all(b"selected")?;
             motion.waiting.push_back(clip);
-            motion.detector.lock().unwrap().hits.push_back(2.);
+            motion.detector.lock().unwrap().hits.push_back(secs(2.));
             capture.motion = Some(motion);
             Ok(capture)
         };
@@ -653,14 +666,22 @@ mod tests {
                 .detector
                 .lock()
                 .unwrap()
-                .observe(&[pixel; PIXELS], time);
+                .observe(&[pixel; PIXELS], secs(time));
             motion.flush_to(false, &mut collect)?;
             assert_eq!(motion.waiting.len(), 2);
         }
-        motion.detector.lock().unwrap().observe(&[0; PIXELS], 15.);
+        motion
+            .detector
+            .lock()
+            .unwrap()
+            .observe(&[0; PIXELS], secs(15.));
         motion.flush_to(false, &mut collect)?;
         assert_eq!(motion.waiting.len(), 1);
-        motion.detector.lock().unwrap().observe(&[0; PIXELS], 45.1);
+        motion
+            .detector
+            .lock()
+            .unwrap()
+            .observe(&[0; PIXELS], secs(45.1));
         motion.flush_to(false, &mut collect)?;
         assert!(!motion.pending());
         assert_eq!(saved, [100.]);
@@ -678,14 +699,14 @@ mod tests {
             clip.segment.path.clone(),
             (clip.file, clip.segment.path.clone()),
         );
-        motion.push(0., 10.1, clip.segment)?;
+        motion.push(secs(0.), secs(10.1), clip.segment)?;
         let mut saved = Vec::new();
         for (time, pixel) in [(13.1, 0), (14.1, 255), (15.1, 0)] {
             motion
                 .detector
                 .lock()
                 .unwrap()
-                .observe(&[pixel; PIXELS], time);
+                .observe(&[pixel; PIXELS], secs(time));
             motion.flush_to(false, |segment, _| {
                 saved.push(segment.start);
                 Ok(None)
@@ -697,9 +718,52 @@ mod tests {
     }
 
     #[test]
+    fn fractional_running_time_keeps_the_exact_last_nanosecond_of_pre_roll() -> Result<()> {
+        let start = Duration::from_nanos(233_333_333);
+        let duration = Duration::from_millis(10_100);
+        // Adding these as floating-point seconds rounds the boundary down.
+        for (stamp, expected) in [
+            (15_333_333_332, true),
+            (15_333_333_333, true),
+            (15_333_333_334, false),
+        ] {
+            let mut motion = synthetic();
+            let clip = pending(0.)?;
+            motion.buffers.lock().unwrap().insert(
+                clip.segment.path.clone(),
+                (clip.file, clip.segment.path.clone()),
+            );
+            motion.push(start, duration, clip.segment)?;
+            let mut selected = false;
+            for (time, pixel) in [
+                (secs(13.), 0),
+                (secs(14.), 255),
+                (Duration::from_nanos(stamp), 0),
+            ] {
+                motion
+                    .detector
+                    .lock()
+                    .unwrap()
+                    .observe(&[pixel; PIXELS], time);
+                motion.flush_to(false, |_, _| {
+                    selected = true;
+                    Ok(None)
+                })?;
+            }
+            assert_eq!(selected, expected);
+            assert!(!motion.pending());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delayed_poll_can_drain_a_burst_of_analyzed_fragments() -> Result<()> {
         let mut motion = synthetic();
-        motion.detector.lock().unwrap().observe(&[0; PIXELS], 140.);
+        motion
+            .detector
+            .lock()
+            .unwrap()
+            .observe(&[0; PIXELS], secs(140.));
         for i in 0..12 {
             let start = 10. * f64::from(i);
             let clip = pending(start)?;
@@ -708,7 +772,7 @@ mod tests {
                 (clip.file, clip.segment.path.clone()),
             );
             motion.flush_to(false, |_, _| panic!("Still image"))?;
-            motion.push(start, 10., clip.segment)?;
+            motion.push(secs(start), secs(10.), clip.segment)?;
         }
         assert_eq!(motion.waiting.len(), 1);
         motion.flush_to(false, |_, _| panic!("Still image"))?;
@@ -725,7 +789,7 @@ mod tests {
             detector: Arc::default(),
             waiting: VecDeque::from([pending(0.)?, selected]),
         };
-        motion.detector.lock().unwrap().hits.push_back(22.);
+        motion.detector.lock().unwrap().hits.push_back(secs(22.));
         // The earlier clip still awaits decoder EOS. It must not hold up
         // the later confirmed hit, even if fragments close out of order.
         motion.flush_to(false, |segment, file| {
@@ -765,7 +829,9 @@ mod tests {
         for i in 1..MAX_WAITING {
             motion.waiting.push_back(pending(i as f64)?);
         }
-        let error = motion.push(50., 10., pending(50.)?.segment).unwrap_err();
+        let error = motion
+            .push(secs(50.), secs(10.), pending(50.)?.segment)
+            .unwrap_err();
         assert!(error.to_string().contains("buffer full"));
         assert_eq!(motion.waiting.len(), MAX_WAITING);
         Ok(())
@@ -796,15 +862,15 @@ mod tests {
         for i in 0..3 {
             frame[..80].fill(if i == 1 { 255 } else { 0 });
             frame[PIXELS / 2..].fill(if i == 1 { 255 } else { 0 });
-            d.observe(&frame, i as f64);
+            d.observe(&frame, secs(i as f64));
         }
         assert!(d.hits.is_empty());
         frame[80..160].fill(255);
-        d.observe(&frame, 3.);
+        d.observe(&frame, secs(3.));
         frame[80..160].fill(0);
-        d.observe(&frame, 4.);
+        d.observe(&frame, secs(4.));
         d.configure(Settings::default());
-        assert_eq!(d.hits, [4.]);
+        assert_eq!(d.hits, [secs(4.)]);
         assert_eq!(d.comparisons, 0);
     }
 
@@ -825,9 +891,9 @@ mod tests {
                 .set_pts(gst::ClockTime::from_seconds(second));
             detector.observe_buffer(&pad, &buf);
         }
-        assert_eq!(detector.hits, [2.0]);
-        assert!(detector.overlaps(0., 10.));
-        assert!(!detector.overlaps(400., 410.));
+        assert_eq!(detector.hits, [secs(2.0)]);
+        assert!(detector.overlaps(secs(0.), secs(10.)));
+        assert!(!detector.overlaps(secs(400.), secs(410.)));
         for flag in [gst::BufferFlags::CORRUPTED, gst::BufferFlags::GAP] {
             let mut buf = gst::Buffer::from_slice(vec![255u8; PIXELS]);
             let frame = buf.get_mut().unwrap();
@@ -835,7 +901,7 @@ mod tests {
             frame.set_flags(flag);
             detector.observe_buffer(&pad, &buf);
             assert_eq!(detector.comparisons, 0);
-            assert_eq!(detector.hits, [2.0]);
+            assert_eq!(detector.hits, [secs(2.0)]);
         }
         pad.set_active(false).unwrap();
     }
@@ -844,20 +910,20 @@ mod tests {
     fn noise_is_ignored_and_a_moving_patch_keeps_pre_and_post_roll() {
         let mut d = Detector::default();
         let mut frame = vec![80; PIXELS];
-        d.observe(&frame, 0.);
+        d.observe(&frame, secs(0.));
         frame.fill(85);
-        d.observe(&frame, 1.);
+        d.observe(&frame, secs(1.));
         frame.fill(110);
-        d.observe(&frame, 2.);
-        d.observe(&frame, 3.);
+        d.observe(&frame, secs(2.));
+        d.observe(&frame, secs(3.));
         assert!(d.hits.is_empty());
         frame[100..170].fill(230);
-        d.observe(&frame, 19.);
+        d.observe(&frame, secs(19.));
         frame[100..170].fill(110);
-        d.observe(&frame, 20.);
-        assert!(!d.overlaps(1., 14.9));
-        assert!(d.overlaps(5., 15.));
-        assert!(d.overlaps(30., 40.));
-        assert!(!d.overlaps(30.1, 40.));
+        d.observe(&frame, secs(20.));
+        assert!(!d.overlaps(secs(1.), secs(14.9)));
+        assert!(d.overlaps(secs(5.), secs(15.)));
+        assert!(d.overlaps(secs(30.), secs(40.)));
+        assert!(!d.overlaps(secs(30.1), secs(40.)));
     }
 }

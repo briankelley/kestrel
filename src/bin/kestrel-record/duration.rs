@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::Duration;
 
 fn find(file: &mut File, end: u64, kind: &[u8; 4]) -> io::Result<Option<u64>> {
     for _ in 0..64 {
@@ -39,10 +40,10 @@ fn find(file: &mut File, end: u64, kind: &[u8; 4]) -> io::Result<Option<u64>> {
 // on either missing metadata or I/O failure, while the recorder distinguishes them.
 #[allow(dead_code)]
 pub(super) fn movie_seconds(path: &Path) -> Option<f64> {
-    read_seconds(path).ok().flatten()
+    Some(read_duration(path).ok()??.as_secs_f64())
 }
 
-pub(super) fn read_seconds(path: &Path) -> io::Result<Option<f64>> {
+pub(super) fn read_duration(path: &Path) -> io::Result<Option<Duration>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let Some(movie) = find(&mut file, len, b"moov")? else {
@@ -56,10 +57,10 @@ pub(super) fn read_seconds(path: &Path) -> io::Result<Option<f64>> {
     }
     let mut data = [0; 32];
     file.read_exact(&mut data)?;
-    Ok(seconds(&data))
+    Ok(movie_duration(&data))
 }
 
-fn seconds(data: &[u8; 32]) -> Option<f64> {
+fn movie_duration(data: &[u8; 32]) -> Option<Duration> {
     let (scale, duration) = match data[0] {
         0 => (
             &data[12..16],
@@ -71,6 +72,12 @@ fn seconds(data: &[u8; 32]) -> Option<f64> {
         ),
         _ => return None,
     };
-    let seconds = duration as f64 / u32::from_be_bytes(scale.try_into().ok()?) as f64;
-    (seconds > 0. && seconds < 3600.).then_some(seconds)
+    // Round the rational movie time once, to the nearest running-time
+    // nanosecond. Avoid converting through floating point for selection.
+    let scale = u128::from(u32::from_be_bytes(scale.try_into().ok()?));
+    if scale == 0 {
+        return None;
+    }
+    let ns = (u128::from(duration) * 1_000_000_000 + scale / 2) / scale;
+    (0 < ns && ns < 3_600_000_000_000).then(|| Duration::from_nanos(ns as u64))
 }

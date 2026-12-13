@@ -93,23 +93,31 @@ impl MuxWatch {
 
 struct Fragment {
     // An untimed open still owns a file until the matching close arrives.
-    timing: Option<(f64, f64)>,
+    timing: Option<(Duration, f64)>,
     opened: Instant,
 }
 
 impl Fragment {
-    fn span(&self, end: Option<f64>, movie: Option<f64>, frame_ns: u64) -> Option<(f64, f64, f64)> {
+    fn span(
+        &self,
+        end: Option<Duration>,
+        movie: Option<Duration>,
+        frame_ns: u64,
+    ) -> Option<(Duration, f64, Duration)> {
         let (start, wall) = self.timing?;
         let length = movie.or_else(|| {
             let end = end?;
             // A single frame has identical first and last timestamps.
             Some(if end == start {
-                frame_ns as f64 / 1e9
+                Duration::from_nanos(frame_ns)
             } else {
-                end - start
+                end.checked_sub(start)?
             })
         })?;
-        (length > 0. && length < 3600. && wall + length > wall).then_some((start, wall, length))
+        (!length.is_zero()
+            && length < Duration::from_secs(3600)
+            && wall + length.as_secs_f64() > wall)
+            .then_some((start, wall, length))
     }
 }
 
@@ -326,11 +334,12 @@ impl Capture {
                         .get::<u64>("running-time")
                         .ok()
                         .filter(|&ns| ns != u64::MAX)
-                        .map(|ns| ns as f64 / 1e9);
+                        .map(Duration::from_nanos);
                     if opened {
                         let timing = stamp.map(|start| {
-                            let base = *self.start.get_or_insert_with(|| now() - start);
-                            (start, base + start)
+                            let seconds = start.as_secs_f64();
+                            let base = *self.start.get_or_insert_with(|| now() - seconds);
+                            (start, base + seconds)
                         });
                         if timing.is_none() {
                             self.invalid_timing(cam);
@@ -347,7 +356,7 @@ impl Capture {
                             .fragments
                             .remove(&path)
                             .context("Unexpected fragment closure")?;
-                        let movie = duration::read_seconds(&path)
+                        let movie = duration::read_duration(&path)
                             .context("Cannot read a closed recording fragment. Check storage.")?;
                         let Some((start, wall, length)) = fragment.span(
                             stamp,
@@ -375,7 +384,7 @@ impl Capture {
                                 motion::Segment {
                                     path,
                                     start: wall,
-                                    end: wall + length,
+                                    end: wall + length.as_secs_f64(),
                                 },
                             )?;
                             continue;
@@ -390,7 +399,7 @@ impl Capture {
                             &cam.id,
                             indexed.to_str().context("Invalid recording path")?,
                             wall,
-                            wall + length,
+                            wall + length.as_secs_f64(),
                             fs::metadata(&final_path)?.len(),
                         )?;
                     }
@@ -793,23 +802,30 @@ mod tests {
             };
             assert_eq!(watch.retry_delay(&mut delay), Duration::from_secs(expected));
         }
+        let start = Duration::from_secs(10);
         let fragment = Fragment {
-            timing: Some((10., 110.)),
+            timing: Some((start, 110.)),
             opened: Instant::now(),
         };
-        assert_eq!(fragment.span(None, Some(1.25), 0), Some((10., 110., 1.25)));
+        let movie = Duration::from_millis(1250);
         assert_eq!(
-            fragment.span(Some(10.), None, 100_000_000),
-            Some((10., 110., 0.1))
+            fragment.span(None, Some(movie), 0),
+            Some((start, 110., movie))
         );
-        assert!(fragment.span(Some(10.), None, 0).is_none());
-        assert!(fragment.span(Some(9.), None, 0).is_none());
+        assert_eq!(
+            fragment.span(Some(start), None, 100_000_000),
+            Some((start, 110., Duration::from_millis(100)))
+        );
+        assert!(fragment.span(Some(start), None, 0).is_none());
+        assert!(fragment
+            .span(Some(Duration::from_secs(9)), None, 0)
+            .is_none());
         assert!(fragment.span(None, None, 0).is_none());
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("file");
-        assert!(duration::read_seconds(&path).is_err());
+        assert!(duration::read_duration(&path).is_err());
         fs::write(&path, [0, 0, 0, 1, 0, 0, 0, 0])?;
-        assert_eq!(duration::read_seconds(&path)?, None);
+        assert_eq!(duration::read_duration(&path)?, None);
         Ok(())
     }
 
