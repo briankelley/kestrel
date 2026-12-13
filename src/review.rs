@@ -6,7 +6,7 @@ use gtk::{
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::Arc,
 };
 
 mod copies;
@@ -68,12 +68,6 @@ struct Filters {
     day: Option<glib::GString>,
     hour: Option<u32>,
     restore: Option<Event>,
-}
-
-struct Request {
-    scan: Receiver<Scan>,
-    preserve: bool,
-    filters: Filters,
 }
 
 /// Choose a covered instant from time-ordered segments. A backward jump
@@ -150,7 +144,8 @@ pub struct Review {
     timeline: timeline::Timeline,
     count: Label,
     refresh: Button,
-    scanning: RefCell<Option<Request>>,
+    scanning: RefCell<Option<glib::JoinHandle<()>>>,
+    scan_gate: Arc<tokio::sync::Semaphore>,
     grid_filters: RefCell<Option<Filters>>,
     context: Cell<Option<usize>>,
     bookmarks: RefCell<std::collections::HashMap<Option<usize>, (bool, Event)>>,
@@ -330,6 +325,7 @@ impl Review {
             count,
             refresh,
             scanning: RefCell::new(None),
+            scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             grid_filters: RefCell::new(None),
             context: Cell::new(None),
             bookmarks: RefCell::default(),
@@ -556,12 +552,19 @@ impl Review {
             .set_active(Some(filters.camera.map_or(0, |i| i as u32 + 1)));
         self.hours.set_active(Some(filters.hour.unwrap_or(0)));
         self.updating.set(false);
-        let scan = Scan::start(&self.cfg, self.footage, filters.native, filters.camera);
-        self.scanning.replace(Some(Request {
-            scan,
-            preserve,
-            filters,
-        }));
+        let gate = self.scan_gate.clone();
+        let weak = self.weak.clone();
+        let cfg = self.cfg.clone();
+        let footage = self.footage;
+        // Wake GTK as soon as the index arrives, independently of the wall's
+        // 125 ms health interval. Leaving the page cancels this continuation.
+        let task = glib::MainContext::ref_thread_default().spawn_local(async move {
+            let result = Scan::start(&cfg, footage, filters.native, filters.camera, gate).await;
+            if let Some(review) = weak.upgrade() {
+                review.accept_results(result, filters, preserve);
+            }
+        });
+        self.scanning.replace(Some(task));
         self.loading(true);
         if !preserve {
             self.list.set_sensitive(false);
@@ -572,29 +575,13 @@ impl Review {
         }
     }
 
-    fn accept_results(&self) {
-        let Some(result) = self
-            .scanning
-            .borrow()
-            .as_ref()
-            .map(|request| request.scan.try_recv())
-        else {
-            return;
-        };
-        if matches!(result, Err(TryRecvError::Empty)) {
-            return;
-        }
-        let Some(Request {
-            preserve, filters, ..
-        }) = self.scanning.take()
-        else {
-            return;
-        };
+    fn accept_results(&self, result: Option<Scan>, filters: Filters, preserve: bool) {
+        self.scanning.take();
         self.loading(false);
         self.list.set_sensitive(true);
         self.refresh
             .set_tooltip_text(Some("Check for new recordings  (F5)"));
-        let Ok(mut scan) = result else {
+        let Some(mut scan) = result else {
             self.refresh.set_label("Retry");
             if !preserve {
                 self.blank("Cannot read the archive");
@@ -848,7 +835,9 @@ impl Review {
                     .insert(self.context.get(), (source == "native", event));
             }
         }
-        self.scanning.take();
+        if let Some(task) = self.scanning.take() {
+            task.abort();
+        }
         self.release_results();
     }
     fn release_results(&self) {
@@ -1150,7 +1139,6 @@ impl Review {
         if !self.open.get() {
             return;
         }
-        self.accept_results();
         self.save
             .set_sensitive(!self.copies.busy() && !self.player.borrow().clips.is_empty());
         // The wall's 125 ms health checks should not limit thumbnail delivery.

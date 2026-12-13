@@ -10,7 +10,10 @@ use std::{
     fs::File,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        Arc,
+    },
 };
 
 const WIDTH: i32 = 80;
@@ -92,13 +95,17 @@ impl Thumbnail {
 }
 
 impl Scan {
-    pub fn start(
+    pub async fn start(
         cfg: &Config,
         footage: bool,
         selected: Option<bool>,
         camera: Option<usize>,
-    ) -> Receiver<Self> {
-        let (send, result) = mpsc::sync_channel(1);
+        gate: Arc<tokio::sync::Semaphore>,
+    ) -> Option<Self> {
+        // A dismissed result can still be inside SQLite. Do not accumulate
+        // extra archive threads if the operator switches pages repeatedly.
+        let slot = gate.acquire_owned().await.ok()?;
+        let (send, result) = tokio::sync::oneshot::channel();
         let mut cfg = cfg.clone();
         cfg.username.clear();
         cfg.password.clear();
@@ -156,6 +163,9 @@ impl Scan {
                     use_native,
                     requests: previews.then_some(requests),
                 };
+                // This worker can remain available for visible thumbnails
+                // while a new scan opens another index during refresh.
+                drop(slot);
                 if send.send(response).is_err() || !previews {
                     return;
                 }
@@ -177,7 +187,7 @@ impl Scan {
                     }
                 }
             });
-        result
+        result.await.ok()
     }
 }
 
@@ -333,6 +343,37 @@ mod tests {
     use anyhow::{ensure, Result};
     use std::{fs, path::Path, time::Duration};
 
+    fn wait_for_scan(
+        cfg: &Config,
+        footage: bool,
+        selected: Option<bool>,
+        camera: Option<usize>,
+    ) -> Result<Scan> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let scan = Scan::start(cfg, footage, selected, camera, gate);
+        glib::MainContext::new()
+            .block_on(glib::future_with_timeout(Duration::from_secs(5), scan))?
+            .ok_or_else(|| anyhow::anyhow!("Scan did not finish"))
+    }
+
+    #[test]
+    fn dismissing_a_queued_scan_does_not_block_the_next_visit() -> Result<()> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let busy = gate.clone().try_acquire_owned()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        glib::MainContext::new().block_on(async {
+            let queued = Scan::start(&cfg, false, None, None, gate.clone());
+            assert!(glib::future_with_timeout(Duration::from_millis(10), queued)
+                .await
+                .is_err());
+            drop(busy);
+            let next = Scan::start(&cfg, false, None, None, gate.clone());
+            let result = glib::future_with_timeout(Duration::from_secs(5), next).await?;
+            ensure!(result.is_some() && gate.available_permits() == 1);
+            Ok(())
+        })
+    }
+
     #[test]
     fn imported_thumbnails_are_loaded_on_demand_with_alpha_and_aspect() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -347,7 +388,7 @@ mod tests {
         fs::create_dir(temp.path().join("gate"))?;
         let path = temp.path().join("gate/abc.webp");
         fs::write(&path, [])?;
-        let scan = Scan::start(&cfg, false, None, Some(0)).recv_timeout(Duration::from_secs(5))?;
+        let scan = wait_for_scan(&cfg, false, None, Some(0))?;
         let event = scan.archive.unwrap().events.remove(0);
         let queue = scan.requests.unwrap();
         let request = || {
@@ -396,9 +437,7 @@ mod tests {
         )?;
         let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
         db.execute_batch("CREATE TABLE motion_events(camera,start_time,end_time)")?;
-        let scan = |cfg: &Config, selected| {
-            Scan::start(cfg, false, selected, None).recv_timeout(Duration::from_secs(5))
-        };
+        let scan = |cfg: &Config, selected| wait_for_scan(cfg, false, selected, None);
         let initial = scan(&cfg, None)?;
         assert!(initial.native && initial.imported && !initial.use_native);
         assert_eq!(initial.archive.unwrap().events[0].label, "person");
@@ -410,8 +449,7 @@ mod tests {
         assert!(scan(&cfg, None)?.use_native);
         assert!(!scan(&cfg, Some(false))?.use_native);
         db.execute_batch("UPDATE motion_events SET camera='garage'")?;
-        let scoped =
-            Scan::start(&cfg, false, None, Some(0)).recv_timeout(Duration::from_secs(5))?;
+        let scoped = wait_for_scan(&cfg, false, None, Some(0))?;
         assert!(!scoped.use_native);
         assert_eq!(scoped.archive.unwrap().events[0].label, "person");
         Ok(())
@@ -500,7 +538,7 @@ mod tests {
             )?;
         }
         drop(index);
-        let scan = Scan::start(&cfg, false, None, None).recv_timeout(Duration::from_secs(5))?;
+        let scan = wait_for_scan(&cfg, false, None, None)?;
         assert!(scan.use_native);
         let archive = scan.archive.unwrap();
         let worker = scan.requests.unwrap();
