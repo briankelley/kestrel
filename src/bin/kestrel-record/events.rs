@@ -3,7 +3,7 @@
 use super::{motion::Segment, Camera, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::model::stream_identity;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
     fs,
     io::{self, Seek},
@@ -126,8 +126,7 @@ enum Identity {
 
 /// Keep a disputed file in place without presenting it as a verified clip
 /// or allowing the same pending operation to block every future startup.
-fn dispute(db: &Connection, path: &str) -> Result<Outcome> {
-    let tx = db.unchecked_transaction()?;
+fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     tx.execute(
         "INSERT OR REPLACE INTO motion_disputes(path,camera,start_time,end_time,bytes,inode,modified,state)
          SELECT path,camera,start_time,end_time,bytes,inode,modified,state FROM motion_clips WHERE path=?1",
@@ -143,7 +142,7 @@ fn dispute(db: &Connection, path: &str) -> Result<Outcome> {
     tx.execute("DELETE FROM motion_origins WHERE path=?1", [path])?;
     tx.execute("DELETE FROM motion_clips WHERE path=?1", [path])?;
     tx.commit()?;
-    eprintln!("Motion file changed or missing. Preserving remaining files. See motion_disputes in the recording index.");
+    eprintln!("Motion file or index conflict. Preserving remaining files. See motion_disputes in the recording index.");
     Ok(Outcome::Disputed)
 }
 
@@ -157,11 +156,19 @@ fn finish(db: &Connection, output: &Path, root: &Path, path: &str) -> Result<Out
         file.parent() == Some(root) && name.starts_with("motion-") && name.ends_with(".mp4"),
         "Refusing to modify a file outside this event store"
     );
-    let (state, bytes, inode, stamp): (i32, u64, u64, String) = db.query_row(
-        "SELECT state,bytes,inode,modified FROM motion_clips WHERE path=?1",
-        [path],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    // Hold the SQLite writer lock from the ownership check through the
+    // filesystem operation. A restored index may disagree with the journal.
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let (state, bytes, inode, stamp, indexed): (i32, u64, u64, String, Option<bool>) = tx
+        .query_row(
+            "SELECT m.state,m.bytes,m.inode,m.modified,
+                (SELECT r.camera IS m.camera AND r.start_time IS m.start_time
+                        AND r.end_time IS m.end_time AND r.bytes IS m.bytes
+                 FROM recordings r WHERE r.path=m.path)
+         FROM motion_clips m WHERE m.path=?1",
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
     let target = output.join(name);
     let identify = |p: &Path| -> Result<Identity> {
         let m = match fs::symlink_metadata(p) {
@@ -175,31 +182,36 @@ fn finish(db: &Connection, output: &Path, root: &Path, path: &str) -> Result<Out
         }
     };
     let identity = identify(&target)?;
-    if identity == Identity::Changed {
-        return dispute(db, path);
+    // Publication atomically inserts the index row and sets state 1. Any
+    // existing row in state 0 belongs to a different operation. To expire a
+    // file, require a matching row. If both are gone, just clear the journal.
+    ensure!(state == 0 || state == 2, "Unexpected event state");
+    let consistent = if state == 0 {
+        indexed.is_none()
+    } else {
+        indexed.unwrap_or(identity == Identity::Missing)
+    };
+    if !consistent || identity == Identity::Changed {
+        return dispute(tx, path);
     }
     if state == 0 {
         let stage = target.with_extension("part");
         if identity == Identity::Missing {
             if identify(&stage)? != Identity::Owned {
-                return dispute(db, path);
+                return dispute(tx, path);
             }
             fs::hard_link(&stage, &target)?;
             if identify(&target)? != Identity::Owned {
-                return dispute(db, path);
+                return dispute(tx, path);
             }
         }
         if identify(&stage)? == Identity::Owned {
             fs::remove_file(&stage)?;
         }
-    } else {
-        ensure!(state == 2, "Unexpected event state");
-        if identity == Identity::Owned {
-            fs::remove_file(&target)?;
-        }
+    } else if identity == Identity::Owned {
+        fs::remove_file(&target)?;
     }
     fs::File::open(output)?.sync_all()?;
-    let tx = db.unchecked_transaction()?;
     if state == 0 {
         tx.execute(
             "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
@@ -285,11 +297,25 @@ mod tests {
         cfg.store = Some(temp.path().join("store"));
         let store = Store::open(&cfg, false)?;
         let db = Connection::open_in_memory()?;
+        tables(&db)?;
+        Ok((temp, cfg, store, db))
+    }
+
+    fn tables(db: &Connection) -> Result<()> {
         db.execute_batch(
             "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
         )?;
-        init(&db)?;
-        Ok((temp, cfg, store, db))
+        init(db)
+    }
+
+    fn source(dir: &Path, i: u32) -> Result<Segment> {
+        let path = dir.join(format!("clip-{i}.part"));
+        fs::write(&path, b"motion")?;
+        Ok(Segment {
+            path,
+            start: f64::from(i),
+            end: f64::from(i + 1),
+        })
     }
 
     #[test]
@@ -362,6 +388,123 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!(counts, (0, 0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_file_does_not_free_a_path_claimed_by_another_recording() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        let target = store.root.join("motion-clip-0.mp4");
+        db.execute(
+            "INSERT INTO recordings VALUES('other',?1,1,2,100)",
+            [target.to_str().unwrap()],
+        )?;
+        let seg = source(temp.path(), 0)?;
+        assert!(save(&db, &store.media, &store.root, &cfg.camera[0], &seg).is_err());
+        assert_eq!(recover(&db, &store)?, 6);
+        assert!(!target.exists());
+        assert_eq!(fs::read(target.with_extension("part"))?, b"motion");
+        assert_eq!(
+            db.query_row("SELECT camera FROM recordings", [], |r| r
+                .get::<_, String>(0))?,
+            "other"
+        );
+        assert_eq!(
+            db.query_row("SELECT state FROM motion_disputes", [], |r| r
+                .get::<_, i32>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retention_requires_the_index_and_journal_to_agree_before_unlinking() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..4 {
+            save(
+                &db,
+                &store.media,
+                &store.root,
+                &cfg.camera[0],
+                &source(temp.path(), i)?,
+            )?;
+        }
+        // A partial index restore may leave a valid file with conflicting
+        // metadata, a missing index row, or a different row at an absent file.
+        db.execute_batch(
+            "UPDATE recordings SET camera='other' WHERE start_time=0;
+             DELETE FROM recordings WHERE start_time=1;
+             UPDATE recordings SET bytes=100 WHERE start_time=2;
+             UPDATE motion_clips SET state=2 WHERE start_time=2;",
+        )?;
+        let clip = |i| store.media.join(format!("motion-clip-{i}.mp4"));
+        fs::remove_file(clip(2))?;
+        recover(&db, &store)?;
+        assert_eq!(expire(&db, &store, 10.)?, 3);
+        assert_eq!(fs::read(clip(0))?, b"motion");
+        assert_eq!(fs::read(clip(1))?, b"motion");
+        assert!(!clip(3).exists());
+        let counts: (u32, u32, u32) = db.query_row(
+            "SELECT (SELECT COUNT(*) FROM recordings WHERE camera='other' OR bytes=100),
+                    (SELECT COUNT(*) FROM motion_disputes),
+                    (SELECT COUNT(*) FROM motion_origins)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(counts, (2, 3, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_index_commits_after_link_and_unlink_recover_on_reopen() -> Result<()> {
+        let (temp, cfg, store, _) = setup()?;
+        let db = store.open_index()?;
+        tables(&db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_publish AFTER UPDATE OF state ON motion_clips
+             WHEN NEW.state=1 BEGIN SELECT RAISE(ABORT,'interrupted publish'); END;",
+        )?;
+        let clip = |i| store.media.join(format!("motion-clip-{i}.mp4"));
+        for i in 0..2 {
+            let seg = source(temp.path(), i)?;
+            let err = save(&db, &store.media, &store.root, &cfg.camera[0], &seg).unwrap_err();
+            assert!(err.to_string().contains("interrupted publish"));
+            assert_eq!(fs::read(clip(i))?, b"motion");
+        }
+        drop(db);
+        // Both names may have survived a crash. Only the actual staging
+        // link can be cleaned up. A replacement must remain untouched.
+        let link = clip(0).with_extension("part");
+        let other = clip(1).with_extension("part");
+        fs::hard_link(clip(0), &link)?;
+        fs::write(&other, b"other")?;
+        let db = store.open_index()?;
+        assert_eq!(recover(&db, &store)?, 5);
+        assert!(!link.exists());
+        assert_eq!(fs::read(&other)?, b"other");
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_expire AFTER DELETE ON motion_origins
+             BEGIN SELECT RAISE(ABORT,'interrupted expiry'); END;",
+        )?;
+        let err = expire(&db, &store, 1.5).unwrap_err();
+        assert!(err.to_string().contains("interrupted expiry"));
+        assert!(!clip(0).exists());
+        drop(db);
+
+        let db = store.open_index()?;
+        assert_eq!(recover(&db, &store)?, 5);
+        assert_eq!(recover(&db, &store)?, 5);
+        assert_eq!(fs::read(clip(1))?, b"motion");
+        assert_eq!(fs::read(other)?, b"other");
+        let counts: (u32, u32, u32, String) = db.query_row(
+            "SELECT (SELECT COUNT(*) FROM recordings), (SELECT COUNT(*) FROM motion_clips),
+                    (SELECT COUNT(*) FROM motion_origins), source
+             FROM recordings JOIN motion_clips USING(path) JOIN motion_origins USING(path)
+             WHERE state=1 AND recordings.start_time=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(counts, (1, 1, 1, stream_identity(&cfg.camera[0])));
         Ok(())
     }
 
@@ -439,18 +582,12 @@ mod tests {
     fn changed_pending_expiry_does_not_block_other_clips_or_restart() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
         for i in 0..3 {
-            let path = temp.path().join(format!("clip-{i}.part"));
-            fs::write(&path, b"motion")?;
             save(
                 &db,
                 &store.media,
                 &store.root,
                 &cfg.camera[0],
-                &Segment {
-                    path,
-                    start: f64::from(i),
-                    end: f64::from(i + 1),
-                },
+                &source(temp.path(), i)?,
             )?;
         }
         db.execute("UPDATE motion_clips SET state=2 WHERE start_time=0", [])?;

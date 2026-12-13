@@ -319,6 +319,62 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_drains_accepted_saves_and_reports_origin_commit_failure() -> Result<()> {
+        use std::{fs, io::Write};
+
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().join("store"));
+        cfg.motion_only = true;
+        cfg.retention_hours = Some(24);
+        let store = Arc::new(Store::open(&cfg, false)?);
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
+        )?;
+        events::init(&db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON motion_origins
+             WHEN EXISTS(SELECT 1 FROM motion_origins)
+             BEGIN SELECT RAISE(ABORT,'origin insert interrupted'); END;",
+        )?;
+        // During shutdown skip maintenance, but still finish camera fragments.
+        let stop = Arc::new(AtomicBool::new(true));
+        let p = Publisher::spawn(db, cfg.clone(), store.clone(), 1024, stop)?;
+        let pending = p.clips.clone();
+        for i in 0..2 {
+            if i == 1 {
+                p.request_maintenance()?;
+            }
+            let mut file = tempfile::tempfile_in(temp.path())?;
+            file.write_all(b"motion")?;
+            let clip = Segment {
+                path: format!("clip-{i}.part").into(),
+                ..segment()
+            };
+            assert!(p.save(&cfg.camera[0], clip, file)?.is_none());
+        }
+        let error = p
+            .finish(Instant::now() + Duration::from_secs(5))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("origin insert interrupted"));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        let db = store.open_index()?;
+        assert_eq!(events::recover(&db, &store)?, 6);
+        assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        assert_eq!(fs::read(store.media.join("motion-clip-1.part"))?, b"motion");
+        assert!(!store.media.join("motion-clip-1.mp4").exists());
+        let counts: (u32, u32, u32) = db.query_row(
+            "SELECT (SELECT COUNT(*) FROM recordings),(SELECT COUNT(*) FROM motion_clips),
+                    (SELECT COUNT(*) FROM motion_origins)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(counts, (1, 1, 1));
+        Ok(())
+    }
+
+    #[test]
     fn simultaneous_shutdown_burst_reserves_one_maintenance_job() -> Result<()> {
         let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
         let mut camera = Config::load(Path::new("cameras.example.toml"))?
