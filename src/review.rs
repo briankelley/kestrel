@@ -56,6 +56,21 @@ fn refreshed_position(
     })
 }
 
+#[derive(Default)]
+struct Filters {
+    camera: Option<usize>,
+    native: Option<bool>,
+    kind: Option<glib::GString>,
+    day: Option<glib::GString>,
+    hour: Option<u32>,
+}
+
+struct Request {
+    scan: Receiver<Scan>,
+    preserve: bool,
+    filters: Filters,
+}
+
 struct Playback {
     clips: Vec<Clip>,
     camera: usize,
@@ -77,7 +92,8 @@ pub struct Review {
     scale: Scale,
     count: Label,
     refresh: Button,
-    scanning: RefCell<Option<(Receiver<Scan>, bool)>>,
+    scanning: RefCell<Option<Request>>,
+    grid_filters: RefCell<Option<Filters>>,
     previews: RefCell<Previews>,
     preview_polling: Cell<bool>,
     scroll: gtk::Adjustment,
@@ -197,9 +213,10 @@ impl Review {
             line.add(b);
         }
         let name = label("Choose an event", "evtitle");
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let time = label("", "clock");
-        line.add(&name);
-        spacer(&line);
+        name.set_xalign(0.);
+        line.pack_start(&name, true, true, 0);
         line.add(&time);
         let scale = Scale::with_range(Orientation::Horizontal, 0., 1., 0.1);
         scale.set_draw_value(false);
@@ -219,6 +236,7 @@ impl Review {
             count,
             refresh,
             scanning: RefCell::new(None),
+            grid_filters: RefCell::new(None),
             previews: RefCell::new(Previews::default()),
             preview_polling: Cell::new(false),
             scroll: scroll.vadjustment(),
@@ -246,22 +264,24 @@ impl Review {
                 finished: false,
             }),
         });
-        r.update_days();
+        r.update_days(None);
         let weak = Rc::downgrade(&r);
         r.refresh.connect_clicked(move |_| {
             if let Some(r) = weak.upgrade() {
                 r.load_library(true);
             }
         });
-        let weak = Rc::downgrade(&r);
-        r.source.connect_changed(move |_| {
-            if let Some(r) = weak.upgrade() {
-                if !r.updating.get() {
-                    r.load_library(false);
+        for selector in [&r.which, &r.source] {
+            let weak = Rc::downgrade(&r);
+            selector.connect_changed(move |_| {
+                if let Some(r) = weak.upgrade() {
+                    if !r.updating.get() {
+                        r.load_library(false);
+                    }
                 }
-            }
-        });
-        for filter in [&r.which, &r.kind, &r.days, &r.hours] {
+            });
+        }
+        for filter in [&r.kind, &r.days, &r.hours] {
             let weak = Rc::downgrade(&r);
             filter.connect_changed(move |_| {
                 if let Some(r) = weak.upgrade() {
@@ -337,9 +357,8 @@ impl Review {
             self.page(self.offset.get() - PAGE, PAGE - 1);
         }
     }
-    fn update_days(&self) {
+    fn update_days(&self, day: Option<&str>) {
         self.updating.set(true);
-        let day = self.days.active_id();
         self.days.remove_all();
         self.days.append_text("All dates");
         if let Some(a) = self.archive.borrow().as_ref() {
@@ -355,21 +374,58 @@ impl Review {
             }
         }
         self.days.set_active(Some(0));
-        if day.is_some() {
-            self.days.set_active_id(day.as_deref());
+        if let Some(day) = day {
+            self.days.set_active_id(Some(day));
         }
         self.updating.set(false);
     }
+
+    fn filters(&self) -> Filters {
+        Filters {
+            camera: self
+                .which
+                .active()
+                .and_then(|i| i.checked_sub(1))
+                .map(|i| i as usize),
+            native: self.source.active_id().map(|id| id == "native"),
+            kind: self.kind.active_id(),
+            day: self.days.active_id(),
+            hour: self.hours.active(),
+        }
+    }
     fn load_library(&self, preserve: bool) {
+        self.scan(self.filters(), preserve);
+    }
+    fn loading(&self, busy: bool) {
+        self.refresh.set_sensitive(!busy);
+        self.refresh
+            .set_label(if busy { "Reading…" } else { "Refresh" });
+        for input in [
+            &self.which,
+            &self.source,
+            &self.kind,
+            &self.days,
+            &self.hours,
+        ] {
+            input.set_sensitive(!busy);
+        }
+    }
+    fn scan(&self, filters: Filters, preserve: bool) {
         if self.scanning.borrow().is_some() || !self.open.get() {
             return;
         }
-        let chosen = self.source.active_id().map(|id| id == "native");
-        let scan = Scan::start(&self.cfg, self.footage, chosen);
-        self.scanning.replace(Some((scan, preserve)));
-        self.refresh.set_sensitive(false);
-        self.refresh.set_label("Reading…");
-        self.source.set_sensitive(false);
+        self.updating.set(true);
+        self.which
+            .set_active(Some(filters.camera.map_or(0, |i| i as u32 + 1)));
+        self.hours.set_active(Some(filters.hour.unwrap_or(0)));
+        self.updating.set(false);
+        let scan = Scan::start(&self.cfg, self.footage, filters.native, filters.camera);
+        self.scanning.replace(Some(Request {
+            scan,
+            preserve,
+            filters,
+        }));
+        self.loading(true);
         if !preserve {
             self.list.set_sensitive(false);
             self.release_results();
@@ -383,22 +439,25 @@ impl Review {
     }
 
     fn accept_results(&self) {
-        let Some((result, preserve)) = self
+        let Some(result) = self
             .scanning
             .borrow()
             .as_ref()
-            .map(|(receiver, preserve)| (receiver.try_recv(), *preserve))
+            .map(|request| request.scan.try_recv())
         else {
             return;
         };
         if matches!(result, Err(TryRecvError::Empty)) {
             return;
         }
-        self.scanning.take();
-        self.refresh.set_sensitive(true);
-        self.source.set_sensitive(true);
+        let Some(Request {
+            preserve, filters, ..
+        }) = self.scanning.take()
+        else {
+            return;
+        };
+        self.loading(false);
         self.list.set_sensitive(true);
-        self.refresh.set_label("Refresh");
         self.refresh
             .set_tooltip_text(Some("Check for new recordings  (F5)"));
         let Ok(mut scan) = result else {
@@ -451,7 +510,6 @@ impl Review {
             .set_active_id(Some(if scan.use_native { "native" } else { "import" }));
         self.previews.replace(Previews::new(&mut scan));
         if !self.footage {
-            let current = self.kind.active_id();
             self.kind.remove_all();
             self.kind.append_text("All types");
             if let Some(a) = &archive {
@@ -465,12 +523,12 @@ impl Review {
                 }
             }
             self.kind.set_active(Some(0));
-            if current.is_some() {
-                self.kind.set_active_id(current.as_deref());
+            if let Some(kind) = filters.kind {
+                self.kind.set_active_id(Some(&kind));
             }
         }
         self.archive.replace(archive);
-        self.update_days();
+        self.update_days(filters.day.as_deref());
         self.populate_with_selection(selected);
     }
     fn populate(&self) {
@@ -598,11 +656,32 @@ impl Review {
     pub fn refresh(&self) {
         self.load_library(true);
     }
-    pub fn enter(&self) {
+    pub fn enter(&self, camera: Option<usize>, from_recorder: bool) {
+        if from_recorder && self.open.get() {
+            self.leave();
+        }
         if self.open.replace(true) {
             return;
         }
-        self.load_library(false);
+        // A direct jump answers "what happened here?" without carrying over
+        // a date or label from an unrelated search. Keep that search for later.
+        let filters = if camera.is_some() {
+            if self.grid_filters.borrow().is_none() {
+                self.grid_filters.replace(Some(self.filters()));
+            }
+            Filters {
+                camera,
+                native: if from_recorder {
+                    Some(true)
+                } else {
+                    self.filters().native
+                },
+                ..Filters::default()
+            }
+        } else {
+            self.grid_filters.take().unwrap_or_else(|| self.filters())
+        };
+        self.scan(filters, false);
     }
     pub fn leave(&self) {
         self.open.set(false);

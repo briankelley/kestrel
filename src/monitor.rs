@@ -18,6 +18,7 @@ struct Row {
     status: Label,
     last: Label,
     alert: CheckButton,
+    history: Button,
 }
 
 pub struct Monitor {
@@ -111,13 +112,14 @@ impl Monitor {
             columns.add(&field("Last motion", 12));
             columns.add(&field("Alert", 5));
         }
+        columns.add(&field("Clips", 5));
         class(&columns, "status-head");
         content.add(&columns);
         let list = col(0);
         let scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroll.set_propagate_natural_height(true);
-        scroll.set_max_content_height(360);
+        scroll.set_max_content_height(390);
         scroll.add(&list);
         content.pack_start(&scroll, true, true, 0);
         let mut rows = Vec::new();
@@ -140,6 +142,10 @@ impl Monitor {
                 cell.add(&alert);
                 line.add(&cell);
             }
+            let history = crate::widgets::button("events", "", &format!("Review {}", cam.name));
+            history.set_can_focus(true);
+            class(&history, "history-link");
+            line.add(&history);
             list.add(&line);
             let file = zones::camera_path(path, cam);
             let key = file
@@ -152,6 +158,7 @@ impl Monitor {
                 status,
                 last,
                 alert,
+                history,
             });
         }
         if cfg.motion_only {
@@ -204,6 +211,19 @@ impl Monitor {
     }
     pub fn close(&self) {
         self.panel.popdown();
+    }
+    pub fn connect_history(&self, open: impl Fn(usize) + 'static) {
+        let open = std::rc::Rc::new(open);
+        for (i, row) in self.rows.iter().enumerate() {
+            let panel = self.panel.downgrade();
+            let open = open.clone();
+            row.history.connect_clicked(move |_| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.popdown();
+                    open(i);
+                }
+            });
+        }
     }
     pub fn enabled(&self) -> Vec<String> {
         self.rows

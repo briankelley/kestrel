@@ -225,7 +225,7 @@ fn main() -> anyhow::Result<()> {
     mini.connect_clicked(move |_| w.iconify());
     let w = window.clone();
     quit.connect_clicked(move |_| w.close());
-    let set_page = {
+    let navigate = {
         let review = review.clone();
         let library = library.clone();
         let recordings = recordings.clone();
@@ -233,22 +233,25 @@ fn main() -> anyhow::Result<()> {
         let wall = wall.clone();
         let live = live.clone();
         let events = events.clone();
-        Rc::new(move |page: &str| {
+        Rc::new(move |page: &str, from_recorder: Option<usize>| {
             let show_events = page != "live";
             active(&recordings, page == "recordings");
             active(&events, page == "review");
             active(&live, !show_events);
             pages.set_visible_child_name(page);
             if show_events {
+                let camera = from_recorder.or(wall.focus.get());
                 if screen.mode.get() == ScreenMode::Camera {
-                    wall.select(None);
+                    // Keep focus and zoom on return, without taking the desktop
+                    // back into full screen when the user presses Escape.
+                    screen.set(ScreenMode::Window);
                 }
                 if page == "review" {
                     library.leave();
-                    review.enter();
+                    review.enter(camera, from_recorder.is_some());
                 } else {
                     review.leave();
-                    library.enter();
+                    library.enter(camera, from_recorder.is_some());
                 }
                 hints.set_text("Space  Play / pause     /     ← →  Seek 10s     /     Esc  Back");
                 wall.nav.hide();
@@ -261,6 +264,18 @@ fn main() -> anyhow::Result<()> {
             }
         })
     };
+    if let Some(monitor) = monitor.as_ref() {
+        let open = navigate.clone();
+        let page = if cfg.motion_only {
+            "review"
+        } else {
+            "recordings"
+        };
+        monitor
+            .borrow()
+            .connect_history(move |i| open(page, Some(i)));
+    }
+    let set_page = Rc::new(move |page: &str| navigate(page, None));
     let set = set_page.clone();
     live.connect_clicked(move |_| set("live"));
     let set = set_page.clone();
@@ -304,10 +319,8 @@ fn main() -> anyhow::Result<()> {
         match k {
             key::F11 => toggle(),
             key::Escape if screen.mode.get() != ScreenMode::Window => toggle(),
-            key::Escape => {
-                set_page("live");
-                wa.select(None);
-            }
+            key::Escape if rev.open.get() => set_page("live"),
+            key::Escape => wa.select(None),
             key::l | key::L => set_page("live"),
             key::e | key::E => set_page("review"),
             key::r | key::R => set_page("recordings"),

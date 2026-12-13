@@ -242,6 +242,11 @@ enum Listing {
     Footage,
 }
 
+enum Scope {
+    Desktop(Option<usize>),
+    Web { camera: usize, limit: usize },
+}
+
 /// Group adjacent published clips exactly as in the recorder's motion view.
 /// SQLite cannot push a camera restriction through both window functions.
 /// The web query binds both camera (?2) and source (?3) before either window
@@ -255,6 +260,10 @@ pub fn motion_events_sql(scoped: bool) -> String {
     } else {
         ""
     };
+    grouped_motion_sql(filter)
+}
+
+fn grouped_motion_sql(filter: &str) -> String {
     format!(
         "WITH cuts AS (
             SELECT camera,start_time,end_time, CASE WHEN start_time <= LAG(end_time) OVER
@@ -305,19 +314,34 @@ impl Archive {
     }
 
     pub fn motion(cfg: &Config) -> Result<Self> {
-        Self::read(cfg, true, Listing::Motion, None)
+        Self::read(cfg, true, Listing::Motion, Scope::Desktop(None))
+    }
+
+    /// A desktop camera selection narrows the index scan by ID, preserving
+    /// imported thumbnails and recordings made before stream binding.
+    pub fn desktop(
+        cfg: &Config,
+        native: bool,
+        footage: bool,
+        camera: Option<usize>,
+    ) -> Result<Self> {
+        let listing = match (footage, native) {
+            (true, _) => Listing::Footage,
+            (false, true) => Listing::Motion,
+            (false, false) => Listing::Imported,
+        };
+        Self::read(cfg, native, listing, Scope::Desktop(camera))
     }
 
     /// Apply the camera restriction before the result limit. Busy cameras
     /// must not push a quieter camera's history out of its own event list.
     pub fn camera_events(cfg: &Config, native: bool, camera: usize, limit: usize) -> Result<Self> {
-        let cam = cfg.camera.get(camera).context("Missing camera")?;
         let listing = if native {
             Listing::Motion
         } else {
             Listing::Imported
         };
-        Self::read(cfg, native, listing, Some((cam, limit)))
+        Self::read(cfg, native, listing, Scope::Web { camera, limit })
     }
 
     pub fn same_archive(&self, other: &Self) -> bool {
@@ -389,32 +413,34 @@ impl Archive {
     }
 
     pub fn open(cfg: &Config) -> Result<Self> {
-        Self::read(cfg, false, Listing::Imported, None)
+        Self::read(cfg, false, Listing::Imported, Scope::Desktop(None))
     }
     pub fn footage(cfg: &Config, native: bool) -> Result<Self> {
-        Self::read(cfg, native, Listing::Footage, None)
+        Self::read(cfg, native, Listing::Footage, Scope::Desktop(None))
     }
-    fn read(
-        cfg: &Config,
-        native: bool,
-        listing: Listing,
-        scope: Option<(&Camera, usize)>,
-    ) -> Result<Self> {
+    fn read(cfg: &Config, native: bool, listing: Listing, scope: Scope) -> Result<Self> {
+        let (selected, limit) = match scope {
+            Scope::Desktop(camera) => (camera, 5000),
+            Scope::Web { camera, limit } => (Some(camera), limit),
+        };
+        let camera = selected
+            .map(|i| cfg.camera.get(i).context("Missing camera"))
+            .transpose()?;
         let mut archive = if native {
             Self::motion_reader(cfg)?
         } else {
             Self::imported_reader(cfg)?
         };
         archive.motion_listing = matches!(listing, Listing::Motion);
-        if native {
-            archive.stream = scope.map(|(cam, _)| StreamScope::new(cam));
+        if native && matches!(scope, Scope::Web { .. }) {
+            archive.stream = camera.map(StreamScope::new);
         }
         let thumbs = cfg
             .thumbnails
             .as_ref()
-            .filter(|_| scope.is_none() && matches!(listing, Listing::Imported))
+            .filter(|_| matches!(scope, Scope::Desktop(_)) && matches!(listing, Listing::Imported))
             .and_then(|p| p.canonicalize().ok());
-        let filter = if scope.is_some() {
+        let filter = if camera.is_some() {
             "WHERE camera=?2"
         } else {
             ""
@@ -426,6 +452,8 @@ impl Archive {
                         return Ok(archive);
                     }
                     format!("({})", motion_events_sql(true))
+                } else if camera.is_some() && archive.has_table("motion_clips")? {
+                    format!("({})", grouped_motion_sql("AND m.camera=?2"))
                 } else {
                     "motion_events".to_owned()
                 };
@@ -433,20 +461,18 @@ impl Archive {
                  FROM {source} {filter} ORDER BY start_time DESC LIMIT ?1")
             }
             Listing::Footage =>
-            "SELECT camera,'footage',CAST(MIN(start_time) AS INTEGER),CAST(MAX(end_time) AS INTEGER),NULL
-             FROM recordings GROUP BY camera, CAST(start_time/300 AS INTEGER)
-             ORDER BY MIN(start_time) DESC LIMIT ?1".to_owned(),
+            format!("SELECT camera,'footage',CAST(MIN(start_time) AS INTEGER),CAST(MAX(end_time) AS INTEGER),NULL
+             FROM recordings {filter} GROUP BY camera, CAST(start_time/300 AS INTEGER)
+             ORDER BY MIN(start_time) DESC LIMIT ?1"),
             Listing::Imported => format!("SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id
              FROM event {filter} ORDER BY start_time DESC LIMIT ?1")
         };
         {
             let mut stmt = archive.db.prepare(&sql)?;
-            let mut rows = match (scope, &archive.stream) {
-                (Some((_, limit)), Some(stream)) => {
-                    stmt.query((limit, &stream.camera, &stream.source))?
-                }
-                (Some((cam, limit)), None) => stmt.query((limit, &cam.id))?,
-                (None, _) => stmt.query([5000])?,
+            let mut rows = match (camera, &archive.stream) {
+                (Some(_), Some(stream)) => stmt.query((limit, &stream.camera, &stream.source))?,
+                (Some(cam), None) => stmt.query((limit, &cam.id))?,
+                (None, _) => stmt.query([limit])?,
             };
             while let Some(r) = rows.next()? {
                 let key: String = r.get(0)?;
@@ -685,6 +711,55 @@ impl Archive {
 mod tests {
     use super::*;
     use std::{fs, io, os::unix::fs::symlink};
+
+    #[test]
+    fn desktop_filters_before_the_cap_for_motion_recordings_and_imports() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(root.to_owned());
+        cfg.recordings = cfg.store.clone();
+        cfg.archive_db = Some(root.join("index.db"));
+        cfg.thumbnails = Some(root.join("thumbs"));
+        let thumb = root.join("thumbs/garage/quiet.webp");
+        fs::create_dir_all(thumb.parent().unwrap())?;
+        fs::write(&thumb, [])?;
+        let db = Connection::open(root.join("index.db"))?;
+        db.execute_batch(&format!(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('garage','quiet',10,20);
+             WITH RECURSIVE busy(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM busy WHERE n<5001)
+             INSERT INTO recordings SELECT 'gate',CAST(n AS TEXT),n*300,n*300+10 FROM busy;
+             CREATE TABLE motion_clips AS SELECT *,1 AS state FROM recordings;
+             CREATE VIEW motion_events AS {};
+             CREATE VIEW event AS SELECT path AS id,camera,'person' AS label,start_time,end_time FROM recordings;",
+            motion_events_sql(false)
+        ))?;
+        for (native, footage) in [(true, false), (true, true), (false, true), (false, false)] {
+            let all = Archive::desktop(&cfg, native, footage, None)?;
+            assert_eq!(all.events.len(), 5000);
+            assert!(all.events.iter().all(|e| e.camera == 0));
+            let quiet = Archive::desktop(&cfg, native, footage, Some(1))?;
+            assert_eq!(quiet.events.len(), 1);
+            let event = &quiet.events[0];
+            assert_eq!((event.camera, event.start, event.end), (1, 10, 20));
+            assert_eq!(
+                event.thumbnail.as_ref(),
+                (!native && !footage).then_some(&thumb)
+            );
+        }
+        assert!(Archive::desktop(&cfg, true, false, Some(2)).is_err());
+        // This index has no stream bindings. Native web access still fails closed.
+        assert!(Archive::camera_events(&cfg, true, 1, 50)?.events.is_empty());
+        db.execute_batch(
+            "DROP VIEW motion_events; DROP TABLE motion_clips;
+            CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM recordings",
+        )?;
+        let legacy = Archive::desktop(&cfg, true, false, Some(1))?;
+        assert_eq!(legacy.events.len(), 1);
+        assert_eq!(legacy.events[0].camera, 1);
+        Ok(())
+    }
 
     #[test]
     fn scoped_motion_uses_the_same_boundaries_and_filters_before_limiting() -> Result<()> {

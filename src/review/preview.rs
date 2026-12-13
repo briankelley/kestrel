@@ -91,7 +91,12 @@ impl Thumbnail {
 }
 
 impl Scan {
-    pub fn start(cfg: &Config, footage: bool, selected: Option<bool>) -> Receiver<Self> {
+    pub fn start(
+        cfg: &Config,
+        footage: bool,
+        selected: Option<bool>,
+        camera: Option<usize>,
+    ) -> Receiver<Self> {
         let (send, result) = mpsc::sync_channel(1);
         let mut cfg = cfg.clone();
         cfg.username.clear();
@@ -111,18 +116,13 @@ impl Scan {
                 let imported = cfg.archive_db.is_some() && cfg.recordings.is_some();
                 let mut use_native = native && (selected != Some(false) || !imported);
                 let mut thumbnails = None;
-                let mut open_imported = || {
-                    thumbnails = cfg.thumbnails.as_deref().and_then(ImportedThumbnails::open);
-                    Archive::open(&cfg)
+                let mut open = |native: bool| {
+                    if !native && !footage {
+                        thumbnails = cfg.thumbnails.as_deref().and_then(ImportedThumbnails::open);
+                    }
+                    Archive::desktop(&cfg, native, footage, camera)
                 };
-                let mut archive = if footage {
-                    Archive::footage(&cfg, use_native)
-                } else if use_native {
-                    Archive::motion(&cfg)
-                } else {
-                    open_imported()
-                }
-                .ok();
+                let mut archive = open(use_native).ok();
                 // A switch to continuous recording can leave an empty motion
                 // index. Prefer existing imported events on first entry only.
                 if !footage
@@ -132,7 +132,7 @@ impl Scan {
                     && imported
                     && archive.as_ref().is_none_or(|a| a.events.is_empty())
                 {
-                    if let Ok(previous) = open_imported() {
+                    if let Ok(previous) = open(false) {
                         if !previous.events.is_empty() {
                             archive = Some(previous);
                             use_native = false;
@@ -341,12 +341,12 @@ mod tests {
         cfg.archive_db = Some(temp.path().join("import.db"));
         rusqlite::Connection::open(temp.path().join("import.db"))?.execute_batch(
             "CREATE TABLE event(id,camera,label,start_time,end_time);
-             INSERT INTO event VALUES ('abc','gate','person',10,20);",
+             INSERT INTO event VALUES ('abc','gate','person',10,20),('def','garage','car',30,40);",
         )?;
         fs::create_dir(temp.path().join("gate"))?;
         let path = temp.path().join("gate/abc.webp");
         fs::write(&path, [])?;
-        let scan = Scan::start(&cfg, false, None).recv_timeout(Duration::from_secs(5))?;
+        let scan = Scan::start(&cfg, false, None, Some(0)).recv_timeout(Duration::from_secs(5))?;
         let event = scan.archive.unwrap().events.remove(0);
         let queue = scan.requests.unwrap();
         let request = || {
@@ -396,7 +396,7 @@ mod tests {
         let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
         db.execute_batch("CREATE TABLE motion_events(camera,start_time,end_time)")?;
         let scan = |cfg: &Config, selected| {
-            Scan::start(cfg, false, selected).recv_timeout(Duration::from_secs(5))
+            Scan::start(cfg, false, selected, None).recv_timeout(Duration::from_secs(5))
         };
         let initial = scan(&cfg, None)?;
         assert!(initial.native && initial.imported && !initial.use_native);
@@ -408,6 +408,11 @@ mod tests {
         db.execute_batch("INSERT INTO motion_events VALUES ('gate',100,110)")?;
         assert!(scan(&cfg, None)?.use_native);
         assert!(!scan(&cfg, Some(false))?.use_native);
+        db.execute_batch("UPDATE motion_events SET camera='garage'")?;
+        let scoped =
+            Scan::start(&cfg, false, None, Some(0)).recv_timeout(Duration::from_secs(5))?;
+        assert!(!scoped.use_native);
+        assert_eq!(scoped.archive.unwrap().events[0].label, "person");
         Ok(())
     }
 
@@ -494,7 +499,7 @@ mod tests {
             )?;
         }
         drop(index);
-        let scan = Scan::start(&cfg, false, None).recv_timeout(Duration::from_secs(5))?;
+        let scan = Scan::start(&cfg, false, None, None).recv_timeout(Duration::from_secs(5))?;
         assert!(scan.use_native);
         let archive = scan.archive.unwrap();
         let worker = scan.requests.unwrap();
