@@ -13,7 +13,7 @@ fn fixture() -> (TempDir, Config) {
     fs::create_dir_all(thumbs.join("gate")).unwrap();
     fs::write(thumbs.join("gate/event1.webp"), []).unwrap();
     fs::write(root.join("first.mp4"), []).unwrap();
-    fs::write(root.join("second.mp4"), []).unwrap();
+    fs::write(root.join("second.mp4"), b"second").unwrap();
     let index = root.join("index.db");
     let db = Connection::open(&index).unwrap();
     db.execute_batch(
@@ -52,7 +52,11 @@ fn event_uses_overlapping_clips_and_resolves_thumbnail() {
     assert_eq!(clips.len(), 2);
     assert!(clips[0].path.ends_with("first.mp4"));
     assert!(clips[1].path.ends_with("second.mp4"));
-    assert!(a.sample(&cfg.camera[0]).unwrap().ends_with("second.mp4"));
+    assert_eq!(
+        std::io::read_to_string(a.sample_file(&cfg.camera[0]).unwrap()).unwrap(),
+        "second"
+    );
+    assert!(a.sample_file(&cfg.camera[1]).is_err());
 }
 
 #[test]

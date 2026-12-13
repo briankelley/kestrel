@@ -41,22 +41,16 @@ fn stamp(t: f64) -> String {
     }
 }
 
-/// New results can move a selection onto a different page. A growing event
-/// keeps its place but needs a fresh clip list before playing its new tail.
-fn refreshed_position(
-    events: &[Event],
-    visible: &[usize],
-    selected: &Event,
-) -> Option<(usize, bool)> {
-    visible.iter().enumerate().find_map(|(row, &id)| {
+/// A growing event keeps its place even when its end time changes.
+fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> Option<usize> {
+    visible.iter().position(|&id| {
         let event = &events[id];
-        (event.camera == selected.camera
+        event.camera == selected.camera
             && match (&event.id, &selected.id) {
                 (Some(id), Some(wanted)) => id == wanted,
                 (None, None) => event.start == selected.start && event.label == selected.label,
                 _ => false,
-            })
-        .then_some((row, event.end == selected.end))
+            }
     })
 }
 
@@ -67,6 +61,7 @@ struct Filters {
     kind: Option<glib::GString>,
     day: Option<glib::GString>,
     hour: Option<u32>,
+    restore: Option<Event>,
 }
 
 struct Request {
@@ -100,6 +95,8 @@ pub struct Review {
     refresh: Button,
     scanning: RefCell<Option<Request>>,
     grid_filters: RefCell<Option<Filters>>,
+    context: Cell<Option<usize>>,
+    bookmarks: RefCell<std::collections::HashMap<Option<usize>, (bool, Event)>>,
     previews: RefCell<Previews>,
     preview_polling: Cell<bool>,
     scroll: gtk::Adjustment,
@@ -257,6 +254,8 @@ impl Review {
             refresh,
             scanning: RefCell::new(None),
             grid_filters: RefCell::new(None),
+            context: Cell::new(None),
+            bookmarks: RefCell::default(),
             previews: RefCell::new(Previews::default()),
             preview_polling: Cell::new(false),
             scroll: scroll.vadjustment(),
@@ -352,7 +351,7 @@ impl Review {
                     .get(r.offset.get() + row.index() as usize)
                     .copied();
                 if let Some(i) = index {
-                    r.select(i);
+                    r.select(i, false);
                 }
             }
         });
@@ -429,6 +428,11 @@ impl Review {
         self.updating.set(false);
     }
 
+    fn selected(&self) -> Option<Event> {
+        let row = self.list.selected_row()?.index() as usize;
+        let index = *self.visible.borrow().get(self.offset.get() + row)?;
+        self.archive.borrow().as_ref()?.events.get(index).cloned()
+    }
     fn filters(&self) -> Filters {
         Filters {
             camera: self
@@ -440,6 +444,7 @@ impl Review {
             kind: self.kind.active_id(),
             day: self.days.active_id(),
             hour: self.hours.active(),
+            restore: None,
         }
     }
     fn load_library(&self, preserve: bool) {
@@ -532,10 +537,10 @@ impl Review {
                 if !previous.same_archive(archive.as_ref()?) {
                     return None;
                 }
-                let row = self.list.selected_row()?.index() as usize;
-                let index = *self.visible.borrow().get(self.offset.get() + row)?;
-                previous.events.get(index).cloned()
+                self.selected()
             })
+        } else if filters.native == Some(scan.use_native) {
+            filters.restore
         } else {
             None
         };
@@ -606,12 +611,14 @@ impl Review {
             visible.push(n);
         }
         self.count.set_text(&visible.len().to_string());
-        let (position, unchanged) = selected
+        let matched = selected
             .as_ref()
             .zip(db.as_ref())
-            .and_then(|(previous, archive)| refreshed_position(&archive.events, &visible, previous))
-            .unwrap_or_default();
-        let keep_playing = unchanged && self.player.borrow().feed.is_some();
+            .and_then(|(previous, archive)| {
+                refreshed_position(&archive.events, &visible, previous)
+            });
+        let position = matched.unwrap_or(0);
+        let keep_playing = matched.is_some() && self.player.borrow().feed.is_some();
         self.visible.replace(visible);
         self.show_page(position / PAGE * PAGE, position % PAGE, keep_playing);
     }
@@ -683,9 +690,10 @@ impl Review {
         }
         self.list.show_all();
         if let Some(r) = self.list.row_at_index(selected as i32) {
-            self.updating.set(keep_playing);
+            self.updating.set(true);
             self.list.select_row(Some(&r));
             self.updating.set(false);
+            self.select(visible[first + selected], keep_playing);
             r.grab_focus();
             if selected == 0 {
                 if let Some(scroll) = self.list.adjustment() {
@@ -714,7 +722,8 @@ impl Review {
         }
         // A direct jump answers "what happened here?" without carrying over
         // a date or label from an unrelated search. Keep that search for later.
-        let filters = if camera.is_some() {
+        self.context.set(camera);
+        let mut filters = if camera.is_some() {
             if self.grid_filters.borrow().is_none() {
                 self.grid_filters.replace(Some(self.filters()));
             }
@@ -730,10 +739,23 @@ impl Review {
         } else {
             self.grid_filters.take().unwrap_or_else(|| self.filters())
         };
+        if !from_recorder {
+            if let Some((native, event)) = self.bookmarks.borrow().get(&camera) {
+                if filters.native == Some(*native) {
+                    filters.restore = Some(event.clone());
+                }
+            }
+        }
         self.scan(filters, false);
     }
     pub fn leave(&self) {
-        self.open.set(false);
+        if self.open.replace(false) {
+            if let (Some(source), Some(event)) = (self.source.active_id(), self.selected()) {
+                self.bookmarks
+                    .borrow_mut()
+                    .insert(self.context.get(), (source == "native", event));
+            }
+        }
         self.scanning.take();
         self.release_results();
         self.clear();
@@ -765,15 +787,22 @@ impl Review {
         w.show_all();
         self.play.set_sensitive(false);
     }
-    fn select(&self, n: usize) {
+    fn select(&self, n: usize, refresh: bool) {
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
         let e = &a.events[n];
         let cam = &self.cfg.camera[e.camera];
-        let clips = if self.footage {
+        let mut clips = if self.footage {
             a.group(cam, e)
+        } else if self.source.active_id().as_deref() == Some("native") {
+            // Motion segments already include pre-roll and tail footage.
+            a.event_tail(cam, e, i64::MAX)
         } else {
-            a.clips(cam, e.start - 5, e.end.max(e.start + 5) + 5)
+            a.clips(
+                cam,
+                e.start.saturating_sub(5),
+                e.end.max(e.start.saturating_add(5)).saturating_add(5),
+            )
         }
         .unwrap_or_default();
         if clips.is_empty() {
@@ -794,6 +823,10 @@ impl Review {
             gtk::PositionType::Bottom,
             None,
         );
+        self.play.set_sensitive(true);
+        if refresh && self.reconcile(&mut clips) {
+            return;
+        }
         self.scale.set_value(0.);
         {
             let mut p = self.player.borrow_mut();
@@ -802,14 +835,56 @@ impl Review {
             p.paused = false;
             p.zoom = Zoom::default();
         }
-        self.play.set_sensitive(true);
         let (index, offset) = {
             let p = self.player.borrow();
-            let desired = if self.footage { e.start } else { e.start - 3 } as f64;
+            let desired = if self.footage {
+                e.start
+            } else {
+                e.start.saturating_sub(3)
+            } as f64;
             let index = p.clips.iter().position(|c| c.end > desired).unwrap_or(0);
             (index, (desired - p.clips[index].start).max(0.))
         };
         self.show_clip(index, offset);
+    }
+    // Always refresh the clip list, even when the event bounds don't change.
+    // A middle clip can expire, or a growing event can acquire a new tail.
+    fn reconcile(&self, clips: &mut Vec<Clip>) -> bool {
+        let mut p = self.player.borrow_mut();
+        let Some(current) = p.clips.get(p.active) else {
+            return false;
+        };
+        let position = p
+            .seek
+            .or_else(|| p.feed.as_ref()?.position())
+            .map_or(p.clips[0].start + self.scale.value(), |t| current.start + t);
+        let same = clips.iter().position(|clip| clip.same_recording(current));
+        let Some(i) = same.or_else(|| {
+            clips
+                .iter()
+                .position(|clip| clip.start <= position && position < clip.end)
+        }) else {
+            return false;
+        };
+        let offset = position - clips[i].start;
+        let has_next = i + 1 < clips.len();
+        p.active = i;
+        let elapsed = (position - clips[0].start).max(0.);
+        self.scale.set_value(elapsed);
+        self.time.set_text(&format!(
+            "{}  /  {}",
+            stamp(elapsed),
+            stamp(clips.last().unwrap().end - clips[0].start)
+        ));
+        p.clips = std::mem::take(clips);
+        if same.is_none() {
+            drop(p);
+            self.show_clip(i, offset);
+        } else if p.finished && has_next {
+            drop(p);
+            self.show_clip(i + 1, 0.);
+        }
+        true
     }
     fn show_clip(&self, i: usize, offset: f64) {
         self.clear();
@@ -1022,6 +1097,27 @@ mod tests {
         assert_eq!(in_zone(0, "%-d", &utc), "1");
     }
     #[test]
+    fn imported_detections_in_the_same_second_retain_their_own_selection() {
+        let first = Event {
+            id: Some("guest".into()),
+            camera: 1,
+            label: "person".into(),
+            start: 100,
+            end: 110,
+            duration: 10.,
+            thumbnail: None,
+        };
+        let mut second = Event {
+            id: Some("courier".into()),
+            ..first.clone()
+        };
+        let events = [first, second.clone()];
+        second.end += 10;
+        assert_eq!(refreshed_position(&events, &[0, 1], &second), Some(1));
+        assert_eq!(refreshed_position(&events, &[0], &second), None);
+    }
+
+    #[test]
     fn refreshing_retains_the_same_event_across_page_boundaries() {
         let selected = Event {
             id: None,
@@ -1041,15 +1137,9 @@ mod tests {
         ];
         events.push(selected.clone());
         let visible = (0..events.len()).collect::<Vec<_>>();
-        assert_eq!(
-            refreshed_position(&events, &visible, &selected),
-            Some((PAGE, true))
-        );
+        assert_eq!(refreshed_position(&events, &visible, &selected), Some(PAGE));
         events[PAGE].end += 10;
-        assert_eq!(
-            refreshed_position(&events, &visible, &selected),
-            Some((PAGE, false))
-        );
+        assert_eq!(refreshed_position(&events, &visible, &selected), Some(PAGE));
         assert_eq!(
             refreshed_position(&events, &visible[..PAGE], &selected),
             None

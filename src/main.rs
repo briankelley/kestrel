@@ -81,8 +81,8 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("No recordings indexed"))?;
         cfg.camera
             .iter()
-            .map(|cam| a.sample(cam))
-            .collect::<anyhow::Result<Vec<_>>>()?
+            .map(|cam| a.sample_file(cam).ok())
+            .collect::<Vec<_>>()
     } else {
         vec![]
     };

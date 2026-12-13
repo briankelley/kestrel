@@ -206,6 +206,7 @@ pub struct Clip {
     pub end: f64,
     identity: Metadata,
     journal: Option<MotionKey>,
+    imported: Option<(String, String)>,
 }
 
 impl Clip {
@@ -624,6 +625,18 @@ impl Archive {
                 "Motion clip is no longer published"
             );
         }
+        if let Some((camera, path)) = &clip.imported {
+            ensure!(
+                !self.native
+                    && self.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
+                     AND start_time=?3 AND end_time=?4)",
+                        (camera, path, clip.start, clip.end),
+                        |row| row.get::<_, bool>(0),
+                    )?,
+                "Recording no longer belongs to this archive camera"
+            );
+        }
         Ok(file)
     }
     pub fn clips(&self, cam: &Camera, from: i64, to: i64) -> Result<Vec<Clip>> {
@@ -714,6 +727,7 @@ impl Archive {
                 end,
                 identity,
                 journal: None,
+                imported: (!self.native).then(|| (cam.id.clone(), indexed.clone())),
             };
             if journal {
                 let key = MotionKey {
@@ -730,9 +744,6 @@ impl Archive {
             clips.push(clip);
         }
         Ok(clips)
-    }
-    pub fn sample(&self, cam: &Camera) -> Result<PathBuf> {
-        Ok(self.sample_clip(cam)?.path)
     }
     pub fn sample_file(&self, cam: &Camera) -> Result<File> {
         self.open_clip(&self.sample_clip(cam)?)

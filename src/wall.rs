@@ -23,7 +23,7 @@ struct Tile {
     badge: BoxUi,
     name: Label,
     waiting: Label,
-    sample: Option<PathBuf>,
+    sample: Option<std::fs::File>,
     feed: Option<Feed>,
     retry: Instant,
     failures: u32,
@@ -51,7 +51,7 @@ pub struct Wall {
 impl Wall {
     pub fn new(
         cfg: Rc<Config>,
-        samples: Vec<PathBuf>,
+        mut samples: Vec<Option<std::fs::File>>,
         screen: Rc<Screen>,
         config_path: PathBuf,
     ) -> Rc<Self> {
@@ -156,7 +156,7 @@ impl Wall {
                 badge,
                 name,
                 waiting,
-                sample: samples.get(i).cloned(),
+                sample: samples.get_mut(i).and_then(Option::take),
                 feed: None,
                 retry: Instant::now(),
                 failures: 0,
@@ -440,7 +440,21 @@ impl Wall {
             if t.feed.is_none() && !started && Instant::now() >= t.retry {
                 started = true;
                 let cam = &self.cfg.camera[i];
-                match Feed::new(&self.cfg, cam, t.sample.as_deref(), true) {
+                let start = if self.sample {
+                    let Some(sample) = &t.sample else {
+                        t.blocked = true;
+                        t.waiting
+                            .set_text(&format!("{}   /   Sample unavailable", cam.name));
+                        continue;
+                    };
+                    sample
+                        .try_clone()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|file| Feed::playback(&self.cfg, cam, file, Default::default()))
+                } else {
+                    Feed::new(&self.cfg, cam, None, true)
+                };
+                match start {
                     Ok(mut feed) => {
                         if editing == Some(i) {
                             feed.editing(true);
