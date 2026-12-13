@@ -315,20 +315,33 @@ fn span(range: &str, len: u64) -> Option<(u64, u64)> {
 /// If the client disconnects mid-read, the task keeps both until the I/O
 /// finishes. An idle or never-polled response releases them immediately.
 fn download_body<R: Read + Send + 'static>(file: R, bytes: u64, permit: Lease) -> Body {
+    body_with_timeout(file, bytes, permit, Duration::from_secs(10))
+}
+
+fn body_with_timeout<R: Read + Send + 'static>(
+    file: R,
+    bytes: u64,
+    permit: Lease,
+    timeout: Duration,
+) -> Body {
     let state = (file, bytes, permit);
     Body::from_stream(futures_util::stream::try_unfold(
         state,
-        |(mut file, remaining, permit)| async move {
+        move |(mut file, remaining, permit)| async move {
             if remaining == 0 {
                 return Ok::<_, io::Error>(None);
             }
-            tokio::task::spawn_blocking(move || {
+            // Apply the timeout only while the client is awaiting disk I/O.
+            // Dropping the join handle leaves both limits with the worker.
+            let read = tokio::task::spawn_blocking(move || {
                 let n = remaining.min(64 * 1024);
                 let mut data = vec![0; n as usize];
                 file.read_exact(&mut data)?;
                 Ok(Some((data, (file, remaining - n, permit))))
-            })
-            .await?
+            });
+            tokio::time::timeout(timeout, read)
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
         },
     ))
 }
@@ -443,6 +456,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_body_holds_slot_only_until_blocking_read_returns() -> Result<()> {
+        stalled_read(false).await
+    }
+
+    #[tokio::test]
+    async fn each_read_wait_is_bounded_without_releasing_disk_slots_early() -> Result<()> {
+        stalled_read(true).await
+    }
+
+    async fn stalled_read(expire: bool) -> Result<()> {
         struct Stalled {
             started: Option<tokio::sync::oneshot::Sender<()>>,
             release: std::sync::mpsc::Receiver<()>,
@@ -459,18 +481,28 @@ mod tests {
         let slots = solo();
         let (started, wait) = tokio::sync::oneshot::channel();
         let (release, block) = std::sync::mpsc::channel();
-        let body = download_body(
+        let body = body_with_timeout(
             Stalled {
                 started: Some(started),
                 release: block,
             },
             256_000,
             slots.acquire("reader").unwrap(),
+            if expire {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(10)
+            },
         );
         let client = tokio::spawn(axum::body::to_bytes(body, 256_000));
         tokio::time::timeout(Duration::from_secs(2), wait).await??;
-        client.abort();
-        assert!(client.await.unwrap_err().is_cancelled());
+        if expire {
+            let result = tokio::time::timeout(Duration::from_secs(2), client).await??;
+            assert!(result.is_err());
+        } else {
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+        }
         assert_eq!(slots.shared.available_permits(), DOWNLOADS - 1);
         assert_eq!(slots.accounts["reader"].available_permits(), DOWNLOADS - 1);
         release.send(())?;
