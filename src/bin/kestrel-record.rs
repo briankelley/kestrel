@@ -532,13 +532,7 @@ fn main() -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS camera_time ON recordings(camera,start_time);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
-    let limit = if cfg.motion_only {
-        events::init(&db)?;
-        store.verify_catalog(&cfg, &db)?;
-        limit.saturating_sub(events::recover(&db, &store)?)
-    } else {
-        limit
-    };
+    let limit = events::prepare(&db, &cfg, &store, limit)?;
     let mut sources = cfg
         .camera
         .iter()

@@ -1,6 +1,6 @@
 //! Journal motion clips separately. Retention can only touch files this writer
 //! published and whose names, sizes and filesystem identities still match.
-use super::{motion::Segment, Camera, Store};
+use super::{motion::Segment, Camera, Config, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::model::stream_identity;
 use nix::{
@@ -18,6 +18,27 @@ use std::{
     },
     path::Path,
 };
+
+/// The journal belongs to the store, independent of the current recording
+/// mode. Replay already claimed operations before the first budget check.
+/// Only the motion writer can select new rows for expiry.
+pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
+    store.verify_catalog(cfg, db)?;
+    let has_journal: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='motion_clips')",
+        [],
+        |row| row.get(0),
+    )?;
+    let reserved = if cfg.motion_only || has_journal {
+        init(db)?;
+        recover(db, store)?
+    } else {
+        // A rebuilt index can lack the old journal. Leave a clean continuous
+        // archive free of motion tables and still account for unknown copies.
+        reserve_partials(store)?
+    };
+    Ok(limit.saturating_sub(reserved))
+}
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(&format!(
@@ -382,9 +403,19 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     if held != 0 {
         eprintln!("Holding {held} motion entries from another recording directory. Their files and index entries are unchanged. Restore the original store path to resume recovery and retention for them.");
     }
+    if !paths.is_empty() {
+        eprintln!(
+            "Resuming {} interrupted motion journal operation(s).",
+            paths.len()
+        );
+    }
     for path in paths {
         finish(db, &store.media, &store.root, &path)?;
     }
+    reserve_partials(store)
+}
+
+fn reserve_partials(store: &Store) -> Result<u64> {
     // No journal record proves ownership of a leftover partial file. Never
     // remove it based on the name alone. Reserve its bytes until inspection.
     let mut reserved = 0u64;
@@ -526,6 +557,110 @@ mod tests {
             start: f64::from(i),
             end: f64::from(i + 1),
         })
+    }
+
+    #[test]
+    fn continuous_startup_replays_pending_work_without_new_expiry() -> Result<()> {
+        use super::super::Output;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let (temp, mut cfg, store, _) = setup()?;
+        let db = store.open_index()?;
+        tables(&db)?;
+        cfg.motion_only = true;
+        cfg.retention_hours = Some(1);
+        assert_eq!(prepare(&db, &cfg, &store, 25)?, 25);
+        for i in 0..4 {
+            save(
+                &db,
+                &store.media,
+                &store.root,
+                &cfg.camera[0],
+                &source(temp.path(), i)?,
+            )?;
+        }
+        // Two interrupted publications, before and after rename. The second
+        // clip was already claimed by expiry and moved to private storage.
+        // The third remains published, even though it is very old.
+        let clip = |n| store.root.join(format!("motion-clip-{n}.mp4"));
+        fs::rename(clip(0), clip(0).with_extension("part"))?;
+        let private = store.root.join(RETIRING);
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let held = private.join("motion-clip-1.mp4");
+        fs::rename(clip(1), &held)?;
+        db.execute_batch(
+            "DELETE FROM recordings WHERE start_time IN (0,3);
+             UPDATE motion_clips SET state=0 WHERE start_time IN (0,3);
+             UPDATE motion_clips SET state=2 WHERE start_time=1;",
+        )?;
+        let orphan = store.root.join("motion-orphan.part");
+        fs::write(&orphan, b"partial")?;
+        drop(db);
+
+        cfg.motion_only = false;
+        cfg.retention_hours = None;
+        for _ in 0..2 {
+            let active = Arc::new(Store::open(&cfg, false)?);
+            let lock = Arc::new(active.lock()?);
+            let db = active.open_index()?;
+            let budget = prepare(&db, &cfg, &active, 25)?;
+            assert_eq!(budget, 18);
+            assert_eq!(fs::read(&orphan)?, b"partial");
+            assert!(!held.exists() && !clip(1).exists());
+            for n in [0, 2, 3] {
+                assert_eq!(fs::read(clip(n))?, b"motion");
+            }
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM motion_clips JOIN recordings USING(path)
+                     JOIN motion_origins USING(path) WHERE state=1 AND source=?1",
+                    [stream_identity(&cfg.camera[0])],
+                    |r| r.get::<_, u32>(0)
+                )?,
+                3
+            );
+            let output = Output::new(
+                db,
+                &cfg,
+                active.clone(),
+                lock.clone(),
+                budget,
+                Arc::new(AtomicBool::new(false)),
+            )?;
+            assert!(matches!(output, Output::Direct(..)));
+            assert!(output.refresh(&cfg, &active, budget).is_err());
+            let reading = output.storage().unwrap();
+            assert_eq!((reading.used_bytes, reading.budget_bytes), (18, 18));
+            output.finish()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_store_reserves_motion_partials_without_creating_a_journal() -> Result<()> {
+        let (_temp, cfg, store, _) = setup()?;
+        assert!(!cfg.motion_only);
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
+        )?;
+        assert_eq!(prepare(&db, &cfg, &store, 20)?, 20);
+        fs::write(store.media.join("motion-unknown.part"), b"copy")?;
+        fs::write(store.media.join("other.part"), b"other")?;
+        symlink("other.part", store.media.join("motion-link.part"))?;
+        assert_eq!(prepare(&db, &cfg, &store, 20)?, 16);
+        assert_eq!(prepare(&db, &cfg, &store, 2)?, 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM main.sqlite_schema WHERE name GLOB 'motion_*'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            0
+        );
+        assert_eq!(fs::read(store.media.join("motion-unknown.part"))?, b"copy");
+        assert_eq!(fs::read(store.media.join("other.part"))?, b"other");
+        Ok(())
     }
 
     #[test]
@@ -1065,7 +1200,9 @@ mod tests {
 
     #[test]
     fn expiry_rejects_a_redirected_private_directory() -> Result<()> {
-        let (temp, cfg, store, db) = setup()?;
+        let (temp, cfg, store, _) = setup()?;
+        let db = store.open_index()?;
+        tables(&db)?;
         save(
             &db,
             &store.media,
@@ -1077,6 +1214,8 @@ mod tests {
         symlink(other.path(), store.media.join(RETIRING))?;
         assert!(expire(&db, &store, 10.).is_err());
         assert!(recover(&db, &store).is_err());
+        assert!(!cfg.motion_only);
+        assert!(prepare(&db, &cfg, &store, 1024).is_err());
         assert_eq!(other.path().read_dir()?.count(), 0);
         assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
         Ok(())
