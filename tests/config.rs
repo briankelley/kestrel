@@ -92,3 +92,24 @@ fn store_guard_needs_a_uuid_and_absolute_path() {
         "store='relative'\nstore_uuid='1234-5678'\n{cameras}"
     ));
 }
+
+#[test]
+fn retention_is_explicit_and_motion_only() {
+    let example = include_str!("../cameras.example.toml");
+    for bad in [
+        "retention_hours=72",
+        "motion_only=true\nretention_hours=0",
+        "motion_only=true\nretention_hours=8761",
+    ] {
+        rejection(&format!("{bad}\n{example}"));
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        format!("motion_only=true\nretention_hours=72\n{example}"),
+    )
+    .unwrap();
+    let cfg = Config::load(file.path()).unwrap();
+    assert!(cfg.motion_only);
+    assert_eq!(cfg.retention_hours, Some(72));
+}

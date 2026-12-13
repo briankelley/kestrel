@@ -105,9 +105,7 @@ impl Review {
         head.add(&filters);
         let source = ComboBoxText::new();
         source.set_no_show_all(true);
-        if footage {
-            head.add(&source);
-        }
+        head.add(&source);
         let days = ComboBoxText::new();
         let hours = ComboBoxText::new();
         hours.append_text("All hours");
@@ -308,8 +306,36 @@ impl Review {
     }
     fn load_library(&self) {
         let native = self.source.active_id().as_deref() == Some("native");
-        self.archive
-            .replace(Archive::footage(&self.cfg, native).ok());
+        let archive = if self.footage {
+            Archive::footage(&self.cfg, native)
+        } else if native {
+            Archive::motion(&self.cfg)
+        } else {
+            Archive::open(&self.cfg)
+        }
+        .ok();
+        if !self.footage {
+            self.updating.set(true);
+            let current = self.kind.active_id();
+            self.kind.remove_all();
+            self.kind.append_text("All types");
+            if let Some(a) = &archive {
+                for k in a
+                    .events
+                    .iter()
+                    .map(|e| &e.label)
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    self.kind.append(Some(k), &title(k));
+                }
+            }
+            self.kind.set_active(Some(0));
+            if current.is_some() {
+                self.kind.set_active_id(current.as_deref());
+            }
+            self.updating.set(false);
+        }
+        self.archive.replace(archive);
         self.update_days();
         self.populate();
     }
@@ -410,7 +436,7 @@ impl Review {
         if self.open.replace(true) {
             return;
         }
-        if self.footage {
+        if self.footage || self.cfg.motion_only {
             self.updating.set(true);
             let chosen = self.source.active_id();
             self.source.remove_all();
@@ -420,7 +446,14 @@ impl Review {
                 .is_ok_and(|p| p.join("index.db").is_file());
             let imported = self.cfg.archive_db.is_some() && self.cfg.recordings.is_some();
             if native {
-                self.source.append(Some("native"), "Kestrel");
+                self.source.append(
+                    Some("native"),
+                    if self.footage {
+                        "Kestrel"
+                    } else {
+                        "Kestrel motion"
+                    },
+                );
             }
             if imported {
                 self.source.append(Some("import"), "Frigate archive");

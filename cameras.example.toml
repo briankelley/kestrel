@@ -11,6 +11,11 @@
 # Use its actual filesystem UUID from findmnt.
 # store_uuid = '00000000-0000-0000-0000-000000000000'
 
+# Optional. Motion clips only, with automatic expiry after three days.
+# Without retention_hours, no recordings are expired.
+# motion_only = true
+# retention_hours = 72
+
 # Optional. Paths to an imported index and its media.
 # archive_db = '/srv/archive/index.db'
 # recordings = '/srv/archive/recordings'

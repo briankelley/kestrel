@@ -2,6 +2,7 @@
 """Run the wall or exercise recording against local synthetic video."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -20,12 +21,16 @@ SAMPLES = [
 COUNT = 10
 
 
-def serve():
+def serve(motion=False):
     server = GstRtspServer.RTSPServer.new()
     server.set_address("127.0.0.1")
     server.set_service("0")
     mounts = server.get_mount_points()
-    for codec, pattern, encoder in SAMPLES:
+    sources = [(c, p, e, c) for c, p, e in SAMPLES]
+    if motion:
+        sources = [(c, pattern, e, c + suffix) for c, _, e in SAMPLES
+                   for pattern, suffix in (("ball", ""), ("black", "-still"))]
+    for codec, pattern, encoder, route in sources:
         stream = GstRtspServer.RTSPMediaFactory.new()
         stream.set_shared(True)
         stream.set_launch(
@@ -33,35 +38,44 @@ def serve():
             f"video/x-raw,width=640,height=360,framerate=10/1,format=I420 ! "
             f"{encoder} ! {codec}parse ! rtp{codec}pay config-interval=1 name=pay0 pt=96 )"
         )
-        mounts.add_factory("/" + codec, stream)
+        mounts.add_factory("/" + route, stream)
     if not server.attach(None):
         raise RuntimeError("Cannot bind a local RTSP port")
     return server
 
 
-def write_config(root, port):
+def write_config(root, port, motion=False):
     cfg = root / "demo.toml"
     lines = [f'store = "{root}/store"']
+    if motion:
+        lines += ["motion_only = true", "retention_hours = 72"]
     for i in range(COUNT):
+        suffix = "-still" if motion and i >= COUNT - 2 else ""
         codec = SAMPLES[i % 2][0]
         lines.extend([
             "[[camera]]",
             f'id = "sim{i}"',
             f'name = "Test {i+1:02d}"',
-            f'url = "rtsp://127.0.0.1:{port}/{codec}"',
+            f'url = "rtsp://127.0.0.1:{port}/{codec}{suffix}"',
             f'codec = "{codec}"',
         ])
     cfg.write_text("\n".join(lines) + "\n")
     return cfg
 
 
-def verify(store):
+def verify(store, motion=False):
     db = sqlite3.connect((store / "index.db").as_uri() + "?mode=ro", uri=True)
     media = db.execute(
         "SELECT camera,path,end_time-start_time,bytes FROM recordings ORDER BY camera,start_time"
     ).fetchall()
+    if motion:
+        triggered = {f"sim{i}" for i in range(COUNT - 2)}
+        events = db.execute("SELECT camera FROM motion_events").fetchall()
+        assert {e[0] for e in events} == triggered, events
+        assert {r[0] for r in media} == triggered
+        assert not list(store.glob("*-still*"))
     db.close()
-    assert all(sum(cam == f"sim{i}" for cam, *_ in media) >= 2 for i in range(COUNT)), len(media)
+    assert all(sum(cam == f"sim{i}" for cam, *_ in media) >= 2 for i in range(COUNT - 2 if motion else COUNT)), len(media)
     assert not list(store.glob("*.part"))
     assert {Path(row[1]) for row in media} == set(store.glob("*.mp4"))
     for camera, path, duration, size in media:
@@ -77,8 +91,8 @@ def verify(store):
 
 
 def run(args, root):
-    server = serve()
-    cfg = write_config(root, server.get_bound_port())
+    server = serve(args.test_motion)
+    cfg = write_config(root, server.get_bound_port(), args.test_motion)
     target = Path("target/release" if args.release else "target/debug")
     loop = GLib.MainLoop()
     app = subprocess.Popen([target / ("kestrel-record" if args.test_recorder else "kestrel"), cfg])
@@ -109,16 +123,20 @@ def run(args, root):
                 process.terminate()
                 process.wait(timeout=15)
     if args.test_recorder and app.returncode == 0:
-        verify(root / "store")
+        verify(root / "store", args.test_motion)
     return app.returncode
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test-motion", action="store_true", help="Record moving sources and exclude still ones")
     parser.add_argument("--test-recorder", action="store_true", help="Check saved segments and exit")
     parser.add_argument("--with-viewer", action="store_true", help="Display the wall during recording")
     parser.add_argument("--release", action="store_true", help="Use optimized binaries")
     args = parser.parse_args()
+    if args.test_motion:
+        args.test_recorder = True
+        os.environ.setdefault("XDG_RUNTIME_DIR", "/dev/shm")
     Gst.init(None)
     with tempfile.TemporaryDirectory() as session:
         raise SystemExit(run(args, Path(session)))

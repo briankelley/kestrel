@@ -22,6 +22,7 @@ pub struct Feed {
     transform: Option<gst::Element>,
     zoom: Zoom,
     square_pixels: bool,
+    crop_size: Option<(i32, i32)>,
     pub hw: bool,
     live: bool,
     frames: u64,
@@ -34,8 +35,10 @@ impl Feed {
         let codec = &cam.codec;
         let hw = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
             && gst::ElementFactory::find("gtkglsink").is_some()
-            && gst::ElementFactory::find("glcolorconvert").is_some()
-            && (!zoomable || gst::ElementFactory::find("gltransformation").is_some());
+            && gst::ElementFactory::find("glcolorconvert").is_some();
+        let zoomable = zoomable
+            && gst::ElementFactory::find(if hw { "gltransformation" } else { "videocrop" })
+                .is_some();
         let input = if file.is_some() {
             "filesrc name=source ! qtdemux name=m m.video_0 ! queue".to_string()
         } else {
@@ -55,10 +58,13 @@ impl Feed {
             "{input} ! {codec}parse ! {decode} name=output sync={} enable-last-sample=false",
             file.is_some()
         );
-        let pipeline = gst::parse_launch(&description)?
-            .downcast::<gst::Pipeline>()
-            .ok()
-            .context("No pipeline")?;
+        let pipeline = match gst::parse_launch(&description) {
+            Err(_) if zoomable => return Self::new(config, cam, file, false),
+            other => other?,
+        }
+        .downcast::<gst::Pipeline>()
+        .ok()
+        .context("No pipeline")?;
         let source = pipeline.by_name("source").context("No source")?;
         if let Some(path) = file {
             // Never substitute a different path after the archive checked containment.
@@ -77,6 +83,7 @@ impl Feed {
             transform: pipeline.by_name("zoom"),
             zoom: Zoom::default(),
             square_pixels: cam.force_square_pixels,
+            crop_size: None,
             pipeline,
             widget,
             sink,
@@ -119,15 +126,32 @@ impl Feed {
                 ("translation-y", &y),
             ]);
         } else {
-            let [left, right, top, bottom] = self.zoom.crop(w, h);
-            filter.set_properties(&[
-                ("left", &left),
-                ("right", &right),
-                ("top", &top),
-                ("bottom", &bottom),
-            ]);
+            self.crop_size = (self.zoom.scale() > 1.).then_some((w, h));
+            self.apply_crop(filter, w, h);
         }
         Some(self.zoom.scale())
+    }
+    fn apply_crop(&self, filter: &gst::Element, w: i32, h: i32) {
+        let [left, right, top, bottom] = self.zoom.crop(w, h);
+        filter.set_properties(&[
+            ("left", &left),
+            ("right", &right),
+            ("top", &top),
+            ("bottom", &bottom),
+        ]);
+    }
+    fn refresh_crop(&mut self) -> Option<()> {
+        let previous = self.crop_size?;
+        let filter = self.transform.as_ref()?;
+        let caps = filter.static_pad("sink")?.current_caps()?;
+        let video = caps.structure(0)?;
+        let w = video.get::<i32>("width").ok()?;
+        let h = video.get::<i32>("height").ok()?;
+        if previous != (w, h) {
+            self.apply_crop(filter, w, h);
+            self.crop_size = Some((w, h));
+        }
+        Some(())
     }
     pub fn start(&mut self) {
         self.last = Instant::now();
@@ -158,6 +182,7 @@ impl Feed {
             .unwrap_or(0.)
     }
     pub fn check(&mut self) -> Health {
+        self.refresh_crop();
         let bus = self.pipeline.bus().unwrap();
         while let Some(msg) = bus.pop() {
             match msg.view() {

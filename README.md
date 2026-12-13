@@ -35,7 +35,7 @@ kestrel                         # Live wall with the default config
 kestrel /path/to/cameras.toml   # Use another config
 ```
 
-GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. The footer reports the decoder in use. Check NVIDIA support with `gst-inspect-1.0 nvh264dec` and `gst-inspect-1.0 nvh265dec`. The wall also uses `gltransformation` for GPU zoom. Software decoding and cropping are available when the plugins are absent.
+GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. The footer reports the decoder in use. Check NVIDIA support with `gst-inspect-1.0 nvh264dec` and `gst-inspect-1.0 nvh265dec`. The wall also uses `gltransformation` for GPU zoom. Software decoding uses `videocrop`. If the zoom plugin is absent, the wall still shows the camera at its original scale.
 
 Zoom follows the pointer in both the grid and full screen. Each camera keeps its own zoom while you switch views. Scroll down to return to the whole frame. Zoom only changes the picture in the viewer. Recordings keep the entire frame.
 
@@ -67,9 +67,24 @@ For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `fi
 
 `--check-store` verifies the existing directory, mount and free-space reserve without recording, creating files or opening cameras. Install the viewer and recorder together before adding new configuration keys. Older builds reject unknown settings.
 
-The recorder copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. It never deletes older footage. Reopen Recordings to refresh the list.
+By default the recorder continuously copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Reopen Recordings to refresh the list.
 
-This is an early build. Test on your cameras before relying on it for coverage. There is no automatic retention, audio recording, or native event detection yet. A viewer and recorder running together each open a connection per camera.
+### Motion events
+
+To keep only motion clips, put these settings before the first camera.
+
+```toml
+motion_only = true
+retention_hours = 72
+```
+
+The recorder samples three small grayscale frames per second from the same RTSP connection. Repeated pixel changes trigger recording. It keeps the complete segments that overlap five seconds before and ten seconds after detected motion. Adjacent segments appear as one result in **Events**. Reopen Events to refresh. If a Frigate snapshot is also configured, use the source selector to switch archives.
+
+Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder finishes journaled writes and deletions when it starts in motion mode. In-memory footage and unfinished copies may be lost.
+
+Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+
+This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. There is no audio recording or object classification. A viewer and recorder running together each open a connection per camera.
 
 ## Review a Frigate archive
 
@@ -93,8 +108,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 /usr/bin/python3 tools/demo.py --test-recorder
+/usr/bin/python3 tools/demo.py --test-motion
 ```
 
-The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop.
+The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop. The motion check uses eight moving and two still sources and verifies that the still sources leave no recordings.
 
 [MIT license](LICENSE)

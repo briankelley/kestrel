@@ -7,6 +7,12 @@ use kestrel_wall::{
 };
 use nix::sys::stat::{umask, Mode};
 use rusqlite::{Connection, OpenFlags};
+#[path = "kestrel-record/duration.rs"]
+mod duration;
+#[path = "kestrel-record/events.rs"]
+mod events;
+#[path = "kestrel-record/motion.rs"]
+mod motion;
 #[path = "kestrel-record/store.rs"]
 mod store;
 use std::{
@@ -36,6 +42,7 @@ fn now() -> f64 {
 struct Capture {
     pipeline: gst::Pipeline,
     index_root: PathBuf,
+    motion: Option<motion::Motion>,
     start: Option<f64>,
     fragments: HashMap<PathBuf, (f64, f64)>,
     writer: gst::Element,
@@ -86,8 +93,13 @@ impl Capture {
             "h265" => "h265parse",
             _ => bail!("Unknown codec"),
         };
+        let analyze = if cfg.motion_only {
+            motion::branch(&cam.codec)
+        } else {
+            String::new()
+        };
         let desc = format!(
-            "{source} ! {parse} ! queue name=ingress ! splitmuxsink name=writer \
+            "{source} ! {parse} ! queue name=ingress ! {analyze}queue ! splitmuxsink name=writer \
              async-finalize=true muxer-factory=mp4mux max-size-time={}",
             SEGMENT_SECS * 1_000_000_000
         );
@@ -106,6 +118,11 @@ impl Capture {
         // Resolve the durable name once. A lazy unmount can make the name
         // unreachable while the open directory is still draining fragments.
         let index_root = directory.canonicalize()?;
+        let motion = pipe
+            .by_name("detector")
+            .map(|sink| motion::Motion::attach(&sink, directory))
+            .transpose()?;
+        let directory = motion.as_ref().map_or(directory, |m| m.buffer.path());
         let prefix = directory.to_str().context("Store path must use UTF-8")?;
         ensure!(!prefix.contains('%'), "Unsupported store path");
         let pattern = format!(
@@ -137,6 +154,7 @@ impl Capture {
         let stream = Self {
             pipeline: pipe,
             index_root,
+            motion,
             start: None,
             fragments: HashMap::new(),
             writer,
@@ -210,15 +228,26 @@ impl Capture {
                             .context("Unexpected fragment closure")?;
                         // With one frame the first and last timestamps coincide.
                         // Fall back to the frame period reported by this input.
-                        let length = if stamp == start {
-                            self.frame_duration_ns.load(Ordering::Relaxed) as f64 / 1e9
-                        } else {
-                            stamp - start
-                        };
+                        let length = duration::movie_seconds(&path).unwrap_or_else(|| {
+                            if stamp == start {
+                                self.frame_duration_ns.load(Ordering::Relaxed) as f64 / 1e9
+                            } else {
+                                stamp - start
+                            }
+                        });
                         if !(length > 0. && length < 3600.) {
                             eprintln!("{}: invalid timing. Preserving unfinished segment.", cam.id);
                             self.incomplete = true;
                             self.fragments.remove(&path);
+                            continue;
+                        }
+                        if let Some(motion) = &mut self.motion {
+                            self.fragments.remove(&path);
+                            motion.push(motion::Segment {
+                                path,
+                                start: wall,
+                                end: wall + length,
+                            });
                             continue;
                         }
                         let final_path = path.with_extension("mp4");
@@ -242,6 +271,18 @@ impl Capture {
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(m) = &mut self.motion {
+            m.flush(
+                db,
+                cam,
+                &self.index_root,
+                self.eos || self.drain_until.is_some(),
+            )?;
+            if self.drain_until.is_none() && !m.healthy(self.origin) {
+                eprintln!("{}: no motion analysis frames, reconnecting", cam.id);
+                self.drain();
             }
         }
         if !self.eos && self.stalled() {
@@ -317,6 +358,10 @@ fn main() -> Result<()> {
  CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS camera_time ON recordings(camera,start_time);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
+    if cfg.motion_only {
+        events::init(&db)?;
+        events::recover(&db, &store)?;
+    }
     let mut sources = cfg
         .camera
         .iter()
@@ -335,10 +380,18 @@ fn main() -> Result<()> {
     let mut reason: Option<anyhow::Error> = None;
     while exit.is_none_or(|t| Instant::now() < t) {
         if !stop.load(Ordering::Relaxed) && Instant::now() >= check {
-            if let Err(error) = store
-                .verify(&cfg)
-                .and_then(|_| check_storage(&db, &store.media, limit))
-            {
+            if let Err(error) = store.verify(&cfg).and_then(|_| {
+                if cfg.motion_only {
+                    ensure!(
+                        fs2::available_space(glib::user_runtime_dir())? > 256 * 1024 * 1024,
+                        "Low motion buffer space"
+                    );
+                }
+                if let Some(hours) = cfg.retention_hours {
+                    events::expire(&db, &store, now() - hours as f64 * 3600.)?;
+                }
+                check_storage(&db, &store.media, limit)
+            }) {
                 reason = Some(error);
                 stop.store(true, Ordering::Relaxed);
             }
@@ -468,6 +521,34 @@ mod tests {
                 r.get(0)
             })?;
         assert!((duration - 0.1).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn last_fragment_includes_the_entire_last_frame() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[1];
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time,bytes);")?;
+        let pipe = gst::parse_launch(
+            "videotestsrc num-buffers=7 ! video/x-raw,width=160,height=90,framerate=5/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let mut capture = Capture::start(pipe, cam, temp.path())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while capture.poll(&db, cam)? == State::Running {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (path, duration): (String, f64) =
+            db.query_row("SELECT path,end_time-start_time FROM recordings", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        assert_eq!(duration::movie_seconds(Path::new(&path)), Some(1.4));
+        assert!((duration - 1.4).abs() < 0.001);
         Ok(())
     }
 

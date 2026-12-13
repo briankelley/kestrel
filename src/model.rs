@@ -17,6 +17,9 @@ pub struct Config {
     pub store: Option<PathBuf>,
     /// Linux filesystem UUID. When set, the recorder requires a pre-existing store.
     pub store_uuid: Option<String>,
+    #[serde(default)]
+    pub motion_only: bool,
+    pub retention_hours: Option<u32>,
     pub thumbnails: Option<PathBuf>,
     pub recordings: Option<PathBuf>,
 }
@@ -47,6 +50,12 @@ impl Config {
         Ok(c)
     }
     fn validate(&self) -> Result<()> {
+        if let Some(hours) = self.retention_hours {
+            ensure!(
+                self.motion_only && (1..=8760).contains(&hours),
+                "Set motion_only and choose 1 to 8760 hours for event retention"
+            );
+        }
         if let Some(uuid) = &self.store_uuid {
             ensure!(
                 self.store.as_ref().is_some_and(|p| p.is_absolute())
@@ -189,38 +198,51 @@ pub struct Archive {
     pub events: Vec<Event>,
 }
 
+enum Listing {
+    Imported,
+    Motion,
+    Footage,
+}
+
 impl Archive {
+    pub fn motion(cfg: &Config) -> Result<Self> {
+        let root = cfg.native_store()?;
+        Self::read(cfg, root, &root.join("index.db"), Listing::Motion)
+    }
+
     pub fn open(cfg: &Config) -> Result<Self> {
         let root = cfg.recordings.as_ref().context("No media directory")?;
         Self::read(
             cfg,
             root,
             cfg.archive_db.as_ref().context("No archive")?,
-            false,
+            Listing::Imported,
         )
     }
     pub fn footage(cfg: &Config, native: bool) -> Result<Self> {
         if native {
             let root = cfg.native_store()?;
-            return Self::read(cfg, root, &root.join("index.db"), true);
+            return Self::read(cfg, root, &root.join("index.db"), Listing::Footage);
         }
         Self::read(
             cfg,
             cfg.recordings.as_ref().context("No media directory")?,
             cfg.archive_db.as_ref().context("No archive")?,
-            true,
+            Listing::Footage,
         )
     }
-    fn read(cfg: &Config, root: &Path, index: &Path, footage: bool) -> Result<Self> {
+    fn read(cfg: &Config, root: &Path, index: &Path, listing: Listing) -> Result<Self> {
         let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let root = root.canonicalize()?;
         let thumbs = cfg.thumbnails.as_ref().and_then(|p| p.canonicalize().ok());
-        let sql = if footage {
+        let sql = match listing {
+            Listing::Motion => "SELECT camera,'motion', CAST(start_time AS INTEGER), CAST(end_time + 0.999 AS INTEGER),NULL
+                 FROM motion_events ORDER BY start_time DESC LIMIT 5000",
+            Listing::Footage =>
             "SELECT camera,'footage',CAST(MIN(start_time) AS INTEGER),CAST(MAX(end_time) AS INTEGER),NULL
              FROM recordings GROUP BY camera, CAST(start_time/300 AS INTEGER)
-             ORDER BY MIN(start_time) DESC LIMIT 5000"
-        } else {
-            "SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id
+             ORDER BY MIN(start_time) DESC LIMIT 5000",
+            Listing::Imported => "SELECT camera,label,CAST(start_time AS INTEGER),CAST(COALESCE(end_time,start_time+10) AS INTEGER),id
              FROM event ORDER BY start_time DESC LIMIT 5000"
         };
         let mut events = Vec::new();
