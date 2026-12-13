@@ -216,7 +216,7 @@ function makeTile(camera) {
     }
     if (!tile.bitmap || !event.deltaY) return;
     event.preventDefault();
-    zoom(tile, tile.zoom * (event.deltaY < 0 ? 1.25 : 0.8), point(tile, event));
+    zoom(tile, tile.zoom * (event.deltaY < 0 ? 1.25 : 0.8), point(tile.canvas, event));
   }, {passive: false});
   button.onpointerdown = event => beginZone(tile, event);
   button.onpointermove = event => moveZone(tile, event);
@@ -449,10 +449,11 @@ async function poll(tile) {
   tile.timer = setTimeout(() => poll(tile), Math.max(0, interval - (performance.now() - start)));
 }
 
-function point(tile, event) {
-  const rect = tile.canvas.getBoundingClientRect();
-  const scale = Math.min(rect.width / tile.canvas.width, rect.height / tile.canvas.height);
-  const width = tile.canvas.width * scale, height = tile.canvas.height * scale;
+function point(frame, event) {
+  const rect = frame.getBoundingClientRect();
+  const w = frame.videoWidth || frame.width, h = frame.videoHeight || frame.height;
+  const scale = Math.min(rect.width / w, rect.height / h);
+  const width = w * scale, height = h * scale;
   return {
     x: (event.clientX - rect.left - (rect.width - width) / 2) / width,
     y: (event.clientY - rect.top - (rect.height - height) / 2) / height
@@ -488,12 +489,16 @@ function updateZoom(tile) {
   }
 }
 
-function zoom(tile, value, at = {x: 0.5, y: 0.5}) {
+function setCrop(view, value, at = {x: 0.5, y: 0.5}) {
   const next = clamp(value, 1, 8);
   for (const axis of ["x", "y"]) {
-    tile[axis] = clamp(tile[axis] + clamp(at[axis]) * (1 / tile.zoom - 1 / next), 0, 1 - 1 / next);
+    view[axis] = clamp(view[axis] + clamp(at[axis]) * (1 / view.zoom - 1 / next), 0, 1 - 1 / next);
   }
-  tile.zoom = next;
+  view.zoom = next;
+}
+
+function zoom(tile, value, at) {
+  setCrop(tile, value, at);
   paint(tile);
   updateZoom(tile);
 }
@@ -521,7 +526,7 @@ $("zoom-out").onclick = () => zoom(focusTile, focusTile.zoom * 0.8);
 $("zoom-reset").onclick = () => zoom(focusTile, 1);
 function reviewKey(event) {
   if (!selectedEvent || accessCheck || !event.target.matches(
-    "body, #events-tab, #event-list, .event, #previous-clip, #next-clip"
+    "body, #events-tab, #event-list, .event, #previous-clip, #next-clip, #inspect button"
   )) return;
   const current = $("event-list").querySelector("[aria-current]");
   let button;
@@ -530,6 +535,9 @@ function reviewKey(event) {
     case "ArrowDown": button = current?.nextElementSibling; break;
     case "ArrowLeft": button = $("previous-clip"); break;
     case "ArrowRight": button = $("next-clip"); break;
+    case "+": case "=": button = $("inspect-in"); break;
+    case "-": button = $("inspect-out"); break;
+    case "0": button = $("inspect-reset"); break;
     default: return;
   }
   event.preventDefault();
@@ -556,7 +564,7 @@ document.addEventListener("keydown", event => {
   if (editor || !(event.target instanceof Element) || event.target.isContentEditable ||
       event.target.closest("input, select, textarea, video, dialog")) return;
   if (reviewing) {
-    if (!event.shiftKey && !document.fullscreenElement) reviewKey(event);
+    if ((!event.shiftKey || event.key === "+") && !document.fullscreenElement) reviewKey(event);
     return;
   }
   if (event.key === "e" && !event.repeat) {
@@ -572,6 +580,98 @@ document.addEventListener("keydown", event => {
 });
 
 // Event playback never creates another camera connection.
+// Crop the decoded picture only. Transforming the video element would also
+// move the browser's transport, timeline and fullscreen controls.
+const inspection = {zoom: 1, x: 0, y: 0};
+const nativeCrop = CSS.supports("object-view-box", "inset(10%)");
+let pan, fallbackFrame;
+
+function drawFallback() {
+  fallbackFrame = undefined;
+  const canvas = $("clip-fallback");
+  if (canvas.hidden || player.readyState < 2) return;
+  const {x, y, zoom} = inspection;
+  const w = player.videoWidth, h = player.videoHeight;
+  const width = Math.ceil(w / zoom), height = Math.ceil(h / zoom);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  canvas.getContext("2d").drawImage(player, x * w, y * h, w / zoom, h / zoom, 0, 0, width, height);
+  if (!player.paused && !player.ended) {
+    fallbackFrame = player.requestVideoFrameCallback?.(drawFallback) ?? requestAnimationFrame(drawFallback);
+  }
+}
+
+function updateInspection() {
+  const {x, y, zoom} = inspection;
+  const ready = activeClip && player.readyState >= 2 && player.videoWidth && !player.error &&
+    !document.hidden && !accessCheck;
+  const magnified = Boolean(ready && zoom > 1 && (nativeCrop || !document.fullscreenElement));
+  if (!magnified) pan = null;
+  player.classList.toggle("magnified", magnified);
+  $("inspect-level").textContent = Number(zoom.toFixed(2)) + "×";
+  $("inspect-reset").disabled = zoom === 1;
+  $("inspect-in").disabled = !ready || zoom >= 8;
+  $("inspect-out").disabled = !ready || zoom === 1;
+  if (nativeCrop) {
+    const cut = 1 - 1 / zoom;
+    player.style.objectViewBox = magnified
+      ? "inset(" + [y, cut - x, cut - y, x].map(v => v * 100 + "%").join(" ") + ")" : "";
+  } else {
+    // Older browsers keep their own controls over a canvas sampled from
+    // this same decoder. Native fullscreen shows the original frame.
+    if (fallbackFrame !== undefined) {
+      if (player.cancelVideoFrameCallback) player.cancelVideoFrameCallback(fallbackFrame);
+      else cancelAnimationFrame(fallbackFrame);
+      fallbackFrame = undefined;
+    }
+    const canvas = $("clip-fallback");
+    canvas.hidden = !magnified;
+    if (magnified) drawFallback();
+    else if (canvas.width) canvas.width = 0;
+  }
+}
+
+function inspect(value, at) {
+  setCrop(inspection, value, at);
+  updateInspection();
+}
+$("inspect-in").onclick = () => inspect(inspection.zoom * 1.25);
+$("inspect-out").onclick = () => inspect(inspection.zoom * 0.8);
+$("inspect-reset").onclick = () => inspect(1);
+for (const type of ["loadeddata", "playing", "pause", "seeked", "emptied", "error", "fullscreenchange"]) {
+  player.addEventListener(type, updateInspection);
+}
+player.addEventListener("wheel", event => {
+  if (!event.deltaY || event.ctrlKey || event.metaKey || event.altKey || !player.videoWidth || player.readyState < 2 ||
+      (!nativeCrop && document.fullscreenElement)) return;
+  event.preventDefault();
+  inspect(inspection.zoom * (event.deltaY < 0 ? 1.25 : 0.8), point(player, event));
+}, {passive: false});
+
+// Leave taps and drags on the browser's bottom control strip alone.
+player.onpointerdown = event => {
+  pan = null;
+  if (!event.isPrimary || event.button || !player.classList.contains("magnified") ||
+      event.clientY > player.getBoundingClientRect().bottom - 80) return;
+  pan = {id: event.pointerId, start: point(player, event), x: inspection.x, y: inspection.y};
+};
+player.onpointermove = event => {
+  if (event.pointerId !== pan?.id || !(event.buttons & 1)) return;
+  const p = point(player, event);
+  if (!pan.moved && Math.hypot(p.x - pan.start.x, p.y - pan.start.y) < 0.01) return;
+  pan.moved = true;
+  for (const axis of ["x", "y"]) {
+    inspection[axis] = clamp(pan[axis] + (pan.start[axis] - p[axis]) / inspection.zoom,
+                             0, 1 - 1 / inspection.zoom);
+  }
+  updateInspection();
+};
+player.onclick = event => {
+  if (pan?.moved) event.preventDefault();
+  pan = null;
+};
+player.onpointercancel = () => { pan = null; };
+
 function durationLabel(seconds) {
   const total = Math.max(1, Math.round(seconds));
   const hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60;
@@ -604,6 +704,7 @@ function coverage(event) {
 function resetPlayer() {
   selectedEvent = null;
   activeClip = null;
+  inspect(1);
   player.pause();
   player.removeAttribute("src");
   player.load();
@@ -650,6 +751,7 @@ function chooseEvent(event, button, play, keep = -1) {
   const old = $("event-list").querySelector("[aria-current]");
   old?.removeAttribute("aria-current");
   button.setAttribute("aria-current", "true");
+  if (keep < 0 && event !== selectedEvent) inspect(1);
   selectedEvent = event;
   $("player-message").hidden = true;
   $("player").hidden = false;
@@ -951,7 +1053,7 @@ function setZones(zones) {
 
 function beginZone(tile, event) {
   if (!editor?.ready || editor.saving || editor.drag || !tile.bitmap || event.button !== 0) return;
-  const {x, y} = point(tile, event);
+  const {x, y} = point(tile.canvas, event);
   if (x < 0 || y < 0 || x > 1 || y > 1) return;
   tile.button.setPointerCapture(event.pointerId);
   editor.drag = {id: event.pointerId, x, y, rect: {x, y, w: 0, h: 0, exclude: editor.exclude}};
@@ -960,7 +1062,7 @@ function beginZone(tile, event) {
 function moveZone(tile, event) {
   const drag = editor?.drag;
   if (!drag || event.pointerId !== drag.id) return;
-  const p = point(tile, event);
+  const p = point(tile.canvas, event);
   const x = clamp(p.x), y = clamp(p.y);
   drag.rect = {x: Math.min(x, drag.x), y: Math.min(y, drag.y),
                w: Math.abs(x - drag.x), h: Math.abs(y - drag.y), exclude: editor.exclude};
@@ -1083,6 +1185,7 @@ async function resumeEvents() {
     if (!allowedEvents(grants, $("camera").value)) return signIn("Access changed. Sign in again.");
     accessCheck = null;
     $("history").classList.remove("checking");
+    updateInspection();
     if (activeClip?.pendingError) playbackError(grants);
   } catch {
     if (accessCheck === controller) signIn("Couldn’t verify access. Sign in again.");
@@ -1093,6 +1196,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     player.pause();
     if (activeClip) activeClip.play = false;
+    updateInspection();
   }
   syncZoneTest();
   if (session && !$("history").hidden) {

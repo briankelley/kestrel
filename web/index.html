@@ -155,11 +155,19 @@
       <div id="playback">
         <p id="player-message" class="empty" role="status"></p>
         <div id="player" hidden>
-          <video controls muted playsinline preload="metadata" aria-label="Event playback"></video>
+          <div id="clip-frame">
+            <canvas id="clip-fallback" aria-hidden="true" hidden></canvas>
+            <video controls muted playsinline preload="metadata" aria-label="Event playback"></video>
+          </div>
           <div class="media-bar">
             <div id="clip-info">
               <span id="event-time" title="Recorded time"></span>
               <span id="event-coverage"></span>
+            </div>
+            <div id="inspect" class="button-row" role="group" aria-label="Playback zoom">
+              <button id="inspect-out" class="icon" title="Zoom out (−)" aria-label="Zoom out" disabled><svg aria-hidden="true"><use href="#minus"/></svg></button>
+              <button id="inspect-reset" title="Reset playback zoom (0)" aria-label="Reset playback zoom" aria-describedby="inspect-level" disabled><svg aria-hidden="true"><use href="#undo"/></svg><span id="inspect-level">1×</span></button>
+              <button id="inspect-in" class="icon" title="Zoom in (+) or scroll over the video" aria-label="Zoom in" disabled><svg aria-hidden="true"><use href="#plus"/></svg></button>
             </div>
             <div class="button-row" id="clip-controls">
               <button id="previous-clip" class="icon" title="Previous clip (←)" aria-label="Previous clip" aria-keyshortcuts="ArrowLeft"><svg aria-hidden="true"><use href="#left"/></svg></button>

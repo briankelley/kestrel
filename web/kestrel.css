@@ -270,7 +270,23 @@ aside { flex: 0 0 285px; background: #12161c; border-right: 1px solid var(--line
 .event[aria-current=true] { box-shadow: inset 3px 0 var(--mint); background: #1a3730; }
 .empty { margin: auto; color: var(--muted); padding: 24px; text-align: center; }
 #playback { background: #05070a; container-type: inline-size; }
-video { width: 100%; min-height: 0; flex: 1; object-fit: contain; }
+#clip-frame { position: relative; min-height: 0; flex: 1; }
+#clip-frame > * { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+/* In browsers without object-view-box, the canvas supplies the picture
+   and the original video still renders its controls on top. */
+#clip-fallback:not([hidden]) + video:not(:fullscreen) {
+  background: transparent; object-position: -100vw 50%;
+}
+video.magnified { cursor: grab; touch-action: none; }
+video.magnified:active { cursor: grabbing; }
+#inspect { flex: none; gap: 4px; }
+#inspect-reset { gap: 4px; width: 85px; padding: 0; font-variant-numeric: tabular-nums; }
+#inspect-reset:enabled { color: var(--mint); }
+@container (min-width: 840px) {
+  #inspect-reset { width: 111px; }
+  #inspect-reset:enabled svg { display: none; }
+  #inspect-reset:enabled::after { content: "Reset"; margin-left: 4px; }
+}
 #clip-info { display: flex; flex-direction: column; margin-right: auto; font-variant-numeric: tabular-nums; }
 #event-coverage { color: var(--warn); font-size: 13px; }
 #clip-controls { min-width: 0; gap: 4px; }
@@ -282,16 +298,21 @@ video { width: 100%; min-height: 0; flex: 1; object-fit: contain; }
   background: #362620; color: var(--warn); padding: 9px var(--gutter);
 }
 #retry-playback { flex: none; }
-@container (max-width: 660px) {
-  .media-bar { flex-wrap: wrap; gap: 6px; }
-  #clip-info { flex: 0 0 100%; flex-direction: row; justify-content: space-between; flex-wrap: wrap; gap: 0 6px; font-size: 13px; }
-  #clip-controls { flex: 1; }
+@container (max-width: 780px) {
+  .media-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
+  #clip-info { min-width: 0; font-size: 13px; }
+  #inspect { grid-column: 2 / -1; justify-self: end; }
+  #clip-controls { grid-column: 1 / 3; }
 }
 @container (max-width: 480px) {
   #download-clip span { display: none; }
   #download-clip { width: 38px; padding: 0; }
   #clips { font-size: 13px; padding-inline: 5px; }
   #codec-warning { font-size: 13px; padding-block: 5px; }
+}
+@container (max-width: 355px) {
+  #inspect-reset { width: 66px; font-size: 12px; }
+  #inspect-reset svg { width: 15px; }
 }
 
 @media (max-width: 850px) {
@@ -319,7 +340,7 @@ video { width: 100%; min-height: 0; flex: 1; object-fit: contain; }
   aside { flex: 1; border-right: 0; }
   #playback { flex: 0 0 auto; max-height: 58%; }
   #player { flex: auto; }
-  video { aspect-ratio: 16 / 9; }
+  #clip-frame { aspect-ratio: 16 / 9; flex: auto; }
   .filter { padding: 10px; }
 }
 @media (max-width: 580px) {

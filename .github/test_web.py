@@ -1,6 +1,8 @@
 """Offline companion checks. Install Playwright and its Chromium to include interactions."""
 import base64
 import re
+import shutil
+import subprocess
 import unittest
 from collections import Counter
 from html.parser import HTMLParser
@@ -77,6 +79,7 @@ class WebInteractions(unittest.TestCase):
         self.page.on("pageerror", self.errors.append)
         self.calls = Counter()
         self.events = []
+        self.video = None
         self.cameras = [
             dict(id=str(i), name=f"Camera {i}", live=True, events=i % 2 == 0, zones=False)
             for i in range(16)
@@ -109,6 +112,8 @@ class WebInteractions(unittest.TestCase):
             route.fulfill(content_type="image/jpeg", body=self.preview)
         elif path.endswith("/events"):
             route.fulfill(json={"events": self.events})
+        elif path == "/api/cameras/0/clips/test" and self.video:
+            route.fulfill(body=self.video, content_type="video/webm")
         else:
             route.fulfill(status=404)
 
@@ -176,6 +181,66 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(page.locator(".event").count(), 2)
         self.assertEqual(page.inner_text(".event[aria-current] span"), "1m 40s")
         self.assertEqual(page.locator("#clips option").count(), 3)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg for the synthetic clip")
+    def test_playback_zoom_preserves_native_controls_and_media(self):
+        # A red stripe covers the left quarter. Zooming towards it should
+        # change the pixel at 30% from blue to red, including on pause.
+        self.video = subprocess.check_output([
+            "ffmpeg", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
+            "color=blue:size=320x180:rate=8:duration=8,drawbox=0:0:80:180:red:fill",
+            "-threads", "1", "-c:v", "libvpx", "-f", "webm", "pipe:1",
+        ], timeout=10)
+        clip = dict(id="test", start=0, end=8)
+        self.events = [dict(id=None, start=0, end=8, duration=8, clips=[clip])]
+        page = self.page
+        page.set_viewport_size({"width": 1280, "height": 720})
+        frame = page.locator("#clip-frame")
+
+        def red():
+            image = base64.b64encode(frame.screenshot()).decode()
+            return page.evaluate("""async image => {
+                const bytes = Uint8Array.from(atob(image), c => c.charCodeAt(0));
+                const bitmap = await createImageBitmap(new Blob([bytes], {type: "image/png"}));
+                const ctx = document.createElement("canvas").getContext("2d");
+                ctx.drawImage(bitmap, bitmap.width * .30, bitmap.height * .35, 1, 1, 0, 0, 1, 1);
+                bitmap.close();
+                return ctx.getImageData(0, 0, 1, 1).data[0];
+            }""", image)
+
+        for fallback in [False, True]:
+            if fallback:
+                page.add_init_script("""const supports = CSS.supports.bind(CSS);
+                    CSS.supports = (...args) => args[0] !== "object-view-box" && supports(...args);""")
+                page.reload()
+            page.click("#events-tab")
+            page.wait_for_selector("#inspect-in:enabled")
+            count = self.calls["/api/cameras/0/clips/test"]
+            video = page.locator("video")
+            bounds = video.bounding_box()
+            self.assertLess(red(), 30)
+            frame.hover(position={"x": 100, "y": 150})
+            for level in ("1.25×", "1.56×"):
+                page.mouse.wheel(0, -80)
+                page.wait_for_function("s => document.querySelector('#inspect-level').textContent === s", arg=level)
+            self.assertGreater(red(), 220)
+            self.assertTrue(video.evaluate("e => e.paused && e.controls"))
+            video.evaluate("e => e.play()")
+            page.mouse.wheel(0, -80)
+            page.wait_for_function("document.querySelector('#inspect-level').textContent === '1.95×'")
+            page.wait_for_function("document.querySelector('video').currentTime > 0.1")
+            self.assertGreater(red(), 220)
+            self.assertEqual(video.bounding_box(), bounds)
+            self.assertTrue(video.evaluate("e => !e.paused && e.controls"))
+            frame.hover(position={"x": 500, "y": 150})
+            page.mouse.down()
+            page.mouse.move(bounds["x"] + 350, bounds["y"] + 150, steps=4)
+            page.mouse.up()
+            self.assertLess(red(), 30)
+            self.assertTrue(video.evaluate("e => !e.paused"))
+            page.click("#inspect-reset")
+            self.assertEqual(page.inner_text("#inspect-level"), "1×")
+            self.assertEqual(self.calls["/api/cameras/0/clips/test"], count)
 
 
 if __name__ == "__main__":
