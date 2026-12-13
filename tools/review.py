@@ -9,6 +9,8 @@ from pathlib import Path
 REQUIRED = {"test", "repository", "rustsec"}
 ACTIONS = 15368
 RABBIT = 347564
+POLICY = "Kestrel change policy"
+PROVIDERS = {**dict.fromkeys(REQUIRED, ACTIONS), "CodeRabbit": RABBIT}
 
 
 def require(ok, message):
@@ -16,9 +18,30 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def outside(pr):
+    repo = pr["base"]["repo"]
+    return pr["user"]["id"] != repo["owner"]["id"] or pr["head"]["repo"]["id"] != repo["id"]
+
+
+def revisions(pr):
+    pair = pr["base"]["sha"], pr["head"]["sha"]
+    require(all(re.fullmatch("[0-9a-f]{40}", sha) for sha in pair), "Invalid commit ID")
+    return pair
+
+
+def check_comparison(pr, diff):
+    base, head = revisions(pr)
+    commits = diff["commits"]
+    require(diff["base_commit"]["sha"] == diff["merge_base_commit"]["sha"] == base
+            and diff["status"] == "ahead", "Update the branch to include the latest main")
+    require(0 < len(commits) == diff["total_commits"] and commits[-1]["sha"] == head,
+            "Incomplete comparison or wrong head")
+    check_paths(pr, diff["files"])
+
+
 def check_paths(pr, files):
     require(0 < len(files) == pr["changed_files"] <= 100, "Incomplete or large change set")
-    if pr["user"]["id"] == pr["base"]["repo"]["owner"]["id"] and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"]:
+    if not outside(pr):
         return
     for f in files:
         for name in {f["filename"], f.get("previous_filename", f["filename"])}:
@@ -26,10 +49,33 @@ def check_paths(pr, files):
                     "Separate maintainer review needed for build, dependency, policy or other sensitive paths")
 
 
+def check_protection(rules):
+    reviews = [r["parameters"] for r in rules if r["type"] == "pull_request"]
+    require(any(p["required_approving_review_count"] >= 1 and p["dismiss_stale_reviews_on_push"]
+                and p["require_last_push_approval"] and p["required_review_thread_resolution"]
+                for p in reviews), "GitHub must enforce current approvals and resolved threads")
+    checks = [r["parameters"] for r in rules if r["type"] == "required_status_checks"]
+    expected = PROVIDERS | {POLICY: ACTIONS}
+    require(any(p["strict_required_status_checks_policy"] and set(expected.items()) <= {
+        (item["context"], item.get("integration_id")) for item in p["required_status_checks"]
+    } for p in checks), "Missing strict GitHub checks or wrong providers")
+
+
+def policy_description(pr):
+    return f"PR {pr['number']} on {pr['base']['sha']}"
+
+
+def check_policy(pr, statuses):
+    # The statuses endpoint returns newest first, including superseded results.
+    result = next((s for s in statuses if s["context"] == POLICY), None)
+    require(result and result["creator"]["login"] == "github-actions[bot]"
+            and result["state"] == "success" and result["description"] == policy_description(pr),
+            "Missing or unsuccessful change policy for this PR and base")
+
+
 def check_runs(runs, sha):
-    required = {**dict.fromkeys(REQUIRED, ACTIONS), "CodeRabbit": RABBIT}
     actions = set()
-    for name, app in sorted(required.items()):
+    for name, app in sorted(PROVIDERS.items()):
         found = [r for r in runs if r["name"] == name]
         require(len(found) == 1, f"Missing or ambiguous check {name}")
         run = found[0]
@@ -73,7 +119,7 @@ def check_reviews(pr, reviews):
             require(not re.search(r"actionable-architecture-row:start|actionable comments posted:\D*[1-9]", r["body"] or "", re.I),
                     "CodeRabbit reported findings on this revision. Review or fix before merging")
     require(all(state != "CHANGES_REQUESTED" for state, _ in decisions.values()), "Changes requested")
-    if pr["user"]["id"] != owner:
+    if outside(pr):
         require(decisions.get(owner) == ("APPROVED", sha), "Owner approval required on the latest commit")
 
 
@@ -94,12 +140,18 @@ def main():
     root = "repos/" + opt.repo
     path = f"{root}/pulls/{opt.number}"
     pr = api(path)
-    sha, base = pr["head"]["sha"], pr["base"]["sha"]
+    base, sha = revisions(pr)
     print(f"Checking #{opt.number} at {sha}")
     require(pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "main"
             and pr["mergeable"] is True, "Need an open, mergeable PR to main")
     require(not opt.merge or opt.merge == sha, "Head changed since review")
-    check_paths(pr, api(path + "/files?per_page=100"))
+    check_comparison(pr, api(f"{root}/compare/{base}...{sha}"))
+    if outside(pr):
+        try:
+            check_protection(api(root + "/rules/branches/main"))
+        except subprocess.SubprocessError:
+            raise ValueError("Cannot verify GitHub protection. Outside merges are disabled") from None
+        check_policy(pr, api(f"{root}/commits/{sha}/statuses?per_page=100"))
     result = api(f"{root}/commits/{sha}/check-runs?per_page=100")
     require(result["total_count"] == len(result["check_runs"]), "Incomplete check list")
     suite = check_runs(result["check_runs"], sha)
@@ -120,6 +172,14 @@ def main():
     require(api(root + "/commits/main")["sha"] == base, "Base moved. Recheck after updating")
     print("Review checks passed")
     if opt.merge:
+        current = api(path)
+        require(revisions(current) == (base, sha) and current["base"]["ref"] == "main"
+                and current["state"] == "open" and not current["draft"]
+                and current["mergeable_state"] == "clean" and current["mergeable"] is True,
+                "PR changed during review")
+        latest = api(path + "/reviews?per_page=100")
+        require(len(latest) < 100, "Review history needs a separate check")
+        check_reviews(current, latest)
         result = api(path + "/merge", "-X", "PUT", "-f", "sha=" + sha, "-f", "merge_method=squash")
         require(result["merged"], "Merge did not complete")
         print("Merged", result["sha"])
