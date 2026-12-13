@@ -35,7 +35,8 @@ jobs:
             libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav \
             gstreamer1.0-gtk3 gstreamer1.0-gl gir1.2-gst-rtsp-server-1.0 \
-            python3-gi ffmpeg
+            python3-gi ffmpeg gstreamer1.0-tools pkg-config \
+            xvfb xauth x11-utils xdotool fonts-dejavu-core
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - name: Formatting
@@ -46,6 +47,8 @@ jobs:
         run: cargo test --locked
       - name: Build the viewer, recorder and web companion
         run: cargo build --locked
+      - name: Verify desktop playback and timeline input on a private display
+        run: /usr/bin/python3 -I tools/check_viewer.py
       - name: Record H.264 and H.265 on loopback
         run: /usr/bin/python3 tools/demo.py --test-recorder
       - name: Verify motion and still-camera suppression

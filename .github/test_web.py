@@ -232,12 +232,12 @@ class WebInteractions(unittest.TestCase):
         def corner():
             return canvas.evaluate("e => e.getContext('2d').getImageData(37, 18, 1, 1).data[2]")
 
-        page.mouse.click(*point(.25, .25))
-        self.assertGreater(corner(), 200)  # White selection handle.
-        page.wait_for_selector("#zone-changed:text('0 changed')")
         def moved(request):
             return request.url.endswith("/zone-test") and request.post_data_json["zones"][0]["x"] > .2
 
+        page.mouse.click(*point(.25, .25))
+        self.assertGreater(corner(), 200)  # White selection handle.
+        page.wait_for_selector("#zone-changed:text('0 changed')")
         self.hold_probe = moved
         page.mouse.down()
         with page.expect_request(moved) as probe:
