@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Run the wall or exercise recording against local synthetic video."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 import tomllib
 
 import gi
@@ -121,6 +125,82 @@ def verify(store, motion=False, zones=False):
     print(f"Verified {len(media)} MP4 clips from {len(triggered)} of {COUNT} cameras. No unfinished files.")
 
 
+def published(store, final=False):
+    uri = (store / "index.db").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute("""
+            SELECT path,camera,start_time,end_time,bytes,inode,modified,source
+            FROM recordings JOIN motion_clips USING(path,camera,start_time,end_time,bytes)
+            JOIN motion_origins USING(path) WHERE state=1
+        """).fetchall()
+        if final:
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not db.execute("SELECT 1 FROM motion_disputes").fetchone()
+            for table in ("recordings", "motion_clips", "motion_origins"):
+                assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == len(rows), table
+        return rows
+
+
+def fingerprints(store, rows):
+    result = {}
+    for row in rows:
+        path = Path(row[0])
+        assert path.resolve().parent == store.resolve() and not path.is_symlink()
+        with path.open("rb") as clip:
+            result[row] = hashlib.file_digest(clip, "sha256").digest()
+    return result
+
+
+def restart(binary, cfg):
+    store = cfg.parent / "store"
+    moving = {f"sim{i}" for i in range(COUNT - 2)}
+    loop = GLib.MainLoop()
+    streams = threading.Thread(target=loop.run, daemon=True)
+    streams.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="kestrel-restart-", dir="/dev/shm") as runtime:
+            # Keep GSettings from creating dconf/user in the private buffer directory.
+            env = dict(os.environ, XDG_RUNTIME_DIR=runtime, GSETTINGS_BACKEND="memory")
+            for crash in (True, False):
+                started = time.time()
+                deadline = time.monotonic() + 45
+                child = subprocess.Popen([binary, cfg], env=env)
+                try:
+                    # Require a newly committed clip per moving input on each boot.
+                    while time.monotonic() < deadline:
+                        if child.poll() is not None:
+                            raise RuntimeError(f"Test recorder exited early ({child.returncode})")
+                        if any(store.glob("*.mp4")) and not any(store.glob("*.part")):
+                            rows = published(store)
+                            if {r[1] for r in rows if r[2] >= started} == moving:
+                                break
+                        time.sleep(0.2)
+                    else:
+                        raise TimeoutError("Missing committed motion clips from test recorder")
+                    if crash:
+                        before = fingerprints(store, rows)
+                        child.kill()
+                    else:
+                        child.terminate()
+                    status = child.wait(timeout=15)
+                    if status != (-signal.SIGKILL if crash else 0):
+                        raise RuntimeError(f"Unexpected test recorder exit ({status})")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=15)
+                leftovers = [p.relative_to(runtime) for p in Path(runtime).rglob("*")]
+                assert not leftovers, ("Files survived recorder exit", leftovers)
+    finally:
+        loop.quit()
+        streams.join(timeout=5)
+    after = fingerprints(store, published(store, final=True))
+    assert before.items() < after.items(), "Committed rows or clip bytes changed across restart"
+    verify(store, motion=True)
+    print(f"Restart preserved {len(before)} committed clips and added {len(after) - len(before)}. SQLite integrity OK.")
+    return 0
+
+
 def run(args, root):
     server = serve(args.test_motion, args.test_zones)
     cfg = write_config(root, server.get_bound_port(), args.test_motion)
@@ -129,6 +209,8 @@ def run(args, root):
         server.connect("client-connected", lambda *_: clients.append(True))
         zone_fixture(cfg)
     target = Path("target/release" if args.release else "target/debug")
+    if args.test_restart:
+        return restart(target / "kestrel-record", cfg)
     loop = GLib.MainLoop()
     app = subprocess.Popen([target / ("kestrel-record" if args.test_recorder else "kestrel"), cfg])
     viewer = None
@@ -171,10 +253,13 @@ if __name__ == "__main__":
     parser.add_argument("--test-motion", action="store_true", help="Record moving sources and exclude still ones")
     parser.add_argument("--test-zones", action="store_true", help="Verify inclusion, exclusion and live reload")
     parser.add_argument("--test-recorder", action="store_true", help="Check saved segments and exit")
+    parser.add_argument("--test-restart", action="store_true", help="Check motion clips across a forced recorder exit and restart")
     parser.add_argument("--with-viewer", action="store_true", help="Display the wall during recording")
     parser.add_argument("--release", action="store_true", help="Use optimized binaries")
     args = parser.parse_args()
-    if args.test_zones:
+    if args.test_restart and (args.test_zones or args.with_viewer):
+        parser.error("--test-restart runs headless with its own motion fixture")
+    if args.test_zones or args.test_restart:
         args.test_motion = True
     if args.test_motion:
         args.test_recorder = True

@@ -53,6 +53,8 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d /dev/shm/kestrel.XXXXXXXX)"
           /usr/bin/python3 tools/demo.py --test-motion
           /usr/bin/python3 tools/demo.py --test-zones
+      - name: Verify recovery after an abrupt recorder exit
+        run: /usr/bin/python3 tools/demo.py --test-restart
 
   repository:
     runs-on: ubuntu-24.04

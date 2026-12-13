@@ -131,8 +131,11 @@ cargo build --locked
 /usr/bin/python3 tools/demo.py --test-recorder
 /usr/bin/python3 tools/demo.py --test-motion
 /usr/bin/python3 tools/demo.py --test-zones
+/usr/bin/python3 tools/demo.py --test-restart
 ```
 
 The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop. The motion check uses eight moving and two still sources and verifies that the still sources leave no recordings. The zone check isolates moving pixels to one half of each frame and verifies that saved settings take effect without reconnecting.
+
+The restart check kills its own test recorder after the first motion clips are published. It restarts against the same temporary store and verifies the original checksums, new recordings, SQLite integrity and cleanup of the in-memory buffer.
 
 [MIT license](LICENSE)
