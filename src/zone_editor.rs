@@ -554,6 +554,8 @@ impl Editor {
             let Some((start, _)) = d.drag else { return };
             if !finish {
                 d.drag = Some((start, point));
+                drop(d);
+                self.update_test();
                 self.surface.queue_draw();
                 return;
             }

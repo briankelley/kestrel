@@ -73,25 +73,32 @@ impl Detector {
 
     // Use the pipeline's running time, like splitmuxsink's fragment messages.
     // Wall-clock jumps and decode latency must not shift hits to a different clip.
-    fn observe_buffer(&mut self, pad: &gst::Pad, buf: &gst::BufferRef) -> Option<()> {
-        let segment = pad.sticky_event::<gst::event::Segment>(0)?;
-        let segment = segment.segment().downcast_ref::<gst::ClockTime>()?;
-        let stamp = segment.to_running_time(buf.pts()?)?;
-        let data = buf.map_readable().ok()?;
-        self.observe(&data, stamp.nseconds() as f64 / 1e9);
-        Some(())
+    fn observe_buffer(&mut self, pad: &gst::Pad, buf: &gst::BufferRef) {
+        let read = || {
+            // A gap or damaged frame followed by a clean image can otherwise
+            // look like two consecutive changes, even on a static scene.
+            if buf
+                .flags()
+                .intersects(gst::BufferFlags::CORRUPTED | gst::BufferFlags::GAP)
+            {
+                return None;
+            }
+            let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+            let segment = segment.segment().downcast_ref::<gst::ClockTime>()?;
+            let stamp = segment.to_running_time(buf.pts()?)?;
+            Some((buf.map_readable().ok()?, stamp.nseconds() as f64 / 1e9))
+        };
+        if let Some((data, time)) = read() {
+            self.observe(&data, time);
+        } else {
+            self.reset_comparisons();
+        }
     }
 
     fn observe(&mut self, frame: &[u8], time: f64) {
         if frame.len() != PIXELS {
             self.reset_comparisons();
             return;
-        }
-        if self
-            .last_frame
-            .is_some_and(|at| at.elapsed() > SAMPLE_LIFETIME)
-        {
-            self.reset_comparisons();
         }
         self.last_frame = Some(Instant::now());
         if self.previous.is_empty() {
@@ -205,9 +212,7 @@ impl Motion {
             .context("Missing detector input")?
             .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
                 if let (Some(buf), Ok(mut d)) = (info.buffer(), state.lock()) {
-                    if d.observe_buffer(pad, buf).is_none() {
-                        d.reset_comparisons();
-                    }
+                    d.observe_buffer(pad, buf);
                 }
                 gst::PadProbeReturn::Ok
             })
@@ -227,6 +232,8 @@ impl Motion {
 
     pub fn sample(&self) -> Option<Sample> {
         let d = self.detector.lock().ok()?;
+        // Expire the editor's view only. Slow cameras must still trigger
+        // on consecutive changes even when frames arrive seconds apart.
         (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some(d.changes)
     }
 
@@ -397,7 +404,22 @@ mod tests {
     }
 
     #[test]
-    fn stale_invalid_or_failed_detectors_have_no_sample() {
+    fn expiring_the_preview_does_not_interrupt_slow_camera_detection() {
+        let motion = synthetic();
+        for (i, value) in [0, 255, 0, 255].into_iter().enumerate() {
+            let mut detector = motion.detector.lock().unwrap();
+            detector.observe(&[value; PIXELS], i as f64 * 3.);
+            drop(detector);
+            assert_eq!(motion.sample().is_some(), i >= 2);
+            motion.detector.lock().unwrap().last_frame =
+                Some(Instant::now() - Duration::from_secs(3));
+            assert!(motion.sample().is_none());
+        }
+        assert_eq!(motion.detector.lock().unwrap().hits, [6., 9.]);
+    }
+
+    #[test]
+    fn invalid_or_failed_detectors_have_no_sample() {
         let motion = synthetic();
         let observe = |value, time| {
             motion
@@ -410,16 +432,13 @@ mod tests {
         observe(255, 1.);
         observe(0, 2.);
         assert!(motion.sample().is_some());
-        motion.detector.lock().unwrap().last_frame = Some(Instant::now() - Duration::from_secs(3));
+        motion.detector.lock().unwrap().observe(&[], 3.);
         assert!(motion.sample().is_none());
-        observe(255, 3.);
         observe(0, 4.);
-        assert!(motion.sample().is_none());
-        assert_eq!(motion.detector.lock().unwrap().hits, [2.]);
         observe(255, 5.);
-        assert!(motion.sample().is_some());
-        motion.detector.lock().unwrap().observe(&[], 6.);
         assert!(motion.sample().is_none());
+        observe(0, 6.);
+        assert!(motion.sample().is_some());
         let detector = motion.detector.clone();
         let _ = std::panic::catch_unwind(|| {
             let _guard = detector.lock().unwrap();
@@ -615,11 +634,20 @@ mod tests {
             buf.get_mut()
                 .unwrap()
                 .set_pts(gst::ClockTime::from_seconds(second));
-            detector.observe_buffer(&pad, &buf).unwrap();
+            detector.observe_buffer(&pad, &buf);
         }
         assert_eq!(detector.hits, [2.0]);
         assert!(detector.overlaps(0., 10.));
         assert!(!detector.overlaps(400., 410.));
+        for flag in [gst::BufferFlags::CORRUPTED, gst::BufferFlags::GAP] {
+            let mut buf = gst::Buffer::from_slice(vec![255u8; PIXELS]);
+            let frame = buf.get_mut().unwrap();
+            frame.set_pts(gst::ClockTime::from_seconds(403));
+            frame.set_flags(flag);
+            detector.observe_buffer(&pad, &buf);
+            assert_eq!(detector.comparisons, 0);
+            assert_eq!(detector.hits, [2.0]);
+        }
         pad.set_active(false).unwrap();
     }
 

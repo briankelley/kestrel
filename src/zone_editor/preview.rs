@@ -19,6 +19,30 @@ struct Reading {
     sample: Option<Sample>,
 }
 
+impl Reading {
+    fn fresh(&self) -> Option<&Sample> {
+        self.sample
+            .as_ref()
+            .filter(|_| self.at.elapsed() <= Duration::from_millis(1200))
+    }
+
+    fn update(last: &mut Option<Self>, incoming: Option<Self>) -> bool {
+        // A stalled GTK loop can leave an already stale sample in the queue.
+        // Apply the same expiry to queued and previously displayed readings.
+        let changed = incoming.is_some();
+        if changed {
+            *last = incoming;
+        }
+        if let Some(read) = last {
+            if read.sample.is_some() && read.fresh().is_none() {
+                read.sample = None;
+                return true;
+            }
+        }
+        changed
+    }
+}
+
 pub(super) struct Preview {
     pub panel: gtk::Box,
     state: Label,
@@ -90,25 +114,12 @@ impl Preview {
     }
 
     pub fn poll(&self) -> bool {
-        if let Some(read) = self
+        let incoming = self
             .inbox
             .borrow()
             .as_ref()
-            .and_then(|rx| rx.try_iter().last())
-        {
-            self.last.replace(Some(read));
-            return true;
-        }
-        let stale = self.last.borrow().as_ref().is_some_and(|read| {
-            read.sample.is_some() && read.at.elapsed() > Duration::from_millis(1200)
-        });
-        if stale {
-            self.last.replace(Some(Reading {
-                at: Instant::now(),
-                sample: None,
-            }));
-        }
-        stale
+            .and_then(|rx| rx.try_iter().last());
+        Reading::update(&mut self.last.borrow_mut(), incoming)
     }
 
     pub fn score(&self, settings: &Settings, ready: bool) {
@@ -118,7 +129,7 @@ impl Preview {
         let observation = self.last.borrow();
         let score = observation
             .as_ref()
-            .and_then(|r| r.sample.as_ref())
+            .and_then(Reading::fresh)
             .filter(|_| ready)
             .map(|sample| sample.score(settings));
         let (status, ratio, hit) = match &score {
@@ -158,7 +169,7 @@ impl Preview {
             return;
         }
         let observation = self.last.borrow();
-        let Some(sample) = observation.as_ref().and_then(|r| r.sample.as_ref()) else {
+        let Some(sample) = observation.as_ref().and_then(Reading::fresh) else {
             return;
         };
         let mask = settings.mask();
@@ -185,5 +196,43 @@ impl Preview {
             let _ = cr.fill();
         }
         let _ = cr.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_wall::changes::BYTES;
+
+    #[test]
+    fn delayed_readings_cannot_restore_a_stale_trigger() {
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        let stalled = Instant::now() - Duration::from_secs(3);
+        let reading = |at| {
+            Some(Reading {
+                at,
+                sample: Some(sample),
+            })
+        };
+        let mut last = None;
+        assert!(Reading::update(&mut last, reading(stalled)));
+        assert!(last.as_ref().unwrap().sample.is_none());
+        assert!(!Reading::update(&mut last, None));
+        assert!(Reading::update(&mut last, reading(Instant::now())));
+        let current = last.as_mut().unwrap();
+        assert!(
+            current
+                .fresh()
+                .unwrap()
+                .score(&Settings::default())
+                .triggered
+        );
+        current.at = stalled;
+        assert!(current.fresh().is_none());
+        assert!(Reading::update(&mut last, None));
+        assert!(last.unwrap().sample.is_none());
     }
 }
