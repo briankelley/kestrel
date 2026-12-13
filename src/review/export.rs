@@ -232,7 +232,7 @@ impl Request {
         let config = self.config_path.canonicalize().map_err(|_| PRIVATE)?;
         let parent = config.parent().ok_or(PRIVATE)?;
         // A loose cameras.toml need not prevent saving in a sibling folder.
-        // Keep dedicated configuration trees and both private sidecars off limits.
+        // Keep dedicated configuration trees and private sidecars off limits.
         let dedicated = parent.file_name().is_some_and(|name| {
             [".config", "config", "kestrel", ".kestrel", ".secrets"]
                 .iter()
@@ -245,7 +245,7 @@ impl Request {
         {
             return Err(PRIVATE);
         }
-        for suffix in [".motion-zones", ".web-access"] {
+        for suffix in [".motion-zones", ".web-access", ".web-keys"] {
             let mut sidecar = config.as_os_str().to_owned();
             sidecar.push(suffix);
             if path.starts_with(sidecar) {

@@ -4,6 +4,7 @@
 /cameras.toml
 *.motion-zones/
 *.web-access/
+*.web-keys/
 /recordings/
 /screenshots/
 *.db*

@@ -4,7 +4,19 @@ The optional Rust companion serves a camera wall, motion events and a zone edito
 
 ## Give someone access
 
-Use the same private camera configuration as the recorder. In these examples, `gate` and `garage` are camera IDs. Replace them with the IDs from your configuration. Use a separate account per person and put each generated key in a new private file outside the repository.
+Use the same private camera configuration as the recorder. Give each person a separate account and keep all keys outside the repository.
+
+### From the desktop
+
+Press **W** in the viewer or open the recorder panel and choose **Web access**. Choose **New account**, enter a name, then check the cameras that person can use. **Live** grants previews and current activity. **Events** includes downloads. **Zones** allows changes to motion detection and requires Live for the same camera. Every box starts unchecked.
+
+Choose **Create account**. The viewer displays the path of a new private key file. **Open key folder** takes you to the directory beside your configuration, such as `cameras.toml.web-keys/`. Share the key privately. The viewer does not display its contents. Start or restart `kestrel-web` separately to load the new account.
+
+Select an existing account to see its grants. Use **Revoke…** and confirm with **Revoke access** to stop new requests. Revocation leaves key files in place. Remove your saved copy when you no longer need it. To change permissions, revoke and create a new key. The desktop account manager is unavailable in sample mode.
+
+### From a terminal
+
+In these examples, `gate` and `garage` are camera IDs. Replace them with the IDs from your configuration.
 
 ```sh
 install -d -m 700 "$HOME/.config/kestrel/keys"

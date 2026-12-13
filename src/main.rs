@@ -1,6 +1,7 @@
 use kestrel_wall::model;
 mod monitor;
 mod review;
+mod sharing;
 mod video;
 mod wall;
 mod widgets;
@@ -151,6 +152,10 @@ fn main() -> anyhow::Result<()> {
             .connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
         Rc::new(RefCell::new(panel))
     };
+    let sharing = (!samples).then(|| sharing::Sharing::new(&window, path.clone(), cfg.clone()));
+    if let Some(panel) = sharing.clone() {
+        monitor.borrow().connect_web(move || panel.show());
+    }
     let clock_rule = divider();
     top.add(&clock_rule);
     let clock = label("", "clock");
@@ -344,6 +349,13 @@ fn main() -> anyhow::Result<()> {
             if !wa.editing() && matches!(k, key::a | key::A | key::i | key::I) {
                 m.show(matches!(k, key::i | key::I));
                 return glib::Propagation::Stop;
+            }
+            if !wa.editing() && matches!(k, key::w | key::W) && !ctrl {
+                if let Some(panel) = &sharing {
+                    m.close();
+                    panel.show();
+                    return glib::Propagation::Stop;
+                }
             }
             if m.visible() {
                 if k == key::Escape {

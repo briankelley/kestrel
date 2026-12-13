@@ -42,6 +42,9 @@ pub fn icon(name: &str, size: i32) -> Image {
         "zones" => "M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6M8 8h8v8H8Z",
         "minus" => "M3 3h18v18H3zM7 12h10",
         "undo" => "M9 4L3 10l6 6M3 10h10a7 7 0 0 1 7 7v2",
+        "globe" => {
+            "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2a16 16 0 0 1 0 20 16 16 0 0 1 0-20"
+        }
         "swap" => "M3 7h17m-5-5 5 5-5 5M21 17H4m5-5-5 5 5 5",
         "save" => "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
         "clear" => "M3 6h18M6 6l1 15h10l1-15M9 6V3h6v3M10 10v7M14 10v7",

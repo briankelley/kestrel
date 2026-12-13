@@ -16,6 +16,7 @@ def allowed_path(path):
         lower.startswith(("screenshots/", "recordings/", ".secrets/"))
         or ".motion-zones/" in lower
         or ".web-access/" in lower
+        or ".web-keys/" in lower
         or name in {"cameras.toml", "hosts.yml", "id_rsa", "id_ed25519", ".git-credentials"}
         or name.startswith(".env")
         or re.search(r"\.(mp4|mkv|webm|png|jpe?g|webp|gif|pcap|part|db|sqlite3?|pem|key|p12|env|log)([-.].*)?$", name)

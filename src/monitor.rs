@@ -26,6 +26,7 @@ struct Row {
 pub struct Monitor {
     pub button: Button,
     panel: Popover,
+    web: Button,
     summary: Label,
     capacity: Label,
     stack: gtk::Stack,
@@ -170,6 +171,11 @@ impl Monitor {
         }
         stack.add_named(&streams.view, "streams");
         spacer(&heading);
+        let web = crate::widgets::button("globe", "Web access", "Manage local web accounts  (W)");
+        web.set_can_focus(true);
+        if !samples {
+            heading.add(&web);
+        }
         let close = button_close();
         heading.add(&close);
         body.add(&heading);
@@ -280,6 +286,7 @@ impl Monitor {
         Self {
             button,
             panel,
+            web,
             summary,
             capacity,
             stack,
@@ -290,6 +297,16 @@ impl Monitor {
             snapshot: None,
             last_update: std::time::Instant::now(),
         }
+    }
+
+    pub fn connect_web(&self, open: impl Fn() + 'static) {
+        let panel = self.panel.downgrade();
+        self.web.connect_clicked(move |_| {
+            if let Some(panel) = panel.upgrade() {
+                panel.popdown();
+            }
+            open();
+        });
     }
 
     pub fn connect_view(&self, open: impl Fn(usize) + 'static) {

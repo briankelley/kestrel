@@ -51,6 +51,7 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | L, R, E | Wall, Recordings, Events |
 | A | Open recorder status and choose motion alerts |
 | I | Check live frame size, decoder and displayed frame rate |
+| W | Manage local browser accounts and camera permissions |
 | F5 | Refresh Events or Recordings |
 | Ctrl+S | Save a copy of the selected result, or save zones in the editor |
 | Left / Right | Change focused camera or seek ten seconds |
