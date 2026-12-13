@@ -2,6 +2,7 @@
 /.env*
 /*.toml.local
 /cameras.toml
+*.motion-zones/
 /recordings/
 /screenshots/
 *.db*

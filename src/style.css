@@ -42,3 +42,12 @@ scale highlight { background:#60e1ac;}
 scale slider {background:#e2fff4;border:1px solid #5be0aa;min-width:12px;min-height:12px;}
 .sampledot { color:#f1bd7c; font-size:10px; }
 .pager { padding:5px 12px; background:#15191f; border-top:1px solid #292f37; }
+.zone-panel { background:#15191f; border-left:1px solid #303842; padding:19px 20px; min-width:265px; }
+.zone-camera { color:#81ebc1; font-weight:600; font-size:15px; }
+.zone-copy { color:#b2becb; font-size:14px; }
+.zone-warning { color:#ffb674; font-size:13px; }
+.zone-panel button.active { color:#81ebc1; background:#193a32; border-color:#378d73; }
+.zone-panel button.ignore.active { color:#ffae92; background:#402822; border-color:#9f594b; }
+button.primary { color:#e9fff6; background:#126249; border-color:#2f916f; }
+button.primary:hover { background:#19785a; }
+button.primary:disabled { color:#839689; background:#263c35; border-color:#344a42; }

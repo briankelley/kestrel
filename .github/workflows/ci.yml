@@ -52,6 +52,7 @@ jobs:
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d /dev/shm/kestrel.XXXXXXXX)"
           /usr/bin/python3 tools/demo.py --test-motion
+          /usr/bin/python3 tools/demo.py --test-zones
 
   repository:
     runs-on: ubuntu-24.04

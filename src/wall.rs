@@ -1,4 +1,4 @@
-use crate::{model::*, video::*, widgets::*, Screen, ScreenMode};
+use crate::{model::*, video::*, widgets::*, zone_editor::Editor, Screen, ScreenMode};
 use gtk::{gdk, prelude::*, Align, Box as BoxUi, Button, Label};
 use std::{
     cell::{Cell, RefCell},
@@ -33,6 +33,9 @@ pub struct Wall {
     pub layout_button: Button,
     pub nav: BoxUi,
     pub focus: Cell<Option<usize>>,
+    pub editor: Rc<Editor>,
+    config_path: PathBuf,
+    previous: Cell<Option<usize>>,
     screen: Rc<Screen>,
     cfg: Rc<Config>,
     grid: gtk::Grid,
@@ -42,14 +45,24 @@ pub struct Wall {
     labels: Cell<bool>,
 }
 impl Wall {
-    pub fn new(cfg: Rc<Config>, samples: Vec<PathBuf>, screen: Rc<Screen>) -> Rc<Self> {
-        let view = col(0);
+    pub fn new(
+        cfg: Rc<Config>,
+        samples: Vec<PathBuf>,
+        screen: Rc<Screen>,
+        config_path: PathBuf,
+    ) -> Rc<Self> {
+        let view = row(0);
+        let editor = Editor::new(!samples.is_empty(), cfg.motion_only);
+        let preview = gtk::Overlay::new();
         let grid = gtk::Grid::new();
         grid.set_column_homogeneous(true);
         grid.set_row_homogeneous(true);
         grid.set_column_spacing(3);
         grid.set_row_spacing(3);
-        view.pack_start(&grid, true, true, 0);
+        preview.add(&grid);
+        preview.add_overlay(&editor.surface);
+        view.pack_start(&preview, true, true, 0);
+        view.pack_start(&editor.panel, false, false, 0);
         let status = label(
             if samples.is_empty() {
                 "Connecting"
@@ -64,7 +77,8 @@ impl Wall {
         let prev = button("left", "", "Previous camera  (←)");
         let back = button("back", "All cameras", "Back to all cameras  (Esc)");
         let next = button("right", "", "Next camera  (→)");
-        for b in [&prev, &back, &next] {
+        let zones = button("zones", "Motion zones", "Edit detection areas  (Z)");
+        for b in [&prev, &back, &next, &zones] {
             nav.add(b);
         }
         let layout_button = button(
@@ -148,6 +162,9 @@ impl Wall {
         let app = Rc::new(Self {
             view,
             grid,
+            editor,
+            config_path,
+            previous: Cell::new(None),
             tiles: RefCell::new(tiles),
             focus: Cell::new(None),
             screen,
@@ -175,7 +192,8 @@ impl Wall {
                             app.screen.set(ScreenMode::Camera);
                         }
                         1 if app.focus.get().is_none() => app.select(Some(i)),
-                        1 | 3 => app.select(None),
+                        1 => app.select(None),
+                        3 => app.edit(i),
                         _ => {}
                     }
                 }
@@ -193,6 +211,22 @@ impl Wall {
                     app.zoom(i, steps, e.position());
                 }
                 glib::Propagation::Stop
+            });
+        }
+        let a = Rc::downgrade(&app);
+        zones.connect_clicked(move |_| {
+            if let Some(app) = a.upgrade() {
+                if let Some(i) = app.focus.get() {
+                    app.edit(i);
+                }
+            }
+        });
+        for (button, save) in [(&app.editor.save, true), (&app.editor.cancel, false)] {
+            let a = Rc::downgrade(&app);
+            button.connect_clicked(move |_| {
+                if let Some(app) = a.upgrade() {
+                    app.finish_edit(save);
+                }
             });
         }
         for (b, delta) in [(prev, -1), (back, 0), (next, 1)] {
@@ -215,6 +249,44 @@ impl Wall {
         });
         app
     }
+
+    pub fn editing(&self) -> bool {
+        self.editor.panel.is_visible()
+    }
+
+    pub fn edit(&self, i: usize) {
+        if self.editing() || i >= self.cfg.camera.len() {
+            return;
+        }
+        self.previous.set(self.focus.get());
+        self.select(Some(i));
+        self.nav.hide();
+        let cam = &self.cfg.camera[i];
+        let tile = &mut self.tiles.borrow_mut()[i];
+        tile.badge.hide();
+        if let Some(feed) = &mut tile.feed {
+            feed.editing(true);
+        }
+        self.editor.open(
+            &cam.name,
+            kestrel_wall::zones::settings_path(&self.config_path, &cam.id),
+        );
+    }
+
+    pub fn finish_edit(&self, save: bool) {
+        if !self.editing() || (save && (!self.editor.save.is_sensitive() || !self.editor.commit()))
+        {
+            return;
+        }
+        if let Some(i) = self.focus.get() {
+            if let Some(feed) = &mut self.tiles.borrow_mut()[i].feed {
+                feed.editing(false);
+            }
+        }
+        self.editor.close();
+        self.select(self.previous.take());
+    }
+
     fn zoom(&self, i: usize, steps: f64, pointer: (f64, f64)) {
         let mut tiles = self.tiles.borrow_mut();
         let tile = &mut tiles[i];
@@ -229,7 +301,7 @@ impl Wall {
         }
     }
     pub fn select(&self, focus: Option<usize>) {
-        if focus.is_some_and(|i| i >= self.cfg.camera.len()) {
+        if self.editing() || focus.is_some_and(|i| i >= self.cfg.camera.len()) {
             return;
         }
         self.focus.set(focus);
@@ -320,6 +392,8 @@ impl Wall {
         let mut hw = 0;
         // Yield to GTK between GL context creations so the window stays interactive.
         let mut started = false;
+        let editing = self.editing().then(|| self.focus.get()).flatten();
+        let mut aspect = None;
         let mut tiles = self.tiles.borrow_mut();
         for (i, t) in tiles.iter_mut().enumerate() {
             if t.blocked {
@@ -330,6 +404,9 @@ impl Wall {
                 let cam = &self.cfg.camera[i];
                 match Feed::new(&self.cfg, cam, t.sample.as_deref(), true) {
                     Ok(mut feed) => {
+                        if editing == Some(i) {
+                            feed.editing(true);
+                        }
                         t.name.set_text(&cam.name);
                         t.holder.pack_start(&feed.widget, true, true, 0);
                         feed.widget.show();
@@ -362,7 +439,10 @@ impl Wall {
                         hw += 1;
                     }
                     t.waiting.hide();
-                    t.badge.set_visible(self.labels.get());
+                    if editing == Some(i) {
+                        aspect = feed.aspect();
+                    }
+                    t.badge.set_visible(self.labels.get() && editing != Some(i));
                 }
                 Health::Unauthorized => {
                     t.blocked = true;
@@ -396,6 +476,9 @@ impl Wall {
                     t.badge.hide();
                 }
             }
+        }
+        if editing.is_some() {
+            self.editor.set_aspect(aspect);
         }
         let status = format!(
             "{online} / {} {}",

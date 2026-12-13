@@ -3,6 +3,7 @@ mod review;
 mod video;
 mod wall;
 mod widgets;
+mod zone_editor;
 mod zoom;
 use gtk::{gdk, prelude::*};
 use model::{Archive, Config};
@@ -10,7 +11,7 @@ use std::{cell::Cell, rc::Rc};
 use wall::Wall;
 use widgets::*;
 
-const WALL_HINTS: &str = "Click a camera for full screen     /     Scroll to zoom     /     H  Labels     /     Esc  Back";
+const WALL_HINTS: &str = "Click for full screen     /     Scroll to zoom     /     Right-click for motion zones     /     Esc  Back";
 
 #[derive(Clone, Copy, PartialEq)]
 enum ScreenMode {
@@ -122,7 +123,7 @@ fn main() -> anyhow::Result<()> {
         button: full.clone(),
         mode: Cell::new(ScreenMode::Window),
     });
-    let wall = Wall::new(cfg.clone(), clips, screen.clone());
+    let wall = Wall::new(cfg.clone(), clips, screen.clone(), path.clone());
     spacer(&top);
     top.add(&wall.nav);
     top.add(&wall.layout_button);
@@ -155,15 +156,29 @@ fn main() -> anyhow::Result<()> {
     bottom.add(&wall.mode);
     spacer(&bottom);
     let hints = label(WALL_HINTS, "foot");
+    {
+        let hints = hints.clone();
+        wall.editor.panel.connect_visible_notify(move |panel| {
+            tabs.set_sensitive(!panel.is_visible());
+            hints.set_text(if panel.is_visible() {
+                "Drag to draw     /     Right-click to remove     /     Ctrl+Z  Undo     /     Esc  Cancel"
+            } else { WALL_HINTS });
+        });
+    }
     bottom.add(&hints);
     root.pack_end(&bottom, false, false, 0);
     let toggle = {
         let screen = screen.clone();
         let wall = wall.clone();
-        Rc::new(move || match screen.mode.get() {
-            ScreenMode::Window => screen.set(ScreenMode::Full),
-            ScreenMode::Full => screen.set(ScreenMode::Window),
-            ScreenMode::Camera => wall.select(None),
+        Rc::new(move || {
+            if wall.editing() && screen.mode.get() == ScreenMode::Camera {
+                wall.finish_edit(false);
+            }
+            match screen.mode.get() {
+                ScreenMode::Window => screen.set(ScreenMode::Full),
+                ScreenMode::Full => screen.set(ScreenMode::Window),
+                ScreenMode::Camera => wall.select(None),
+            }
         })
     };
     let t = toggle.clone();
@@ -221,6 +236,18 @@ fn main() -> anyhow::Result<()> {
         use gdk::keys::constants as key;
         let k = e.keyval();
         let rev = if lib.open.get() { &lib } else { &rev };
+        if wa.editing() {
+            let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
+            match k {
+                key::Escape => wa.finish_edit(false),
+                key::s | key::S if ctrl => wa.finish_edit(true),
+                key::z | key::Z if ctrl => wa.editor.undo(),
+                key::q | key::Q if ctrl => win.close(),
+                key::F11 => toggle(),
+                _ => {}
+            }
+            return glib::Propagation::Stop;
+        }
         match k {
             key::F11 => toggle(),
             key::Escape if screen.mode.get() != ScreenMode::Window => toggle(),
@@ -236,6 +263,7 @@ fn main() -> anyhow::Result<()> {
                 wa.toggle_layout();
             }
             key::h | key::H => wa.toggle_labels(),
+            key::z | key::Z if !rev.open.get() => wa.edit(wa.focus.get().unwrap_or(0)),
             key::space if rev.open.get() => rev.toggle(),
             key::Left if rev.open.get() => rev.jump(-10.),
             key::Right if rev.open.get() => rev.jump(10.),

@@ -38,11 +38,24 @@ pub struct Feed {
 struct ZoomState {
     zoom: Zoom,
     input: Option<(i32, i32)>,
+    editing: bool,
 }
 
 impl ZoomState {
+    fn editing(&mut self, filter: &gst::Element, hw: bool, editing: bool) {
+        if self.editing != editing {
+            self.editing = editing;
+            self.apply(filter, hw);
+        }
+    }
+
     fn apply(&self, filter: &gst::Element, hw: bool) {
-        let zoom = &self.zoom;
+        let full_frame = Zoom::default();
+        let zoom = if self.editing {
+            &full_frame
+        } else {
+            &self.zoom
+        };
         if hw {
             let scale = zoom.scale() as f32;
             let (x, y) = zoom.translation();
@@ -104,7 +117,7 @@ fn watch_software_crop(filter: &gst::Element, state: Arc<Mutex<ZoomState>>) -> R
                 if let (Ok(w), Ok(h)) = (video.get::<i32>("width"), video.get::<i32>("height")) {
                     if state.input != Some((w, h)) {
                         state.input = Some((w, h));
-                        if state.zoom.scale() > 1. {
+                        if !state.editing && state.zoom.scale() > 1. {
                             state.apply(&filter, false);
                         }
                     }
@@ -211,6 +224,13 @@ impl Feed {
         Some(aspect)
     }
 
+    /// Editing uses the whole picture without losing the operator's zoom.
+    pub fn editing(&mut self, editing: bool) {
+        if let (Some(filter), Ok(mut state)) = (&self.transform, self.zoom.lock()) {
+            state.editing(filter, self.hw, editing);
+        }
+    }
+
     pub fn zoom(&mut self, steps: f64, pointer: (f64, f64)) -> Option<f64> {
         let filter = self.transform.as_ref()?;
         let aspect = self.aspect()?;
@@ -219,7 +239,7 @@ impl Feed {
             self.widget.allocated_height(),
         );
         let mut state = self.zoom.lock().ok()?;
-        if !state.zoom.scroll(steps, anchor(pointer, size, aspect)) {
+        if state.editing || !state.zoom.scroll(steps, anchor(pointer, size, aspect)) {
             return None;
         }
         state.apply(filter, self.hw);
@@ -353,7 +373,13 @@ mod tests {
         };
         let result = check((160, 120)).and_then(|()| {
             resize(128, 96);
-            check((32, 24))
+            check((32, 24))?;
+            state.lock().unwrap().editing(&filter, false, true);
+            check((128, 96))?;
+            resize(480, 320);
+            check((480, 320))?;
+            state.lock().unwrap().editing(&filter, false, false);
+            check((120, 80))
         });
         pipeline.set_state(gst::State::Null)?;
         result

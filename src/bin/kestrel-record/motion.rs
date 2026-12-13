@@ -3,6 +3,7 @@
 use super::Camera;
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
+use kestrel_wall::zones::{self, Settings};
 use nix::sys::statfs::{statfs, TMPFS_MAGIC};
 use rusqlite::Connection;
 use std::{
@@ -15,17 +16,49 @@ use std::{
 
 const BEFORE: f64 = 5.;
 const AFTER: f64 = 10.;
-const PIXELS: usize = 160 * 90;
+const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
 
-#[derive(Default)]
 struct Detector {
     previous: Vec<u8>,
     changed: bool,
     hits: VecDeque<f64>,
     last_frame: Option<Instant>,
+    settings: Settings,
+    mask: Vec<bool>,
+    threshold: usize,
+}
+
+impl Default for Detector {
+    fn default() -> Self {
+        let settings = Settings::default();
+        Self {
+            previous: Vec::new(),
+            changed: false,
+            hits: VecDeque::new(),
+            last_frame: None,
+            mask: vec![true; PIXELS],
+            threshold: settings.threshold(),
+            settings,
+        }
+    }
 }
 
 impl Detector {
+    fn configure(&mut self, settings: Settings) {
+        if settings == self.settings {
+            return;
+        }
+        self.mask = settings.mask();
+        let active = self.mask.iter().filter(|&&on| on).count();
+        // Very small zones must be able to trigger. Keep the previous threshold
+        // for ordinary coverage and cap it at a quarter of the watched pixels.
+        self.threshold = settings.threshold().min(active.div_ceil(4).max(1));
+        self.settings = settings;
+        self.changed = false;
+        self.previous.clear();
+        // Preserve earlier hits so editing a zone cannot truncate an event.
+    }
+
     // Use the pipeline's running time, like splitmuxsink's fragment messages.
     // Wall-clock jumps and decode latency must not shift hits to a different clip.
     fn observe_buffer(&mut self, pad: &gst::Pad, buf: &gst::BufferRef) -> Option<()> {
@@ -48,9 +81,11 @@ impl Detector {
             .previous
             .iter()
             .zip(frame)
-            .filter(|(a, b)| a.abs_diff(**b) >= 24)
+            .zip(&self.mask)
+            .filter(|((a, b), enabled)| **enabled && a.abs_diff(**b) >= 24)
+            .take(self.threshold)
             .count();
-        let changed = count >= 35;
+        let changed = count == self.threshold;
         if changed && self.changed {
             self.hits.push_back(time);
             if self.hits.len() > 2048 {
@@ -94,6 +129,7 @@ pub(super) struct Motion {
     output: PathBuf,
     detector: Arc<Mutex<Detector>>,
     waiting: VecDeque<(Instant, f64, Segment)>,
+    invalid_settings: bool,
 }
 
 impl Motion {
@@ -122,7 +158,28 @@ impl Motion {
             output: output.to_owned(),
             detector,
             waiting: VecDeque::new(),
+            invalid_settings: false,
         })
+    }
+
+    pub fn reload(&mut self, config: &Path, cam: &Camera) {
+        match zones::load(&zones::settings_path(config, &cam.id)) {
+            Ok(settings) => {
+                if let Ok(mut d) = self.detector.lock() {
+                    d.configure(settings);
+                }
+                self.invalid_settings = false;
+            }
+            Err(_) => {
+                if !self.invalid_settings {
+                    eprintln!(
+                        "{}: invalid motion zones, keeping previous settings",
+                        cam.id
+                    );
+                }
+                self.invalid_settings = true;
+            }
+        }
     }
 
     pub fn push(&mut self, start: f64, segment: Segment) {
@@ -158,6 +215,43 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusion_wins_and_edits_keep_prior_hits() {
+        let mut d = Detector::default();
+        let top = zones::Zone {
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 0.5,
+            exclude: false,
+        };
+        d.configure(Settings {
+            zones: vec![
+                top.clone(),
+                zones::Zone {
+                    w: 0.5,
+                    exclude: true,
+                    ..top
+                },
+            ],
+            ..Default::default()
+        });
+        let mut frame = vec![0; PIXELS];
+        for i in 0..3 {
+            frame[..80].fill(if i == 1 { 255 } else { 0 });
+            frame[PIXELS / 2..].fill(if i == 1 { 255 } else { 0 });
+            d.observe(&frame, i as f64);
+        }
+        assert!(d.hits.is_empty());
+        frame[80..160].fill(255);
+        d.observe(&frame, 3.);
+        frame[80..160].fill(0);
+        d.observe(&frame, 4.);
+        d.configure(Settings::default());
+        assert_eq!(d.hits, [4.]);
+        assert!(!d.changed);
+    }
 
     #[test]
     fn movement_uses_running_time_even_with_a_nonzero_pts_origin() {

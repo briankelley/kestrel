@@ -43,6 +43,7 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | --- | --- |
 | Click a tile | Open that camera full screen or return to the grid |
 | Scroll up / down | Zoom the camera under the pointer in or out (1× to 8×) |
+| Right-click a tile, or Z | Draw motion zones on that camera (Z uses the focused or first camera) |
 | 1–9, 0 | Focus cameras 1–10 |
 | G | Switch between two ten-camera layouts |
 | H | Show or hide camera labels |
@@ -80,6 +81,16 @@ retention_hours = 72
 
 The recorder samples three small grayscale frames per second from the same RTSP connection. Repeated pixel changes trigger recording. It keeps the complete segments that overlap five seconds before and ten seconds after detected motion. Adjacent segments appear as one result in **Events**. Reopen Events to refresh. If a Frigate snapshot is also configured, use the source selector to switch archives.
 
+### Draw motion zones
+
+Right-click a camera or choose **Motion zones** on a focused camera. The editor temporarily restores the full picture on the existing video feed. Drag to draw a green **Watch** rectangle. Add as many as needed to cover a driveway or walkway. Choose **Ignore** and draw over trees or traffic. Ignored areas take priority. With no Watch rectangles, Kestrel monitors the whole frame except the areas you ignore.
+
+Right-click a rectangle to remove it. **Ctrl+Z** undoes the last zone edit. Higher sensitivity requires fewer changed pixels. **Save zones** or **Ctrl+S** applies the settings to Kestrel's motion recorder within a few seconds. **Esc** cancels and restores the previous zoom. Sample mode lets you practice without saving. Zones only affect motion triggers. They never crop or obscure saved video or change camera settings.
+
+Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
+
+### Storage and recovery
+
 Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder finishes journaled writes and deletions when it starts in motion mode. In-memory footage and unfinished copies may be lost.
 
 Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
@@ -109,8 +120,9 @@ cargo test --locked
 cargo build --locked
 /usr/bin/python3 tools/demo.py --test-recorder
 /usr/bin/python3 tools/demo.py --test-motion
+/usr/bin/python3 tools/demo.py --test-zones
 ```
 
-The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop. The motion check uses eight moving and two still sources and verifies that the still sources leave no recordings.
+The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop. The motion check uses eight moving and two still sources and verifies that the still sources leave no recordings. The zone check isolates moving pixels to one half of each frame and verifies that saved settings take effect without reconnecting.
 
 [MIT license](LICENSE)

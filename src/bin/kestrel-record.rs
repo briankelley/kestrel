@@ -380,7 +380,8 @@ fn main() -> Result<()> {
     let mut exit = None;
     let mut reason: Option<anyhow::Error> = None;
     while exit.is_none_or(|t| Instant::now() < t) {
-        if !stop.load(Ordering::Relaxed) && Instant::now() >= check {
+        let refresh = !stop.load(Ordering::Relaxed) && Instant::now() >= check;
+        if refresh {
             if let Err(error) = store.verify(&cfg).and_then(|_| {
                 if cfg.motion_only {
                     ensure!(
@@ -410,7 +411,9 @@ fn main() -> Result<()> {
             if s.denied {
                 continue;
             }
-            if s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry {
+            let connecting =
+                s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
+            if connecting {
                 match Capture::connect(&cfg, &s.cam, &store.media) {
                     Ok(feed) => s.feed = Some(feed),
                     Err(error) => {
@@ -422,6 +425,11 @@ fn main() -> Result<()> {
                 }
             }
             let Some(f) = &mut s.feed else { continue };
+            if refresh || connecting {
+                if let Some(motion) = &mut f.motion {
+                    motion.reload(&path, &s.cam);
+                }
+            }
             let state = match f.poll(&db, &s.cam) {
                 Ok(state) => state,
                 Err(error) => {
