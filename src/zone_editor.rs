@@ -90,9 +90,7 @@ impl Draft {
 
     fn save(&mut self) -> anyhow::Result<SaveOutcome> {
         anyhow::ensure!(!self.invalid_file, "Invalid motion settings file");
-        if self.outcome == Some(SaveOutcome::Conflict) {
-            return Ok(SaveOutcome::Conflict);
-        }
+        anyhow::ensure!(self.drag.is_none(), "Finish drawing the zone first");
         let outcome = zones::save_checked(&self.path, &self.original, &self.settings)?;
         self.outcome = Some(outcome);
         if outcome == SaveOutcome::VisibleNotSynced {
@@ -402,7 +400,7 @@ impl Editor {
 
     pub fn commit(&self) -> bool {
         let mut d = self.draft.borrow_mut();
-        if self.sample || d.invalid_file {
+        if self.sample || d.invalid_file || d.drag.is_some() {
             return false;
         }
         if let Err(error) = d.settings.validate() {
@@ -488,8 +486,6 @@ impl Editor {
         self.clear.set_sensitive(!zones.is_empty());
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
-        } else if d.outcome == Some(SaveOutcome::Conflict) {
-            "Settings changed or another save is in progress. Nothing was written. Reopen Motion zones to reload."
         } else if self.aspect.get().is_none() {
             "Waiting for the camera image…"
         } else if coverage == 0. {
@@ -497,10 +493,12 @@ impl Editor {
         } else {
             ""
         };
-        self.feedback.set_text(if warning.is_empty() && d.outcome == Some(SaveOutcome::VisibleNotSynced) {
-            "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry."
-        } else {
-            warning
+        self.feedback.set_text(match (warning, d.outcome) {
+            ("", Some(SaveOutcome::VisibleNotSynced)) =>
+                "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry.",
+            ("", Some(SaveOutcome::Conflict)) =>
+                "Another save is in progress or the settings changed. Try Save again. If this persists, reopen Motion zones to reload.",
+            _ => warning
         });
         self.feedback.set_visible(!self.feedback.text().is_empty());
         self.save
@@ -631,6 +629,26 @@ mod tests {
         draft.drag = Some(((0., 0.), (0.0001, 0.0001)));
         assert!(draft.preview(false).zones.is_empty());
     }
+    #[test]
+    fn a_busy_save_preserves_the_draft_and_can_be_retried() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("zones/gate.toml");
+        let mut draft = Draft::load(path.clone());
+        assert_eq!(draft.save()?, SaveOutcome::Saved);
+        draft.settings.sensitivity = 79;
+        draft.drag = Some(((0., 0.), (0.7, 0.7)));
+        assert!(draft.save().is_err());
+        draft.drag = None;
+        let lock = std::fs::File::open(path.parent().unwrap())?;
+        lock.lock()?;
+        assert_eq!(draft.save()?, SaveOutcome::Conflict);
+        assert_eq!(zones::load(&path)?, draft.original);
+        drop(lock);
+        assert_eq!(draft.save()?, SaveOutcome::Saved);
+        assert_eq!(zones::load(&path)?.sensitivity, 79);
+        Ok(())
+    }
+
     #[test]
     fn old_drafts_cannot_replace_changes_from_another_editor() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
