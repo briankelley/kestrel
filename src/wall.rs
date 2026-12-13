@@ -549,7 +549,11 @@ impl Wall {
             });
         }
         let mode = if tiles.iter().any(|t| t.blocked) {
-            "Check camera login"
+            if self.sample {
+                "Some cameras have no sample"
+            } else {
+                "Check camera login"
+            }
         } else if online == 0 {
             if self.sample {
                 "Loading recordings"

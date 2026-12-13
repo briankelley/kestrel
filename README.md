@@ -51,7 +51,8 @@ Zoom follows the pointer in both the grid and full screen. Each camera keeps its
 | A | Open recorder status and choose motion alerts |
 | F5 | Refresh Events or Recordings |
 | Left / Right | Change focused camera or seek ten seconds |
-| Space | Pause or resume playback |
+| Click the recording or press Space | Pause or resume playback |
+| Scroll on a recording | Zoom into the video, even while paused. Click the zoom level to reset |
 | F11, Esc | Toggle full screen, exit full screen or go back |
 | Ctrl+Q | Close the viewer |
 
@@ -85,6 +86,8 @@ The recorder samples three small grayscale frames per second from the same RTSP 
 
 Open **Events** or **Recordings** from a focused live camera to see that camera’s latest footage. Return with **Live** or **Esc** to keep the camera and zoom. If the history view is full screen, **Esc** first exits full screen. The recorder panel also has a **Clips** button for each camera. A camera filter applies before the 5,000-result limit, so busier cameras cannot crowd out a quieter one.
 
+Use **Refresh** or **F5** to pick up new clips in a growing recording. The player keeps your position, zoom and pause state while that part of the recording remains available. Switching to Live and back remembers the selected result for this session.
+
 ### Draw motion zones
 
 Right-click a camera or choose **Motion zones** on a focused camera. The editor temporarily restores the full picture on the existing video feed. Drag to draw a green **Watch** rectangle. Add as many as needed to cover a driveway or walkway. Choose **Ignore** and draw over trees or traffic. Ignored areas take priority. With no Watch rectangles, Kestrel monitors the whole frame except the areas you ignore.
@@ -106,6 +109,8 @@ Select **Alert** next to a camera to highlight its label and the bell for eight 
 Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder finishes journaled writes and deletions when it starts in motion mode. In-memory footage and unfinished copies may be lost.
 
 Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+
+Use a local Linux filesystem with atomic no-overwrite renames. Leave the recorder’s private `.kestrel-expiring` directory in place. It holds files while the recorder verifies them before deletion. If a file or index entry conflicts with the journal, the recorder preserves the disputed files and reports the conflict in the `motion_disputes` table. Persistent I/O failures can still lose clips waiting in memory.
 
 This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. There is no audio recording or object classification. A viewer and recorder running together each open a connection per camera.
 

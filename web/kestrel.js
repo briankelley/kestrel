@@ -246,6 +246,7 @@ function showWall(tile = null) {
   $("step").hidden = count < 2;
   $("focus-events").hidden = !tile?.camera.events;
   $("edit").hidden = !tile?.camera.zones;
+  $("edit").disabled = !tile?.bitmap;
   $("fullscreen").hidden = !document.fullscreenEnabled;
   for (const item of tiles) {
     item.button.hidden = Boolean(tile && item !== tile);
@@ -400,6 +401,7 @@ function stopPreview(tile) {
   tile.connectingSince = null;
   tile.bitmap?.close();
   tile.bitmap = null;
+  if (tile === focusTile) $("edit").disabled = true;
   tile.button.classList.remove("ready");
   tile.button.querySelector(".placeholder").textContent = "Connecting…";
   paint(tile);
@@ -433,6 +435,7 @@ async function poll(tile) {
   }
   tile.bitmap?.close();
   tile.bitmap = frame;
+  if (tile === focusTile) $("edit").disabled = !frame;
   tile.button.classList.toggle("ready", Boolean(frame));
   tile.button.querySelector(".placeholder").textContent = message;
   paint(tile);
