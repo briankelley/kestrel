@@ -22,7 +22,7 @@ mod store;
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -121,7 +121,40 @@ impl Fragment {
     }
 }
 
+// One lease per configured input. Capture, its EOS callback and its NULL
+// transition all keep a reference. A blocked teardown holds just this slot
+// and the store pins, even after the recorder's shutdown deadline.
+struct Session {
+    store: Arc<Store>,
+    _lock: Arc<store::StoreLock>,
+    failed: AtomicBool,
+}
+
+impl Session {
+    fn new(store: &Arc<Store>, lock: &Arc<store::StoreLock>) -> Arc<Self> {
+        Arc::new(Self {
+            store: store.clone(),
+            _lock: lock.clone(),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    fn reap(slot: &mut Option<Arc<Self>>) -> Result<bool> {
+        let Some(session) = slot else { return Ok(true) };
+        // Only the poller can create a new callback. Once it is the sole
+        // owner, both asynchronous operations have definitively returned.
+        let Some(done) = Arc::get_mut(session) else {
+            return Ok(false);
+        };
+        let failed = *done.failed.get_mut();
+        *slot = None;
+        ensure!(!failed, "Video pipeline failed to shut down");
+        Ok(true)
+    }
+}
+
 struct Capture {
+    session: Arc<Session>,
     pipeline: gst::Pipeline,
     index_root: PathBuf,
     motion: Option<motion::Motion>,
@@ -140,7 +173,15 @@ struct Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        // Even after the drain timeout, NULL can wait indefinitely on a
+        // sink's streaming thread. Never do this on the shared poller.
+        let session = self.session.clone();
+        session.failed.store(true, Ordering::Relaxed);
+        self.pipeline.call_async(move |pipeline| {
+            if pipeline.set_state(gst::State::Null).is_ok() {
+                session.failed.store(false, Ordering::Relaxed);
+            }
+        });
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,7 +210,12 @@ impl State {
     }
 }
 impl Capture {
-    fn connect(cfg: &Config, cam: &Camera, directory: &Path, settings: &Settings) -> Result<Self> {
+    fn connect(
+        cfg: &Config,
+        cam: &Camera,
+        session: Arc<Session>,
+        settings: &Settings,
+    ) -> Result<Self> {
         let source = stream::input(cam, true);
         let parse = match cam.codec.as_str() {
             "h264" => "h264parse",
@@ -196,16 +242,17 @@ impl Capture {
             cam,
         );
         stream::wait_for_keyframe(&pipe.by_name("parsed").context("Missing parser")?)?;
-        Self::start(pipe, cam, directory, settings)
+        Self::start(pipe, cam, session, settings)
     }
     fn start(
         pipe: gst::Pipeline,
         cam: &Camera,
-        directory: &Path,
+        session: Arc<Session>,
         settings: &Settings,
     ) -> Result<Self> {
         // Resolve the durable name once. A lazy unmount can make the name
         // unreachable while the open directory is still draining fragments.
+        let directory = &session.store.media;
         let index_root = directory.canonicalize()?;
         let stem = format!(
             "{}-{}",
@@ -246,6 +293,7 @@ impl Capture {
             })
             .context("Cannot monitor incoming video")?;
         let stream = Self {
+            session,
             pipeline: pipe,
             index_root,
             motion,
@@ -272,8 +320,10 @@ impl Capture {
         self.drain_until = Some(Instant::now() + DRAIN_TIMEOUT);
         // Send EOS downstream of the failed RTSP source. Neither a stalled input
         // nor another camera's muxer should block this thread.
-        self.ingress.call_async(|queue| {
+        let session = self.session.clone();
+        self.ingress.call_async(move |queue| {
             queue.send_event(gst::event::Eos::new());
+            drop(session);
         });
     }
     fn stalled(&self) -> bool {
@@ -443,6 +493,7 @@ struct Source {
     cam: Camera,
     zone_path: PathBuf,
     feed: Option<Capture>,
+    session: Option<Arc<Session>>,
     retry: Instant,
     mux_retry: Duration,
     denied: bool,
@@ -455,6 +506,7 @@ impl Source {
     fn status(&mut self) -> CameraStatus {
         let state = match &self.feed {
             _ if self.denied => CameraState::Denied,
+            None if self.session.is_some() && Instant::now() >= self.retry => CameraState::Stalled,
             None => CameraState::Retry,
             Some(f) if f.drain_until.is_some() => CameraState::Retry,
             Some(f) => {
@@ -549,6 +601,7 @@ fn main() -> Result<()> {
             cam: c.clone(),
             zone_path: zones::camera_path(&path, c),
             feed: None,
+            session: None,
             retry: Instant::now(),
             mux_retry: RETRY,
             denied: false,
@@ -602,6 +655,19 @@ fn main() -> Result<()> {
             }
         }
         for s in &mut sources {
+            if s.feed.is_none() {
+                match Session::reap(&mut s.session) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        reason.get_or_insert_with(|| {
+                            error.context(format!("{}: teardown failed", s.cam.id))
+                        });
+                        stop.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            }
             if s.denied {
                 continue;
             }
@@ -611,7 +677,9 @@ fn main() -> Result<()> {
                 s.reload();
             }
             if connecting {
-                match Capture::connect(&cfg, &s.cam, &store.media, &s.settings) {
+                let session = Session::new(&store, &lock);
+                s.session = Some(session.clone());
+                match Capture::connect(&cfg, &s.cam, session, &s.settings) {
                     Ok(feed) => s.feed = Some(feed),
                     Err(error) => {
                         reason =
@@ -664,7 +732,7 @@ fn main() -> Result<()> {
                     s.retry = Instant::now() + delay;
                     if exit.is_none() {
                         eprintln!(
-                            "{}: stream ended. Retrying in {} seconds.",
+                            "{}: stream ended. Retrying once cleanup finishes, in at least {} seconds.",
                             s.cam.id,
                             delay.as_secs()
                         );
@@ -697,18 +765,18 @@ fn main() -> Result<()> {
             });
             stop.store(true, Ordering::Relaxed);
             exit.get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
-            break;
         }
-        if exit.is_some() && sources.iter().all(|s| s.feed.is_none()) {
+        if exit.is_some() && sources.iter().all(|s| s.session.is_none()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if sources.iter().any(|s| s.feed.is_some()) {
+    if sources.iter().any(|s| s.session.is_some()) {
         reason.get_or_insert_with(|| {
             anyhow::anyhow!("Some streams did not finish within eight seconds.")
         });
     }
+    drop(sources);
     shutdown_result(reason, output.finish())
 }
 
@@ -726,6 +794,14 @@ fn shutdown_result(reason: Option<anyhow::Error>, drain: Result<()>) -> Result<(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+    use std::path::Path;
+
+    fn session(cfg: &Config, root: &Path) -> Result<Arc<Session>> {
+        let mut cfg = cfg.clone();
+        cfg.store = Some(root.join("store"));
+        let store = Arc::new(Store::open(&cfg, false)?);
+        Ok(Session::new(&store, &Arc::new(store.lock()?)))
+    }
 
     #[test]
     fn writer_timeout_does_not_hide_mount_loss() {
@@ -845,11 +921,92 @@ mod tests {
     }
 
     #[test]
+    fn blocked_sink_teardown_cannot_stall_peers_or_reopen_the_camera() -> Result<()> {
+        blocked_sink(false)?;
+        blocked_sink(true)
+    }
+
+    fn blocked_sink(shutdown_timeout: bool) -> Result<()> {
+        use std::sync::{mpsc, Mutex};
+
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let lease = session(&cfg, temp.path())?;
+        let store = lease.store.clone();
+        let peer = Session::new(&store, &lease._lock);
+        let mut slot = Some(lease.clone());
+        let pipe = gst::parse_launch(
+            "videotestsrc is-live=true ! video/x-raw,width=160,height=90,framerate=5/1 ! \
+             queue name=ingress ! filesink name=writer sync=false async=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let weak = pipe.downgrade();
+        let (blocked, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        pipe.by_name("writer")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                // Hold a real streaming thread until the peer finishes.
+                // Bound even the failing path if NULL ever becomes synchronous.
+                let _ = blocked.send(());
+                if let Ok(wait) = wait.lock() {
+                    let _ = wait.recv_timeout(Duration::from_secs(8));
+                }
+                gst::PadProbeReturn::Remove
+            })
+            .context("Missing test probe")?;
+        let mut capture = Capture::start(pipe, &cfg.camera[0], lease, &Settings::default())?;
+        entered.recv_timeout(Duration::from_secs(3))?;
+        let output = Output::Direct(Connection::open_in_memory()?, Default::default());
+        capture.mux.progress = Some(Instant::now() - MUX_TIMEOUT);
+        assert_eq!(capture.poll(&output, &cfg.camera[0])?, State::Running);
+        assert!(capture.mux.timed_out);
+        capture.drain_until = Some(Instant::now());
+        assert!(matches!(
+            capture.poll(&output, &cfg.camera[0])?,
+            State::TimedOut { .. }
+        ));
+        drop(capture);
+
+        // A different input still reaches EOS and indexes a real MP4 while
+        // the first camera's retry slot remains occupied.
+        record_single_frame(&cfg.camera[1], peer)?;
+        for _ in 0..100 {
+            assert!(!Session::reap(&mut slot)?);
+        }
+        if shutdown_timeout {
+            // The main loop's deadline can expire before the streaming
+            // thread returns. The callback alone must keep both locks.
+            drop(slot.take());
+        }
+        assert!(store.lock().is_err());
+        release.send(())?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !Session::reap(&mut slot)? || weak.upgrade().is_some() || store.lock().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "teardown leaked a pipeline or callback"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(slot.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn single_frame_uses_the_input_frame_period() -> Result<()> {
         gst::init()?;
         let temp = tempfile::tempdir()?;
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
-        let cam = &cfg.camera[1];
+        record_single_frame(&cfg.camera[1], session(&cfg, temp.path())?)
+    }
+
+    fn record_single_frame(cam: &Camera, lease: Arc<Session>) -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time,bytes);")?;
         let pipe = gst::parse_launch(
@@ -859,7 +1016,8 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let output = Output::Direct(db, Default::default());
         let db = output.direct()?;
-        let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
+        let mut slot = Some(lease.clone());
+        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while capture.poll(&output, cam)? == State::Running {
             assert!(Instant::now() < deadline);
@@ -871,6 +1029,11 @@ mod tests {
                 r.get(0)
             })?;
         assert!((duration - 0.1).abs() < 0.001);
+        drop(capture);
+        while !Session::reap(&mut slot)? {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         Ok(())
     }
 
@@ -889,7 +1052,8 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let output = Output::Direct(db, Default::default());
         let db = output.direct()?;
-        let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
+        let mut capture =
+            Capture::start(pipe, cam, session(&cfg, temp.path())?, &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while capture.poll(&output, cam)? == State::Running {
             assert!(Instant::now() < deadline);
@@ -934,7 +1098,8 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let output = Output::Direct(db, Default::default());
         let db = output.direct()?;
-        let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
+        let mut capture =
+            Capture::start(pipe, cam, session(&cfg, temp.path())?, &Settings::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while capture.last_buffer_ms.load(Ordering::Relaxed) < 600 || capture.fragments.is_empty() {
             assert!(Instant::now() < deadline, "Missing video input");

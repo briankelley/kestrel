@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn bad_timestamps_drain_only_that_input_and_keep_other_confirmed_motion() -> Result<()> {
-        use super::super::{events, Capture, Config, Output, State, Store};
+        use super::super::{events, Capture, Config, Output, Session, State, Store};
         use std::{
             fs,
             io::Write,
@@ -580,7 +580,8 @@ mod tests {
             let pipe = gst::parse_launch(
                 "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
             )?.downcast::<gst::Pipeline>().unwrap();
-            let mut capture = Capture::start(pipe, cam, temp.path(), &Settings::default())?;
+            let mut capture =
+                Capture::start(pipe, cam, Session::new(&store, &lock), &Settings::default())?;
             let mut motion = synthetic();
             let mut clip = pending(0.)?;
             clip.segment.path = format!("{name}.part").into();
