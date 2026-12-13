@@ -33,6 +33,7 @@ mod tests {
             name: "Gate".into(),
             url: "rtsp://invalid.example/ ! fakesink".into(),
             codec: "h265".into(),
+            force_square_pixels: false,
         };
         for record in [false, true] {
             let desc = input(&camera, record);

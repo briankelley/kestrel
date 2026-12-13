@@ -26,6 +26,7 @@ Copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` wit
 
 - Give each camera a unique ID using letters, digits, hyphens or underscores. The order in the file determines the grid order.
 - Set the RTSP URL and codec (`h264` or `h265`) for each camera. Use the stream you want to see and record.
+- If a camera reports the wrong pixel shape and its picture looks squeezed or stretched, set `force_square_pixels = true` in that camera's section. This uses the frame's width and height for live viewing and playback. Recordings keep their original video.
 - Set the shared username and literal password in the top-level fields. Keep credentials out of URLs. If authentication fails, correct the config and restart the affected program.
 - Prefer `rtsps://` for authenticated streams. With plain `rtsp://`, Basic authentication can expose the password to anyone who can observe the connection. If a camera only supports plain RTSP on a trusted network, explicitly set `allow_insecure_rtsp = true` above the first camera. This setting applies to the whole configuration.
 

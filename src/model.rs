@@ -26,6 +26,9 @@ pub struct Camera {
     pub name: String,
     pub url: String,
     pub codec: String,
+    /// Ignore incorrect pixel aspect metadata on this camera during display.
+    #[serde(default)]
+    pub force_square_pixels: bool,
 }
 
 impl Config {

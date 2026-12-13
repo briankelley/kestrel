@@ -36,6 +36,20 @@ fn unsafe_ids_and_empty_hosts_are_rejected() {
 }
 
 #[test]
+fn square_pixel_correction_only_applies_to_the_selected_camera() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let settings = include_str!("../cameras.example.toml");
+    std::fs::write(
+        file.path(),
+        format!("{settings}\nforce_square_pixels = true\n"),
+    )
+    .unwrap();
+    let cfg = Config::load(file.path()).unwrap();
+    assert!(!cfg.camera[0].force_square_pixels);
+    assert!(cfg.camera[1].force_square_pixels);
+}
+
+#[test]
 fn plain_rtsp_with_a_login_requires_opt_in() {
     let cfg = Config::load(std::path::Path::new("cameras.example.toml")).unwrap();
     assert!(cfg.check_transport().is_ok());

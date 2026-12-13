@@ -57,6 +57,10 @@ impl Feed {
             kestrel_wall::stream::configure(&source, config, cam);
         }
         let sink = pipeline.by_name("output").context("No video widget")?;
+        if cam.force_square_pixels {
+            // Correct the pixel shape, keeping the entire frame fitted to its tile.
+            sink.set_property("video-aspect-ratio-override", gst::Fraction::new(1, 1));
+        }
         let widget = sink.property::<gtk::Widget>("widget");
         Ok(Self {
             pipeline,

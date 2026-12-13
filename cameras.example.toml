@@ -18,6 +18,8 @@ id = 'gate'
 name = 'Gate'
 url = 'rtsp://gate.example.invalid/stream'
 codec = 'h265'
+# Uncomment only if the camera incorrectly reports non-square pixels.
+# force_square_pixels = true
 
 [[camera]]
 id = 'garage'
