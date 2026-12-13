@@ -145,7 +145,8 @@ pub(super) fn branch(codec: &str) -> String {
     let decode = if gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
         && gst::ElementFactory::find("cudadownload").is_some()
     {
-        format!("nv{codec}dec max-display-delay=0 ! video/x-raw(memory:CUDAMemory) ! \
+        let delay = kestrel_wall::stream::low_delay(codec);
+        format!("nv{codec}dec{delay} ! video/x-raw(memory:CUDAMemory) ! \
             videorate drop-only=true ! video/x-raw(memory:CUDAMemory),framerate=3/1 ! cudadownload ! video/x-raw")
     } else {
         format!("avdec_{codec} ! videorate drop-only=true ! video/x-raw,framerate=3/1")

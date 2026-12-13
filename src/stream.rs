@@ -2,6 +2,21 @@
 use crate::model::{Camera, Config};
 use gst::prelude::*;
 
+/// Some NVDEC plugins support the codec but predate the latency option.
+/// Inspect the class without allocating a decoder for every camera.
+pub fn low_delay(codec: &str) -> &'static str {
+    let supported = gst::ElementFactory::find(&format!("nv{codec}dec"))
+        .and_then(|factory| factory.load().ok())
+        .and_then(|factory| glib::Class::<gst::Element>::from_type(factory.element_type()))
+        .and_then(|class| class.find_property("max-display-delay"))
+        .is_some_and(|prop| prop.flags().contains(glib::ParamFlags::WRITABLE));
+    if supported {
+        " max-display-delay=0"
+    } else {
+        ""
+    }
+}
+
 /// The only interpolated values are a validated codec and fixed latency options.
 /// Camera URLs and credentials go through GObject properties.
 pub fn input(cam: &Camera, record: bool) -> String {

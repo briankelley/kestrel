@@ -170,7 +170,8 @@ impl Feed {
             (true, false) => "videocrop name=zoom ! ",
         };
         let decode = if hw {
-            format!("nv{codec}dec max-display-delay=0 ! video/x-raw(memory:GLMemory) ! glcolorconvert ! {transform}gtkglsink")
+            let delay = kestrel_wall::stream::low_delay(codec);
+            format!("nv{codec}dec{delay} ! video/x-raw(memory:GLMemory) ! glcolorconvert ! {transform}gtkglsink")
         } else {
             format!("avdec_{codec} ! videoconvert ! {transform}gtksink")
         };
