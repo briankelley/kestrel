@@ -95,6 +95,35 @@ impl Store {
         Ok(())
     }
 
+    // A different root in an old clip row is not evidence that the current
+    // catalog is safe. Check the live handles separately before recovery and
+    // retention, including a renamed index on an otherwise intact mount.
+    pub fn verify_catalog(&self, cfg: &Config, db: &Connection) -> Result<()> {
+        self.verify(cfg)?;
+        let index = self.media.join("index.db").symlink_metadata()?;
+        ensure!(
+            index.is_file()
+                && index.nlink() == 1
+                && index.dev() == self.directory.metadata()?.dev(),
+            "Invalid recording index"
+        );
+        self.check_index(db, &index)
+    }
+
+    fn check_index(&self, db: &Connection, expected: &fs::Metadata) -> Result<()> {
+        let resolved = db.path().context("Missing SQLite index path")?;
+        let mut moved = 1;
+        db.file_control(Some(MAIN_DB), FileControl::HasMoved(&mut moved))?;
+        let identity = |m: &fs::Metadata| (m.dev(), m.ino());
+        ensure!(
+            moved == 0
+                && identity(&fs::symlink_metadata(resolved)?) == identity(expected)
+                && identity(&self.media.join("index.db").symlink_metadata()?) == identity(expected),
+            "Recording index changed"
+        );
+        Ok(())
+    }
+
     pub fn open_index(&self) -> Result<Connection> {
         let parent = self.directory.metadata()?;
         self.check_directory(&parent)?;
@@ -111,7 +140,6 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(e.into()),
         }
-        let identity = |m: &fs::Metadata| (m.dev(), m.ino());
         let expected = index.symlink_metadata()?;
         ensure!(
             expected.is_file() && expected.nlink() == 1 && expected.dev() == parent.dev(),
@@ -133,18 +161,9 @@ impl Store {
             self.root.join("index.db"),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        let verify = || -> Result<()> {
+        let verify = || {
             self.check_directory(&parent)?;
-            let resolved = db.path().context("Missing SQLite index path")?;
-            let mut moved = 1;
-            db.file_control(Some(MAIN_DB), FileControl::HasMoved(&mut moved))?;
-            ensure!(
-                moved == 0
-                    && identity(&fs::symlink_metadata(resolved)?) == identity(&expected)
-                    && identity(&index.symlink_metadata()?) == identity(&expected),
-                "Index changed while opening the recording store"
-            );
-            Ok(())
+            self.check_index(&db, &expected)
         };
         verify()?;
         ensure!(!db.is_readonly(MAIN_DB)?, "Recording index is read-only");
@@ -281,6 +300,30 @@ mod tests {
             fs::remove_file(path)?;
         }
         assert_eq!(fs::read(other)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn active_catalog_checks_reject_replaced_index_and_mount() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config()?;
+        cfg.store = Some(dir.path().join("store"));
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        store.verify_catalog(&cfg, &db)?;
+        let index = store.root.join("index.db");
+        let old = store.root.join("old.db");
+        fs::rename(&index, &old)?;
+        assert!(store.verify_catalog(&cfg, &db).is_err());
+        fs::write(&index, b"unrelated")?;
+        assert!(store.verify_catalog(&cfg, &db).is_err());
+        assert_eq!(fs::read(&index)?, b"unrelated");
+        fs::rename(&old, &index)?;
+        store.verify_catalog(&cfg, &db)?;
+        fs::rename(&store.root, dir.path().join("detached"))?;
+        assert!(store.verify_catalog(&cfg, &db).is_err());
+        fs::DirBuilder::new().mode(0o700).create(&store.root)?;
+        assert!(store.verify_catalog(&cfg, &db).is_err());
         Ok(())
     }
 

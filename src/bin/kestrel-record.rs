@@ -498,6 +498,7 @@ fn main() -> Result<()> {
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
     let limit = if cfg.motion_only {
         events::init(&db)?;
+        store.verify_catalog(&cfg, &db)?;
         limit.saturating_sub(events::recover(&db, &store)?)
     } else {
         limit

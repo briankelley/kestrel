@@ -8,7 +8,7 @@ use nix::{
     fcntl::{renameat2, OFlag, RenameFlags, AT_FDCWD},
     unistd::Uid,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::{
     fs,
     io::{self, Seek},
@@ -243,16 +243,33 @@ fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     Ok(Outcome::Disputed)
 }
 
-fn finish(db: &Connection, output: &Path, root: &Path, path: &str) -> Result<Outcome> {
+/// A catalog moved together with its files can still name the old directory.
+/// Never follow an indexed path or infer ownership by rebasing its basename.
+/// Only clean absolute names can be held. A malformed journal is still an error.
+fn local_name<'a>(root: &Path, path: &'a str) -> Result<Option<&'a str>> {
     let file = Path::new(path);
     let name = file
         .file_name()
         .and_then(|s| s.to_str())
         .context("Invalid event file")?;
     ensure!(
-        file.parent() == Some(root) && name.starts_with("motion-") && name.ends_with(".mp4"),
-        "Refusing to modify a file outside this event store"
+        file.is_absolute()
+            && !path.contains('\0')
+            && !path
+                .split('/')
+                .skip(1)
+                .any(|part| matches!(part, "" | "." | ".."))
+            && name.starts_with("motion-")
+            && name.ends_with(".mp4")
+            && name.len() > "motion-.mp4".len(),
+        "Invalid motion journal path"
     );
+    Ok((file.parent() == Some(root)).then_some(name))
+}
+
+fn finish(db: &Connection, output: &Path, root: &Path, path: &str) -> Result<Outcome> {
+    let name =
+        local_name(root, path)?.context("Refusing to modify a file outside this event store")?;
     // Hold the SQLite writer lock from the ownership check through the
     // filesystem operation. A restored index may disagree with the journal.
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
@@ -333,11 +350,25 @@ fn finish(db: &Connection, output: &Path, root: &Path, path: &str) -> Result<Out
 }
 
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
-    let mut query = db.prepare("SELECT path FROM motion_clips WHERE state IN (0,2)")?;
-    let paths = query
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(query);
+    // Check every path once on startup, even when retention is off. A hold
+    // leaves the recording, journal and original stream binding intact.
+    let mut paths = Vec::new();
+    let mut held = 0usize;
+    {
+        let mut query = db.prepare("SELECT path,state FROM motion_clips")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let path = row.get_ref(0)?.as_str()?;
+            if local_name(&store.root, path)?.is_none() {
+                held += 1;
+            } else if matches!(row.get::<_, i32>(1)?, 0 | 2) {
+                paths.push(path.to_owned());
+            }
+        }
+    }
+    if held != 0 {
+        eprintln!("Holding {held} motion entries from another recording directory. Their files and index entries are unchanged. Restore the original store path to resume recovery and retention for them.");
+    }
     for path in paths {
         finish(db, &store.media, &store.root, &path)?;
     }
@@ -366,23 +397,70 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     Ok(reserved)
 }
 
-/// Number of journal entries processed, including disputes and missing files.
-/// Zero means no more eligible clips remained at the supplied cutoff.
-pub(super) fn expire(db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
-    // Bound the work per tick so a large backlog cannot stall camera input.
-    let mut processed = 0;
-    for _ in 0..32 {
-        let path: Option<String> = db.query_row(
-            "SELECT path FROM motion_clips WHERE state=1 AND end_time < ?1 ORDER BY end_time LIMIT 1",
-            [cutoff], |row| row.get(0)).optional()?;
-        let Some(path) = path else {
-            break;
-        };
-        db.execute("UPDATE motion_clips SET state=2 WHERE path=?1", [&path])?;
-        finish(db, &store.media, &store.root, &path)?;
-        processed += 1;
+#[derive(Default)]
+pub(super) struct Retention {
+    // A moved archive can have thousands of old entries ahead of any
+    // local one. Never rescan that prefix every tick. The bound is local
+    // to this writer, and only useful until another connection commits.
+    skipped: Option<(i64, f64)>,
+}
+
+impl Retention {
+    pub fn published(&mut self, end: f64) {
+        // A clock correction or delayed publication can insert an older clip.
+        if let Some((_, from)) = &mut self.skipped {
+            *from = from.min(end);
+        }
     }
-    Ok(processed)
+
+    /// Count only processed entries, including disputes and missing files.
+    /// Held rows are never progress towards the free-space requirement.
+    pub fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
+        const BATCH: usize = 32;
+        let version = db.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))?;
+        let from = self
+            .skipped
+            .filter(|(seen, _)| *seen == version)
+            .map_or(f64::NEG_INFINITY, |(_, from)| from);
+        let mut batch = Vec::new();
+        let mut held = false;
+        {
+            let mut query = db.prepare_cached(
+                "SELECT path,end_time FROM motion_clips WHERE state=1 AND end_time>=?1
+                 AND end_time<?2 ORDER BY end_time",
+            )?;
+            let mut rows = query.query((from, cutoff))?;
+            while batch.len() < BATCH {
+                let Some(row) = rows.next()? else { break };
+                let path = row.get_ref(0)?.as_str()?;
+                if local_name(&store.root, path)?.is_none() {
+                    held = true;
+                    continue;
+                }
+                batch.push((path.to_owned(), row.get::<_, f64>(1)?));
+            }
+        }
+        for (path, end) in &batch {
+            ensure!(
+                db.execute(
+                    "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2",
+                    (path, end)
+                )? == 1,
+                "Motion journal changed during expiry"
+            );
+            finish(db, &store.media, &store.root, path)?;
+        }
+        if held || self.skipped.is_some() {
+            // Keep equal timestamps eligible across a batch boundary.
+            let next = if batch.len() == BATCH {
+                batch[BATCH - 1].1
+            } else {
+                cutoff
+            };
+            self.skipped = Some((version, next));
+        }
+        Ok(batch.len())
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +468,10 @@ mod tests {
     use super::*;
     use kestrel_wall::model::Config;
     use std::os::unix::fs::symlink;
+
+    fn expire(db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
+        Retention::default().expire(db, store, cutoff)
+    }
 
     fn setup() -> Result<(tempfile::TempDir, Config, Store, Connection)> {
         let temp = tempfile::tempdir()?;
@@ -416,6 +498,158 @@ mod tests {
             start: f64::from(i),
             end: f64::from(i + 1),
         })
+    }
+
+    #[test]
+    fn moving_a_store_holds_old_entries_until_the_original_path_returns() -> Result<()> {
+        let (temp, mut cfg, store, _) = setup()?;
+        let db = store.open_index()?;
+        tables(&db)?;
+        for i in 1..=3 {
+            save(
+                &db,
+                &store.media,
+                &store.root,
+                &cfg.camera[0],
+                &source(temp.path(), i)?,
+            )?;
+        }
+        let original = store.root.clone();
+        let moved = temp.path().join("stor"); // strict prefix of the old name
+        let staged = "motion-clip-1.part";
+        let retired = "motion-clip-2.mp4";
+        let published = "motion-clip-3.mp4";
+        fs::rename(original.join("motion-clip-1.mp4"), original.join(staged))?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(original.join(RETIRING))?;
+        fs::rename(
+            original.join(retired),
+            original.join(RETIRING).join(retired),
+        )?;
+        db.execute_batch(
+            "DELETE FROM recordings WHERE start_time=1;
+             UPDATE motion_clips SET state=0 WHERE start_time=1;
+             UPDATE motion_clips SET state=2 WHERE start_time=2;",
+        )?;
+        let catalog = |db: &Connection| -> Result<Vec<String>> {
+            let mut query = db.prepare(
+                "SELECT json_array(m.path,m.state,m.camera,m.start_time,m.end_time,m.bytes,m.inode,m.modified,
+                    o.source,r.camera,r.start_time,r.end_time,r.bytes)
+                 FROM motion_clips m LEFT JOIN motion_origins o USING(path)
+                 LEFT JOIN recordings r USING(path) ORDER BY m.path"
+            )?;
+            let rows = query.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let expected = catalog(&db)?;
+        drop(db);
+        drop(store);
+        fs::rename(&original, &moved)?;
+        fs::create_dir(&original)?;
+        for name in [staged, retired, published] {
+            fs::write(original.join(name), b"other")?;
+        }
+        cfg.store = Some(moved.clone());
+        for _ in 0..2 {
+            let store = Store::open(&cfg, false)?;
+            let db = store.open_index()?;
+            store.verify_catalog(&cfg, &db)?;
+            assert_eq!(recover(&db, &store)?, 6);
+            save(
+                &db,
+                &store.media,
+                &store.root,
+                &cfg.camera[0],
+                &source(temp.path(), 4)?,
+            )?;
+            assert_eq!(expire(&db, &store, 100.)?, 1);
+            assert_eq!(expire(&db, &store, 100.)?, 0);
+            assert_eq!(catalog(&db)?, expected);
+            assert_eq!(fs::read(moved.join(staged))?, b"motion");
+            assert_eq!(fs::read(moved.join(RETIRING).join(retired))?, b"motion");
+            assert_eq!(fs::read(moved.join(published))?, b"motion");
+            for name in [staged, retired, published] {
+                assert_eq!(fs::read(original.join(name))?, b"other");
+            }
+            assert!(!moved.join("motion-clip-4.mp4").exists());
+        }
+        fs::rename(&original, temp.path().join("unrelated"))?;
+        fs::rename(&moved, &original)?;
+        cfg.store = Some(original.clone());
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        store.verify_catalog(&cfg, &db)?;
+        assert_eq!(recover(&db, &store)?, 0);
+        assert_eq!(fs::read(original.join("motion-clip-1.mp4"))?, b"motion");
+        assert!(!original.join(RETIRING).join(retired).exists());
+        assert_eq!(fs::read(original.join(published))?, b"motion");
+        assert_eq!(catalog(&db)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn held_prefix_cannot_hide_an_older_commit_or_count_as_expiry_progress() -> Result<()> {
+        let (temp, cfg, store, _) = setup()?;
+        let db = store.open_index()?;
+        tables(&db)?;
+        let add = |db: &Connection, path: &Path, end: i32| -> Result<()> {
+            db.execute(
+                "INSERT INTO motion_clips VALUES(?1,'sim',0,?2,1,1,'missing',1)",
+                (path.to_str().unwrap(), end),
+            )?;
+            Ok(())
+        };
+        for i in 0..36 {
+            add(
+                &db,
+                &Path::new("/former").join(format!("motion-{i}.mp4")),
+                1,
+            )?;
+            add(&db, &store.root.join(format!("motion-{i}.mp4")), 5)?;
+        }
+        let mut sweep = Retention::default();
+        assert_eq!(sweep.expire(&db, &store, 20.)?, 32);
+        assert_eq!(sweep.expire(&db, &store, 20.)?, 4);
+        assert_eq!(sweep.expire(&db, &store, 20.)?, 0);
+        let late = source(temp.path(), 2)?;
+        save(&db, &store.media, &store.root, &cfg.camera[0], &late)?;
+        sweep.published(late.end);
+        assert_eq!(sweep.expire(&db, &store, 20.)?, 1);
+        let external = Connection::open(store.root.join("index.db"))?;
+        add(&external, &store.root.join("motion-external.mp4"), 2)?;
+        assert_eq!(sweep.expire(&db, &store, 20.)?, 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM motion_clips WHERE state=1", [], |r| r
+                .get::<_, i32>(0))?,
+            36
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_paths_fail_without_claiming_the_entry_or_guessing_the_file() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let clip = store.root.join("motion-x.mp4");
+        fs::write(&clip, b"untouched")?;
+        for suffix in [
+            "../motion-x.mp4",
+            "./motion-x.mp4",
+            "motion-x.mp4/",
+            "/motion-x.mp4",
+            "note.mp4",
+        ] {
+            let path = format!("{}/{suffix}", store.root.display());
+            db.execute(
+                "INSERT INTO motion_clips VALUES(?1,'sim',0,1,1,1,'test',1)",
+                [&path],
+            )?;
+            assert!(recover(&db, &store).is_err());
+            assert!(expire(&db, &store, 10.).is_err());
+            assert_eq!(db.execute("DELETE FROM motion_clips WHERE state=1", [])?, 1);
+            assert_eq!(fs::read(&clip)?, b"untouched");
+        }
+        Ok(())
     }
 
     #[test]

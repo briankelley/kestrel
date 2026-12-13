@@ -140,14 +140,15 @@ fn maintain(
     limit: u64,
     stop: &AtomicBool,
     storage: &StorageCache,
+    retention: &mut events::Retention,
 ) -> Result<()> {
     let cutoff = cfg
         .retention_hours
         .map(|hours| now() - hours as f64 * 3600.);
     while !stop.load(Ordering::Relaxed) {
-        store.verify(cfg)?;
+        store.verify_catalog(cfg, db)?;
         let expired = match cutoff {
-            Some(t) => events::expire(db, store, t)?,
+            Some(t) => retention.expire(db, store, t)?,
             None => 0,
         };
         if storage.check(&store.media, indexed_bytes(db)?, limit)? {
@@ -171,7 +172,8 @@ impl Publisher {
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         let storage = Arc::new(StorageCache::default());
-        maintain(&db, &cfg, &store, limit, &stop, &storage)?;
+        let mut retention = events::Retention::default();
+        maintain(&db, &cfg, &store, limit, &stop, &storage, &mut retention)?;
         let checks = storage.clone();
         let (pending, jobs) = mpsc::sync_channel(MAX_CLIPS + 1);
         let worker = thread::Builder::new()
@@ -199,11 +201,12 @@ impl Publisher {
                                 &segment,
                                 &mut file,
                             )
+                            .inspect(|()| retention.published(segment.end))
                             .with_context(|| {
                                 format!("{}: cannot publish motion clip", camera.id)
                             })
                         }
-                        Job::Maintain(_slot) => maintain(&index, &cfg, &store, limit, &stop, &checks),
+                        Job::Maintain(_slot) => maintain(&index, &cfg, &store, limit, &stop, &checks, &mut retention),
                     };
                     if let Err(error) = result {
                         // Signal shutdown immediately. Keep the receiver alive
@@ -457,11 +460,16 @@ mod tests {
         cfg.store = Some(temp.path().join("store"));
         cfg.retention_hours = Some(24);
         let store = Store::open(&cfg, false)?;
-        let db = Connection::open_in_memory()?;
+        let db = store.open_index()?;
         db.execute_batch(
             "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time,bytes)",
         )?;
         events::init(&db)?;
+        db.execute_batch(
+            "INSERT INTO motion_clips VALUES('/former/motion-0.mp4','sample',0,1,1,1,'held',1);
+             INSERT INTO recordings VALUES('sample','/former/motion-0.mp4',0,1,1);
+             INSERT INTO motion_origins VALUES('/former/motion-0.mp4','original');",
+        )?;
         for end in 1..=35 {
             let path = store.root.join(format!("motion-{end}.mp4"));
             db.execute(
@@ -475,12 +483,24 @@ mod tests {
         }
         let stop = AtomicBool::new(false);
         let storage = StorageCache::default();
+        let mut retention = events::Retention::default();
         // tmpfs on small runners can be smaller than the free-space reserve.
         if fs2::available_space(&store.media)? >= super::super::RESERVE {
-            maintain(&db, &cfg, &store, 2, &stop, &storage)?;
+            maintain(&db, &cfg, &store, 2, &stop, &storage, &mut retention)?;
             assert!(storage.snapshot().unwrap().used_bytes < 2);
         }
-        assert!(maintain(&db, &cfg, &store, 0, &stop, &storage).is_err());
+        let failure = maintain(&db, &cfg, &store, 1, &stop, &storage, &mut retention).unwrap_err();
+        assert!(failure.to_string().contains("Recording budget"));
+        assert_eq!(storage.snapshot().unwrap().used_bytes, 1);
+        assert_eq!(
+            db.query_row(
+                "SELECT source FROM motion_origins JOIN motion_clips USING(path)
+             JOIN recordings USING(path) WHERE state=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "original"
+        );
         Ok(())
     }
 
