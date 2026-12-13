@@ -50,6 +50,7 @@
         <button class="primary" type="submit">Sign in<svg aria-hidden="true"><use href="#right"/></svg></button>
       </fieldset>
       <p id="login-message" role="status">Connecting…</p>
+      <button id="retry-logout" type="button" hidden>Retry sign-out</button>
     </form>
   </main>
 
@@ -57,8 +58,8 @@
     <header>
       <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg><span>Kestrel</span></div>
       <nav aria-label="Views">
-        <button id="live-tab"><svg aria-hidden="true"><use href="#grid"/></svg>Wall</button>
-        <button id="events-tab"><svg aria-hidden="true"><use href="#activity"/></svg>Events</button>
+        <button id="live-tab" aria-controls="live"><svg aria-hidden="true"><use href="#grid"/></svg><span id="live-label">Wall</span></button>
+        <button id="events-tab" aria-controls="history" aria-keyshortcuts="E" title="Open events (E)"><svg aria-hidden="true"><use href="#activity"/></svg>Events</button>
       </nav>
       <span id="sample" hidden>Sample</span>
       <span id="username"></span>
@@ -105,6 +106,11 @@
           <span id="health"></span>
           <span id="recorder-warning" role="status" hidden>Recorder unavailable</span>
         </div>
+        <div class="button-row" id="wall-paging" hidden>
+          <button id="wall-up" class="icon" title="Scroll up (Shift + wheel)" aria-label="Scroll up" aria-controls="wall"><svg aria-hidden="true"><use href="#left"/></svg></button>
+          <button id="wall-down" class="icon" title="Scroll down (Shift + wheel)" aria-label="Scroll down" aria-controls="wall"><svg aria-hidden="true"><use href="#right"/></svg></button>
+          <span>Shift + wheel to scroll</span>
+        </div>
         <div class="button-row" id="activity-controls" hidden>
           <button id="show-activity" aria-pressed="false" title="Show recorder status and recent motion on this wall">
             <svg aria-hidden="true"><use href="#activity"/></svg><span id="activity-label">Motion</span>
@@ -116,7 +122,7 @@
         <time id="clock"></time>
       </footer>
       <footer id="focus-bar" hidden>
-        <button id="back" title="Back to all cameras (Esc)"><svg aria-hidden="true"><use href="#grid"/></svg><span>All cameras</span></button>
+        <button id="back" title="Back to all cameras (Esc)" aria-label="Back to all cameras" aria-keyshortcuts="Escape"><svg aria-hidden="true"><use href="#grid"/></svg><span>All cameras</span></button>
         <div class="button-row" id="step">
           <button id="previous" class="icon" aria-label="Previous camera" title="Previous camera"><svg aria-hidden="true"><use href="#left"/></svg></button>
           <button id="next" class="icon" aria-label="Next camera" title="Next camera"><svg aria-hidden="true"><use href="#right"/></svg></button>
@@ -126,6 +132,7 @@
           <button id="zoom-reset" aria-label="Reset zoom" title="Reset zoom">1×</button>
           <button id="zoom-in" class="icon" aria-label="Zoom in" title="Zoom in"><svg aria-hidden="true"><use href="#plus"/></svg></button>
         </div>
+        <button id="focus-events" aria-controls="history" aria-label="Camera events" title="Camera events (E)" hidden><svg aria-hidden="true"><use href="#activity"/></svg><span>Events</span></button>
         <button id="edit" title="Motion zones" aria-label="Motion zones"><svg aria-hidden="true"><use href="#zone"/></svg><span>Motion zones</span></button>
         <button id="fullscreen" class="icon" title="Full screen" aria-label="Full screen"><svg aria-hidden="true"><use href="#expand"/></svg></button>
       </footer>
@@ -138,7 +145,12 @@
           <button id="refresh" class="icon" title="Refresh events" aria-label="Refresh events"><svg aria-hidden="true"><use href="#refresh-icon"/></svg></button>
         </div>
         <p id="event-note" role="status"></p>
-        <div id="event-list" aria-label="Recent events"></div>
+        <div id="event-list" aria-label="Recent events" aria-keyshortcuts="ArrowUp ArrowDown"></div>
+        <div id="event-keys">
+          <span><kbd>↑</kbd><kbd>↓</kbd> Events</span>
+          <span><kbd>←</kbd><kbd>→</kbd> Clips</span>
+          <span id="return-key"><kbd>Esc</kbd> <span id="return-label">Wall</span></span>
+        </div>
       </aside>
       <div id="playback">
         <p id="player-message" class="empty" role="status"></p>
@@ -150,9 +162,9 @@
               <span id="event-coverage"></span>
             </div>
             <div class="button-row" id="clip-controls">
-              <button id="previous-clip" class="icon" title="Previous clip" aria-label="Previous clip"><svg aria-hidden="true"><use href="#left"/></svg></button>
+              <button id="previous-clip" class="icon" title="Previous clip (←)" aria-label="Previous clip" aria-keyshortcuts="ArrowLeft"><svg aria-hidden="true"><use href="#left"/></svg></button>
               <select id="clips" aria-label="Clip" title="Jump to clip"></select>
-              <button id="next-clip" class="icon" title="Next clip" aria-label="Next clip"><svg aria-hidden="true"><use href="#right"/></svg></button>
+              <button id="next-clip" class="icon" title="Next clip (→)" aria-label="Next clip" aria-keyshortcuts="ArrowRight"><svg aria-hidden="true"><use href="#right"/></svg></button>
             </div>
             <a id="download-clip" download title="Download original clip" aria-label="Download original clip"><svg aria-hidden="true"><use href="#download"/></svg><span>Download</span></a>
           </div>

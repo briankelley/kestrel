@@ -79,7 +79,7 @@ main { height: 100vh; height: 100dvh; }
 #login .brand svg { width: 36px; height: 36px; }
 #login label { display: block; margin: 16px 0 6px; }
 #login input { font-size: 16px; width: 100%; min-height: 44px; background: #0f1319; }
-#login .primary { margin-top: 24px; width: 100%; min-height: 44px; }
+#login .primary, #retry-logout { margin-top: 24px; width: 100%; min-height: 44px; }
 .key-field { position: relative; }
 #key { padding-right: 48px; }
 #reveal { position: absolute; right: 3px; top: 3px; background: transparent; border: none; }
@@ -125,6 +125,9 @@ footer, .media-bar {
 #overview-health, #clock { flex: 1; }
 #overview-health { display: flex; flex-direction: column; line-height: 1.3; }
 #clock { text-align: right; }
+#wall-paging { gap: 4px; }
+#wall-paging svg { transform: rotate(90deg); }
+#wall-paging span { margin-inline: 6px 10px; }
 #recorder-warning { color: var(--warn); }
 #activity-controls { gap: 4px; }
 #show-activity[aria-pressed=false] { background: transparent; border-color: transparent; }
@@ -156,6 +159,7 @@ footer, .media-bar {
 #health.ready::before, .ready .badge::before { background: #61dfab; }
 #focus-bar { justify-content: center; gap: 14px; }
 #focus-bar .button-row { gap: 4px; }
+#app:not(:fullscreen) #focus-events { display: none; }
 #zoom-reset { min-width: 64px; font-variant-numeric: tabular-nums; }
 #notice {
   position: fixed; z-index: 1; bottom: 74px; align-self: center; pointer-events: none;
@@ -167,6 +171,7 @@ footer, .media-bar {
   display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr));
   grid-auto-rows: minmax(105px, 1fr);
   overflow-y: auto; gap: 3px; padding: 3px;
+  scrollbar-color: var(--mint) var(--line);
   background: #1b2028;
 }
 #wall.cols2 { --cols: 2; }
@@ -185,7 +190,7 @@ footer, .media-bar {
 .tile:focus-visible, .tile:hover { outline: 2px solid #70d7b3; outline-offset: -2px; }
 .tile canvas { width: 100%; height: 100%; object-fit: contain; position: absolute; inset: 0; }
 .focused .tile { cursor: zoom-out; }
-.focused .tile:hover { outline: none; }
+.focused .tile:hover:not(:focus-visible) { outline: none; }
 .editing .tile { cursor: crosshair; touch-action: none; }
 .editing .badge, .ready .placeholder { display: none; }
 .badge {
@@ -242,6 +247,18 @@ aside { flex: 0 0 285px; background: #12161c; border-right: 1px solid var(--line
 #event-note:empty { display: none; }
 #event-list { overflow: auto; flex: 1; }
 #event-list p { color: var(--muted); padding: 14px; }
+#event-keys {
+  display: flex; justify-content: space-between; gap: 6px; padding: 12px;
+  border-top: 1px solid var(--line); color: var(--muted); font-size: 12px;
+}
+#event-list:empty + #event-keys { display: none; }
+#event-keys kbd {
+  display: inline-block; min-width: 17px; margin-right: 2px; padding: 1px 3px;
+  text-align: center; border-radius: 4px; color: var(--text); background: var(--line); font: inherit;
+}
+@media (max-width: 850px), (max-height: 480px), (pointer: coarse) {
+  #event-keys { display: none; }
+}
 .event {
   width: 100%; border: none; border-radius: 0; border-bottom: 1px solid var(--line);
   padding: 14px 17px; background: transparent; justify-content: space-between;
@@ -278,11 +295,14 @@ video { width: 100%; min-height: 0; flex: 1; object-fit: contain; }
 }
 
 @media (max-width: 850px) {
-  #username, #logout span, #edit span { display: none; }
-  #logout, #edit { width: 38px; padding: 0; }
+  #username, #logout span, #edit span, #focus-events span { display: none; }
+  #logout, #edit, #focus-events { width: 38px; padding: 0; }
   #focus-bar { gap: 7px; }
   #editor { flex-basis: 260px; padding: 14px; }
   aside { flex-basis: 235px; }
+}
+@media (max-width: 720px), (pointer: coarse) {
+  #wall-paging span { display: none; }
 }
 @media (max-width: 680px) and (orientation: portrait) {
   #wall:not(.focused):not(.single) { --cols: 2; grid-auto-rows: minmax(96px, 1fr); }
@@ -303,6 +323,7 @@ video { width: 100%; min-height: 0; flex: 1; object-fit: contain; }
   .filter { padding: 10px; }
 }
 @media (max-width: 580px) {
+  #wall-paging:not([hidden]) ~ #clock { display: none; }
   .brand span, #step { display: none; }
   header { gap: 6px; padding-inline: 8px; }
   nav { gap: 2px; }
@@ -315,12 +336,19 @@ video { width: 100%; min-height: 0; flex: 1; object-fit: contain; }
   .badge { bottom: 5px; left: 5px; max-width: calc(100% - 10px); padding: 3px 6px; gap: 5px; font-size: 12px; }
   .placeholder { font-size: 12px; }
 }
+@media (max-width: 400px) {
+  #wall-paging:not([hidden]) ~ #activity-controls #activity-label { display: none; }
+  #wall-paging:not([hidden]) ~ #activity-controls #show-activity { width: 38px; padding: 0; }
+}
 @media (max-width: 359px) {
   #back svg, nav svg { display: none; }
   #focus-bar button.icon { width: 34px; }
   #editor { max-height: 65%; }
 }
 @media (max-width: 480px) {
+  #app:fullscreen #back span { display: none; }
+  #app:fullscreen #back svg { display: block; }
+  #app:fullscreen #back { width: 38px; padding-inline: 0; }
   #activity-controls:not([hidden]) ~ #clock { display: none; }
   #overview { gap: 4px; }
   #activity-dialog[open] { padding: 14px; }

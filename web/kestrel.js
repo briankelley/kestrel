@@ -65,6 +65,7 @@ function signIn(message = "") {
   tiles.forEach(stopPreview);
   tiles = [];
   stopEvents();
+  selectView("empty");
   $("app").hidden = true;
   $("wall").replaceChildren();
   $("camera").replaceChildren();
@@ -73,7 +74,8 @@ function signIn(message = "") {
   $("login").reset();
   $("key").type = "password";
   $("reveal").setAttribute("aria-pressed", "false");
-  $("credentials").disabled = false;
+  $("retry-logout").hidden = true;
+  $("credentials").hidden = $("credentials").disabled = false;
   $("login-message").textContent = message;
   document.title = "Kestrel";
 }
@@ -92,6 +94,7 @@ async function openSession() {
     $("activity-help").hidden = !session.motion_only;
     $("show-activity").title = session.motion_only
       ? "Show recorder status and recent motion on this wall" : "Show recorder status on this wall";
+    $("show-activity").setAttribute("aria-label", $("activity-label").textContent);
     $("activity-options").title = session.motion_only ? "Recorder status and motion highlights" : "Recorder status";
     $("activity-options").setAttribute("aria-label", $("activity-options").title);
     const history = session.cameras.filter(c => c.events);
@@ -112,6 +115,7 @@ async function openSession() {
 
 $("login").onsubmit = async event => {
   event.preventDefault();
+  if ($("credentials").disabled) return;
   const body = {username: $("account").value.trim(), key: $("key").value};
   $("credentials").disabled = true;
   $("login-message").textContent = "Signing in…";
@@ -131,21 +135,59 @@ $("reveal").onclick = () => {
   $("key").type = show ? "text" : "password";
   $("reveal").setAttribute("aria-pressed", String(show));
 };
-$("logout").onclick = async () => {
+// Keep only a flag in this tab. Reloading after a failed sign-out must not
+// silently open the wall with a still-valid cookie.
+const logoutFlag = "kestrel-logout-pending";
+function logoutPending() {
+  if (history.state?.[logoutFlag]) return true;
+  try { return sessionStorage.getItem(logoutFlag) === "1"; }
+  catch { return false; }
+}
+
+function markLogout(pending) {
+  try {
+    if (pending) sessionStorage.setItem(logoutFlag, "1");
+    else sessionStorage.removeItem(logoutFlag);
+    if (!history.state?.[logoutFlag]) return;
+  } catch { /* Private browsing can block tab storage. */ }
+  try { history.replaceState({[logoutFlag]: pending}, ""); }
+  catch { /* This page can still retry without either persistence mechanism. */ }
+}
+
+function retryLogout() {
+  $("login-message").textContent = "Couldn’t confirm sign-out. Reconnect and retry.";
+  $("credentials").hidden = $("credentials").disabled = true;
+  $("retry-logout").hidden = false;
+  $("retry-logout").focus();
+}
+
+$("logout").onclick = $("retry-logout").onclick = async () => {
+  markLogout(true);
   signIn("Signing out…");
-  $("credentials").disabled = true;
+  $("credentials").hidden = $("credentials").disabled = true;
   try {
     await api("/logout", {method: "POST", body: {}});
-    $("login-message").textContent = "";
   } catch {
-    $("login-message").textContent = "Couldn’t confirm sign out. Reconnect and sign out again.";
-  } finally {
-    $("credentials").disabled = false;
+    return retryLogout();
   }
+  markLogout(false);
+  $("login-message").textContent = "";
+  $("credentials").hidden = $("credentials").disabled = false;
+  $("account").focus();
 };
 
 function selectView(view) {
   $("notice").hidden = true;
+  const returning = view === "events" && tiles.length > 0;
+  const label = returning && focusTile ? "Live" : "Wall";
+  $("live-label").textContent = $("return-label").textContent = label;
+  $("live-tab").querySelector("use").setAttribute("href", returning && focusTile ? "#left" : "#grid");
+  $("return-key").hidden = !returning;
+  $("live-tab").title = returning ? "Back to " + (focusTile?.camera.name || "the wall") + " (Esc)" : "Camera wall";
+  if (returning) $("live-tab").setAttribute("aria-keyshortcuts", "Escape");
+  else $("live-tab").removeAttribute("aria-keyshortcuts");
+  $("events-tab").title = view === "live" && focusTile?.camera.events
+    ? "Open events for " + focusTile.camera.name + " (E)" : "Open events (E)";
   for (const name of ["live", "events"]) {
     $(name === "live" ? "live" : "history").hidden = view !== name;
     $(name + "-tab").setAttribute("aria-current", view === name ? "page" : "false");
@@ -163,7 +205,16 @@ function makeTile(camera) {
     if (!editor) showWall(focusTile ? null : tile);
   };
   button.addEventListener("wheel", event => {
-    if (editor || !tile.bitmap || !event.deltaY) return;
+    if (editor || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.shiftKey && !focusTile) {
+      // Some browsers turn Shift + wheel into a horizontal delta.
+      const wall = $("wall");
+      const unit = event.deltaMode === 2 ? wall.clientHeight : event.deltaMode === 1 ? 16 : 1;
+      event.preventDefault();
+      wall.scrollTop += (event.deltaY || event.deltaX) * unit;
+      return;
+    }
+    if (!tile.bitmap || !event.deltaY) return;
     event.preventDefault();
     zoom(tile, tile.zoom * (event.deltaY < 0 ? 1.25 : 0.8), point(tile, event));
   }, {passive: false});
@@ -182,10 +233,10 @@ function makeTile(camera) {
 
 function showWall(tile = null) {
   if (editor || !tiles.length) return;
-  stopEvents();
-  selectView("live");
   const previous = focusTile;
   focusTile = tile;
+  stopEvents();
+  selectView("live");
   const count = tiles.length;
   const columns = Math.ceil(Math.sqrt(count));
   const layout = count === 10 ? "featured" : count === 2 ? "pair" : count === 1 ? "single" : "";
@@ -193,6 +244,7 @@ function showWall(tile = null) {
   $("overview").hidden = Boolean(tile);
   $("focus-bar").hidden = !tile;
   $("step").hidden = count < 2;
+  $("focus-events").hidden = !tile?.camera.events;
   $("edit").hidden = !tile?.camera.zones;
   $("fullscreen").hidden = !document.fullscreenEnabled;
   for (const item of tiles) {
@@ -205,7 +257,21 @@ function showWall(tile = null) {
   document.title = tile ? tile.camera.name + " · Kestrel" : "Wall · Kestrel";
   syncPreviews();
   if (tile || previous) (tile || previous).button.focus({preventScroll: true});
+  if (!tile && previous) previous.button.scrollIntoView({block: "nearest"});
+  updateWallPaging();
 }
+
+function updateWallPaging() {
+  const wall = $("wall");
+  const end = wall.scrollHeight - wall.clientHeight;
+  $("wall-paging").hidden = end <= 1 || Boolean(focusTile);
+  $("wall-up").disabled = wall.scrollTop <= 1;
+  $("wall-down").disabled = wall.scrollTop >= end - 1;
+}
+$("wall-up").onclick = () => { $("wall").scrollTop -= $("wall").clientHeight * 0.85; };
+$("wall-down").onclick = () => { $("wall").scrollTop += $("wall").clientHeight * 0.85; };
+$("wall").onscroll = updateWallPaging;
+new ResizeObserver(updateWallPaging).observe($("wall"));
 
 function step(direction) {
   if (focusTile && !editor) showWall(tiles[(tiles.indexOf(focusTile) + direction + tiles.length) % tiles.length]);
@@ -443,24 +509,63 @@ document.addEventListener("fullscreenchange", () => {
   button.title = full ? "Exit full screen" : "Full screen";
   button.setAttribute("aria-label", button.title);
 });
-$("live-tab").onclick = $("back").onclick = () => showWall();
+$("live-tab").onclick = () => showWall($("history").hidden ? null : focusTile);
+$("back").onclick = () => showWall();
 $("previous").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 $("zoom-in").onclick = () => zoom(focusTile, focusTile.zoom * 1.25);
 $("zoom-out").onclick = () => zoom(focusTile, focusTile.zoom * 0.8);
 $("zoom-reset").onclick = () => zoom(focusTile, 1);
-document.addEventListener("keydown", event => {
-  if (!focusTile || event.altKey || event.ctrlKey || event.metaKey) return;
-  if (event.key === "Escape") {
-    if (editor) closeEditor();
-    else showWall();
-  } else if (!editor) {
-    if (event.key === "ArrowLeft") step(-1);
-    if (event.key === "ArrowRight") step(1);
-    if (event.key === "+" || event.key === "=") $("zoom-in").click();
-    if (event.key === "-") $("zoom-out").click();
-    if (event.key === "0") $("zoom-reset").click();
+function reviewKey(event) {
+  if (!selectedEvent || accessCheck || !event.target.matches(
+    "body, #events-tab, #event-list, .event, #previous-clip, #next-clip"
+  )) return;
+  const current = $("event-list").querySelector("[aria-current]");
+  let button;
+  switch (event.key) {
+    case "ArrowUp": button = current?.previousElementSibling; break;
+    case "ArrowDown": button = current?.nextElementSibling; break;
+    case "ArrowLeft": button = $("previous-clip"); break;
+    case "ArrowRight": button = $("next-clip"); break;
+    default: return;
   }
+  event.preventDefault();
+  if (!button || button.disabled || event.repeat) return;
+  if (button.classList.contains("event")) {
+    button.focus({preventScroll: true});
+    button.scrollIntoView({block: "nearest"});
+  }
+  button.click();
+}
+
+document.addEventListener("keydown", event => {
+  if (!session || document.hidden || event.defaultPrevented || event.isComposing ||
+      event.altKey || event.ctrlKey || event.metaKey || $("activity-dialog").open) return;
+  const reviewing = !$("history").hidden;
+  if (event.key === "Escape") {
+    if (event.repeat) return;
+    if (document.fullscreenElement) leaveFullscreen();
+    else if (editor) closeEditor();
+    else if (reviewing && tiles.length) showWall(focusTile);
+    else if (focusTile) showWall();
+    return;
+  }
+  if (editor || !(event.target instanceof Element) || event.target.isContentEditable ||
+      event.target.closest("input, select, textarea, video, dialog")) return;
+  if (reviewing) {
+    if (!event.shiftKey && !document.fullscreenElement) reviewKey(event);
+    return;
+  }
+  if (event.key === "e" && !event.repeat) {
+    showEvents();
+    return;
+  }
+  if (!focusTile) return;
+  if (event.key === "ArrowLeft") step(-1);
+  if (event.key === "ArrowRight") step(1);
+  if (event.key === "+" || event.key === "=") $("zoom-in").click();
+  if (event.key === "-") $("zoom-out").click();
+  if (event.key === "0") $("zoom-reset").click();
 });
 
 // Event playback never creates another camera connection.
@@ -471,15 +576,24 @@ function durationLabel(seconds) {
     .filter(Boolean).join(" ");
 }
 
+function eventDuration(event) {
+  return durationLabel(event.duration ?? event.end - event.start);
+}
+
 // The catalog can return just the tail of an event. Native event timestamps
 // are rounded to whole seconds and imported clips may start before a trigger.
 function coverage(event) {
   const clips = event.clips;
-  if (clips.at(-1).end <= event.end - 1 || clips.some((c, i) => i && c.start > clips[i - 1].end + 1)) {
-    return "Partial event";
+  let end = clips[0].end;
+  for (const clip of clips) {
+    if (clip.start > end + 1) return "Partial event";
+    end = Math.max(end, clip.end);
   }
+  if (end <= event.end - 1) return "Partial event";
   if (clips[0].start >= event.start + 1) {
-    return "Last " + durationLabel(event.end - clips[0].start) + " of " + durationLabel(event.end - event.start);
+    const tail = event.end - clips[0].start;
+    if (tail >= Math.round(event.duration)) return "Partial event";
+    return "Last " + durationLabel(tail) + " of " + eventDuration(event);
   }
   return "";
 }
@@ -565,7 +679,7 @@ function eventButton(row) {
   button.className = "event";
   button.textContent = timestamp(row.start);
   const duration = document.createElement("span");
-  duration.textContent = durationLabel(row.end - row.start);
+  duration.textContent = eventDuration(row);
   if (coverage(row)) {
     const tag = document.createElement("small");
     tag.textContent = "Partial";
@@ -602,9 +716,10 @@ async function loadEvents() {
     // Resolve the current selection after the request. Playback may have
     // advanced, and two imported events may include the same clip.
     const sameClip = clip => clip.id === activeClip?.id;
-    const sameEvent = rows.find(row => row.start === selectedEvent?.start);
-    const matches = rows.filter(row => row.clips.some(sameClip));
-    const row = matches.includes(sameEvent) ? sameEvent : matches[0] || sameEvent || rows[0];
+    const sameEvent = selectedEvent && rows.find(row => selectedEvent.id != null
+      ? row.id === selectedEvent.id
+      : row.id == null && row.start === selectedEvent.start);
+    const row = sameEvent || rows.find(row => row.clips.some(sameClip)) || rows[0];
     const keep = row.clips.findIndex(sameClip);
     const old = list.querySelector("[aria-current]");
     const offset = old ? old.offsetTop - list.scrollTop : 0;
@@ -615,7 +730,9 @@ async function loadEvents() {
     list.scrollTop = old && keep >= 0 ? button.offsetTop - offset : 0;
     if (refresh && keep < 0) {
       button.scrollIntoView({block: "nearest"});
-      $("event-note").textContent = "The selected clip is no longer in the recent list.";
+      $("event-note").textContent = sameEvent
+        ? "The selected clip is no longer listed for this event."
+        : "The selected clip is no longer in the recent list.";
     }
   } catch (error) {
     if (controller !== eventRequest) return;
@@ -637,20 +754,23 @@ async function loadEvents() {
 
 function showEvents() {
   if (editor || !$("camera").options.length) return;
-  if (focusTile?.camera.events) $("camera").value = focusTile.camera.id;
-  focusTile = null;
+  // Keep the originating tile and zoom, but release all live bitmaps and
+  // polling. Changing the archive selector should never change the return view.
+  if (!$("live").hidden && focusTile?.camera.events) $("camera").value = focusTile.camera.id;
+  leaveFullscreen();
   selectView("events");
   syncPreviews();
   document.title = "Events · Kestrel";
   loadEvents();
 }
-$("events-tab").onclick = showEvents;
+$("events-tab").onclick = $("focus-events").onclick = showEvents;
 $("camera").onchange = $("refresh").onclick = loadEvents;
 $("clips").onchange = () => playClip($("clips").selectedIndex, true);
 $("previous-clip").onclick = () => playClip($("clips").selectedIndex - 1, true);
 $("next-clip").onclick = () => playClip($("clips").selectedIndex + 1, true);
 $("retry-playback").onclick = () => playClip($("clips").selectedIndex, true);
 player.onended = () => {
+  if (document.hidden || accessCheck) return;
   const index = $("clips").selectedIndex + 1;
   if (selectedEvent && index < selectedEvent.clips.length) playClip(index, true);
 };
@@ -661,12 +781,24 @@ player.onloadedmetadata = () => {
 };
 
 function allowedEvents(grants, camera) {
-  return grants.username === session?.username && grants.cameras.some(c => c.id === camera && c.events);
+  // A second tab may have signed in again while this one was suspended.
+  // Verify the remembered live wall as well as the current event camera.
+  return grants.username === session?.username && grants.cameras.some(c => c.id === camera && c.events)
+    && session.cameras.every(old => grants.cameras.some(c => c.id === old.id &&
+      (!old.events || c.events) && (!old.live || c.live) && (!old.zones || c.zones)));
 }
 
-player.onerror = async () => {
+async function playbackError(grants) {
   const clip = activeClip, error = player.error;
   if (!clip || !error || (player.currentSrc && player.currentSrc !== player.src)) return;
+  // A pending media failure can arrive after the tab was hidden. Delay any
+  // additional requests or conversion until the session has been checked.
+  const suspended = () => {
+    if (activeClip !== clip) return true;
+    clip.pendingError = document.hidden || Boolean(accessCheck);
+    return clip.pendingError;
+  };
+  if (suspended()) return;
   const convert = !clip.tried && [MediaError.MEDIA_ERR_DECODE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED].includes(error.code);
   const play = clip.play || !player.paused;
   const message = $("codec-message");
@@ -676,11 +808,11 @@ player.onerror = async () => {
   try {
     // Browsers can report missing or busy media as an unsupported codec.
     // Probe the original only. A HEAD on the fallback can start a conversion.
-    const grants = await api("/cameras");
-    if (activeClip !== clip) return;
+    grants ??= await api("/cameras");
+    if (suspended()) return;
     if (!allowedEvents(grants, clip.camera)) return signIn("Access changed. Sign in again.");
     await api(clip.route, {method: "HEAD"});
-    if (activeClip !== clip) return;
+    if (suspended()) return;
     if (!convert) {
       message.textContent = "Playback unavailable. Retry or download the original clip.";
       $("retry-playback").hidden = false;
@@ -689,7 +821,7 @@ player.onerror = async () => {
     clip.tried = true;
     clip.resume = player.currentTime;
     player.src = "/api" + clip.route + "/compatible";
-    if (play && !document.hidden && !accessCheck) player.play().catch(() => {});
+    if (play) player.play().catch(() => {});
   } catch (error) {
     if (activeClip !== clip) return;
     if (["403", "404"].includes(error.message)) {
@@ -701,7 +833,8 @@ player.onerror = async () => {
       $("retry-playback").hidden = false;
     }
   }
-};
+}
+player.onerror = () => playbackError();
 
 // Edit an independent draft on the full source frame. Zoom is restored on exit.
 function drawZone(ctx, zone, width, height) {
@@ -945,16 +1078,19 @@ async function resumeEvents() {
     const grants = await api("/cameras", {controller});
     if (accessCheck !== controller) return;
     if (!allowedEvents(grants, $("camera").value)) return signIn("Access changed. Sign in again.");
+    accessCheck = null;
     $("history").classList.remove("checking");
+    if (activeClip?.pendingError) playbackError(grants);
   } catch {
     if (accessCheck === controller) signIn("Couldn’t verify access. Sign in again.");
-  } finally {
-    if (accessCheck === controller) accessCheck = null;
   }
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) player.pause();
+  if (document.hidden) {
+    player.pause();
+    if (activeClip) activeClip.play = false;
+  }
   syncZoneTest();
   if (session && !$("history").hidden) {
     if (document.hidden) {
@@ -967,4 +1103,5 @@ document.addEventListener("visibilitychange", () => {
   }
   syncPreviews();
 });
-openSession();
+if (logoutPending()) retryLogout();
+else openSession();
