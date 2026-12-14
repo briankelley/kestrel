@@ -919,6 +919,46 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#health.ready")
         self.assertEqual(page.get_attribute("#data-saver", "aria-pressed"), "false")
 
+    def test_zone_draft_waits_for_decoded_full_picture_after_data_saver(self):
+        page = self.page
+        self.cameras = [dict(self.cameras[0], zones=True)]
+        self.zones = []
+        page.reload()
+        page.wait_for_selector(".tile.ready")
+        page.click("#data-saver")
+        page.click(".tile.ready")
+        page.wait_for_function('() => tiles[0].mode === "compact-focus" && !tiles[0].request')
+        pending = []
+        page.route("**/0/preview.jpg", pending.append)
+        with page.expect_request(lambda r: r.url.endswith("/0/preview.jpg") and
+                                 "x-kestrel-preview" not in r.headers):
+            page.click("#edit")
+        page.wait_for_function("() => editor?.ready")
+        self.assertTrue(page.is_disabled("#include"))
+        self.assertTrue(page.is_disabled("#save"))
+        page.focus(".tile")
+        page.keyboard.press("Enter")
+        box = page.locator(".tile canvas").bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        self.assertTrue(page.evaluate("!editor.drag && editor.zones.length === 0"))
+        page.mouse.up()
+
+        # Only the decoded full-size frame may enable the tools.
+        image = page.evaluate("""() => {
+            const canvas = document.createElement("canvas");
+            canvas.width = 600;
+            canvas.height = 300;
+            return canvas.toDataURL("image/jpeg");
+        }""")
+        pending.pop().fulfill(content_type="image/jpeg", body=base64.b64decode(image.split(",")[1]))
+        page.wait_for_selector("#include:enabled")
+        self.assertEqual(page.evaluate("focusTile.canvas.width"), 600)
+        page.focus(".tile")
+        page.keyboard.press("Enter")
+        self.assertEqual(page.evaluate("editor.zones.length"), 1)
+        self.assertTrue(page.is_enabled("#save"))
+
     def test_live_pan_captures_outside_the_tile_without_reopening_or_fetching(self):
         page = self.page
         page.set_viewport_size(dict(width=1280, height=800))
