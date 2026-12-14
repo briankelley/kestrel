@@ -627,8 +627,17 @@ fn maintain_batch(
         }
         return Ok(expired > 0 && queued);
     };
-    // Never yield to pending saves until both limits have been checked.
-    // The worker keeps maintenance first while the observation is unsafe.
+    // A claimed recording can already be missing. An index deletion
+    // alone does not prove there is space to continue capturing. Tell
+    // every input to drain before yielding to the bounded accepted queue.
+    // The next periodic check can resume capture after a fresh measurement.
+    if queued {
+        if !storage.paused.swap(true, Ordering::Release) {
+            eprintln!("{reason} Capture paused while accepted clips finish.");
+        }
+        budget.resume_pages |= budget.scanning();
+        return Ok(false);
+    }
     if expired == 0 {
         // A bounded page can end inside a long held prefix.
         // Give the desk a turn before continuing under storage pressure.
@@ -1748,8 +1757,12 @@ mod tests {
         assert_eq!(storage.snapshot().unwrap().budget_bytes, 49);
         std::fs::remove_file(part)?;
         maintain(&db, &cfg, &store, 52, &stop, &storage, &mut budget)?;
-        assert!(!storage.paused.load(Ordering::Acquire));
-        assert_eq!(storage.snapshot().unwrap().budget_bytes, 52);
+        let sample = storage.snapshot().unwrap();
+        assert_eq!(
+            storage.paused.load(Ordering::Acquire),
+            sample.available_bytes < RESERVE
+        );
+        assert_eq!(sample.budget_bytes, 52);
         Ok(())
     }
 
@@ -2068,9 +2081,17 @@ mod tests {
         assert_eq!(cache.snapshot().unwrap().budget_bytes, 94);
         assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
         budget.total = None;
-        let result = maintain_batch(&db, &cfg, &store, 100, &stop, &cache, &mut budget);
+        assert!(!maintain_batch(
+            &db,
+            &cfg,
+            &store,
+            100,
+            &stop,
+            &cache,
+            &mut budget
+        )?);
         let sample = cache.snapshot().unwrap();
-        assert_eq!(result.is_ok(), sample.available_bytes >= RESERVE);
+        assert_eq!(cache.pause().is_some(), sample.available_bytes < RESERVE);
         assert_eq!(sample.budget_bytes, 94);
         assert_eq!(events::prepare(&db, &cfg, &store, 100)?, 94);
         Ok(())
@@ -2479,6 +2500,32 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         assert_eq!(counts, (2, 2, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_a_missing_clip_cannot_let_capture_continue_above_budget() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.retention_hours = Some(1);
+        let mut budget = Budget::default();
+        insert(&mut budget, &db, &cfg, &store, 1)?;
+        std::fs::remove_file(store.media.join("motion-segment-1.mp4"))?;
+        budget.clips.store(1, Ordering::Relaxed);
+        let stop = AtomicBool::new(false);
+        let cache = StorageCache::default();
+        let again = maintain_batch(&db, &cfg, &store, 49, &stop, &cache, &mut budget)?;
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
+        assert_eq!(cache.pause(), Some(Pause::Archive));
+        assert!(!again, "allow the accepted queue to drain");
+        budget.clips.store(0, Ordering::Relaxed);
+        maintain(&db, &cfg, &store, 49, &stop, &cache, &mut budget)?;
+        assert_eq!(cache.pause(), Some(Pause::Archive));
+        cfg.motion_only = false;
+        maintain(&db, &cfg, &store, 51, &stop, &cache, &mut budget)?;
+        assert_eq!(
+            cache.pause().is_none(),
+            cache.snapshot().unwrap().available_bytes >= RESERVE
+        );
         Ok(())
     }
 
