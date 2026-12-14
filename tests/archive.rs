@@ -553,6 +553,7 @@ fn legacy_inline_ordinals_cross_ties_with_different_end_times() -> anyhow::Resul
         id: Some("x".into()),
         row,
         details: None,
+        clip: None,
     };
     let list = |page| Archive::camera_event_page(&cfg, false, 0, 50, &page);
     let older = list(EventPage::Older(inline(Some(2))))?;

@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kestrel_wall::model::{
-    stream_identity, Archive, Camera, Clip, Config, Event, EventKey, EventPage, Moment,
+    stream_identity, Archive, Camera, Clip, ClipKey, Config, Event, EventKey, EventPage, Moment,
     PlaybackFile,
 };
 use serde_json::{json, Value};
@@ -90,6 +90,7 @@ pub(super) struct SavedKey {
     row: Option<i64>,
     id: Option<SavedText>,
     details: Option<(f64, SavedText)>,
+    clip: Option<ClipKey>,
 }
 
 enum SavedText {
@@ -191,7 +192,7 @@ impl SavedKey {
         let Some(key) = key else {
             return Ok(Value::Null);
         };
-        if !imported {
+        if !imported && key.clip.is_none() {
             return Ok(serde_json::to_value(key)?);
         }
         let mut random = [0; 32];
@@ -203,6 +204,7 @@ impl SavedKey {
             token,
             start: key.start,
             row: key.row,
+            clip: key.clip,
             id: key.id.map(SavedText::save).transpose()?,
             details: match key.details {
                 Some((end, label)) => Some((end, SavedText::save(label)?)),
@@ -221,6 +223,7 @@ impl SavedKey {
                 None => None,
             },
             row: self.row,
+            clip: self.clip.clone(),
         })
     }
 }
@@ -491,6 +494,7 @@ impl Page {
         archive.events.truncate(budget);
         // Rank on the index, then verify in priority order so a dense
         // hour does not require opening every file to build one page.
+        let (mut previous, mut next) = (None, None);
         let selected = if let Some(target) = target {
             archive.follow_page_clips(
                 cam,
@@ -500,6 +504,12 @@ impl Page {
                 target,
                 active,
             )?
+        } else if at.is_none() {
+            let timeline = archive.timeline_clips(cam, camera, page, MAX_CLIPS, active)?;
+            previous = timeline.previous;
+            next = timeline.next;
+            more |= next.is_some();
+            timeline.clips
         } else if sample {
             archive.page_clips(cam, camera, at, MAX_CLIPS, active)?
         } else {
@@ -565,8 +575,14 @@ impl Page {
                 .then_with(|| b.row.cmp(&a.row))
         });
         // Advance over unavailable recordings, even across a whole page.
-        let first = archive.events.first().map(EventKey::from);
-        let last = archive.events.last().filter(|_| more).map(EventKey::from);
+        let mut first = archive.events.first().map(EventKey::from);
+        let mut last = archive.events.last().filter(|_| more).map(EventKey::from);
+        if let Some(first) = &mut first {
+            first.clip = previous;
+        }
+        if let Some(last) = &mut last {
+            last.clip = next;
+        }
         let (older, newer) = match page {
             EventPage::Latest => (last, None),
             EventPage::Older(_) => (last, first),

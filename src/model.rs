@@ -11,7 +11,7 @@ mod page;
 mod preview;
 pub use desktop::{Coverage, DesktopFilter, Overview, RecordingDay};
 pub use marks::{MARKED_ORIGINS, MAX_MARKS};
-pub use page::{EventKey, EventPage};
+pub use page::{ClipKey, EventKey, EventPage, Timeline};
 pub use preview::PreviewFrame;
 use std::{
     fs::{File, Metadata},
