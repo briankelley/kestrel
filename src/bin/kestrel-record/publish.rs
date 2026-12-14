@@ -40,12 +40,21 @@ fn indexed_bytes(db: &Connection) -> Result<u64> {
 struct StorageCache {
     reading: Mutex<Option<(Instant, Storage)>>,
     detached: AtomicBool,
+    #[cfg(test)]
+    available: Option<u64>,
 }
 
 impl StorageCache {
+    fn available_space(&self, root: &Path) -> Result<u64> {
+        #[cfg(test)]
+        if let Some(bytes) = self.available {
+            return Ok(bytes);
+        }
+        fs2::available_space(root).context("Cannot read recording disk free space")
+    }
+
     fn check(&self, root: &Path, used_bytes: u64, budget_bytes: u64) -> Result<Storage> {
-        let available_bytes =
-            fs2::available_space(root).context("Cannot read recording disk free space")?;
+        let available_bytes = self.available_space(root)?;
         let sample = Storage {
             used_bytes,
             budget_bytes,
@@ -115,6 +124,8 @@ struct Budget {
     // prepare() already deducted files held at startup. Carry new disputes
     // outside the index cache so rescans cannot lose their reservation.
     reserved_bytes: u64,
+    // Last overage and remaining continuations while accepted saves wait.
+    queued_pressure: Option<(u64, usize)>,
 }
 
 impl Budget {
@@ -423,19 +434,34 @@ fn maintain_batch(
     let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
         return Ok(false);
     };
-    more_maintenance(sample, expired, budget.clips.load(Ordering::Relaxed) > 0)
+    let queued = budget.clips.load(Ordering::Relaxed) > 0;
+    budget.more_maintenance(sample, expired, queued)
 }
 
-fn more_maintenance(sample: Storage, expired: usize, queued: bool) -> Result<bool> {
-    let Some(reason) = storage_limit(sample) else {
-        return Ok(expired > 0 && queued);
-    };
-    // An absent file clears an index row without freeing any space.
-    // With live saves waiting, stop capture and drain accepted work.
-    if expired == 0 || queued {
-        bail!(reason);
+impl Budget {
+    fn more_maintenance(&mut self, sample: Storage, expired: usize, queued: bool) -> Result<bool> {
+        let previous = self.queued_pressure.take();
+        let Some(reason) = storage_limit(sample) else {
+            return Ok(expired > 0 && queued);
+        };
+        // An absent file clears an index row without freeing any space.
+        // Never defer accepted saves under the physical free-space floor.
+        if expired == 0 || (queued && sample.available_bytes < RESERVE) {
+            bail!(reason);
+        }
+        if queued {
+            // A queued save yields after one expiry. Keep maintenance at
+            // the front until the overage clears, only while improving
+            // and at most one extra expiry per writer slot.
+            let over = sample.used_bytes.saturating_sub(sample.budget_bytes);
+            let remaining = previous.map_or(MAX_CLIPS, |(_, left)| left);
+            if remaining == 0 || previous.is_some_and(|(prior, _)| over >= prior) {
+                bail!(reason);
+            }
+            self.queued_pressure = Some((over, remaining - 1));
+        }
+        Ok(true)
     }
-    Ok(true)
 }
 
 // Keep the maintenance slot while handing the writer to queued clips. A
@@ -694,10 +720,11 @@ mod tests {
             stale: false,
         };
         assert!(storage_limit(sample).is_none());
-        assert!(more_maintenance(sample, 1, true).unwrap());
+        let mut pressure = Budget::default();
+        assert!(pressure.more_maintenance(sample, 1, true).unwrap());
         sample.available_bytes -= 1;
-        assert!(more_maintenance(sample, 1, false).unwrap());
-        assert!(more_maintenance(sample, 1, true).is_err());
+        assert!(pressure.more_maintenance(sample, 1, false).unwrap());
+        assert!(pressure.more_maintenance(sample, 1, true).is_err());
         let low = storage_limit(sample).unwrap();
         assert!(
             low.contains("free-space reserve") && low.contains(&sample.available_bytes.to_string())
@@ -708,6 +735,9 @@ mod tests {
         assert!(both.contains("Recording budget") && both.contains("free-space reserve"));
         sample.available_bytes = RESERVE;
         sample.used_bytes = 49;
+        assert!(pressure.more_maintenance(sample, 1, true).unwrap());
+        assert!(pressure.more_maintenance(sample, 1, true).is_err());
+        assert!(pressure.more_maintenance(sample, 0, true).is_err());
         let budget = storage_limit(sample).unwrap();
         assert!(budget.contains("49 bytes indexed") && budget.contains("limit 40 bytes"));
         assert!(budget.contains("KESTREL_LIMIT_GIB") && !budget.contains("free-space reserve"));
@@ -1121,7 +1151,10 @@ mod tests {
             pending,
             worker,
             failures: Arc::default(),
-            storage: Arc::default(),
+            storage: Arc::new(StorageCache {
+                available: Some(RESERVE),
+                ..Default::default()
+            }),
             clips: Arc::default(),
             maintenance: Arc::default(),
         };
@@ -1290,6 +1323,54 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         assert_eq!(counts, (2, 2, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn queued_saves_wait_for_a_bounded_productive_budget_recovery() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.retention_hours = Some(1);
+        let mut budget = Budget::default();
+        for n in [10, 20] {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+        }
+        let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
+        budget.clips = p.clips.clone();
+        assert!(p
+            .save(&cfg.camera[0], segment(), tempfile::tempfile()?)?
+            .is_none());
+        let stop = AtomicBool::new(false);
+        for expected in [70, 50] {
+            assert!(maintain_batch(
+                &db,
+                &cfg,
+                &store,
+                60,
+                &stop,
+                &p.storage,
+                &mut budget
+            )?);
+            let sample = p.storage.snapshot().unwrap();
+            assert_eq!(sample.used_bytes, expected);
+            assert_eq!(storage_limit(sample).is_some(), expected >= 60);
+            assert_eq!(p.clips.load(Ordering::Relaxed), 1);
+        }
+        assert!(budget.queued_pressure.is_none());
+        assert!(matches!(jobs.try_recv()?, Job::Save { .. }));
+        release.send(())?;
+        p.finish(Instant::now() + Duration::from_secs(1))?;
+
+        let mut sample = Storage {
+            used_bytes: MAX_CLIPS as u64 + 1,
+            budget_bytes: 1,
+            available_bytes: RESERVE,
+            stale: false,
+        };
+        for _ in 0..MAX_CLIPS {
+            assert!(budget.more_maintenance(sample, 1, true)?);
+            sample.used_bytes -= 1;
+        }
+        assert!(budget.more_maintenance(sample, 1, true).is_err());
         Ok(())
     }
 
