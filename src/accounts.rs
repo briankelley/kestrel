@@ -216,7 +216,7 @@ pub fn load_resolved(config: &Path) -> Result<Config> {
     file.take(MAX_CONFIG + 1).read_to_string(&mut text)?;
     ensure!(
         text.len() as u64 <= MAX_CONFIG,
-        "Camera configuration too large"
+        "Camera configuration too large (maximum 1 MiB)"
     );
     Config::parse(&text)
 }

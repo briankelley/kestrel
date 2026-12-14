@@ -102,7 +102,7 @@ fn main() -> anyhow::Result<()> {
         start
     } else {
         let path = Config::resolve(&options.path)?;
-        let cfg = Config::load(&path)?;
+        let cfg = kestrel_wall::accounts::load_resolved(&path)?;
         (session::Launch::Independent, path, cfg)
     };
     let session = Rc::new(launch);
@@ -305,7 +305,7 @@ fn main() -> anyhow::Result<()> {
     bottom.add(&unsaved);
     let profile = if samples {
         settings::Profile::Samples
-    } else if options.path == default_path {
+    } else if default_profile {
         settings::Profile::Default
     } else {
         settings::Profile::Custom

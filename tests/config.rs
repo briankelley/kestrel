@@ -113,3 +113,26 @@ fn retention_is_explicit_and_motion_only() {
     assert!(cfg.motion_only);
     assert_eq!(cfg.retention_hours, Some(72));
 }
+
+#[test]
+fn explicit_profile_is_bounded_before_desktop_startup() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.toml");
+    let settings = include_str!("../cameras.example.toml");
+    std::fs::write(
+        &path,
+        format!("{settings}\n# private-comment {}", "x".repeat(1024 * 1024)),
+    )
+    .unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_kestrel"))
+        .arg("--sample")
+        .arg(&path)
+        .env("XDG_CONFIG_HOME", root.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let message = String::from_utf8(result.stderr).unwrap();
+    assert!(message.contains("maximum 1 MiB") && !message.contains("private-comment"));
+}
