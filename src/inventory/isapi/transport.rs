@@ -1,15 +1,17 @@
 //! Curl handles Digest and TLS, with no ambient config, proxies or redirects.
 //! Pass both URL and login over stdin so process listings do not expose them.
 use super::Result;
+use nix::sys::memfd::{memfd_create, MFdFlags};
 use std::{
+    fs::File,
     io::{Read, Write},
+    os::unix::fs::FileExt,
     process::{Command, Stdio},
 };
 
 pub(super) const FAILED: &str = "Camera did not respond. Check its connection and web service.";
 const MAX_XML: usize = 64 * 1024;
 const MAX_TAG: usize = 256;
-const MAX_OUTPUT: usize = MAX_XML + MAX_TAG + 5; // two separators, ETag and three-digit status
 pub(super) const STALE: &str = "The camera rejected a stale revision. Reload before editing.";
 
 // The stream's security preference must never authorize an HTTP write.
@@ -73,7 +75,7 @@ pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String
 }
 
 pub(super) fn page(url: &str, user: &str, password: &str) -> Result<Response> {
-    request(url, user, password, None, None)?.ok_or(FAILED)
+    request(url, user, password, None, None)?.ok_or(super::controls::UNSUPPORTED)
 }
 
 pub(super) fn put(
@@ -134,6 +136,11 @@ fn request(
         );
         config.push_str(&format!("data-binary = \"{data}\"\n"));
     }
+    // Keep curl's status and ETag on a separate, anonymous descriptor. A
+    // long header must neither consume XML space nor block a second pipe.
+    let metadata = File::from(
+        memfd_create("kestrel-http", MFdFlags::MFD_CLOEXEC).map_err(|_| super::INVALID)?,
+    );
     let mut curl = Command::new("/usr/bin/curl")
         .env_clear()
         .args([
@@ -156,13 +163,13 @@ fn request(
             "--max-filesize",
             &MAX_XML.to_string(),
             "--write-out",
-            "\n%header{etag}\n%{http_code}",
+            "%{stderr}%{http_code}\n%header{etag}",
             "--config",
             "-",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(metadata.try_clone().map_err(|_| super::INVALID)?)
         .spawn()
         .map_err(|_| "Install curl to read camera details.")?;
     let mut response = Vec::new();
@@ -170,43 +177,49 @@ fn request(
         curl.stdin.take()?.write_all(config.as_bytes()).ok()?;
         curl.stdout
             .take()?
-            .take(MAX_OUTPUT as u64 + 1)
+            .take(MAX_XML as u64 + 1)
             .read_to_end(&mut response)
             .ok()?;
-        (response.len() <= MAX_OUTPUT).then_some(())
+        (response.len() <= MAX_XML).then_some(())
     };
     if transfer().is_none() {
         let _ = curl.kill();
         let _ = curl.wait();
-        return Err(FAILED);
+        return Err(super::INVALID);
     }
-    if !curl.wait().map_err(|_| FAILED)?.success() {
-        return Err(FAILED);
+    let status = curl.wait().map_err(|_| super::INVALID)?;
+    if !status.success() {
+        // Offer the operator legacy transport only for a connection or TLS
+        // failure. A rejected or oversized response isn't evidence for HTTP.
+        return Err(match status.code() {
+            Some(6 | 7 | 28 | 35 | 52 | 56 | 60) => FAILED,
+            _ => super::INVALID,
+        });
     }
-    let suffix = response.len().checked_sub(4).ok_or(FAILED)?;
-    match &response[suffix..] {
-        b"\n204" | b"\n200" => {
-            let end = response[..suffix]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .ok_or(FAILED)?;
-            if end > MAX_XML || (&response[suffix..] == b"\n204" && (body.is_none() || end != 0)) {
-                return Err(FAILED);
+    let mut status = [0; 4];
+    metadata
+        .read_exact_at(&mut status, 0)
+        .map_err(|_| super::INVALID)?;
+    match &status {
+        b"204\n" | b"200\n" => {
+            if &status == b"204\n" && (body.is_none() || !response.is_empty()) {
+                return Err(super::INVALID);
             }
-            let revision = std::str::from_utf8(&response[end + 1..suffix])
+            let mut tag = [0; MAX_TAG + 1];
+            let n = metadata.read_at(&mut tag, 4).map_err(|_| super::INVALID)?;
+            let revision = std::str::from_utf8(&tag[..n])
                 .ok()
                 .filter(|tag| strong_tag(tag).is_some())
                 .map(str::to_owned);
-            response.truncate(end);
             Ok(Some(Response {
                 text: String::from_utf8(response).map_err(|_| super::INVALID)?,
                 revision,
             }))
         }
-        b"\n412" if revision.is_some() => Err(STALE),
-        b"\n401" | b"\n403" => Err("Access denied. Check the camera login and Digest support."),
-        b"\n404" | b"\n405" | b"\n501" => Ok(None),
-        [b'\n', b'3', _, _] => Err("The camera requested a redirect. Survey stopped."),
-        _ => Err(FAILED),
+        b"412\n" if revision.is_some() => Err(STALE),
+        b"401\n" | b"403\n" => Err("Access denied. Check the camera login and Digest support."),
+        b"404\n" | b"405\n" | b"501\n" => Ok(None),
+        [b'3', _, _, b'\n'] => Err("The camera requested a redirect. Survey stopped."),
+        _ => Err("The camera web service rejected the request."),
     }
 }

@@ -4,7 +4,7 @@ use super::{at, scalar, Node, Result, Section, INVALID};
 
 const WIDTH: &str = "Video/videoResolutionWidth";
 const HEIGHT: &str = "Video/videoResolutionHeight";
-const CODEC: &str = "Video/videoCodecType";
+pub(super) const CODEC: &str = "Video/videoCodecType";
 const FPS: &str = "Video/maxFrameRate";
 const GOP: &str = "Video/GovLength";
 

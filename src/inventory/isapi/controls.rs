@@ -24,9 +24,9 @@ const CHANGED: &str = "Camera or settings changed. Reload before editing again."
 const CONFIG: &str = "Camera setup changed or unavailable. Reopen Kestrel to use the latest setup.";
 const UNCONFIRMED: &str =
     "Could not verify every change. Reload and check the camera before trying again.";
-const UNSUPPORTED: &str = "This camera did not report editable controls for this page.";
+pub(super) const UNSUPPORTED: &str = "This camera did not report editable controls for this page.";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Section {
     Image,
     Video,
@@ -221,7 +221,7 @@ impl Target {
     /// Call only after explicit confirmation. Require a stable device and
     /// a single administrator. No ISAPI serial precondition is available
     /// and firmware can ignore HTTP revision checks.
-    pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Readback)> {
+    pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Confirmation)> {
         let body = page.edit(draft)?;
         let _reservation = self.reserve()?;
         let latest = self.read(page.section)?;
@@ -271,6 +271,18 @@ pub enum Readback {
     GridChanged,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confirmation {
+    pub status: Readback,
+    pub timing_warning: Option<&'static str>,
+}
+
+impl Confirmation {
+    pub fn verified(self) -> bool {
+        self.status == Readback::Verified && self.timing_warning.is_none()
+    }
+}
+
 #[derive(Clone)]
 pub struct Page {
     section: Section,
@@ -279,6 +291,7 @@ pub struct Page {
     source: String,
     revision: Option<String>,
     capabilities: String,
+    codec: Option<&'static str>,
     fields: Vec<Field>,
     grid: Option<Grid>,
 }
@@ -303,6 +316,12 @@ impl Page {
         let support = caps.root_element();
         section.verify(root, id, false)?;
         section.verify(support, id, true)?;
+        // A camera can report the current encoding without making it editable.
+        let codec = if section == Section::Video {
+            scalar(root, fields::CODEC).map(|name| super::codec_name(name).unwrap_or("unsupported"))
+        } else {
+            None
+        };
         let fields = fields::discover(section, root, support);
         let grid = (section == Section::Motion && at(support, grid::MASK).is_some())
             .then(|| Grid::parse(root))
@@ -317,9 +336,15 @@ impl Page {
             source,
             revision: None,
             capabilities,
+            codec,
             fields,
             grid,
         })
+    }
+
+    /// None means this page makes no claim about the stream encoding.
+    pub fn codec(&self) -> Option<&'static str> {
+        self.codec
     }
 
     pub fn fields(&self) -> &[Field] {
@@ -393,11 +418,16 @@ impl Page {
         Ok((body, warning))
     }
 
-    fn readback(&self, draft: &Draft, after: &Self) -> Result<Readback> {
-        if fields::changes_timing(&self.fields, &draft.values) {
+    fn readback(&self, draft: &Draft, after: &Self) -> Result<Confirmation> {
+        // Even a codec-only edit can reset timing values in firmware.
+        let timing_warning = if self.section == Section::Video {
             let read = xml(&after.source, after.section.root())?;
-            fields::timing(read.root_element()).map_err(|_|"Camera reports unsafe timing. Restore a shorter keyframe interval and verify a new recording.")?;
-        }
+            fields::timing(read.root_element()).map_err(|_| {
+                "Camera reports unsafe timing. Restore a shorter keyframe interval and verify a new recording."
+            })?
+        } else {
+            None
+        };
         let mut feedback = Readback::Verified;
         for (old, new) in self.fields.iter().zip(&draft.values) {
             let current = after.fields.iter().find(|field| field.key() == old.key());
@@ -416,6 +446,9 @@ impl Page {
                 feedback = Readback::GridChanged;
             }
         }
-        Ok(feedback)
+        Ok(Confirmation {
+            status: feedback,
+            timing_warning,
+        })
     }
 }

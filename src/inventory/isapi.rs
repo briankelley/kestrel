@@ -141,6 +141,14 @@ fn grid(input: &str) -> Option<Motion> {
     })
 }
 
+fn codec_name(value: &str) -> Option<&'static str> {
+    match value.to_ascii_uppercase().as_str() {
+        "H.264" | "H264" => Some("h264"),
+        "H.265" | "H265" => Some("h265"),
+        _ => None,
+    }
+}
+
 fn survey(id: u16, mut get: impl FnMut(&str) -> Result<Option<String>>) -> Result<Reading> {
     let observed_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -157,15 +165,9 @@ fn survey(id: u16, mut get: impl FnMut(&str) -> Result<Option<String>>) -> Resul
         return Err(MISMATCH);
     }
     let video = child(stream, "Video").ok_or(INVALID)?;
-    let codec = match value(video, "videoCodecType")
-        .ok_or(INVALID)?
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "H.264" | "H264" => "h264",
-        "H.265" | "H265" => "h265",
-        _ => return Err(INVALID),
-    };
+    let codec = value(video, "videoCodecType")
+        .and_then(codec_name)
+        .ok_or(INVALID)?;
     let input = id / 100;
     if video
         .children()
