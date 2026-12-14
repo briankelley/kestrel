@@ -490,7 +490,11 @@ impl Spec {
                     .and_then(|()| {
                         stage.dir.sync_all().map_err(super::write_error)?;
                         self.verify(&archive, &selection, state)?;
-                        request.publish(control, &archive, &mut stage, &folder)
+                        let bookmark = match self.source {
+                            Source::Current(_) => None,
+                            Source::Bookmark(expected) => Some(expected),
+                        };
+                        request.publish(control, &archive, &mut stage, &folder, bookmark)
                     });
                 match result {
                     Err(super::SPACE) if video.video.is_some() => {

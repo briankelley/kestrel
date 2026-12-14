@@ -66,6 +66,30 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Check {
+    Open,
+    Individual,
+    WholeSelection,
+}
+
+// Reduce matching catalog keys under their original collations before
+// probing them once per requested spelling. EXISTS avoids a cross product
+// of case-equivalent paths and duplicates, including at final publication.
+const MATCHES: &str = "WITH catalog AS (
+         SELECT DISTINCT r.camera,r.path,r.start_time,r.end_time,
+                CAST(r.camera AS TEXT) COLLATE BINARY AS spelling
+         FROM main.recordings r
+         WHERE (r.camera,r.path,r.start_time,r.end_time) IN
+           (SELECT camera,path,start_time,end_time FROM temp.kestrel_export_selection)
+     )
+     SELECT s.camera,s.path,s.start_time,s.end_time,s.exact
+     FROM temp.kestrel_export_selection s
+     WHERE EXISTS (SELECT 1 FROM catalog r
+         WHERE r.camera=s.camera AND r.path=s.path
+           AND r.start_time=s.start_time AND r.end_time=s.end_time
+           AND (NOT s.exact OR r.spelling=s.camera))";
+
 pub(super) struct Membership {
     entries: HashMap<Entry, Cell<Option<i64>>>,
     version: Cell<Option<i64>>,
@@ -98,6 +122,28 @@ impl Membership {
         Ok(())
     }
 
+    pub(super) fn includes(&self, camera: &str, path: &str, clip: &Clip, exact: bool) -> bool {
+        self.entries
+            .contains_key(&Entry::new(camera, path, clip.start, clip.end, exact))
+    }
+
+    fn verify_fresh(&self, db: &Connection) -> Result<()> {
+        if self.version.get().is_none() {
+            self.stage(db)?;
+        }
+        // Only the temporary list of requested keys is reusable. A view
+        // can lose rows without changing the database's data_version.
+        let matched: usize =
+            db.query_row(&format!("SELECT count(*) FROM ({MATCHES})"), [], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            matched == self.entries.len(),
+            "Recording is no longer published"
+        );
+        Ok(())
+    }
+
     pub(super) fn contains(
         &self,
         db: &Connection,
@@ -119,25 +165,7 @@ impl Membership {
             self.stage(db)?;
         }
         if self.version.get() != Some(version) {
-            // Reduce matching catalog keys under their original collations
-            // before probing them once per requested spelling. The first IN
-            // restricts temporary work to the selection. EXISTS avoids a
-            // cross product of case-equivalent paths and duplicate rows.
-            let mut query = db.prepare_cached(
-                "WITH catalog AS (
-                     SELECT DISTINCT r.camera,r.path,r.start_time,r.end_time,
-                            CAST(r.camera AS TEXT) COLLATE BINARY AS spelling
-                     FROM main.recordings r
-                     WHERE (r.camera,r.path,r.start_time,r.end_time) IN
-                       (SELECT camera,path,start_time,end_time FROM temp.kestrel_export_selection)
-                 )
-                 SELECT s.camera,s.path,s.start_time,s.end_time,s.exact
-                 FROM temp.kestrel_export_selection s
-                 WHERE EXISTS (SELECT 1 FROM catalog r
-                     WHERE r.camera=s.camera AND r.path=s.path
-                       AND r.start_time=s.start_time AND r.end_time=s.end_time
-                       AND (NOT s.exact OR r.spelling=s.camera))",
-            )?;
+            let mut query = db.prepare_cached(MATCHES)?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let key = Entry::new(
@@ -159,6 +187,22 @@ impl Membership {
 }
 
 impl Archive {
+    /// Recheck every file and journal entry, then validate all prepared
+    /// import keys in one fresh statement, even for a dynamic view.
+    pub fn recheck_export(&self, clips: &[Clip], active: impl Fn() -> bool) -> Result<()> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        for clip in clips {
+            ensure!(active(), "Export canceled");
+            self.recheck_clip(clip, Check::WholeSelection)?;
+        }
+        if let Some(batch) = &self.imported_selection {
+            ensure!(active(), "Export canceled");
+            batch.verify_fresh(&self.db)?;
+        }
+        ensure!(active(), "Export canceled");
+        Ok(())
+    }
+
     /// Prime one dedicated, disposable export reader per verification pass.
     /// Ordinary SQLite tables already have direct row lookups.
     pub fn prepare_export(
