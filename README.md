@@ -270,6 +270,8 @@ Use a single recorder service. Never remove or replace `recorder.lock` while cap
 
 An older recorder may ignore protected bookmarks or lack the checks that preserved disputed files. Keep independent copies of important footage. Avoid downgrading while newer profiles, holds, pending writes or unresolved deletions are present.
 
+After running an older recorder, start the current recorder before resuming normal use. If the older version released a bookmark but left its hold identity, startup restores protection for the entire saved interval and pins the surviving recordings before expiry can run. Review protected bookmarks in the current viewer and release any unwanted holds again. Recovery cannot bring back deleted video. If the bookmark is missing or its interval cannot be recovered, keep the recorder stopped and restore a consistent archive backup. Never delete hold records to force startup.
+
 If you also plan to downgrade the desktop viewer, back up `view.toml` and follow the [notification rollback instructions](docs/alerts.md#returning-to-an-older-viewer). This applies even when the current profile no longer shows motion controls.
 
 Follow these steps to roll back.

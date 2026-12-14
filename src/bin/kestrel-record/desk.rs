@@ -82,6 +82,9 @@ pub(super) fn repair(db: &Connection) -> Result<()> {
          ON CONFLICT(id) DO UPDATE SET generation=excluded.generation",
         [generation],
     )?;
+    // Older recorders can release the pins without retiring the newer
+    // activation. Until a fresh operator decision, protect the interval.
+    let recovered = recover_legacy_releases(&tx)?;
     // Give pre-upgrade holds an activation without disturbing their pins.
     // A failed repair rolls back the generation, activations and pins together.
     tx.execute(
@@ -93,6 +96,21 @@ pub(super) fn repair(db: &Connection) -> Result<()> {
     )?;
     protect(&tx, None)?;
     verify_activations(&tx)?;
+    if recovered {
+        // A trigger must not shrink the disputed interval, reassign it or
+        // retire an activation while we reconstruct the pins.
+        ensure!(
+            !tx.prepare(
+                "SELECT * FROM temp.kestrel_disputed_holds EXCEPT
+                 SELECT b.id,b.camera,b.start_time,b.end_time,h.activation
+                 FROM main.kestrel_bookmarks b JOIN main.kestrel_hold_tokens h
+                 ON h.bookmark_id=b.id WHERE b.protected=1"
+            )?
+            .exists([])?,
+            "Bookmark changed during recovery"
+        );
+        tx.execute("DROP TABLE temp.kestrel_disputed_holds", [])?;
+    }
     ensure!(
         !tx.prepare(
             "SELECT 1 FROM main.kestrel_bookmarks b WHERE b.protected=1
@@ -106,7 +124,39 @@ pub(super) fn repair(db: &Connection) -> Result<()> {
         "Cannot refresh bookmark generation"
     );
     tx.commit()?;
+    if recovered {
+        eprintln!("Restored disputed bookmark protection. Review protected bookmarks before releasing any holds.");
+    }
     Ok(())
+}
+
+fn recover_legacy_releases(tx: &Transaction<'_>) -> Result<bool> {
+    if !tx
+        .prepare(
+            "SELECT 1 FROM main.kestrel_hold_tokens h JOIN main.kestrel_bookmarks b
+         ON b.id=h.bookmark_id WHERE b.protected=0",
+        )?
+        .exists([])?
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "CREATE TEMP TABLE kestrel_disputed_holds AS
+         SELECT b.id,b.camera,b.start_time,b.end_time,h.activation
+         FROM main.kestrel_hold_tokens h JOIN main.kestrel_bookmarks b ON b.id=h.bookmark_id",
+        [],
+    )?;
+    // Only recover a complete, valid interval. verify_activations still
+    // rejects any orphan, malformed token or unrecovered bookmark.
+    tx.execute(
+        "UPDATE main.kestrel_bookmarks SET protected=1
+         WHERE protected=0 AND id IN (SELECT id FROM temp.kestrel_disputed_holds)
+         AND typeof(camera)='text' AND length(camera)>0
+         AND typeof(start_time) IN ('real','integer') AND typeof(end_time) IN ('real','integer')
+         AND start_time>=0 AND end_time>start_time AND end_time-start_time<=86400",
+        [],
+    )?;
+    Ok(true)
 }
 
 // If a token survives but its bookmark is missing, its interval cannot
@@ -707,6 +757,63 @@ mod tests {
             generation: notebook_generation(db)?,
             activation: activation(db, id)?.unwrap(),
         })
+    }
+
+    #[test]
+    fn legacy_release_recovers_protection_and_requires_a_fresh_decision() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let stale = release(&db, 1)?;
+        let generation = notebook_generation(&db)?;
+        let before = activation(&db, 1)?;
+        db.execute_batch(
+            "UPDATE kestrel_bookmarks SET protected=0 WHERE id=1;
+             DELETE FROM kestrel_protected WHERE bookmark_id=1;",
+        )?;
+        let pins = || -> Result<_> {
+            Ok(db
+                .prepare("SELECT path FROM kestrel_protected WHERE bookmark_id=1 ORDER BY path")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        // A full disk must not turn an incomplete upgrade into permission to delete.
+        assert!(verify_activations(&db).is_err());
+        db.execute_batch(
+            "CREATE TEMP TRIGGER interrupt AFTER UPDATE OF protected ON kestrel_bookmarks
+             BEGIN UPDATE kestrel_bookmarks SET end_time=8 WHERE id=NEW.id; END;",
+        )?;
+        assert!(repair(&db).is_err());
+        assert!(pins()?.is_empty());
+        assert_eq!(notebook_generation(&db)?, generation);
+        db.execute_batch("DROP TRIGGER interrupt")?;
+        repair(&db)?;
+        assert_eq!(pins()?, ["a1", "a2"]);
+        assert_eq!(activation(&db, 1)?, before);
+        verify_activations(&db)?;
+        assert_eq!(edit(&db, &cfg, &store, stale, false)?, Answer::Changed);
+        repair(&db)?;
+        assert_eq!(pins()?, ["a1", "a2"]);
+        assert_eq!(
+            edit(&db, &cfg, &store, release(&db, 1)?, false)?,
+            Answer::Saved
+        );
+        assert!(pins()?.is_empty());
+        repair(&db)?;
+        assert!(pins()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_release_cannot_guess_a_lost_or_invalid_interval() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let before = activation(&db, 1)?;
+        db.execute_batch("UPDATE kestrel_bookmarks SET protected=0, end_time=start_time")?;
+        assert!(repair(&db).is_err());
+        db.execute_batch("DELETE FROM kestrel_bookmarks")?;
+        assert!(repair(&db).is_err());
+        assert_eq!(activation(&db, 1)?, before);
+        Ok(())
     }
 
     #[test]
