@@ -1031,6 +1031,23 @@ impl Archive {
         Ok(clips)
     }
 
+    /// Desktop incident export needs every overlapping clip, including
+    /// continuous recordings and partial minutes at either boundary.
+    pub fn visit_recordings(
+        &self,
+        camera: &Camera,
+        range: std::ops::Range<f64>,
+        active: impl Fn() -> bool,
+        visit: impl FnMut(Clip),
+    ) -> Result<()> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        ensure!(
+            range.start.is_finite() && range.end.is_finite() && range.start < range.end,
+            "Invalid incident window"
+        );
+        self.visit_clips(camera, range, false, false, active, visit)
+    }
+
     fn visit_clips(
         &self,
         cam: &Camera,

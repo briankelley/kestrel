@@ -23,6 +23,7 @@ mod reader;
 mod replay;
 mod timeline;
 pub use copies::Copies;
+pub(crate) use export::incident;
 use preview::{Previews, Scan};
 use reader::{Index, Reader, Selection};
 pub use replay::Replay;

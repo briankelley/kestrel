@@ -1,0 +1,415 @@
+use super::*;
+use gst::prelude::*;
+use rusqlite::Connection;
+use std::{fs, os::unix::fs::PermissionsExt};
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    camera_file: PathBuf,
+    cfg: Config,
+    db: Connection,
+    media: PathBuf,
+    output: PathBuf,
+}
+
+fn sample(path: &Path, codec: &str, pattern: &str, rate: u8) -> anyhow::Result<()> {
+    gst::init()?;
+    let encoder = if codec == "h264" {
+        "x264enc threads=1"
+    } else {
+        "x265enc option-string=pools=none:frame-threads=1"
+    };
+    let spec=format!("videotestsrc num-buffers=20 pattern={pattern} ! \
+        video/x-raw,width=160,height=90,format=I420,framerate={rate}/1 ! \
+        {encoder} tune=zerolatency speed-preset=ultrafast ! {codec}parse ! mp4mux ! filesink name=dest");
+    let pipe = gst::parse_launch(&spec)?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    pipe.by_name("dest")
+        .unwrap()
+        .set_property("location", path.to_str().unwrap());
+    pipe.set_state(gst::State::Playing)?;
+    let message = pipe.bus().unwrap().timed_pop_filtered(
+        gst::ClockTime::from_seconds(10),
+        &[gst::MessageType::Error, gst::MessageType::Eos],
+    );
+    pipe.set_state(gst::State::Null)?;
+    assert_eq!(message.unwrap().type_(), gst::MessageType::Eos);
+    Ok(())
+}
+
+impl Fixture {
+    fn new() -> anyhow::Result<Self> {
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let output = root.path().join("saved");
+        for path in [&media, &output] {
+            fs::create_dir(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let camera_file = root.path().join("private.toml");
+        let example = include_str!("../../../cameras.example.toml");
+        fs::write(
+            &camera_file,
+            format!("username='not-for-export'\npassword='unrelated-secret'\n{example}"),
+        )?;
+        let mut cfg = Config::load(&camera_file)?;
+        cfg.archive_db = Some(media.join("index.db"));
+        cfg.store = Some(media.clone());
+        cfg.recordings = Some(media.clone());
+        let db = Connection::open(media.join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+            CREATE TABLE motion_clips(camera,path,start_time,end_time,state,bytes,inode,modified);",
+        )?;
+        Ok(Self {
+            _root: root,
+            camera_file,
+            cfg,
+            db,
+            media,
+            output,
+        })
+    }
+
+    fn add(&self, id: &str, file: &str, start: f64, end: f64) -> anyhow::Result<()> {
+        let path = self.media.join(file);
+        if !path.exists() {
+            fs::write(&path, b"placeholder")?;
+        }
+        self.db.execute(
+            "INSERT INTO recordings VALUES(?1,?2,?3,?4)",
+            (id, file, start, end),
+        )?;
+        Ok(())
+    }
+
+    fn spec(&self, native: bool) -> Spec {
+        Spec::new(
+            &self.cfg,
+            &self.camera_file,
+            native,
+            vec![1, 0],
+            1.25..5.25,
+            self.output.clone(),
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn compiles_real_h265_and_h264_in_a_silent_chronological_reel() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    sample(&f.media.join("gate.mp4"), "h265", "ball", 10)?;
+    sample(&f.media.join("garage.mp4"), "h264", "smpte", 10)?;
+    f.add("gate", "gate.mp4", 1., 3.)?;
+    f.add("garage", "garage.mp4", 2., 4.)?;
+    let state = ample();
+    let status = f.spec(true).save(&state).unwrap();
+    let Status::Complete(path) = status else {
+        anyhow::bail!("Unexpected export outcome {status:?}");
+    };
+    assert!(path.join("incident.mp4").exists(), "Missing preview");
+    assert_eq!(
+        fs::read(path.join("000001.mp4"))?,
+        fs::read(f.media.join("gate.mp4"))?
+    );
+    assert_eq!(
+        fs::read(path.join("000002.mp4"))?,
+        fs::read(f.media.join("garage.mp4"))?
+    );
+    assert_eq!(state.progress(), Status::Compiling { done: 2, total: 2 });
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("manifest.json"))?)?;
+    assert_eq!(manifest["playback_order"], serde_json::json!([0, 1]));
+    assert_eq!(manifest["compilation"]["frames"], 37);
+    assert_eq!(
+        manifest["compilation"]["chapters"][0]["source"],
+        "000001.mp4"
+    );
+    assert_eq!(
+        manifest["compilation"]["chapters"][1]["source"],
+        "000002.mp4"
+    );
+    assert_eq!(
+        manifest["compilation"]["chapters"][0]["first_frame_utc"],
+        "1970-01-01T00:00:01.300000000Z"
+    );
+    for name in [
+        "manifest.json",
+        "index.html",
+        "000001.mp4",
+        "000002.mp4",
+        "incident.mp4",
+    ] {
+        assert_eq!(path.join(name).metadata()?.mode() & 0o777, 0o600);
+    }
+    assert_eq!(path.metadata()?.mode() & 0o777, 0o700);
+    use sha2::{Digest, Sha256};
+    for file in [
+        &manifest["clips"][0],
+        &manifest["clips"][1],
+        &manifest["compilation"],
+    ] {
+        let bytes = fs::read(path.join(file["file"].as_str().unwrap()))?;
+        assert_eq!(file["bytes"], bytes.len());
+        assert_eq!(file["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+    }
+    let decoded = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-show_entries",
+            "stream=codec_name,nb_read_frames,width,height,duration",
+            "-of",
+            "json",
+        ])
+        .arg(path.join("incident.mp4"))
+        .output()?;
+    assert!(decoded.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&decoded.stdout)?;
+    let streams = info["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0]["codec_name"], "h264");
+    assert_eq!(streams[0]["width"], 960);
+    assert_eq!(streams[0]["height"], 540);
+    assert_eq!(streams[0]["nb_read_frames"], "37");
+    let duration = streams[0]["duration"].as_str().unwrap().parse::<f64>()?;
+    assert!((duration - 3.7).abs() < 0.01, "{duration}");
+    Ok(())
+}
+
+fn ample() -> Progress {
+    Progress {
+        control: Arc::new(Control {
+            available: Some(|_, _, _| u64::MAX),
+            ..Control::default()
+        }),
+        ..Progress::default()
+    }
+}
+
+#[test]
+fn clips_are_coalesced_per_camera_with_exact_half_open_boundaries() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    for (id, file, start, end) in [
+        ("gate", "before.mp4", 0., 1.25),
+        ("gate", "after.mp4", 5.25, 8.),
+        ("gate", "first.mp4", 0.5, 2.5),
+        ("gate", "first.mp4", 0.5, 2.5),
+        ("gate", "nested.mp4", 1.5, 2.),
+        ("gate", "second.mp4", 2., 3.5),
+        ("gate", "adjacent.mp4", 3.5, 3.75),
+        ("garage", "other.mp4", 1.3, 4.),
+        ("gate", "last.mp4", 5.125, 5.5),
+    ] {
+        f.add(id, file, start, end)?;
+    }
+    for native in [true, false] {
+        let spec = f.spec(native);
+        let selection = spec.scan(&mut spec.archive().unwrap(), &ample()).unwrap();
+        assert_eq!(selection.coverage[0], [1.25..3.75, 5.125..5.25]);
+        assert_eq!(selection.coverage[1].len(), 1);
+        assert_eq!(selection.coverage[1][0], 1.3..4.);
+        let intervals = selection
+            .chapters()
+            .iter()
+            .map(|p| (p.part.camera, p.span.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            intervals,
+            [
+                (0, 1.25..2.5),
+                (1, 1.3..4.),
+                (0, 2.5..3.5),
+                (0, 3.5..3.75),
+                (0, 5.125..5.25),
+            ]
+        );
+        assert_eq!(selection.parts.len(), 6);
+    }
+    Ok(())
+}
+
+#[test]
+fn unavailable_preview_leaves_originals_and_a_complete_private_report() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "private-file.mp4", 2.25, 3.5)?;
+    f.add("gate", "late.mp4", 4.5, 5.5)?;
+    let spec = f.spec(false);
+    let Status::Complete(dir) = spec.save(&ample()).unwrap() else {
+        anyhow::bail!("Archive did not publish");
+    };
+    let text = fs::read_to_string(dir.join("manifest.json"))?;
+    let html = fs::read_to_string(dir.join("index.html"))?;
+    for item in [
+        "private-file",
+        "example.invalid",
+        "not-for-export",
+        "unrelated-secret",
+        "rtsp://",
+        f.media.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(item) && !html.contains(item));
+    }
+    let data: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(data["source"], "Imported archive");
+    assert_eq!(data["clips"][1]["recorded"]["end_unix"], 5.5);
+    assert_eq!(data["clips"][1]["excerpt"]["end_unix"], 5.25);
+    assert_eq!(data["cameras"][0]["gaps"][0]["start_unix"], 1.25);
+    assert_eq!(data["cameras"][0]["gaps"][0]["end_unix"], 2.25);
+    assert_eq!(data["cameras"][0]["gaps"][1]["start_unix"], 3.5);
+    assert_eq!(data["cameras"][0]["gaps"][1]["end_unix"], 4.5);
+    assert_eq!(data["cameras"][1]["gaps"][0], data["window"]);
+    assert!(data["compilation"].is_null());
+    assert!(data["compilation_unavailable"].is_string());
+    assert!(!dir.join("incident.mp4").exists());
+    assert!(html.contains("000001.mp4") && html.contains("000002.mp4"));
+    assert_eq!(fs::read(dir.join("000001.mp4"))?, b"placeholder");
+    assert_eq!(spec.save(&ample()).unwrap_err(), EXISTS);
+    assert_eq!(fs::read_dir(f.output)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn conflicting_camera_rows_are_rejected_and_retired_membership_is_rechecked() -> anyhow::Result<()>
+{
+    let f = Fixture::new()?;
+    f.add("gate", "name.mp4", 1., 4.)?;
+    let spec = f.spec(true);
+    let mut archive = spec.archive().unwrap();
+    let state = ample();
+    let selected = spec.scan(&mut archive, &state).unwrap();
+    spec.verify(&archive, &selected, &state).unwrap();
+    f.add("garage", "name.mp4", 1., 4.)?;
+    assert!(spec.scan(&mut archive, &state).is_err());
+    f.db.execute("DELETE FROM recordings WHERE camera='gate'", [])?;
+    assert_eq!(spec.verify(&archive, &selected, &state), Err(SOURCE));
+    assert!(f.media.join("name.mp4").exists());
+    assert_eq!(fs::read_dir(f.output)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn cancellation_and_exhausted_space_clean_partial_originals() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "first.mp4", 1., 2.)?;
+    f.add("garage", "second.mp4", 3., 4.)?;
+    for canceled in [true, false] {
+        let mut state = ample();
+        let guard = Arc::get_mut(&mut state.control).unwrap();
+        guard.available = Some(if canceled {
+            |c, _, _| {
+                if c.copied.load(Ordering::Relaxed) > 0 {
+                    c.cancelled.store(true, Ordering::Relaxed);
+                }
+                u64::MAX
+            }
+        } else {
+            |c, _, _| {
+                if c.copied.load(Ordering::Relaxed) > 0 {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+        });
+        assert_eq!(
+            f.spec(true).save(&state).unwrap_err(),
+            if canceled {
+                CANCELLED
+            } else {
+                super::super::SPACE
+            }
+        );
+        assert_eq!(state.control.copied.load(Ordering::Relaxed), 11);
+        assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+        assert_eq!(fs::read(f.media.join("first.mp4"))?, b"placeholder");
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_and_empty_windows_and_archive_destinations_do_not_publish() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    for (indices, window) in [
+        (vec![], 1.0..3.),
+        (vec![1, 1], 1.0..3.),
+        (vec![2], 1.0..3.),
+        (vec![0], 2.0..2.),
+        (vec![0], 1.0..86_402.),
+        (vec![0], 1.0..f64::NAN),
+    ] {
+        assert!(Spec::new(
+            &f.cfg,
+            &f.camera_file,
+            true,
+            indices,
+            window,
+            f.output.clone()
+        )
+        .is_err());
+    }
+    let mut spec = f.spec(true);
+    assert_eq!(spec.save(&ample()).unwrap_err(), EMPTY);
+    f.add("gate", "clip.mp4", 1., 2.)?;
+    spec.destination = f.media.clone();
+    assert_eq!(spec.save(&ample()).unwrap_err(), super::super::PRIVATE);
+    let link = f.output.join("link");
+    std::os::unix::fs::symlink(&f.media, &link)?;
+    spec.destination = link;
+    assert_eq!(spec.save(&ample()).unwrap_err(), DESTINATION);
+    assert_eq!(fs::read_dir(f.output)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn preview_duration_describes_encoded_frames_for_slower_cameras() -> anyhow::Result<()> {
+    let mut f = Fixture::new()?;
+    f.cfg.camera[1].force_square_pixels = true;
+    sample(&f.media.join("slow.mp4"), "h264", "ball", 5)?;
+    f.add("garage", "slow.mp4", 1., 5.)?;
+    let status = f.spec(false).save(&ample()).unwrap();
+    let Status::Complete(dir) = status else {
+        anyhow::bail!("Unexpected save {status:?}");
+    };
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    assert_eq!(manifest["compilation"]["frames"], 18);
+    let measured = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(dir.join("incident.mp4"))
+        .output()?;
+    let duration = std::str::from_utf8(&measured.stdout)?
+        .trim()
+        .parse::<f64>()?;
+    let declared = manifest["compilation"]["duration_seconds"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (duration - declared).abs() < 0.001,
+        "Measured {duration}, declared {declared}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_web_stream_can_never_use_the_desktop_export_query() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "private.mp4", 1., 3.)?;
+    let reader = Archive::stream_reader(&f.cfg, 0)?;
+    let mut found = 0;
+    assert!(reader
+        .visit_recordings(&f.cfg.camera[0], 1.0..3.0, || true, |_| found += 1)
+        .is_err());
+    assert_eq!(found, 0);
+    Ok(())
+}
