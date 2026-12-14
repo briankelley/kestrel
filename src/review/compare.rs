@@ -22,12 +22,14 @@ struct Point {
 
 pub(super) fn playhead_offset(player: &Playback, elapsed: f64) -> Option<f64> {
     let clip = player.clips.get(player.active)?;
+    if let Some(target) = player.seek {
+        return bounded_offset(clip.start, clip.end, target);
+    }
     let feed = player.feed.as_ref()?;
     // Prefer the displayed frame over a running pipeline clock. A seek
     // still waiting for preroll already has a more recent destination.
-    let offset = player
-        .seek
-        .or_else(|| feed.displayed_time())
+    let offset = feed
+        .displayed_time()
         .or_else(|| feed.position())
         .unwrap_or_else(|| elapsed - (clip.start - player.clips[0].start));
     bounded_offset(clip.start, clip.end, offset)
@@ -111,7 +113,7 @@ fn bounded_offset(start: f64, end: f64, offset: f64) -> Option<f64> {
     // An EOS position can report the clip's exclusive end. Stay inside
     // this clip, never on the first frame of an adjoining recording.
     let offset = offset.max(0.);
-    Some(if start + offset >= end {
+    Some(if offset >= end - start {
         (end - start - 0.001).max(0.)
     } else {
         offset
@@ -730,7 +732,7 @@ impl Review {
         let mut p = self.player.borrow_mut();
         p.paused = true;
         if reuse {
-            p.seek = Some(offset);
+            p.queue_seek(Some(offset), false);
             if let Some(feed) = &p.feed {
                 let _ = feed.pipeline.set_state(gst::State::Paused);
             }
@@ -896,9 +898,16 @@ mod tests {
             feed: None,
             zoom: Zoom::default(),
             seek: None,
+            trim_seek: false,
             paused: true,
             finished: false,
         };
+        player.queue_seek(Some(0.25), true);
+        assert_eq!(playhead_offset(&player, 0.), Some(0.25));
+        assert_eq!(player.take_seek(), Some((0.25, true)));
+        player.queue_seek(Some(0.25), true);
+        player.queue_seek(Some(0.5), false);
+        assert_eq!(player.take_seek(), Some((0.5, false)));
         assert_eq!(player.next_clip(true), Some((1, 2.875)));
         player.active = 1;
         assert_eq!(player.next_clip(true), Some((3, 0.)));

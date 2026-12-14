@@ -26,15 +26,18 @@ fn group(
 ) -> Vec<Run> {
     let mut marks: Vec<Run> = Vec::new();
     for (clip, (base, times)) in clips.enumerate() {
+        let mut previous_ms = None;
         for time in times {
             // Detector offsets are stored in integer milliseconds. Undo
             // epoch rounding before a seek exactly on a frame boundary.
-            let offset = ((time - base) * 1000.).round() / 1000.;
+            let ms = ((time - base) * 1000.).round() as u64;
+            let offset = ms as f64 / 1000.;
+            let previous = previous_ms.replace(ms);
             let at = (base - start) + offset;
             // The common case is a long series of hits in one segment.
             // Merge these before sorting neighboring or nested segments.
             if let Some(last) = marks.last_mut() {
-                if last.clip == clip && at <= last.end + 1. {
+                if previous.is_some_and(|last| ms.saturating_sub(last) <= 1000) {
                     last.end = at;
                     continue;
                 }
@@ -53,7 +56,13 @@ fn group(
         while gap < gaps.len() && gaps[gap].1 <= last.end {
             gap += 1;
         }
-        if next.start <= last.end + 1. && gaps.get(gap).is_none_or(|g| g.0 >= next.start) {
+        // Different clips may have fractional start times. Allow only
+        // the rounding error of their epoch-scale timestamps.
+        let tolerance =
+            2. * f64::EPSILON * (start.abs() + next.start.abs() + last.end.abs()).max(1.);
+        if next.start - last.end <= 1. + tolerance
+            && gaps.get(gap).is_none_or(|g| g.0 >= next.start)
+        {
             last.end = last.end.max(next.end);
             return true;
         }
@@ -96,6 +105,27 @@ pub(super) fn target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_second_is_inclusive_both_within_and_across_clips() {
+        let base = 1_700_000_000.;
+        let within = group(
+            [(base, [base + 0.118, base + 1.118, base + 2.119].into_iter())].into_iter(),
+            base,
+            &[],
+        );
+        assert_eq!(within.len(), 2);
+        assert_eq!(within[0].end, 1.118);
+        let across = |gaps: &[(f64, f64)]| {
+            group(
+                [(0., [0.118].into_iter()), (1., [1.118].into_iter())].into_iter(),
+                0.,
+                gaps,
+            )
+        };
+        assert_eq!(across(&[]).len(), 1);
+        assert_eq!(across(&[(0.3, 0.4)]).len(), 2);
+    }
+
     #[test]
     fn only_group_across_continuous_footage_and_seek_back_to_the_exact_source() {
         let series = [
