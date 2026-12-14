@@ -135,8 +135,6 @@ thread_local! {
 
 pub enum Outcome {
     Saved,
-    /// No write was sent. Preserve any unresolved earlier attempt, even on quit.
-    NotSent,
     WarningShown,
     WarningUnseen,
 }
@@ -152,7 +150,6 @@ impl Saves {
             Outcome::Saved => {
                 self.unseen.remove(&setting);
             }
-            Outcome::NotSent => {}
             Outcome::WarningShown if !self.closing => {}
             _ => {
                 self.unseen.insert(setting);
@@ -240,9 +237,9 @@ pub fn settled(setting: Setting, outcome: Outcome) {
     SAVES.with_borrow_mut(|state| state.record(setting, outcome));
 }
 
-// A definitive rejection can arrive after the operation timed out.
-// Acknowledge only this camera, and only while its message is visible.
-pub fn saw_rejection(camera: u32) {
+// A definitive rejection or connection failure can arrive while Settings
+// is hidden. Acknowledge only this camera when its message is visible.
+pub fn saw_detection_failure(camera: u32) {
     SAVES.with_borrow_mut(|state| {
         if !state.closing {
             state.unseen.remove(&Setting::Detection(camera));
@@ -440,7 +437,9 @@ mod tests {
             ..Saves::default()
         });
         SAVES.with_borrow_mut(|state| state.complete(Setting::Detection(1), Outcome::WarningShown));
+        assert!(!unconfirmed());
         settled(Setting::Detection(1), Outcome::WarningUnseen);
+        settled(Setting::Detection(1), Outcome::WarningShown);
         assert!(unconfirmed());
         settled(Setting::Detection(0), Outcome::Saved);
         assert!(unconfirmed());
@@ -453,11 +452,9 @@ mod tests {
         });
         assert!(!saving());
         assert!(unconfirmed());
-        settled(Setting::Detection(2), Outcome::NotSent);
+        settled(Setting::Detection(2), Outcome::WarningShown);
         assert!(unconfirmed());
         settled(Setting::Detection(2), Outcome::Saved);
-        assert!(!unconfirmed());
-        settled(Setting::Detection(2), Outcome::NotSent);
         assert!(!unconfirmed());
         settled(Setting::Detection(2), Outcome::WarningShown);
         assert!(unconfirmed());
