@@ -63,17 +63,20 @@ async function api(path, {body, method = "GET", controller = new AbortController
     if (response.status === 304 && jpeg && seen && start === epoch &&
         response.headers.get("ETag") === seen) return {unchanged: true};
     if (response.status === 401 && session && start === epoch) signIn("Session expired. Sign in again.");
-    // An expired cookie and proof no longer identify a session to retire.
-    if (!response.ok && !(path === "/logout" && response.status === 401)) {
-      throw new Error(String(response.status));
+    if (!response.ok) throw new Error(String(response.status));
+    // A mismatched cookie and proof (401) cannot confirm retirement.
+    // Only login sets a cookie. Late logout responses must never reset
+    // another account that has since signed in on this origin.
+    if (path === "/logout") {
+      if (response.status !== 204 || start !== epoch) throw new Error("Unconfirmed");
+      return;
     }
-    // A successful response can change the shared cookie even if another
+    // A successful login can change the shared cookie even if another
     // tab has already invalidated the request that initiated the change.
-    if (path === "/login" || path === "/logout") {
+    if (path === "/login") {
       notifyTabs("reset");
       if (start !== epoch && (session || proof)) signIn("Session changed. Sign in again.");
       if (start !== epoch) throw new Error("Session changed");
-      if (path === "/logout") return;
       const issued = response.headers.get("X-Kestrel-Session");
       if (response.status !== 204 || !validProof(issued)) throw new Error("Missing session proof");
       setProof(issued);
@@ -178,6 +181,8 @@ async function openSession() {
 $("login").onsubmit = async event => {
   event.preventDefault();
   if ($("credentials").disabled) return;
+  markLogout(false);
+  $("retry-logout").hidden = true;
   setProof(null);
   const start = epoch;
   const body = {username: $("account").value.trim(), key: $("key").value};
@@ -219,9 +224,13 @@ function markLogout(pending) {
   catch { /* This page can still retry without either persistence mechanism. */ }
 }
 
-function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry.") {
+function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry.", canSignIn = false) {
+  if (!retiringProof) {
+    markLogout(false);
+    return signIn("Retry sign-out in the original tab. This tab has no session to retire.");
+  }
   $("login-message").textContent = message;
-  $("credentials").hidden = $("credentials").disabled = true;
+  $("credentials").hidden = $("credentials").disabled = !canSignIn;
   $("retry-logout").hidden = false;
   $("retry-logout").focus();
 }
@@ -232,11 +241,14 @@ function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry
 const channelName = "kestrel-session";
 let peers;
 function invalidateTab(signal) {
-  if (signal !== "lock" && signal !== "reset") return;
+  if (signal !== "lock" && signal !== "reset" && signal !== "retired") return;
+  if (signal === "retired" && !logoutPending()) return;
   // Overlapping sign-outs must not invalidate both in-flight confirmations.
   if (signal === "lock" && !session && logoutPending()) return;
+  const unconfirmed = signal === "reset" && logoutPending();
   markLogout(signal === "lock");
-  signIn("Session changed in another tab. Sign in again.", signal === "lock");
+  signIn(unconfirmed ? "Session changed in another tab. Previous sign-out was not confirmed."
+    : "Session changed in another tab. Sign in again.", signal === "lock");
   if (signal === "lock") retryLogout("Sign-out started in another tab. Retry if needed.");
 }
 try {
@@ -256,18 +268,24 @@ function notifyTabs(signal) {
 }
 
 $("logout").onclick = $("access-logout").onclick = $("retry-logout").onclick = async () => {
+  if (!proof && !retiringProof) return retryLogout();
+  const initial = Boolean(proof);
   markLogout(true);
   signIn("Signing out…", true);
   const start = epoch;
-  notifyTabs("lock");
+  if (initial) notifyTabs("lock");
   $("credentials").hidden = $("credentials").disabled = true;
   try {
     await api("/logout", {method: "POST", body: {}});
-  } catch {
-    if (start === epoch) retryLogout();
+  } catch (error) {
+    if (start !== epoch) return;
+    if (error.message === "401") {
+      retryLogout("Sign-out not confirmed. Your session changed. Retry or sign in again.", true);
+    } else retryLogout();
     return;
   }
   if (start !== epoch) return;
+  notifyTabs("retired");
   setProof(null);
   markLogout(false);
   $("login-message").textContent = "";
@@ -1360,6 +1378,7 @@ function seekClip(index, offset, play) {
   if (clip.id !== activeClip.id || (player.error && !activeClip.pendingError && !activeClip.checking)) {
     playClip(index, play, offset);
   } else {
+    activeClip.motionTarget = null;
     activeClip.seek = offset;
     resumeClip(play);
     updatePlaybackTime();
@@ -1373,12 +1392,15 @@ function motionShortcut(event) {
 function jumpMotion(back) {
   const runs = timeline?.motion;
   if (!runs?.length || !activeClip || scrub || viewBlocked() || $("compare-dialog").open) return;
-  // Allow one frame either side of a seek and wrap at both ends.
+  // Ignore a small decoder offset only for the mark we just requested.
+  // A nearby manual seek must not hide the next available mark.
   const when = playbackPosition();
-  const mark = back ? runs.findLast(m => m.start < when - .15) || runs.at(-1)
-    : runs.find(m => m.start > when + .15) || runs[0];
+  const current = m => m.start === activeClip.motionTarget && Math.abs(m.start - when) <= .15;
+  const mark = back ? runs.findLast(m => m.start < when && !current(m)) || runs.at(-1)
+    : runs.find(m => m.start > when && !current(m)) || runs[0];
   clearPreview();
   seekClip(mark.index, mark.offset, !player.paused || (activeClip.play && player.readyState === 0));
+  activeClip.motionTarget = mark.start;
 }
 $("previous-motion").onclick = () => jumpMotion(true);
 $("next-motion").onclick = () => jumpMotion(false);
@@ -1734,7 +1756,15 @@ $("clips").onchange = () => playClip($("clips").selectedIndex, true);
 $("previous-clip").onclick = () => playClip(adjacentClip(-1), true);
 $("next-clip").onclick = () => playClip(adjacentClip(1), true);
 $("retry-playback").onclick = () => playClip($("clips").selectedIndex, activeClip.play, activeClip.seek ?? player.currentTime);
-player.onplay = () => { if (viewBlocked() || $("compare-dialog").open) player.pause(); };
+player.onplay = () => {
+  if (viewBlocked() || $("compare-dialog").open) return player.pause();
+  if (activeClip && !player.paused && player.currentSrc === player.src) activeClip.play = true;
+};
+player.onpause = () => {
+  // Native controls change the intent used for conversion and Retry.
+  // Source rejection before playback starts can also cause a pause.
+  if (activeClip && player.paused && !player.error && player.currentSrc === player.src) activeClip.play = false;
+};
 player.onended = () => {
   if (!selectedEvent || viewBlocked() || scrub || !player.ended || $("compare-dialog").open) return;
   const {clips} = selectedEvent, index = $("clips").selectedIndex;
@@ -1790,7 +1820,10 @@ function comparableTime() {
 function syncCompare() {
   $("compare").disabled = comparableTime() === null;
 }
-player.onseeking = syncCompare;
+player.onseeking = () => {
+  if (activeClip && activeClip.seek == null) activeClip.motionTarget = null;
+  syncCompare();
+};
 
 const comparison = setupComparison({
   $, api, cameraPath, segment, verify: allowedEvents,
@@ -1853,7 +1886,7 @@ async function playbackError(grants) {
     }
     // A complete tab suspension and access check may have paused playback
     // while HEAD was in flight. Read the intent just before switching sources.
-    const play = clip.play || !player.paused;
+    const play = clip.play;
     clip.tried = true;
     clip.seek ??= player.currentTime;
     player.src = "/api" + clip.route + "/compatible";
