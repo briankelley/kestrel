@@ -182,6 +182,16 @@ fn open_at(
     })
 }
 
+// Retention may retire a clip between discovery and this final open.
+// Only an unfiltered first visit may advance across a gap. Reuse the
+// bounded window so cancellation and the original scan budget still apply.
+fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, File)> {
+    clips
+        .iter()
+        .enumerate()
+        .find_map(|(index, clip)| archive.open_clip(clip).ok().map(|file| (index, 0., file)))
+}
+
 impl Selection {
     pub fn window(
         archive: &Archive,
@@ -220,9 +230,10 @@ impl Selection {
         refresh: bool,
         matching_time: Option<std::ops::Range<i64>>,
     ) -> Result<Self> {
+        let initial = !footage && native && !refresh && matching_time.is_none();
         let mut clips = if footage {
             archive.group(cam, &event)
-        } else if native && !refresh && matching_time.is_none() {
+        } else if initial {
             archive.initial_motion_window(cam, &event)
         } else if native {
             // Motion segments already include pre-roll and tail footage.
@@ -268,7 +279,12 @@ impl Selection {
         // A refresh reconciles against the playhead when the reply arrives.
         let mut file = None;
         if !refresh {
-            if let Some((i, t, opened)) = open_at(archive, &clips, (index, offset)) {
+            let opened = if initial {
+                open_initial(archive, &clips)
+            } else {
+                open_at(archive, &clips, (index, offset))
+            };
+            if let Some((i, t, opened)) = opened {
                 index = i;
                 offset = t;
                 file = Some(opened);
@@ -397,6 +413,29 @@ mod tests {
         assert!(open(&archive, None)?.file.is_none());
         db.execute("DELETE FROM recordings WHERE start_time=700", [])?;
         assert_eq!(open(&archive, None)?.clips[0].start, 701.);
+        Ok(())
+    }
+
+    #[test]
+    fn initial_open_can_advance_past_a_retirement_after_discovery() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        cfg.store = cfg.recordings.clone();
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "DELETE FROM recordings;
+             INSERT INTO recordings VALUES ('gate','first.mp4',700,710), ('gate','next.mp4',710,720);
+             CREATE TABLE motion_events(camera,start_time,end_time);
+             INSERT INTO motion_events VALUES('gate',100,720);",
+        )?;
+        let archive = Archive::motion(&cfg)?;
+        let clips = archive.initial_motion_window(&cfg.camera[0], &archive.events[0])?;
+        assert_eq!(clips.len(), 2);
+        db.execute("DELETE FROM recordings WHERE start_time=700", [])?;
+        assert!(open_at(&archive, &clips, (0, 0.)).is_none());
+        let (index, offset, file) = open_initial(&archive, &clips).unwrap();
+        assert_eq!((index, offset), (1, 0.));
+        assert_eq!(std::io::read_to_string(file)?, "second");
         Ok(())
     }
 
