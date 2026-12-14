@@ -28,6 +28,18 @@ impl Index {
         }
     }
 
+    pub fn displayed_time(&self, index: usize) -> Option<i64> {
+        let event = self.events.get(index)?;
+        Some(
+            self.overview
+                .seek
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(event.start),
+        )
+    }
+
     pub fn same_archive(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
@@ -85,6 +97,7 @@ impl Reader {
             .private_slots
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
             .clone();
+        let deadline = std::time::Instant::now() + timeout;
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
             let wait = async move {
                 let slot = slots.try_acquire_owned().ok()?;
@@ -94,7 +107,7 @@ impl Reader {
                 std::thread::Builder::new()
                     .name("private-archive".into())
                     .spawn(move || {
-                        let active = || !reply.is_closed();
+                        let active = || !reply.is_closed() && std::time::Instant::now() < deadline;
                         if !active() {
                             return;
                         }
@@ -105,27 +118,27 @@ impl Reader {
                             return;
                         }
                         let value = db.desktop_read(
-                            move || pending.strong_count() == 0,
+                            move || {
+                                pending.strong_count() == 0 || std::time::Instant::now() >= deadline
+                            },
                             |db| read(db, &active),
                         );
                         drop(db);
                         drop(slot);
-                        if active() {
-                            let _ = reply.send(value.ok());
-                        }
+                        // GTK may not poll until both the reply and timer
+                        // are ready. Stamp completion on the worker.
+                        let _ = reply.send((std::time::Instant::now(), value.ok()));
                     })
                     .ok()?;
-                let value = result.await.ok().flatten();
+                let value = result.await.ok();
                 drop(interest);
                 value
             };
-            let started = std::time::Instant::now();
-            let result = glib::future_with_timeout(timeout, wait).await;
-            // A decoder with its own deadline can report failure just
-            // before GTK dispatches the timeout source.
-            done(match result {
-                Ok(None) if started.elapsed() >= timeout => Err(glib::FutureWithTimeoutError),
-                other => other,
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            done(match glib::future_with_timeout(remaining, wait).await {
+                Ok(Some((finished, value))) if finished < deadline => Ok(value),
+                Ok(None) if std::time::Instant::now() < deadline => Ok(None),
+                _ => Err(glib::FutureWithTimeoutError),
             });
         });
         self.pending.replace(Some(task));
@@ -511,6 +524,73 @@ mod tests {
             assert!(ctx.block_on(stale).is_err());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn a_busy_gtk_poll_respects_the_work_completion_deadline() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let index = Index::new(Archive::open(&cfg)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            for late in [false, true] {
+                let reader = Reader::default();
+                let (tx, rx) = oneshot::channel();
+                let (begin, begun) = sync_channel(1);
+                let (release, waiting) = sync_channel(1);
+                let slots = Arc::new(tokio::sync::Semaphore::new(1));
+                reader.private_slots.set(slots.clone()).unwrap();
+                reader.request_private_timed(
+                    &index,
+                    &cfg,
+                    Duration::from_millis(250),
+                    move |_, _| {
+                        begin.send(())?;
+                        waiting.recv_timeout(Duration::from_secs(2))?;
+                        Ok(42)
+                    },
+                    move |result| {
+                        let _ = tx.send(result);
+                    },
+                );
+                ctx.iteration(false);
+                begun.recv_timeout(Duration::from_secs(2))?;
+                if !late {
+                    release.send(())?;
+                }
+                // No GTK poll until both the worker and the timer are ready.
+                std::thread::sleep(Duration::from_millis(275));
+                if late {
+                    release.send(())?;
+                }
+                let start = Instant::now();
+                while slots.available_permits() == 0 {
+                    assert!(start.elapsed() < Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let result = ctx.block_on(rx)?;
+                if late {
+                    assert!(result.is_err())
+                } else {
+                    assert_eq!(result?, Some(42));
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn filtered_time_falls_back_to_the_actual_row_start() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let mut index = Index::new(Archive::open(&cfg)?);
+        index.events[0].start = 86398;
+        index.overview.seek = vec![Some(86400)];
+        assert_eq!(index.displayed_time(0), Some(86400));
+        index.overview.seek.clear();
+        assert_eq!(index.displayed_time(0), Some(86398));
+        assert_eq!(index.displayed_time(1), None);
+        Ok(())
     }
 
     #[test]

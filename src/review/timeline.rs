@@ -207,9 +207,15 @@ impl EventBar {
         self.event.borrow().clone()
     }
 
+    pub fn seeking(&self) -> bool {
+        let timer = self.pending.take();
+        let seeking = timer.is_some();
+        self.pending.set(timer);
+        seeking
+    }
+
     pub fn position(&self, at: f64) {
-        if let Some(timer) = self.pending.take() {
-            self.pending.set(Some(timer));
+        if self.seeking() {
             return;
         }
         if let Some(event) = self.event.borrow().as_ref() {

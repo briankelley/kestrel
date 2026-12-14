@@ -294,7 +294,7 @@ impl Search {
                     p.at.floor() as i64
                 }
             })
-            .or_else(|| selected.map(|e| e.start));
+            .or_else(|| review.selected_time());
         if let Some(at) = at {
             if let Ok(day) = DateTime::from_unix_local(at) {
                 select_day(&self.date, &day);

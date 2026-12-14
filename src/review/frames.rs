@@ -323,14 +323,17 @@ impl Review {
             None
         };
         // Only native motion has a Full event navigator. Do not replace
-        // the paused picture until the new window and its first PTS verify.
+        // the paused picture until the new window and its target PTS verify.
         let window = self
             .event_bar
             .current()
             .filter(|event| {
-                matches!(request, Request::Step { back: false, .. })
-                    && !self.comparing()
-                    && clip.end < event.exact_end
+                !self.comparing()
+                    && match request {
+                        Request::Step { back: true, .. } => clips[0].start > event.exact_start,
+                        Request::Step { back: false, .. } => clip.end < event.exact_end,
+                        Request::Motion => false,
+                    }
             })
             .map(|event| {
                 let mut camera = self.cfg.camera[event.camera].clone();
@@ -370,10 +373,8 @@ impl Review {
                     {
                         return Ok(Found::Loaded(earlier, j, Some(t)));
                     }
-                    return Ok(Found::Loaded(table, i, None));
-                }
-                let cut = clips[i].end;
-                if let Some((j, _)) = crossing {
+                } else if let Some((j, _)) = crossing {
+                    let cut = clips[i].end;
                     if let Some((next, candidate, t)) =
                         first_later(&clips, j, cut, active, |clip| {
                             Table::load(&open, clip, active)
@@ -383,12 +384,15 @@ impl Review {
                     }
                 }
                 if let Some((event, camera)) = window {
-                    let clips = db.motion_window(&camera, &event, cut)?;
-                    if let Some((next, index, offset)) =
-                        first_later(&clips, 0, cut, active, |clip| {
-                            Table::load(&open, clip, active)
-                        })?
-                    {
+                    let at = if back { clips[0].start } else { clips[i].end };
+                    let clips = db.motion_window(&camera, &event, at)?;
+                    let load = |clip: &Clip| Table::load(&open, clip, active);
+                    let target = if back {
+                        first_earlier(&clips, table.first_picture(), active, load)?
+                    } else {
+                        first_later(&clips, 0, at, active, load)?
+                    };
+                    if let Some((next, index, offset)) = target {
                         let file = Some(open(&clips[index])?);
                         return Ok(Found::Window(
                             next,
