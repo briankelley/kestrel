@@ -403,6 +403,9 @@ pub struct Archive {
     directory: File,
     identity: ArchiveIdentity,
     motion_listing: bool,
+    // Current group containing the saved native clip, resolved in the
+    // same SQLite snapshot as the event list for this browser page.
+    native_resume: Option<f64>,
     playback_cache: PlaybackCache,
     canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
@@ -422,6 +425,7 @@ enum Scope<'a> {
         camera: usize,
         limit: usize,
         page: &'a EventPage,
+        comparison: bool,
     },
 }
 
@@ -617,6 +621,7 @@ impl Archive {
                 catalog: (info.dev(), info.ino()),
             },
             motion_listing: native,
+            native_resume: None,
             stream: None,
             events: Vec::new(),
             overview: Overview::default(),
@@ -723,6 +728,29 @@ impl Archive {
                 camera,
                 limit,
                 page,
+                comparison: false,
+            },
+            None,
+        )
+    }
+
+    /// Reserve only events that overlap a recording covering this playhead.
+    /// The ordinary camera, metadata, time and candidate bounds still apply.
+    pub fn imported_comparison_events(
+        cfg: &Config,
+        camera: usize,
+        limit: usize,
+        at: Moment,
+    ) -> Result<Self> {
+        Self::read(
+            cfg,
+            false,
+            Listing::Imported,
+            Scope::Web {
+                camera,
+                limit,
+                page: &EventPage::Near(at),
+                comparison: true,
             },
             None,
         )
@@ -773,13 +801,16 @@ impl Archive {
     ) -> Result<Self> {
         // Stream grouped desktop rows once. Build all selector choices but
         // only materialize the first 5,000 matching events and thumbnails.
-        let (selected, limit, page, desktop_filter) = match scope {
-            Scope::Desktop(camera, filter) => (camera, None, &EventPage::Latest, Some(filter)),
+        let (selected, limit, page, desktop_filter, comparison) = match scope {
+            Scope::Desktop(camera, filter) => {
+                (camera, None, &EventPage::Latest, Some(filter), false)
+            }
             Scope::Web {
                 camera,
                 limit,
                 page,
-            } => (Some(camera), Some(limit), page, None),
+                comparison,
+            } => (Some(camera), Some(limit), page, None, comparison),
         };
         let camera = selected
             .map(|i| cfg.camera.get(i).context("Missing camera"))
@@ -834,6 +865,26 @@ impl Archive {
             ("", "end_time")
         };
         let (window, priority, direction) = page.sql(imported);
+        let edge = if native { page.edge() } else { None };
+        // Rank eligible event windows by their latest covering recording
+        // before applying the event budget. Detections ending at the cut
+        // do not cover a clip starting there, except for point detections.
+        let (cover, rank, eligible, order) = if comparison {
+            (
+                format!("WITH covering AS MATERIALIZED (
+                    SELECT DISTINCT r.start_time,r.end_time FROM recordings r
+                    WHERE r.camera COLLATE BINARY=:camera AND typeof(r.camera)='text'
+                      AND r.start_time<=:at AND r.end_time>:at AND {} AND {}
+                )", page::IMPORTED_BOUNDS, page::VALID_PATH),
+                ",(SELECT MAX(c.start_time) FROM covering c
+                    WHERE c.start_time<=e.end_time AND (e.start_time=e.end_time OR c.start_time<e.end_time)
+                      AND c.end_time>e.start_time) AS latest",
+                "AND latest IS NOT NULL",
+                "latest DESC,",
+            )
+        } else {
+            (String::new(), "", "", "")
+        };
         let sql = match listing {
             Listing::Motion => {
                 let source = if archive.stream.is_some() {
@@ -853,8 +904,27 @@ impl Archive {
                 } else {
                     "motion_events".to_owned()
                 };
-                format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time
-                 FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
+                if edge.is_some() {
+                    // An older member may expire, shifting the group's start.
+                    // Locate the saved recording in the same authorized stream
+                    // before applying the event cutoff. A removed edge falls
+                    // back to the original start, never an unrelated group.
+                    format!("WITH grouped AS {source}, boundary AS (
+                       SELECT COALESCE((SELECT start_time FROM grouped
+                          WHERE start_time<=?5 AND end_time>=?6 AND EXISTS (
+                             SELECT 1 FROM recordings r
+                             JOIN motion_clips m USING(camera,path,start_time,end_time)
+                             JOIN motion_origins o ON o.path=m.path
+                             WHERE r.camera=?2 AND o.source=?3 AND r.path=?7
+                               AND r.start_time=?5 AND r.end_time=?6 AND m.state=1)
+                          LIMIT 1),?4) AS pivot)
+                       SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time,pivot
+                       FROM grouped CROSS JOIN boundary {filter} {window}
+                       ORDER BY start_time {direction} {cap}")
+                } else {
+                    format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time
+                     FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
+                }
             }
             Listing::Footage => {
                 let scope = if camera.is_some() { "AND camera=:camera" } else { "" };
@@ -870,7 +940,7 @@ impl Archive {
             // Exclude events the browser cannot render before ordering.
             // Within Date's range every integer also survives an f64 cursor.
             Listing::Imported if imported_page => format!(
-                "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
+                "{cover} SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1) {rank}
                  FROM (SELECT camera,label,start_time,COALESCE(end_time,start_time+10) AS end_time,id,
                     ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY,
                         COALESCE(end_time,start_time+10),label COLLATE BINARY) AS position {legacy_key}
@@ -880,7 +950,7 @@ impl Archive {
                     AND (end_time IS NULL OR end_time>=start_time)
                     AND start_time>=-8640000000000 AND COALESCE(end_time,start_time+10)<=8640000000000
                     AND typeof(id) IN ('text','null') AND typeof(label)='text')
-                 WHERE 1 {window} ORDER BY {priority} start_time {direction},
+                 e WHERE 1 {window} {eligible} ORDER BY {order} {priority} start_time {direction},
                     id COLLATE BINARY {direction},{legacy_sort} {direction},
                     label COLLATE BINARY {direction},position {direction}"),
             Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10),NULL
@@ -913,6 +983,11 @@ impl Archive {
             }
             if let Some(key) = page.boundary() {
                 args.push(&key.start);
+                if let Some((start, end, path)) = edge {
+                    args.push(start);
+                    args.push(end);
+                    args.push(path);
+                }
                 if imported {
                     args.push(&key.id);
                     if let Some((end, label)) = &key.details {
@@ -971,6 +1046,9 @@ impl Archive {
                         (!id.is_empty() && id.len() <= 250 && !id.contains(['/', '\0']))
                             .then(|| base.join(key).join(format!("{id}.webp")))
                     });
+                    if edge.is_some() && archive.events.is_empty() {
+                        archive.native_resume = Some(r.get(6)?);
+                    }
                     archive.events.push(Event {
                         id: id.map(str::to_owned),
                         row: if imported { r.get(6)? } else { None },
@@ -1498,9 +1576,10 @@ impl Archive {
         let filter = self.clip_filter(journal && motion);
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} {filter}
+             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} AND {} {filter}
              ORDER BY r.start_time,r.end_time DESC,r.path",
-            page::VALID_BOUNDS
+            page::VALID_BOUNDS,
+            page::VALID_PATH
         ))?;
         let mut rows = match &self.stream {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
@@ -1620,6 +1699,11 @@ impl Archive {
         Ok(Some(clip))
     }
     pub fn sample_file(&self, cam: &Camera) -> Result<File> {
+        self.sample_versioned(cam).map(PlaybackFile::into_file)
+    }
+
+    /// Keep the verified version until an offline preview is sealed.
+    pub fn sample_versioned(&self, cam: &Camera) -> Result<PlaybackFile> {
         // Missing files can cover an arbitrarily long run at the end of an
         // imported archive. Bound file probes while retaining camera scope,
         // journal checks and descriptor pinning for every candidate.
@@ -1628,9 +1712,9 @@ impl Archive {
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'
                AND r.end_time-r.start_time>8
-               AND typeof(r.path)='text' AND length(CAST(r.path AS BLOB)) BETWEEN 1 AND 4095
-               AND {} {}
+               AND {} AND {} {}
              ORDER BY r.start_time DESC,r.end_time DESC,r.path COLLATE BINARY LIMIT 64",
+            page::VALID_PATH,
             page::VALID_BOUNDS,
             self.clip_filter(journal && self.motion_listing),
         ))?;
@@ -1640,7 +1724,7 @@ impl Archive {
         };
         while let Some(row) = rows.next()? {
             if let Some(clip) = self.checked_clip(cam, journal, self.motion_listing, row)? {
-                if let Ok(file) = self.open_clip(&clip) {
+                if let Ok(file) = self.open_clip_versioned(&clip, &self.playback_cache, || true) {
                     return Ok(file);
                 }
             }
