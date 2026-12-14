@@ -111,6 +111,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn check_directory(&self) -> Result<fs::Metadata> {
+        self.check_legacy_lock()?;
+        self.location.check_directory()
+    }
+
     pub fn check_mount(&self, cfg: &Config) -> Result<fs::Metadata> {
         self.check_legacy_lock()?;
         self.location.check_mount(cfg)
@@ -136,8 +141,7 @@ impl Store {
     // A SQLite writer lock excludes competing transactions, not an external
     // rename of the database or its directory. Recheck at destructive steps.
     pub fn check_catalog(&self, db: &Connection) -> Result<()> {
-        self.check_legacy_lock()?;
-        let parent = self.location.check_directory()?;
+        let parent = self.check_directory()?;
         let index = self.media.join("index.db").symlink_metadata()?;
         ensure!(
             index.is_file() && index.nlink() == 1 && index.dev() == parent.dev(),
@@ -161,8 +165,7 @@ impl Store {
     }
 
     pub fn open_index(&self) -> Result<Connection> {
-        self.check_legacy_lock()?;
-        let parent = self.location.check_directory()?;
+        let parent = self.check_directory()?;
         let index = self.media.join("index.db");
         // SQLite canonicalizes /proc/self/fd paths. Create an empty index only
         // through the pinned directory and never grant SQLite CREATE itself.
@@ -198,8 +201,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         let verify = || {
-            self.check_legacy_lock()?;
-            self.location.check_directory()?;
+            self.check_directory()?;
             self.check_index(&db, &expected)
         };
         verify()?;
@@ -216,7 +218,7 @@ impl Store {
 
     /// Config::resolve supplies a stable absolute path even when a settings
     /// save replaces the profile inode or selects another archive directory.
-    pub fn lock_profile(&self, path: &std::path::Path) -> Result<StoreLock> {
+    pub fn open_profile(cfg: &Config, path: &std::path::Path) -> Result<(Self, StoreLock)> {
         use sha2::{Digest, Sha256};
         use std::os::{
             linux::net::SocketAddrExt,
@@ -229,9 +231,12 @@ impl Store {
         );
         let lease = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
             .context("A recorder is already active for this profile")?;
-        let mut guard = self.lock()?;
+        // Store::open may create missing parents. A competing launch must
+        // fail before touching a new directory selected in the same profile.
+        let store = Self::open(cfg, false)?;
+        let mut guard = store.lock()?;
         guard._profile = Some(lease);
-        Ok(guard)
+        Ok((store, guard))
     }
 
     pub fn lock(&self) -> Result<StoreLock> {
@@ -576,18 +581,19 @@ mod tests {
         let mut cfg = config()?;
         let profile = dir.path().join("profile.toml");
         cfg.store = Some(dir.path().join("old"));
-        let first = Store::open(&cfg, false)?;
-        let writer = Arc::new(first.lock_profile(&profile)?);
+        let (_first, lock) = Store::open_profile(&cfg, &profile)?;
+        let writer = Arc::new(lock);
         let capture = writer.clone();
-        cfg.store = Some(dir.path().join("new"));
-        let second = Store::open(&cfg, false)?;
-        drop(writer);
-        assert!(second.lock_profile(&profile).is_err());
         let other = dir.path().join("other.toml");
-        assert!(first.lock_profile(&other).is_err());
-        drop(second.lock_profile(&other)?);
+        assert!(Store::open_profile(&cfg, &other).is_err());
+        let parent = dir.path().join("new");
+        cfg.store = Some(parent.join("nested"));
+        drop(writer);
+        assert!(Store::open_profile(&cfg, &profile).is_err());
+        assert!(!parent.exists());
+        drop(Store::open_profile(&cfg, &other)?);
         drop(capture);
-        drop(second.lock_profile(&profile)?);
+        drop(Store::open_profile(&cfg, &profile)?);
         Ok(())
     }
 

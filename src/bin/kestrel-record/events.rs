@@ -273,7 +273,7 @@ pub(super) fn save_from(
 
 enum Outcome {
     Published(u64),
-    Expired(u64),
+    Expired { removed: u64, reserved: u64 },
     Disputed(u64),
     Held,
 }
@@ -704,6 +704,11 @@ fn finish_while(
     }
     let publication = if version.state == 0 {
         let intent = match Intent::read(&tx, path, 0) {
+            // Custom origin tables can lack a uniqueness constraint. Never
+            // choose between bindings, or block unrelated startup replays.
+            Err(rusqlite::Error::QueryReturnedMoreThanOneRow) if live.is_none() => {
+                return Ok(Outcome::Held);
+            }
             Err(
                 rusqlite::Error::InvalidColumnType(..)
                 | rusqlite::Error::FromSqlConversionFailure(..)
@@ -860,7 +865,27 @@ fn finish_while(
             |r| r.get(0),
         )?;
         ensure!(gone, "Motion recording recreated during expiry");
-        Outcome::Expired(removed)
+        // Obstructed cleanup can leave a second link to the original.
+        // Its bytes were covered by the index until this retirement.
+        let reserved = if removed == 0 {
+            0
+        } else {
+            let stage = target.with_extension("part");
+            match fs::symlink_metadata(stage) {
+                Ok(m) if m.is_file() && m.ino() == inode && m.dev() == output.metadata()?.dev() => {
+                    m.len()
+                }
+                Ok(_) => 0,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(nix::libc::ENAMETOOLONG) =>
+                {
+                    0
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Outcome::Expired { removed, reserved }
     };
     tx.commit()?;
     Ok(outcome)
@@ -1059,7 +1084,10 @@ impl Batch {
         let removed = match finish_while(db, store, path, None, stopped) {
             Err(error) if error.is::<ExpiryStopped>() => return Ok(false),
             Err(error) => return Err(error),
-            Ok(Outcome::Expired(bytes)) => bytes,
+            Ok(Outcome::Expired { removed, reserved }) => {
+                self.reserved_bytes = self.reserved_bytes.saturating_add(reserved);
+                removed
+            }
             Ok(Outcome::Disputed(bytes)) => {
                 self.reserved_bytes = self
                     .reserved_bytes
@@ -2271,6 +2299,40 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_custom_origins_hold_only_the_ambiguous_replay() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch("CREATE TABLE motion_origins(path TEXT, source TEXT NOT NULL)")?;
+        tables(&db)?;
+        db.execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
+        for i in 0..2 {
+            assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?).is_err());
+        }
+        db.execute_batch(
+            "DROP TRIGGER fail;
+            INSERT INTO motion_origins SELECT path,'other' FROM motion_clips WHERE start_time=0;",
+        )?;
+        for _ in 0..2 {
+            assert_eq!(prepare(&db, &cfg, &store, 100)?, 94);
+            assert_eq!(
+                db.query_one("SELECT start_time FROM recordings", [], |r| r
+                    .get::<_, f64>(0))?,
+                1.
+            );
+            assert_eq!(
+                db.query_one(
+                    "SELECT start_time FROM motion_clips WHERE state=0",
+                    [],
+                    |r| r.get::<_, f64>(0)
+                )?,
+                0.
+            );
+            assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_required_fields_are_held_without_blocking_neighbors() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
         for i in 0..6 {
@@ -2606,6 +2668,14 @@ mod tests {
             assert_eq!(fs::read(&duplicate)?, b"motion");
             assert_eq!(fs::read(&obstruction)?, b"untouched");
         }
+        fs::remove_file(obstruction)?;
+        let db = store.open_index()?;
+        let batch = Retention::default().expire(&db, &store, 100.)?;
+        assert_eq!((batch.processed, batch.removed_bytes), (2, 12));
+        assert_eq!(batch.reserved_bytes, 6);
+        assert!(!final_path.exists());
+        assert_eq!(fs::read(&duplicate)?, b"motion");
+        assert_eq!(prepare(&db, &cfg, &store, 100)?, 94);
         Ok(())
     }
 
