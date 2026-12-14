@@ -1209,7 +1209,8 @@ fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> R
     .expect(409);
     for at in [110.4, 110.5] {
         let page = follow(at)?.json()?;
-        assert_eq!(page["events"][0]["id"], "late");
+        assert_eq!(page["events"][0]["id"].as_str().unwrap().len(), 64);
+        assert_eq!(page["events"][0]["clips"][0]["start"], 110.4);
         assert_eq!(page["events"][0]["clips"][0]["id"], id);
     }
     Ok(())
@@ -1282,7 +1283,8 @@ fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session
         )
     };
     let first = server.get(path, &session)?.json()?;
-    assert_eq!(first["events"][49]["id"], newer);
+    assert!(!first.to_string().contains(&prefix));
+    assert_eq!(first["events"][49]["id"].as_str().unwrap().len(), 64);
     let page = json!({"older":first["older"]});
     assert!(page.to_string().len() < 120);
     request(&server.login("reader", &key)?, "a", &page)?.expect(410);
@@ -1294,7 +1296,9 @@ fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session
     )?
     .expect(422);
     let second = request(&session, "a", &page)?.json()?;
-    assert_eq!(second["events"][0]["id"], older);
+    assert!(!second.to_string().contains(&prefix));
+    assert_eq!(second["events"][0]["id"].as_str().unwrap().len(), 64);
+    assert_ne!(first["events"][49]["id"], second["events"][0]["id"]);
     let previous = json!({"newer":second["newer"]});
     assert!(previous.to_string().len() < 120);
     let back = request(&session, "a", &previous)?.json()?;
