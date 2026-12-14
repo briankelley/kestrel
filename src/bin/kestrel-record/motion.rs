@@ -17,10 +17,7 @@ use std::{
     collections::VecDeque,
     fs::File,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, LazyLock, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -165,6 +162,7 @@ impl Detector {
         self.previous.clear();
         self.changes = Sample::default();
         self.comparisons = 0;
+        self.comparison_id = 0;
         self.tracker.reset();
         self.cadence = None;
     }
@@ -320,11 +318,9 @@ impl Detector {
         }
         self.previous.copy_from_slice(frame);
         self.comparisons = (self.comparisons + 1).min(2);
-        // A live editor may read the same pair many times. Number comparisons
-        // once at detection, with a shared counter across camera reconnects.
-        static NEXT_ID: LazyLock<AtomicU64> =
-            LazyLock::new(|| AtomicU64::new(glib::monotonic_time() as u64));
-        self.comparison_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        // Count quiet pairs too. A polling editor must see every pair in
+        // this stream before crediting an uninterrupted duration.
+        self.comparison_id = kestrel_wall::activity::next_comparison(self.comparison_id);
         if self.qualified(time) {
             self.hits.push_back(time);
             self.last_motion = Some(super::now() as u64);

@@ -111,8 +111,16 @@ impl Trail {
         if self.legacy_polls() != id.is_none() {
             self.reset();
         }
+        let consecutive = self.last_id.zip(id).is_some_and(|(previous, current)| {
+            kestrel_wall::activity::consecutive(previous, current)
+        });
         self.last_id = id;
         self.update(at, sample);
+        if !consecutive {
+            if let Some(latest) = self.recent.back_mut() {
+                latest.restart = true;
+            }
+        }
     }
 
     pub fn update(&mut self, at: Instant, sample: Option<Sample>) {
@@ -283,6 +291,32 @@ mod tests {
     }
 
     #[test]
+    fn skipped_quiet_comparisons_cannot_join_two_matching_bursts() {
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 1000;
+        let mut trail = Trail::new(&settings);
+        let now = Instant::now();
+        let first = 1_u64 << 63;
+        trail.update_live(now, Some(first), Some(sample()));
+        trail.update_live(
+            now + Duration::from_secs(2),
+            Some(first + 3),
+            Some(sample()),
+        );
+        assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+        trail.update_live(
+            now + Duration::from_secs(4),
+            Some(first + 4),
+            Some(sample()),
+        );
+        assert!(trail.decision(&settings, None).unwrap().score.triggered);
+        for id in [Some(first + (1 << 24)), Some(4), Some(5), None, None] {
+            trail.update_live(now + Duration::from_secs(6), id, Some(sample()));
+            assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+        }
+    }
+
+    #[test]
     fn live_test_distinguishes_a_steady_slow_feed_from_an_interruption() {
         let mut settings = Settings::default();
         settings.filters.minimum_ms = 1000;
@@ -292,14 +326,14 @@ mod tests {
             for n in 0..=2 {
                 trail.update_live(
                     now + Duration::from_secs(n * seconds),
-                    Some(n),
+                    Some((1 << 63) + n),
                     Some(sample()),
                 );
             }
             assert!(trail.decision(&settings, None).unwrap().score.triggered);
             trail.update_live(
                 now + Duration::from_secs(2 * seconds + 9),
-                Some(3),
+                Some((1 << 63) + 3),
                 Some(sample()),
             );
             assert!(!trail.decision(&settings, None).unwrap().score.triggered);
@@ -307,7 +341,7 @@ mod tests {
             broken.previous = Sample::default().current;
             trail.update_live(
                 now + Duration::from_secs(2 * seconds + 10),
-                Some(4),
+                Some((1 << 63) + 4),
                 Some(broken),
             );
             assert!(!trail.decision(&settings, None).unwrap().score.triggered);

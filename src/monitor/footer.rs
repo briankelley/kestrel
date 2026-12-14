@@ -40,8 +40,13 @@ fn status(s: &Snapshot) -> (String, bool) {
         }
     }
     let missing = s.cameras.len() - watching - continuous;
-    let (mut title, warning) = if let Some(message) = storage_warning(s.storage) {
+    use kestrel_wall::activity::Pause;
+    let (mut title, warning) = if s.paused == Some(Pause::Buffer) {
+        ("Capture paused · free motion buffer space".to_owned(), true)
+    } else if let Some(message) = storage_warning(s.storage) {
         (message.to_owned(), true)
+    } else if s.paused == Some(Pause::Archive) {
+        ("Capture paused · check recording storage".to_owned(), true)
     } else if missing > 0 {
         (format!("Recorder · {missing} need attention"), true)
     } else {
@@ -218,6 +223,7 @@ mod tests {
             cameras: vec![camera(State::Watching), camera(State::Recording)],
             pending: 2,
             storage: None,
+            paused: None,
         };
         let (text, warning) = status(&snapshot);
         assert!(
@@ -225,6 +231,10 @@ mod tests {
         );
         snapshot.cameras.push(camera(State::Retry));
         assert!(status(&snapshot).1);
+        snapshot.paused = Some(kestrel_wall::activity::Pause::Buffer);
+        assert!(status(&snapshot).0.contains("motion buffer"));
+        snapshot.paused = Some(kestrel_wall::activity::Pause::Archive);
+        assert!(status(&snapshot).0.contains("check recording storage"));
         assert_eq!(age(65), "1m ago");
     }
 }

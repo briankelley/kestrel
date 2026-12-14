@@ -5,7 +5,7 @@ use super::{
     RESERVE,
 };
 use anyhow::{bail, ensure, Context, Result};
-use kestrel_wall::activity::Storage;
+use kestrel_wall::activity::{Pause, Storage};
 use rusqlite::Connection;
 use std::{
     fs::File,
@@ -40,6 +40,7 @@ struct StorageCache {
     reading: Mutex<Option<(Instant, Storage)>>,
     detached: AtomicBool,
     paused: AtomicBool,
+    buffer_low: AtomicBool,
 }
 
 impl StorageCache {
@@ -58,15 +59,35 @@ impl StorageCache {
         Ok(sample)
     }
 
-    // A release can free archive space while the separate runtime
-    // filesystem is still full. Keep the desk active until both recover.
+    fn pause(&self) -> Option<Pause> {
+        if self.buffer_low.load(Ordering::Acquire) {
+            Some(Pause::Buffer)
+        } else if self.paused.load(Ordering::Acquire) {
+            Some(Pause::Archive)
+        } else {
+            None
+        }
+    }
+
+    // A failed runtime probe is also a reason to pause. Only the writer
+    // can resume after measuring archive space and the motion buffer.
+    fn check_buffer(&self, result: std::io::Result<u64>) -> bool {
+        if result.is_ok_and(|bytes| bytes > super::buffer::RESERVE) {
+            return true;
+        }
+        if !self.buffer_low.swap(true, Ordering::AcqRel) {
+            eprintln!("Capture paused. Check free space on the motion buffer filesystem.");
+        }
+        false
+    }
+
     fn resume(&self, motion: bool, available: impl FnOnce() -> std::io::Result<u64>) -> bool {
-        if !self.paused.load(Ordering::Acquire)
-            || (motion && !available().is_ok_and(|bytes| bytes > super::buffer::RESERVE))
-        {
+        if self.pause().is_none() || (motion && !self.check_buffer(available())) {
             return false;
         }
-        self.paused.swap(false, Ordering::AcqRel)
+        self.paused.store(false, Ordering::Release);
+        self.buffer_low.store(false, Ordering::Release);
+        true
     }
 
     fn snapshot(&self) -> Option<Storage> {
@@ -506,10 +527,7 @@ fn maintain_and_control(
                     [],
                     |r| r.get::<_, bool>(0),
                 )?;
-            if storage.paused.load(Ordering::Acquire)
-                || holds
-                || budget.continuous.unfinished(db)?
-            {
+            if storage.pause().is_some() || holds || budget.continuous.unfinished(db)? {
                 if !storage.paused.swap(true, Ordering::Release) {
                     eprintln!("{reason} Capture paused. Check open expiry claims, release protected footage or free space to resume.");
                 }
@@ -734,11 +752,10 @@ impl Output {
                 .detached
                 .store(true, Ordering::Release)
         })?;
-        if !self.paused() && matches!(self, Self::Motion(_) | Self::Mixed(_)) {
-            ensure!(
-                fs2::available_space(glib::user_runtime_dir())? > super::buffer::RESERVE,
-                "Low motion buffer space"
-            );
+        if matches!(self, Self::Motion(_) | Self::Mixed(_)) {
+            self.writer()
+                .storage
+                .check_buffer(fs2::available_space(glib::user_runtime_dir()));
         }
         self.writer().request_maintenance()
     }
@@ -750,7 +767,11 @@ impl Output {
     }
 
     pub fn paused(&self) -> bool {
-        self.writer().storage.paused.load(Ordering::Acquire)
+        self.pause().is_some()
+    }
+
+    pub fn pause(&self) -> Option<Pause> {
+        self.writer().storage.pause()
     }
 
     pub fn storage(&self) -> Option<Storage> {
@@ -943,6 +964,19 @@ mod tests {
             triggers: Some(TriggerWindow::fixture()),
         };
         budget.publish(db, store, &cfg.camera[0], &segment, &mut file)
+    }
+
+    #[test]
+    fn a_low_runtime_probe_pauses_before_any_disk_pressure_without_stopping_the_writer() {
+        let storage = StorageCache::default();
+        assert_eq!(storage.pause(), None);
+        assert!(!storage.check_buffer(Ok(super::super::buffer::RESERVE)));
+        assert_eq!(storage.pause(), Some(Pause::Buffer));
+        assert!(storage.check_buffer(Ok(u64::MAX)));
+        assert_eq!(storage.pause(), Some(Pause::Buffer));
+        assert!(!storage.resume(true, || Ok(0)));
+        assert!(storage.resume(true, || Ok(u64::MAX)));
+        assert_eq!(storage.pause(), None);
     }
 
     #[test]

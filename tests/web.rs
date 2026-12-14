@@ -696,6 +696,7 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
             };
             source.publish(&activity::Snapshot {
                 storage: None,
+                paused: None,
                 cameras: vec![
                     status(activity::State::Watching, now, false),
                     status(activity::State::Denied, now, false),
@@ -1074,21 +1075,21 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     server
         .get("/api/cameras/b/preview.jpg", &session)?
         .expect(404);
-    let deadline = Instant::now() + TIMEOUT;
     let route = "GET /api/cameras/a/preview.jpg";
-    let full = loop {
-        let response = server.request(route, &session, None, &[])?;
-        if response.code == 200 {
-            assert_eq!(response.headers["content-type"], "image/jpeg");
-            assert!(
-                response.body.starts_with(&[0xff, 0xd8]) && response.body.ends_with(&[0xff, 0xd9])
-            );
-            break response;
+    let preview = |headers: &[(&str, &str)]| -> Result<Response> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let response = server.request(route, &session, None, headers)?;
+            if response.code != 204 {
+                return Ok(response);
+            }
+            ensure!(Instant::now() < deadline, "No web preview received");
+            thread::sleep(Duration::from_millis(50));
         }
-        response.expect(204);
-        ensure!(Instant::now() < deadline, "No web preview received");
-        thread::sleep(Duration::from_millis(50));
     };
+    let full = preview(&[])?.expect(200);
+    assert_eq!(full.headers["content-type"], "image/jpeg");
+    assert!(full.body.starts_with(&[0xff, 0xd8]) && full.body.ends_with(&[0xff, 0xd9]));
     let dimensions = |image: &Response| -> Result<(u16, u16)> {
         let sof = image
             .body
@@ -1103,18 +1104,11 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     assert_eq!(dimensions(&full)?, (960, 540));
     assert_eq!(full.headers["vary"], "X-Kestrel-Preview");
     let small = ("X-Kestrel-Preview", "tile");
-    let tile = server
-        .request(
-            route,
-            &session,
-            None,
-            &[small, ("If-None-Match", &full.headers["etag"])],
-        )?
-        .expect(200);
+    let tile = preview(&[small, ("If-None-Match", &full.headers["etag"])])?.expect(200);
     assert_eq!(dimensions(&tile)?, (512, 288));
     assert_ne!(tile.headers["etag"], full.headers["etag"]);
     let headers = [small, ("If-None-Match", tile.headers["etag"].as_str())];
-    let unchanged = server.request(route, &session, None, &headers)?.expect(304);
+    let unchanged = preview(&headers)?.expect(304);
     assert!(unchanged.body.is_empty());
     assert_eq!(unchanged.headers["etag"], tile.headers["etag"]);
     // A validator is never an authorization token.
@@ -1399,6 +1393,78 @@ fn comparison_handles_are_bounded_without_evicting_primary_playback() -> Result<
     server
         .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
         .expect(200);
+    Ok(())
+}
+
+#[test]
+fn consecutive_empty_turns_keep_the_playing_pages_refresh_and_reverse_keys() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<251)
+         INSERT INTO event SELECT 'a','motion',printf('%03d',i),
+           CASE WHEN i <= 100 THEN 101 ELSE 10 END,
+           CASE WHEN i <= 100 THEN 106 ELSE 20 END FROM n;",
+    )?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let path = "/api/cameras/a/events";
+    let turn = |query: &Value| {
+        server
+            .request("POST /api/cameras/a/events", &session, Some(query), &[])?
+            .json()
+    };
+    let first = server.get(path, &session)?.json()?;
+    let refresh = json!({"older":first["older"]});
+    let second = turn(&refresh)?;
+    assert_eq!(second["events"].as_array().unwrap().len(), 50);
+    let reverse = json!({"newer":second["newer"]});
+    let mut older = second["older"].clone();
+    let mut advances = Vec::new();
+    for _ in 0..3 {
+        assert!(older["cursor"].is_string());
+        let empty = turn(&json!({"older":older}))?;
+        assert_eq!(empty["events"], json!([]));
+        older = empty["older"].clone();
+        advances.push(json!({"older":older}));
+    }
+    // Discard superseded advances, and reject even the current edge in
+    // another session or camera without displacing the playing page.
+    server
+        .request(
+            "POST /api/cameras/a/events",
+            &session,
+            Some(&advances[0]),
+            &[],
+        )?
+        .expect(410);
+    server
+        .request(
+            "POST /api/cameras/b/events",
+            &session,
+            Some(&advances[2]),
+            &[],
+        )?
+        .expect(410);
+    let other = server.login("reader", &key)?;
+    server
+        .request(
+            "POST /api/cameras/a/events",
+            &other,
+            Some(&advances[2]),
+            &[],
+        )?
+        .expect(410);
+    assert_eq!(turn(&advances[2])?["events"], json!([]));
+    let id = second["events"][0]["clips"][0]["id"].as_str().unwrap();
+    server
+        .get(&format!("/api/cameras/a/clips/{id}"), &session)?
+        .expect(200);
+    assert_eq!(turn(&refresh)?["events"], second["events"]);
+    assert_eq!(turn(&reverse)?["events"], first["events"]);
     Ok(())
 }
 

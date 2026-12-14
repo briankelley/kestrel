@@ -70,6 +70,15 @@ pub struct Snapshot {
     /// Present only on the desktop channel, after a successful space check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<Pause>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pause {
+    Archive,
+    Buffer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,13 +95,39 @@ pub struct Storage {
 pub struct Address {
     addr: UnixAddr,
     desktop: UnixAddr,
+    capture: UnixAddr,
     cameras: usize,
 }
 
 pub struct Server {
     listener: OwnedFd,
     desktop: Option<OwnedFd>,
+    capture: Option<OwnedFd>,
     cameras: usize,
+}
+
+// The numbered packet keeps its wire format. The top bit distinguishes a
+// detector-local sequence from the legacy process-wide monotonic counter.
+// A new stream, comparison reset or exhausted low word starts a new series.
+const LOCAL: u64 = 1 << 63;
+const COUNT: u64 = (1 << 24) - 1;
+
+pub fn next_comparison(previous: u64) -> u64 {
+    if previous & LOCAL != 0 && previous & COUNT != COUNT {
+        return previous + 1;
+    }
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock,
+    };
+    static SERIES: LazyLock<AtomicU64> = LazyLock::new(|| {
+        AtomicU64::new(getrandom::u64().unwrap_or_else(|_| glib::monotonic_time() as u64))
+    });
+    LOCAL | (SERIES.fetch_add(1, Ordering::Relaxed) << 24)
+}
+
+pub fn consecutive(previous: u64, current: u64) -> bool {
+    previous & LOCAL != 0 && previous & COUNT != COUNT && previous + 1 == current
 }
 
 /// One camera's draft-zone data, independent of the status channel.
@@ -246,6 +281,7 @@ impl Address {
         let key = format!("{:x}", hash.finalize());
         Ok(Self {
             addr: UnixAddr::new_abstract(format!("kestrel-activity-v1-{key}").as_bytes())?,
+            capture: UnixAddr::new_abstract(format!("kestrel-activity-v3-{key}").as_bytes())?,
             desktop: UnixAddr::new_abstract(format!("kestrel-activity-v2-{key}").as_bytes())?,
             cameras,
         })
@@ -255,6 +291,7 @@ impl Address {
         Ok(Server {
             listener: bound(&self.addr)?,
             desktop: bound(&self.desktop).ok(),
+            capture: bound(&self.capture).ok(),
             cameras: self.cameras,
         })
     }
@@ -285,8 +322,14 @@ impl Address {
     /// incompatible peer. Reserve time for v1 within a single read budget.
     pub fn desktop_snapshot(&self) -> Result<Snapshot> {
         let start = Instant::now();
-        connected(&self.desktop)
+        connected(&self.capture)
             .and_then(|client| self.receive_until(client, start + PREFERRED_BUDGET))
+            .or_else(|_| {
+                self.receive_until(
+                    connected(&self.desktop)?,
+                    start + Duration::from_millis(525),
+                )
+            })
             .or_else(|_| self.receive_until(connected(&self.addr)?, start + READ_BUDGET))
     }
 
@@ -326,6 +369,15 @@ impl Server {
         })?;
         if let Some(desktop) = &self.desktop {
             send_updates(desktop, |packet| {
+                // The old desktop decoder rejects unknown fields.
+                let mut legacy = snapshot.clone();
+                legacy.paused = None;
+                serde_json::to_writer(packet, &legacy)?;
+                Ok(())
+            })?;
+        }
+        if let Some(capture) = &self.capture {
+            send_updates(capture, |packet| {
                 serde_json::to_writer(packet, snapshot)?;
                 Ok(())
             })?;
@@ -432,6 +484,18 @@ impl ProbeServer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn comparison_series_are_local_and_break_on_restart_or_wrap() {
+        let a = next_comparison(0);
+        let b = next_comparison(0);
+        let next = next_comparison(a);
+        assert!(consecutive(a, next));
+        assert!(!consecutive(a, b));
+        assert!(!consecutive(a, next_comparison(next)));
+        assert!(!consecutive(u64::MAX, next_comparison(u64::MAX)));
+        assert!(!consecutive(42, 43));
+    }
+
     use super::*;
     use nix::sys::socket::socketpair;
     use std::{
@@ -467,6 +531,7 @@ camera = [
             ],
             pending: usize::MAX,
             storage: None,
+            paused: None,
         }
     }
 
@@ -688,12 +753,16 @@ camera = [
             available_bytes: u64::MAX,
             stale: false,
         });
+        full.paused = Some(Pause::Buffer);
+        let current = connected(&addr.capture)?;
         let web = connected(&addr.addr)?;
         let desktop = connected(&addr.desktop)?;
         server.publish(&full)?;
         let mut data = [0; MAX_PACKET + 1];
         let basic = receive_packet(&web, &mut data)?;
         assert_eq!(basic, serde_json::to_vec(&snapshot(36))?);
+        assert_eq!(addr.receive(current)?, full);
+        full.paused = None;
         assert_eq!(addr.receive(desktop)?, full);
         Ok(())
     }
@@ -703,7 +772,8 @@ camera = [
         for silent in [false, true] {
             let addr = address(&config()?)?;
             let other = bound(&addr.desktop)?;
-            let server = addr.listen()?;
+            let mut server = addr.listen()?;
+            server.capture = None;
             assert!(server.desktop.is_none());
             let client = addr.clone();
             let start = Instant::now();
@@ -749,6 +819,7 @@ camera = [
             available_bytes: 0,
             stale: false,
         });
+        server.capture = None;
         for legacy in [false, true] {
             if legacy {
                 server.desktop = None;

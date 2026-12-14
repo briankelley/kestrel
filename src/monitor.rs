@@ -647,6 +647,7 @@ mod tests {
                 cameras: Vec::new(),
                 pending: 1,
                 storage: None,
+                paused: None,
             }),
         };
         let mut cached = report(start);

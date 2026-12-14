@@ -973,6 +973,7 @@ fn main() -> Result<()> {
                 cameras,
                 pending: output.pending(),
                 storage: output.storage(),
+                paused: output.pause(),
             });
         }
         if sources.iter().all(|s| s.denied) {
