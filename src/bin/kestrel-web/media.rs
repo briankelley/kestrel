@@ -327,6 +327,12 @@ enum Turn {
     Newer,
 }
 
+pub(super) struct Follow {
+    pub id: String,
+    pub at: f64,
+    pub keep: Option<String>,
+}
+
 pub(super) struct Page {
     turn: Option<Turn>,
     events: Vec<PendingEvent>,
@@ -591,19 +597,7 @@ impl Catalog {
             .ok_or(StatusCode::CONFLICT)
     }
 
-    pub(super) fn retain_original(&self, id: String) -> Result<(), StatusCode> {
-        let mut handles = self
-            .handles
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let original = handles.lookup(&id).cloned().ok_or(StatusCode::CONFLICT)?;
-        handles.originals.retain(|(other, _)| other != &id);
-        handles.originals.push_front((id, original));
-        handles.originals.truncate(QUOTA_SIZE);
-        Ok(())
-    }
-
-    fn publish(&self, page: Page, target: Option<(String, f64)>) -> Result<Value, StatusCode> {
+    fn publish(&self, page: Page, target: Option<Follow>) -> Result<Value, StatusCode> {
         let salt = self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut index = HashMap::new();
         let mut events = Vec::with_capacity(page.events.len());
@@ -621,10 +615,10 @@ impl Catalog {
         }
         // Following a comparison must not evict the original clip if
         // retention or another writer removed the target in the meantime.
-        if let Some((id, at)) = target {
+        if let Some(Follow { id, at, .. }) = &target {
             if !index
-                .get(&id)
-                .is_some_and(|handle| handle.clip.start <= at && at < handle.clip.end)
+                .get(id)
+                .is_some_and(|handle| handle.clip.start <= *at && *at < handle.clip.end)
             {
                 return Err(StatusCode::CONFLICT);
             }
@@ -633,6 +627,14 @@ impl Catalog {
             .handles
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        // Commit both changes under the same lock. A canceled lookup, a
+        // vanished target or a missing original must leave every tab intact.
+        if let Some(id) = target.and_then(|follow| follow.keep) {
+            let original = handles.lookup(&id).cloned().ok_or(StatusCode::CONFLICT)?;
+            handles.originals.retain(|(other, _)| other != &id);
+            handles.originals.push_front((id, original));
+            handles.originals.truncate(QUOTA_SIZE);
+        }
         if let Some(turn) = page.turn.filter(|_| events.is_empty()) {
             // Keep at most the last response and its query per direction.
             // This is bounded even across arbitrarily many missing pages.
@@ -669,7 +671,7 @@ impl Catalog {
         &self,
         deadline: Instant,
         build: impl FnOnce(&dyn Fn() -> bool) -> Result<Page> + Send + 'static,
-        target: Option<(String, f64)>,
+        target: Option<Follow>,
     ) -> Result<Value, StatusCode> {
         let page = Self::read_before(deadline, build).await?;
         self.publish(page, target)
@@ -1724,12 +1726,41 @@ mod tests {
         let catalog = Catalog::default();
         let page = catalog.list(&cfg, 0, true, None)?;
         let id = page["events"][0]["clips"][0]["id"].as_str().unwrap();
-        assert_eq!(
-            Catalog::default().retain_original(id.into()),
-            Err(StatusCode::CONFLICT)
-        );
+        let follow = || {
+            Some(Follow {
+                id: id.into(),
+                at: 2.,
+                keep: Some(id.into()),
+            })
+        };
+        let page = || Page::build(&cfg, 0, true, &EventPage::Latest, &|| true);
         {
             let mut index = catalog.handles.lock().unwrap();
+            let handle = index.current[id].clone();
+            index
+                .originals
+                .extend((0..QUOTA_SIZE).map(|i| (i.to_string(), handle.clone())));
+        }
+        // Retention removed the target after the original was nominated.
+        let mut gone = page()?;
+        gone.events.clear();
+        assert_eq!(catalog.publish(gone, follow()), Err(StatusCode::CONFLICT));
+        assert!(catalog.file(&cfg, 0, true, "0").is_ok());
+        let unknown = Some(Follow {
+            id: id.into(),
+            at: 2.,
+            keep: Some("absent".into()),
+        });
+        assert_eq!(catalog.publish(page()?, unknown), Err(StatusCode::CONFLICT));
+        assert_eq!(
+            catalog.handles.lock().unwrap().originals.back().unwrap().0,
+            (QUOTA_SIZE - 1).to_string()
+        );
+        catalog.publish(page()?, follow()).unwrap();
+        {
+            let mut index = catalog.handles.lock().unwrap();
+            assert_eq!(index.originals.front().unwrap().0, id);
+            assert_eq!(index.originals.len(), QUOTA_SIZE);
             let handle = index.current[id].clone();
             index.publish(
                 (0..MAX_CLIPS)
@@ -1737,7 +1768,6 @@ mod tests {
                     .collect(),
             );
         }
-        catalog.retain_original(id.into()).unwrap();
         catalog.handles.lock().unwrap().publish(HashMap::new());
         assert!(catalog.file(&cfg, 0, true, id).is_ok());
         assert!(catalog.file(&cfg, 1, true, id).is_err());
@@ -2046,7 +2076,14 @@ mod tests {
             cursors: vec![],
         };
         assert_eq!(
-            catalog.publish(empty, Some((id.to_owned(), 2.))),
+            catalog.publish(
+                empty,
+                Some(Follow {
+                    id: id.to_owned(),
+                    at: 2.,
+                    keep: None
+                })
+            ),
             Err(StatusCode::CONFLICT)
         );
         assert!(catalog.handles.lock().unwrap().current.contains_key(id));

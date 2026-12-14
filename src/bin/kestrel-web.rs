@@ -596,7 +596,6 @@ async fn list_events(
         Saved(Arc<media::SavedKey>, fn(EventKey) -> EventPage),
     }
     let mut target = None;
-    let mut original = None;
     let query = match search {
         None => Query::Direct(EventPage::Latest),
         Some(Search::At { at }) => Query::Direct(EventPage::Near(
@@ -607,15 +606,18 @@ async fn list_events(
             target: expected,
             keep,
         }) => {
-            original = keep;
             let invalid =
                 |id: &String| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit());
-            if invalid(&expected) || original.as_ref().is_some_and(invalid) {
+            if invalid(&expected) || keep.as_ref().is_some_and(invalid) {
                 return Err(StatusCode::UNPROCESSABLE_ENTITY);
             }
             // Rank against the same instant used to select the comparison
             // frame. Rounding down can fill the page with earlier events.
-            target = Some((expected, at));
+            target = Some(media::Follow {
+                id: expected,
+                at,
+                keep,
+            });
             Query::Direct(EventPage::Near(
                 Moment::playhead(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             ))
@@ -647,12 +649,9 @@ async fn list_events(
     }
     let priority = target
         .as_ref()
-        .map(|(id, at)| catalog.follow_target(index, id, *at))
+        .map(|follow| catalog.follow_target(index, &follow.id, follow.at))
         .transpose()?;
     let permit = app.access.reader(&user)?;
-    if let Some(original) = original {
-        catalog.retain_original(original)?;
-    }
     catalog
         .list_before(
             Instant::now() + Duration::from_secs(10),
