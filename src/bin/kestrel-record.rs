@@ -617,23 +617,39 @@ impl Capture {
                                 .context("Cannot read a closed motion fragment")?;
                             let Some((start, wall, length)) = fragment.span(stamp, movie, frame_ns)
                             else {
-                                motion.discard_untimed(&path)?;
+                                motion.discard_closed(&path)?;
                                 self.invalid_timing(cam);
                                 continue;
                             };
                             // Several close messages can arrive together after
                             // a stall. Process older candidates before admission.
                             motion.flush(output.motion()?, cam, false)?;
-                            motion.push(
-                                start,
-                                length,
-                                motion::Segment {
-                                    path,
-                                    start: wall,
-                                    end: wall + length.as_secs_f64(),
-                                    triggers: None,
-                                },
-                            )?;
+                            let full = motion.full();
+                            if full {
+                                // The decoder can lag by four entire fragments
+                                // before its frame watchdog fires. Drain selected
+                                // clips, retaining refused saves for normal retry.
+                                motion.flush(output.motion()?, cam, true)?;
+                            }
+                            if motion.full() {
+                                motion.discard_closed(&path)?;
+                            } else {
+                                motion.push(
+                                    start,
+                                    length,
+                                    motion::Segment {
+                                        path,
+                                        start: wall,
+                                        end: wall + length.as_secs_f64(),
+                                        triggers: None,
+                                    },
+                                )?;
+                            }
+                            if full && self.drain_until.is_none() {
+                                eprintln!("{}: motion analysis backlog, reconnecting", cam.id);
+                                self.detector_stalled = true;
+                                self.drain();
+                            }
                         } else {
                             self.submit(
                                 output,
@@ -683,7 +699,7 @@ impl Capture {
             m.flush(
                 output.motion()?,
                 cam,
-                self.eos || self.activity.empty_drain(),
+                self.detector_stalled || self.eos || self.activity.empty_drain(),
             )?;
             if self.drain_until.is_none() && !m.healthy(self.origin) {
                 self.detector_stalled = true;
