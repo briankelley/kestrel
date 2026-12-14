@@ -141,11 +141,15 @@ impl Trail {
         }
     }
 
+    #[cfg(test)]
     pub fn summary(&self, settings: &Settings) -> Option<(usize, usize, usize)> {
+        self.summary_for(&CompiledMask::new(settings))
+    }
+
+    pub fn summary_for(&self, draft: &CompiledMask) -> Option<(usize, usize, usize)> {
         if self.recent.is_empty() {
             return None;
         }
-        let draft = CompiledMask::new(settings);
         let original = self.recent.iter().filter(|c| c.saved).count();
         let after = self
             .recent

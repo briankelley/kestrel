@@ -326,10 +326,20 @@ fn same_file(path: &Path, file: &File) -> bool {
 // names atomically so the displaced file survives until we can check it
 // against the still-open descriptor from validation.
 fn exchange(
+    tmp: tempfile::NamedTempFile,
+    target: &Path,
+    original: &Profile,
+    checked: &File,
+) -> Result<bool> {
+    exchange_with_cleanup(tmp, target, original, checked, |path| fs::remove_file(path))
+}
+
+fn exchange_with_cleanup(
     mut tmp: tempfile::NamedTempFile,
     target: &Path,
     original: &Profile,
     checked: &File,
+    cleanup: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<bool> {
     let swap = |other: &Path| {
         renameat2(
@@ -350,7 +360,11 @@ fn exchange(
     let expected = same_file(tmp.path(), checked)
         && matches!(read(tmp.path()), Ok(Some((s, _))) if s == *original);
     if expected {
-        fs::remove_file(tmp.path())?;
+        // The replacement is already visible. A displaced private file
+        // left behind must not skip directory sync or break the next save.
+        if cleanup(tmp.path()).is_err() {
+            eprintln!("Could not remove the previous private motion settings file");
+        }
     } else if same_file(target, tmp.as_file()) {
         swap(tmp.path())?;
         // If a second restore intervened, preserve both unexpected files.
@@ -842,6 +856,38 @@ mod tests {
         assert_ne!(long, sidecar(248));
         save(&long, &Settings::default())?;
         assert!(long.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_failure_preserves_a_confirmed_sidecar_exchange() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("gate.toml");
+        let replacement = dir.path().join("replacement.toml");
+        let original = Settings::default();
+        let changed = Settings {
+            sensitivity: 81,
+            ..Settings::default()
+        };
+        save(&target, &original)?;
+        save(&replacement, &changed)?;
+        let (_, checked) = read(&target)?.unwrap();
+        let tmp = tempfile::NamedTempFile::new_in(dir.path())?;
+        fs::copy(&replacement, tmp.path())?;
+        let previous = tmp.path().to_owned();
+        assert!(exchange_with_cleanup(
+            tmp,
+            &target,
+            &original.clone().into(),
+            &checked,
+            |_| { Err(io::ErrorKind::PermissionDenied.into()) }
+        )?);
+        assert_eq!(load(&target)?, changed);
+        assert_eq!(load(&previous)?, original);
+        assert_eq!(
+            save_checked(&target, &changed, &original)?,
+            SaveOutcome::Saved
+        );
         Ok(())
     }
 

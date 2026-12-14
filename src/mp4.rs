@@ -11,6 +11,8 @@ fn find(file: &File, mut region: Range<u64>, kind: &[u8; 4]) -> io::Result<Optio
         let mut header = [0u8; 8];
         file.read_exact_at(&mut header, region.start)?;
         let (size, skip) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+            // A zero-sized box runs to EOF, even when nested.
+            0 if region.end != file.metadata()?.len() => return Ok(None),
             0 => (left, 8),
             1 if left < 16 => return Ok(None),
             1 => {
@@ -118,7 +120,7 @@ mod tests {
         data.extend(movie());
         data.extend(b"\0\0\0\x01moov");
         data.extend(136u64.to_be_bytes());
-        data.extend(b"\0\0\0\0mvhd");
+        data.extend(b"\0\0\0\x78mvhd");
         let mut v1 = [0u8; 112];
         v1[0] = 1;
         v1[20..24].copy_from_slice(&30_000_000u32.to_be_bytes());
@@ -136,6 +138,11 @@ mod tests {
         assert!(inspect(&data)?.is_some());
         data.splice(..0, *b"\0\0\0\x08free");
         assert_eq!(inspect(&data)?, None);
+        let mut to_end = movie().to_vec();
+        to_end[8..12].fill(0);
+        assert!(inspect(&to_end)?.is_some());
+        to_end.extend(b"\0\0\0\x08free");
+        assert_eq!(inspect(&to_end)?, None);
         let mut truncated = movie();
         truncated[3] = 48;
         truncated[11] = 40;

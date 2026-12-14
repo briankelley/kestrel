@@ -1,5 +1,5 @@
-//! The index scan and the one-at-a-time preview decoder share a background
-//! thread. Only the visible page submits work. GTK objects stay on the UI thread.
+//! Only the visible page submits a preview. The scan thread dispatches
+//! bounded workers so one blocked decoder cannot strand subsequent rows.
 use super::reader::Index;
 use crate::model::{Archive, Camera, Config, DesktopFilter, Event};
 use gst::prelude::*;
@@ -40,12 +40,13 @@ struct Request {
     event: Event,
     reply: oneshot::Sender<Thumbnail>,
     slot: OwnedSemaphorePermit,
+    deadline: Instant,
 }
 
 impl Request {
     // The previous worker can still be in a file read after Leave or Refresh.
-    // Hold this view's only decode slot until it finishes, independently of
-    // the index scan slot so a pending thumbnail never delays a fresh list.
+    // Its permit remains held until teardown, even after the UI deadline.
+    // A second permit lets subsequent visible rows make progress.
     fn reserve(event: &Event, gate: &Arc<Semaphore>) -> Option<(Self, Receiver<Thumbnail>)> {
         let slot = gate.clone().try_acquire_owned().ok()?;
         let (reply, result) = oneshot::channel();
@@ -54,6 +55,7 @@ impl Request {
                 event: event.clone(),
                 reply,
                 slot,
+                deadline: Instant::now() + Duration::from_secs(2),
             },
             result,
         ))
@@ -154,8 +156,7 @@ impl Scan {
                 let state = if cfg.store.is_none() {
                     Ok(false)
                 } else if footage {
-                    cfg.native_store()
-                        .and_then(|root| Ok(root.join("index.db").try_exists()?))
+                    cfg.has_recording_index()
                 } else {
                     Archive::has_motion_index(&cfg)
                 };
@@ -204,14 +205,14 @@ impl Scan {
                         }
                     }
                 }
-                let mut reader = archive.as_ref().filter(|_| use_native).and_then(|a| {
-                    Archive::motion_reader(&cfg)
-                        .ok()
-                        .filter(|reader| a.same_archive(reader))
-                });
-                let previews = reader.is_some() || (!use_native && thumbnails.is_some());
-                // A page change can leave at most one in-flight decode.
-                // Reject extra requests until the worker is ready again.
+                let identity = archive
+                    .as_ref()
+                    .filter(|_| use_native)
+                    .map(Archive::identity);
+                let previews = identity.is_some() || (!use_native && thumbnails.is_some());
+                let thumbnails = thumbnails.map(Arc::new);
+                let cfg = Arc::new(cfg);
+                // Do not queue invisible rows behind the active poster.
                 let (requests, jobs) = mpsc::sync_channel::<Request>(0);
                 let response = Self {
                     archive: archive.map(Index::new),
@@ -228,37 +229,53 @@ impl Scan {
                     return;
                 }
                 while let Ok(job) = jobs.recv() {
-                    let active = || !job.reply.is_closed();
-                    if !active() {
-                        continue;
-                    }
-                    let thumbnail = if let Some(reader) = &mut reader {
-                        let cam = &cfg.camera[job.event.camera];
-                        // A valid file identity does not guarantee a decodable
-                        // picture. Both candidates share one deadline and slot.
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let visible = || active() && Instant::now() < deadline;
-                        reader
-                            .desktop_read(
-                                move || Instant::now() >= deadline,
-                                |reader| {
-                                    reader.try_preview(cam, &job.event, visible, |(file, burst)| {
-                                        decode(&file, cam, burst, active, deadline)
-                                    })
-                                },
-                            )
-                            .ok()
-                            .flatten()
-                    } else {
-                        thumbnails
-                            .as_ref()
-                            .zip(job.event.thumbnail.as_deref())
-                            .and_then(|(root, path)| root.load(path))
-                    };
-                    drop(job.slot);
-                    if let Some(thumbnail) = thumbnail {
-                        let _ = job.reply.send(thumbnail);
-                    }
+                    let cfg = cfg.clone();
+                    let thumbnails = thumbnails.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("poster".into())
+                        .spawn(move || {
+                            let deadline = job.deadline;
+                            let active = || !job.reply.is_closed() && Instant::now() < deadline;
+                            if !active() {
+                                return;
+                            }
+                            let thumbnail = if let Some(identity) = identity {
+                                let Ok(mut reader) = identity.reopen_desktop(&cfg) else {
+                                    return;
+                                };
+                                let cam = &cfg.camera[job.event.camera];
+                                // A valid file identity does not guarantee a decodable
+                                // picture. Both candidates share one deadline and slot.
+
+                                reader
+                                    .desktop_read(
+                                        move || Instant::now() >= deadline,
+                                        |reader| {
+                                            reader.try_preview(
+                                                cam,
+                                                &job.event,
+                                                active,
+                                                |(file, burst)| {
+                                                    decode(&file, cam, burst, active, deadline)
+                                                },
+                                            )
+                                        },
+                                    )
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                thumbnails
+                                    .as_ref()
+                                    .zip(job.event.thumbnail.as_deref())
+                                    .and_then(|(root, path)| root.load(path))
+                            };
+                            drop(job.slot);
+                            if active() {
+                                if let Some(thumbnail) = thumbnail {
+                                    let _ = job.reply.send(thumbnail);
+                                }
+                            }
+                        });
                 }
             });
         // Dropping this future also interrupts an unindexed SQLite sort.
@@ -405,7 +422,7 @@ struct Slot {
 pub(super) struct Previews {
     requests: Option<SyncSender<Request>>,
     waiting: Vec<Slot>,
-    pending: Option<(Slot, Receiver<Thumbnail>)>,
+    pending: Option<(Slot, Receiver<Thumbnail>, Instant)>,
     cache: VecDeque<(usize, Pixbuf)>,
 }
 
@@ -461,7 +478,7 @@ impl Previews {
                 (bounds.y() as f64) < bottom && (bounds.y() + bounds.height()) as f64 > top
             })
         };
-        if let Some((slot, mut reply)) = self.pending.take() {
+        if let Some((slot, mut reply, deadline)) = self.pending.take() {
             match reply.try_recv() {
                 Ok(thumbnail) => {
                     let buf = thumbnail.pixbuf();
@@ -471,8 +488,11 @@ impl Previews {
                     }
                     self.cache.push_back((slot.key, buf));
                 }
+                // Even a blocked kernel read or Gst teardown cannot defer
+                // this decision. Drop the interest and advance to the next row.
+                Err(TryRecvError::Empty) if Instant::now() >= deadline => {}
                 Err(TryRecvError::Empty) if visible(&slot) => {
-                    self.pending = Some((slot, reply));
+                    self.pending = Some((slot, reply, deadline));
                     return true;
                 }
                 // Dropping the receiver cancels an off-screen seek. Keep
@@ -489,8 +509,9 @@ impl Previews {
             // The regular health tick retries. Do not fast-poll a slow disk.
             return false;
         };
+        let deadline = request.deadline;
         match queue.try_send(request) {
-            Ok(()) => self.pending = Some((self.waiting.remove(index), result)),
+            Ok(()) => self.pending = Some((self.waiting.remove(index), result, deadline)),
             Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
                 self.waiting.clear();
@@ -814,7 +835,13 @@ mod tests {
         let archive = scan.archive.unwrap();
         let worker = scan.requests.unwrap();
         assert_eq!(archive.events.len(), 2);
-        let gate = Arc::new(Semaphore::new(1));
+        let gate = Arc::new(Semaphore::new(2));
+        // Hold a canceled worker through the entire test to simulate a
+        // stalled file read or decoder teardown. The next row can finish.
+        let (held, canceled) = Request::reserve(&archive.events[0], &gate).unwrap();
+        drop(canceled);
+        assert!(held.reply.is_closed());
+        assert_eq!(gate.available_permits(), 1);
         for mut event in archive.events {
             // A continuous group prefers the damaged first clip. Fallback
             // should recover the same picture as unmarked motion.
