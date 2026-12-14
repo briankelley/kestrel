@@ -1489,11 +1489,13 @@ mod tests {
 
     fn scheduled() -> zones::Profile {
         zones::Profile {
+            windows: Vec::new(),
             day: Settings::default(),
             night: Some(zones::Night {
                 start: 20 * 60 + 30,
                 end: 5 * 60 + 15,
                 settings: Settings {
+                    filters: Default::default(),
                     sensitivity: 27,
                     zones: vec![rect((0., 0.), (0.5, 1.), false)],
                 },
