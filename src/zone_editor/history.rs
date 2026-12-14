@@ -152,8 +152,9 @@ impl Editor {
                     return;
                 }
                 value.set_text(&amount.to_string());
-                editor.update_undo();
-                editor.update_test();
+                // An offline sync retry is only valid for the exact draft
+                // already on disk. Recompute the Save action after edits.
+                editor.refresh();
             }
         });
     }

@@ -727,7 +727,11 @@ impl Editor {
     }
 
     pub fn commit(self: &Rc<Self>, saved: impl FnOnce() + 'static) {
-        if self.sample || self.busy() || !self.save.is_sensitive() {
+        if self.sample
+            || self.busy()
+            || !self.save.is_sensitive()
+            || (self.aspect.get().is_none() && self.draft.borrow().needs_image())
+        {
             return;
         }
         if desktop_io::saving() {
@@ -1086,6 +1090,33 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn offline_retry_cannot_publish_a_new_sensitivity() -> anyhow::Result<()> {
+        gtk::init()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 77;
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        draft.published(SaveOutcome::VisibleNotSynced);
+        let editor = Editor::new(false, true);
+        editor.begin("Gate", draft, Some(16. / 9.));
+        editor.set_aspect(None);
+        assert!(editor.save.is_sensitive());
+        editor.sensitivity.set_value(88.);
+        assert!(!editor.save.is_sensitive());
+        // Simulate a stale accelerator or a button not refreshed on time.
+        editor.save.set_sensitive(true);
+        editor.commit(|| {});
+        assert!(!editor.busy());
+        assert_eq!(zones::load(&path)?.sensitivity, 77);
+        editor.sensitivity.set_value(77.);
+        assert!(editor.save.is_sensitive());
+        editor.close();
+        Ok(())
+    }
 
     #[test]
     fn losing_video_cannot_hide_an_uncertain_save() {
