@@ -48,7 +48,9 @@ Before writing, Kestrel checks the local camera entry, the device identity and t
 
 The keyframe interval is a frame count. Divide it by the frame rate to get seconds between keyframes. At 15 fps, 30 frames gives two seconds. Kestrel warns when an edited pair exceeds the ten-second recording target or timing information is unavailable. It rejects edits to these fields that would put keyframes 30 seconds or more apart, allowing two groups of frames within the recorder’s 60-second timeout. Kestrel checks the reported timing after any Video edit and on each **Reload**, including when the page is read-only. Firmware may change the timing along with another setting. Actual frame rates can fall below the configured maximum. If live video works but clips stop finishing, restore a shorter interval and verify a fresh clip. Restarting alone leaves the camera setting unchanged.
 
-When the camera reports an unsafe interval after a save, check the refreshed Video page. If the current interval falls outside the advertised choices, Kestrel shows the camera’s value beside an empty replacement field. Enter or select an allowed interval, then choose **Apply…**. Clearing the entry keeps the reported value.
+When the camera reports an unsafe interval after a save, check the refreshed Video page. Kestrel offers a replacement field only when the camera advertises a usable range or list of choices. If the current interval falls outside those limits, the field starts empty beside the reported value. Enter or select an allowed interval, then choose **Apply…**. Clearing the entry keeps the reported value.
+
+If there is no replacement field, choose **Reload** when the camera can report its capabilities again, or change the interval in the camera’s own settings. Verify that a new clip finishes and plays back.
 
 ## Compatibility and privacy
 
