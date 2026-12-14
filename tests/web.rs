@@ -1275,6 +1275,24 @@ fn imported_comparison_reaches_an_early_clip_and_skips_empty_files() -> Result<(
             &[],
         )?
         .expect(422);
+    let carried = server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"playhead":at})),
+            &[],
+        )?
+        .expect(200)
+        .json()?;
+    assert_eq!(carried["events"][0]["clips"][0]["id"], *target);
+    server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"playhead":8_640_000_000_000_i64})),
+            &[],
+        )?
+        .expect(422);
     query(8_640_000_000_001.)?.expect(422);
     Ok(())
 }
