@@ -149,7 +149,7 @@ impl Folder {
         original: &Option<Original>,
         data: &str,
         verify: impl FnOnce() -> Result<()>,
-    ) -> Result<Saved> {
+    ) -> Result<(Saved, File)> {
         let mut temp = tempfile::NamedTempFile::new_in(self.file.parent().unwrap())?;
         use std::os::unix::fs::PermissionsExt;
         temp.as_file()
@@ -170,7 +170,10 @@ impl Folder {
             temp.persist(&self.file)
                 .map_err(|_| anyhow::anyhow!("Could not replace the camera file."))?
         };
-        Ok(self.confirm(path, &published, data, File::sync_all))
+        Ok((
+            self.confirm(path, &published, data, File::sync_all),
+            published,
+        ))
     }
 
     fn confirm(
@@ -220,6 +223,7 @@ pub(crate) struct Profile {
     ancestor: Option<File>,
     original: Option<Original>,
     config: Option<Config>,
+    confirmed: OnceLock<(File, String)>,
 }
 
 const BAD_FORMAT: &str = "Use a separate [[camera]] table for each camera in the file.";
@@ -256,6 +260,7 @@ impl Profile {
             ancestor,
             original,
             config,
+            confirmed: OnceLock::new(),
         };
         profile.document()?;
         Ok(profile)
@@ -488,7 +493,33 @@ impl Profile {
         if self.config.as_ref() == Some(&Config::parse(&data)?) {
             return Ok(Saved::Unchanged);
         }
-        folder.replace(&self.path, &self.original, &data, || Ok(()))
+        let (saved, file) = folder.replace(&self.path, &self.original, &data, || Ok(()))?;
+        if self.is_new() && saved == Saved::Done {
+            let _ = self.confirmed.set((file, data));
+        }
+        Ok(saved)
+    }
+
+    pub fn confirmed_live(&self, path: &Path) -> Result<(PathBuf, Config)> {
+        const CHANGED: &str = "Camera file changed after saving. Reopen the viewer.";
+        let (file, source) = self.confirmed.get().context(CHANGED)?;
+        let info = file.metadata()?;
+        let resolved = Config::resolve(path)?;
+        ensure!(resolved == Config::resolve(&self.path)?, CHANGED);
+        let folder = Folder::open(&resolved)?.context(CHANGED)?;
+        folder
+            .check(
+                &resolved,
+                &Some(Original {
+                    data: source.clone(),
+                    device: info.dev(),
+                    inode: info.ino(),
+                }),
+            )
+            .context(CHANGED)?;
+        let config = Config::parse(source)?;
+        config.check_transport()?;
+        Ok((resolved, config))
     }
 }
 

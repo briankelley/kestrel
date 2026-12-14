@@ -5,12 +5,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::OptionalExtension;
-use std::{
-    cell::Cell,
-    os::unix::fs::MetadataExt,
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{cell::Cell, os::unix::fs::MetadataExt, path::Path};
 
 const TABLE: &str = "CREATE TABLE kestrel_continuous_clips(
     path TEXT NOT NULL PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
@@ -322,7 +317,7 @@ impl Sweep {
         &mut self,
         db: &Connection,
         store: &Store,
-        stop: &AtomicBool,
+        stopped: impl Fn(usize) -> bool,
     ) -> Result<events::Batch> {
         let mut batch = events::Batch {
             processed: 0,
@@ -342,7 +337,7 @@ impl Sweep {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         self.pending = None;
         for (index, (rowid, claim)) in claims.into_iter().enumerate() {
-            if stop.load(Ordering::Relaxed) {
+            if stopped(batch.processed) {
                 self.pending = Some(rowid);
                 break;
             }
@@ -368,7 +363,7 @@ impl Sweep {
         store: &Store,
         camera: &str,
         cutoff: f64,
-        stop: &AtomicBool,
+        stopped: impl Fn(usize) -> bool,
     ) -> Result<events::Batch> {
         let parent = store.root.join("");
         let parent = parent.to_str().context("Invalid continuous path")?;
@@ -397,7 +392,7 @@ impl Sweep {
                 }
                 if let Some(claim) = Claim::read(row)? {
                     if claim.eligible(store)? {
-                        claims.push(claim);
+                        claims.push((row.get::<_, i64>(8)?, claim));
                     }
                 }
             }
@@ -409,10 +404,15 @@ impl Sweep {
             processed: 0,
             removed_bytes: 0,
         };
-        for claim in claims {
-            if stop.load(Ordering::Relaxed) {
+        let mut cursor = (end, id);
+        for (rowid, claim) in claims {
+            if stopped(batch.processed) {
+                // The query may already have visited the end of this page.
+                // Resume after the last claim actually attempted.
+                self.cameras.insert(camera.to_owned(), cursor);
                 break;
             }
+            cursor = (claim.end, rowid);
             if claim.claim(db, store)? {
                 batch.processed += 1;
                 if claim.finish(db, store)? {
@@ -438,7 +438,7 @@ pub(crate) fn recover_expiry(
         if !service()? {
             return Ok(());
         }
-        sweep.retry(db, store, &AtomicBool::new(false))?;
+        sweep.retry(db, store, |_| false)?;
         if sweep.pending.is_none() {
             break;
         }
@@ -456,7 +456,7 @@ pub(crate) fn expire(
     camera: &str,
     cutoff: f64,
 ) -> Result<events::Batch> {
-    Sweep::default().expire(db, store, camera, cutoff, &AtomicBool::new(false))
+    Sweep::default().expire(db, store, camera, cutoff, |_| false)
 }
 
 #[cfg(test)]

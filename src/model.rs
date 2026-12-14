@@ -1,6 +1,7 @@
 use crate::seal::{self, PlaybackCache, PlaybackStamp};
 use anyhow::{ensure, Context, Result};
 use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
+use nix::sys::inotify::{AddWatchFlags as Watch, InitFlags, Inotify};
 use rusqlite::{Connection, FileControl, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -92,10 +93,13 @@ impl Config {
     }
     pub fn parse(data: &str) -> Result<Self> {
         // Do not include the TOML parser's excerpt. It can expose authentication data.
-        let c: Self = toml::from_str(data).map_err(|_| {
+        let mut c: Self = toml::from_str(data).map_err(|_| {
             anyhow::anyhow!("Invalid camera configuration. Check the example TOML file.")
         })?;
         c.validate()?;
+        if let Some(identity) = &mut c.store_identity {
+            identity.make_ascii_lowercase();
+        }
         Ok(c)
     }
     fn validate(&self) -> Result<()> {
@@ -505,6 +509,50 @@ fn grouped_motion_sql(filter: &str) -> String {
     )
 }
 
+// HasMoved checks the currently named inode. A temporary replacement can
+// pass both SQLite checks and be swapped back before the final stat. Keep
+// a short-lived watch on the pinned inode and each directory leading to it
+// while opening. Do not watch data writes, child entries or WAL activity.
+struct CatalogPin {
+    file: File,
+    changes: Inotify,
+}
+
+impl CatalogPin {
+    fn open(index: &Path) -> Result<Self> {
+        let changes = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
+        let moved = Watch::IN_MOVE_SELF | Watch::IN_DELETE_SELF;
+        let parents = index.ancestors().skip(1).collect::<Vec<_>>();
+        for parent in parents.into_iter().rev().skip(1) {
+            changes.add_watch(parent, moved | Watch::IN_ONLYDIR | Watch::IN_DONT_FOLLOW)?;
+        }
+        // Closing a normal descriptor can release SQLite's POSIX locks on
+        // this inode elsewhere in the process. O_PATH only pins the inode.
+        let file = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_PATH | OFlag::O_NOFOLLOW).bits())
+            .open(index)?;
+        ensure!(file.metadata()?.is_file(), "Invalid recording index");
+        // Unlink changes the link count. DELETE_SELF can wait for close.
+        let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+        changes.add_watch(fd.as_str(), moved | Watch::IN_ATTRIB)?;
+        let pin = Self { file, changes };
+        pin.verify(index)?;
+        Ok(pin)
+    }
+
+    fn verify(&self, index: &Path) -> Result<()> {
+        let info = self.file.metadata()?;
+        let catalog = index.symlink_metadata()?;
+        ensure!(
+            (catalog.dev(), catalog.ino()) == (info.dev(), info.ino())
+                && matches!(self.changes.read_events(), Err(nix::errno::Errno::EAGAIN)),
+            "Recording index changed while opening"
+        );
+        Ok(())
+    }
+}
+
 impl Archive {
     fn reader(cfg: &Config, native: bool) -> Result<Self> {
         let configured_root = std::path::absolute(if native {
@@ -528,9 +576,10 @@ impl Archive {
                 .context("No archive")?
                 .canonicalize()?
         };
-        let info = index.symlink_metadata()?;
+        let catalog = CatalogPin::open(&index)?;
+        let info = catalog.file.metadata()?;
         ensure!(
-            info.is_file() && (!native || info.dev() == pinned.dev()),
+            !native || info.dev() == pinned.dev(),
             "Invalid recording index"
         );
         let open = || {
@@ -548,11 +597,7 @@ impl Archive {
             connection.file_control(rusqlite::DEFAULT_NAME, FileControl::HasMoved(&mut moved))?;
             ensure!(moved == 0, "Recording index changed while opening");
         }
-        let catalog = index.symlink_metadata()?;
-        ensure!(
-            (catalog.dev(), catalog.ino()) == (info.dev(), info.ino()),
-            "Recording index changed while opening"
-        );
+        catalog.verify(&index)?;
         let current = root.metadata()?;
         ensure!(
             (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
@@ -812,10 +857,17 @@ impl Archive {
                 format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time
                  FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
             }
-            Listing::Footage =>
-            format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
-             FROM recordings {filter} GROUP BY camera, CAST(start_time/300 AS INTEGER)
-             ORDER BY MIN(start_time) DESC {cap}"),
+            Listing::Footage => {
+                let scope = if camera.is_some() { "AND camera=:camera" } else { "" };
+                // SQLite casts truncate toward zero. Floor the bucket for
+                // negative timestamps so it cannot span the Unix epoch.
+                format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
+                 FROM recordings WHERE typeof(start_time) IN ('integer','real')
+                   AND typeof(end_time) IN ('integer','real') AND end_time>start_time
+                   AND start_time>=-62135596800 AND end_time<=253402300800 {scope}
+                 GROUP BY camera, CAST(start_time/300 AS INTEGER)-(start_time<300*CAST(start_time/300 AS INTEGER))
+                 ORDER BY MIN(start_time) DESC {cap}")
+            }
             // Even a view or WITHOUT ROWID source has a stable content
             // key. Only indistinguishable duplicates need a position.
             Listing::Imported if imported_page => format!(
@@ -928,7 +980,7 @@ impl Archive {
                         label: label.to_owned(),
                         exact_start: start,
                         exact_end: end,
-                        start: start as i64,
+                        start: start.floor() as i64,
                         end: if matches!(listing, Listing::Motion) {
                             end.ceil() as i64
                         } else {
@@ -1532,6 +1584,58 @@ mod tests {
     use std::{fs, io, os::unix::fs::symlink};
 
     #[test]
+    fn catalog_pin_detects_swaps_restored_after_both_sqlite_checks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("store");
+        let other = temp.path().join("other");
+        let index = root.join("index.db");
+        for (dir, marker) in [(&root, 1), (&other, 2)] {
+            fs::create_dir(dir)?;
+            Connection::open(dir.join("index.db"))?.pragma_update(None, "user_version", marker)?;
+        }
+        for (first, second) in [(&index, &other.join("index.db")), (&root, &other)] {
+            let parked = temp.path().join("parked");
+            let swap = || -> Result<()> {
+                fs::rename(first, &parked)?;
+                fs::rename(second, first)?;
+                fs::rename(&parked, second)?;
+                Ok(())
+            };
+            let pin = CatalogPin::open(&index)?;
+            swap()?;
+            let open = || {
+                Connection::open_with_flags(
+                    &index,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
+            };
+            let readers = [open()?, open()?];
+            for db in &readers {
+                let mut moved = 1;
+                db.file_control(rusqlite::DEFAULT_NAME, FileControl::HasMoved(&mut moved))?;
+                assert_eq!(moved, 0);
+            }
+            swap()?;
+            assert_eq!(index.metadata()?.ino(), pin.file.metadata()?.ino());
+            for db in &readers {
+                assert_eq!(
+                    db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                    2
+                );
+            }
+            assert!(pin.verify(&index).is_err());
+        }
+        let db = Connection::open(&index)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let pin = CatalogPin::open(&index)?;
+        db.execute_batch(
+            "CREATE TABLE events(t); INSERT INTO events VALUES(1); PRAGMA wal_checkpoint;",
+        )?;
+        pin.verify(&index)?;
+        Ok(())
+    }
+
+    #[test]
     fn disputed_recordings_are_never_reinterpreted_as_continuous() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -1670,6 +1774,30 @@ mod tests {
                 !latest.event_near(cam, event, at)?.is_empty(),
                 event.label == "start"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn footage_skips_bad_bounds_before_grouping() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','good',10.125,20.375),
+              ('gate','text',11,'unknown'),('gate','infinite',12,1e999),
+              ('gate','backwards',2,1),('gate','empty',3,3),('gate','missing',NULL,60),
+              ('gate','out-of-range',15,253402300801),('gate','early',-0.5,-0.1);",
+        )?;
+        for camera in [None, Some(0)] {
+            let reader = Archive::desktop(&cfg, false, true, camera)?;
+            assert_eq!(reader.events.len(), 2);
+            let event = &reader.events[0];
+            assert_eq!((event.exact_start, event.exact_end), (10.125, 20.375));
+            assert_eq!(reader.events[1].start, -1);
         }
         Ok(())
     }

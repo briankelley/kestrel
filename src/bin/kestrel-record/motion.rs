@@ -57,9 +57,20 @@ impl Rules {
             .map_or(&self.profile.day, |minute| self.profile.at(minute))
     }
 
+    #[cfg(test)]
     pub(super) fn reload(
         &mut self,
         path: &Path,
+        camera: &str,
+        minute: Option<u16>,
+        motion: Option<&Motion>,
+    ) {
+        self.update(Some(zones::load_profile(path)), camera, minute, motion);
+    }
+
+    pub(super) fn update(
+        &mut self,
+        result: Option<Result<zones::Profile>>,
         camera: &str,
         minute: Option<u16>,
         motion: Option<&Motion>,
@@ -70,8 +81,8 @@ impl Rules {
         let before = self.minute;
         let mut clock_only = minute != before;
         self.minute = minute;
-        match zones::load_profile(path) {
-            Ok(profile) => {
+        match result {
+            Some(Ok(profile)) => {
                 // A simultaneous edit elsewhere in the schedule must not
                 // interrupt a qualifying pair across this boundary.
                 clock_only &= before.zip(minute).is_some_and(|(from, to)| {
@@ -81,7 +92,8 @@ impl Rules {
                 self.profile = profile;
                 self.invalid = false;
             }
-            Err(_) => {
+            None => {}
+            Some(Err(_)) => {
                 if !self.invalid {
                     eprintln!("{camera}: invalid motion settings, keeping previous rules");
                 }
@@ -556,7 +568,11 @@ impl Motion {
             .context("Missing motion fragment")
     }
 
-    pub fn discard_untimed(&self, path: &Path) -> Result<()> {
+    pub fn full(&self) -> Result<bool> {
+        Ok(self.waiting.len() >= self.waiting_limit()?)
+    }
+
+    pub fn discard_closed(&self, path: &Path) -> Result<()> {
         // Drop only the matching closed anonymous file. Earlier selected
         // fragments still have to reach the publisher during this drain.
         self.take_closed(path).map(drop)
@@ -580,7 +596,7 @@ impl Motion {
         mut segment: Segment,
     ) -> Result<()> {
         ensure!(
-            self.waiting.len() < self.waiting_limit()?,
+            !self.full()?,
             "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
         );
         let (file, name) = self.take_closed(&segment.path)?;
@@ -1667,6 +1683,56 @@ mod tests {
         stalled.poll(&output, &cfg.camera[0])?;
         assert!(stalled.detector_stalled && stalled.drain_until.is_some());
         drop(stalled);
+        // A decoder can still be within its watchdog when the fifth
+        // fragment closes. Keep a refused selected clip for normal retry.
+        for backlogged in [false, true] {
+            let mut slow = feed(&cfg.camera[0], "slow")?;
+            assert!(slow.activity.admit(secs(1.)));
+            let motion = slow.motion.as_mut().unwrap();
+            motion.detector.lock().unwrap().analyzed_through = Some(Duration::ZERO);
+            if !backlogged {
+                motion.detector.lock().unwrap().hits.clear();
+            }
+            for i in 1..MAX_WAITING {
+                let mut clip = pending(i as f64 * 10.)?;
+                clip.file.write_all(b"post-roll")?;
+                motion.waiting.push_back(clip);
+            }
+            let mut fifth = tempfile::tempfile_in(temp.path())?;
+            fifth.write_all(b"data")?;
+            let path = format!("/proc/self/fd/{}", fifth.as_raw_fd());
+            motion
+                .buffers
+                .files
+                .lock()
+                .unwrap()
+                .insert(path.clone().into(), (fifth, "fifth.part".into()));
+            for (name, time) in [
+                ("splitmuxsink-fragment-opened", 40_u64),
+                ("splitmuxsink-fragment-closed", 50),
+            ] {
+                let fields = gst::Structure::builder(name)
+                    .field("location", &path)
+                    .field("running-time", time * 1_000_000_000)
+                    .build();
+                slow.pipeline.bus().unwrap().post(
+                    gst::message::Element::builder(fields)
+                        .src(&slow.writer)
+                        .build(),
+                )?;
+            }
+            let slots =
+                backlogged.then(|| (0..36).map(|_| output.occupy_slot()).collect::<Vec<_>>());
+            slow.poll(&output, &cfg.camera[0])?;
+            assert!(slow.detector_stalled && slow.drain_until.is_some());
+            let motion = slow.motion.as_ref().unwrap();
+            assert_eq!(motion.awaiting_writer(), backlogged);
+            assert!(motion.waiting.len() <= MAX_WAITING);
+            assert!(motion.buffers.files.lock().unwrap().is_empty());
+            drop(slots);
+            slow.poll(&output, &cfg.camera[0])?;
+            assert!(!slow.motion.as_ref().unwrap().pending());
+        }
         let mut bad = feed(&cfg.camera[0], "earlier")?;
         let mut peer = feed(&cfg.camera[1], "peer")?;
         // An incomplete local fragment cannot end the shared writer. Even
@@ -1744,7 +1810,7 @@ mod tests {
                 |row| row.get::<_, Vec<u8>>(0),
             )
         };
-        for name in ["earlier", "peer"] {
+        for name in ["earlier", "peer", "slow"] {
             assert_eq!(
                 fs::read(store.media.join(format!("motion-{name}.mp4")))?,
                 b"selected"

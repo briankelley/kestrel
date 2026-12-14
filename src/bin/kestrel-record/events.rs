@@ -688,6 +688,7 @@ fn local_name<'a>(root: &Path, path: &'a str) -> Result<Option<&'a str>> {
                 .any(|part| matches!(part, "" | "." | ".."))
             && name.starts_with("motion-")
             && name.ends_with(".mp4")
+            && name.len() <= 255
             && name.len() > "motion-.mp4".len(),
         "Invalid motion journal path"
     );
@@ -850,6 +851,11 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
     let identify = |p: &Path| -> Result<Identity> {
         let m = match fs::symlink_metadata(p) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
+            // The final basename can fit when its .part name is one byte too long.
+            Err(e) if live.is_none() && e.raw_os_error() == Some(nix::libc::ENAMETOOLONG) => {
+                inaccessible.set(true);
+                return Ok(Identity::Changed);
+            }
             result => result?,
         };
         if !m.is_file()
@@ -927,8 +933,12 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
     }
     if state == 0 {
         let stage = target.with_extension("part");
+        let staged = identify(&stage)?;
+        if inaccessible.get() {
+            return Ok(Outcome::Held);
+        }
         if identity == Identity::Missing {
-            if identify(&stage)? != Identity::Owned
+            if staged != Identity::Owned
                 || !move_exclusive(&stage, &target)?
                 || identify(&target)? != Identity::Owned
             {
@@ -937,7 +947,6 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
         } else {
             // Old writers could leave both hard links after a crash. A
             // replacement .part is unrelated to the already verified target.
-            let staged = identify(&stage)?;
             if staged != Identity::Changed {
                 retire(&stage, staged, true, identify, verify)?;
             }
@@ -1085,6 +1094,9 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
     let mut reserve = |path: &Path, expected: Option<u64>, indexed: u64| -> Result<()> {
         let m = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if expected.is_some() && e.raw_os_error() == Some(nix::libc::ENAMETOOLONG) => {
+                return Ok(())
+            }
             result => result?,
         };
         if m.is_file()
@@ -1173,14 +1185,14 @@ impl Interrupted {
         &mut self,
         db: &Connection,
         store: &Store,
-        stopped: impl Fn() -> bool,
+        stopped: impl Fn(usize) -> bool,
     ) -> Result<Batch> {
         const PAGE: usize = 16;
         let mut batch = Batch {
             processed: 0,
             removed_bytes: 0,
         };
-        if !db.table_exists(Some("main"), "kestrel_motion_expiry")? || stopped() {
+        if !db.table_exists(Some("main"), "kestrel_motion_expiry")? || stopped(0) {
             return Ok(batch);
         }
         let mut paths = Vec::new();
@@ -1192,10 +1204,11 @@ impl Interrupted {
             let mut rows = query.query((self.next.unwrap_or(i64::MIN), PAGE))?;
             while let Some(row) = rows.next()? {
                 count += 1;
-                self.next = row.get::<_, i64>(0)?.checked_add(1);
+                let rowid = row.get::<_, i64>(0)?;
+                self.next = rowid.checked_add(1);
                 if let Ok(path) = row.get_ref(1)?.as_str() {
                     if matches!(local_name(&store.root, path), Ok(Some(_))) {
-                        paths.push(path.to_owned());
+                        paths.push((rowid, path.to_owned()));
                     }
                 }
             }
@@ -1203,8 +1216,9 @@ impl Interrupted {
         if count < PAGE {
             self.next = None;
         }
-        for path in paths {
-            if stopped() {
+        for (rowid, path) in paths {
+            if stopped(batch.processed) {
+                self.next = Some(rowid);
                 break;
             }
             // Re-read the full claim, publication and all pins under the
@@ -1245,7 +1259,7 @@ impl Retention {
     /// Held rows are never progress towards the free-space requirement.
     #[cfg(test)]
     pub fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<Batch> {
-        self.expire_until(db, store, cutoff, None, || false)
+        self.expire_until(db, store, cutoff, None, |_| false)
     }
 
     pub fn expire_until(
@@ -1254,7 +1268,7 @@ impl Retention {
         store: &Store,
         cutoff: f64,
         camera: Option<&str>,
-        stopped: impl Fn() -> bool,
+        stopped: impl Fn(usize) -> bool,
     ) -> Result<Batch> {
         // The candidate limit alone cannot bound a scan past a long prefix
         // of protected, nonlocal or malformed rows. Limit raw index visits
@@ -1318,7 +1332,7 @@ impl Retention {
             ))?;
             while batch.len() < BATCH {
                 let Some(row) = rows.next()? else { break };
-                if stopped() {
+                if stopped(0) {
                     return Ok(Batch {
                         processed: 0,
                         removed_bytes: 0,
@@ -1359,7 +1373,7 @@ impl Retention {
         let mut removed_bytes = 0_u64;
         let mut processed = 0;
         for (path, expected) in &batch {
-            if stopped() {
+            if stopped(processed) {
                 return Ok(Batch {
                     processed,
                     removed_bytes,
@@ -2467,6 +2481,48 @@ mod tests {
     }
 
     #[test]
+    fn unusable_motion_names_hold_only_the_affected_entries() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..4 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        // Legacy pending claims, including a valid final name whose
+        // corresponding .part basename would still exceed NAME_MAX.
+        db.execute_batch(
+            "DELETE FROM recordings WHERE start_time<2;
+                          UPDATE motion_clips SET state=0 WHERE start_time<2",
+        )?;
+        for (n, len) in [255, 256, 257].into_iter().enumerate() {
+            let path = store.root.join(format!(
+                "motion-{}.mp4",
+                "a".repeat(len - "motion-.mp4".len())
+            ));
+            db.execute(
+                "UPDATE motion_clips SET path=?1 WHERE start_time=?2",
+                (path.to_str().unwrap(), n),
+            )?;
+            db.execute(
+                "UPDATE recordings SET path=?1 WHERE start_time=?2",
+                (path.to_str().unwrap(), n),
+            )?;
+        }
+        prepare(&db, &cfg, &store, 100)?;
+        assert_eq!(expire(&db, &store, 100.)?, 1);
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_clips", [], |r| r
+                .get::<_, usize>(0))?,
+            3
+        );
+        for i in 0..3 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_required_fields_are_held_without_blocking_neighbors() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
         for i in 0..6 {
@@ -2503,7 +2559,7 @@ mod tests {
         }
         let first = store.media.join("motion-clip-0.mp4");
         let mut sweep = Retention::default();
-        let batch = sweep.expire_until(&db, &store, 10., None, || !first.exists())?;
+        let batch = sweep.expire_until(&db, &store, 10., None, |_| !first.exists())?;
         assert_eq!((batch.processed, batch.removed_bytes), (1, 6));
         assert_eq!(
             db.query_one("SELECT COUNT(*) FROM motion_clips WHERE state=1", [], |r| r

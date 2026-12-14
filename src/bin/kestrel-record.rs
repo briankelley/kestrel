@@ -30,11 +30,11 @@ mod store;
 mod timing;
 use std::{
     cell::LazyCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -627,23 +627,39 @@ impl Capture {
                                 .context("Cannot read a closed motion fragment")?;
                             let Some((start, wall, length)) = fragment.span(stamp, movie, frame_ns)
                             else {
-                                motion.discard_untimed(&path)?;
+                                motion.discard_closed(&path)?;
                                 self.invalid_timing(cam);
                                 continue;
                             };
                             // Several close messages can arrive together after
                             // a stall. Process older candidates before admission.
                             motion.flush(output.motion()?, cam, false)?;
-                            motion.push(
-                                start,
-                                length,
-                                motion::Segment {
-                                    path,
-                                    start: wall,
-                                    end: wall + length.as_secs_f64(),
-                                    triggers: None,
-                                },
-                            )?;
+                            let full = motion.full()?;
+                            if full {
+                                // The decoder can exhaust the pre-roll queue
+                                // before its frame watchdog fires. Drain selected
+                                // clips, retaining refused saves for normal retry.
+                                motion.flush(output.motion()?, cam, true)?;
+                            }
+                            if motion.full()? {
+                                motion.discard_closed(&path)?;
+                            } else {
+                                motion.push(
+                                    start,
+                                    length,
+                                    motion::Segment {
+                                        path,
+                                        start: wall,
+                                        end: wall + length.as_secs_f64(),
+                                        triggers: None,
+                                    },
+                                )?;
+                            }
+                            if full && self.drain_until.is_none() {
+                                eprintln!("{}: motion analysis backlog, reconnecting", cam.id);
+                                self.detector_stalled = true;
+                                self.drain();
+                            }
                         } else {
                             self.submit(
                                 output,
@@ -703,7 +719,7 @@ impl Capture {
             m.flush(
                 output.motion()?,
                 cam,
-                self.eos || self.activity.empty_drain(),
+                self.detector_stalled || self.eos || self.activity.empty_drain(),
             )?;
             if self.drain_until.is_none() && !m.healthy(self.origin) {
                 self.detector_stalled = true;
@@ -739,12 +755,67 @@ impl Capture {
     }
 }
 
+// One worker and at most one outstanding read per motion input. A stalled
+// filesystem must not block another camera's initial load, mux or shutdown.
+// The worker owns only its sidecar path and channels, never the store lease.
+struct ZoneReader {
+    request: mpsc::SyncSender<()>,
+    results: mpsc::Receiver<Result<zones::Profile>>,
+    pending: bool,
+    ready: bool,
+}
+
+impl ZoneReader {
+    fn spawn(mut load: impl FnMut() -> Result<zones::Profile> + Send + 'static) -> Result<Self> {
+        let (request, requests) = mpsc::sync_channel(1);
+        let (send, results) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("motion-zones".into())
+            .spawn(move || {
+                while requests.recv().is_ok() {
+                    if send.send(load()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            request,
+            results,
+            pending: false,
+            ready: false,
+        })
+    }
+
+    fn poll(&mut self, refresh: bool) -> Option<Result<zones::Profile>> {
+        if self.pending {
+            let result = match self.results.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("Motion settings worker stopped"))
+                }
+            };
+            self.pending = false;
+            self.ready = true;
+            return Some(result);
+        }
+        if refresh {
+            if self.request.try_send(()).is_err() {
+                self.ready = true;
+                return Some(Err(anyhow::anyhow!("Motion settings worker stopped")));
+            }
+            self.pending = true;
+        }
+        None
+    }
+}
+
 struct Source {
     cam: Camera,
-    zone_path: PathBuf,
+    reader: Option<ZoneReader>,
     feed: Option<Capture>,
     session: Option<Arc<Session>>,
-    deferred: Option<continuous::handoff::Deferred>,
+    deferred: VecDeque<continuous::handoff::Deferred>,
     retry: Instant,
     mux_retry: Duration,
     denied: bool,
@@ -754,21 +825,42 @@ struct Source {
 }
 
 impl Source {
-    fn reap(&mut self, output: &Output) -> Result<bool> {
-        let done = Session::reap(&mut self.session)?;
-        if let Some(deferred) = &mut self.deferred {
-            // A late mux callback can still add a receipt until teardown
-            // finishes. Retry refused admissions even while teardown waits.
-            if !deferred.flush(output, &self.cam.id)? || !done {
-                return Ok(false);
-            }
-            self.deferred = None;
+    fn new(c: &Camera, reader: Option<ZoneReader>) -> Self {
+        Self {
+            cam: c.clone(),
+            reader,
+            feed: None,
+            session: None,
+            deferred: VecDeque::new(),
+            retry: Instant::now(),
+            mux_retry: RETRY,
+            denied: false,
+            detector_stalled: false,
+            rules: motion::Rules::default(),
+            last_motion: None,
         }
-        Ok(done)
+    }
+
+    fn reap(&mut self, output: &Output) -> Result<bool> {
+        // One reconnected input may overlap its previous writer backlog.
+        // A second drain fills the last slot, so repeated failures cannot
+        // accumulate unbounded file descriptors or outstanding receipts.
+        const MAX_DEFERRED: usize = 2;
+        let active = self.feed.is_some();
+        let released = active || Session::reap(&mut self.session)?;
+        let older = self.deferred.len() > 1;
+        if let Some(deferred) = self.deferred.front_mut() {
+            // A late mux callback can add a receipt to the newest entry
+            // until its teardown finishes. Older entries are always sealed.
+            if deferred.flush(output, &self.cam.id)? && (released || older) {
+                self.deferred.pop_front();
+            }
+        }
+        Ok(released && (active || self.deferred.len() < MAX_DEFERRED))
     }
 
     fn drained(&self) -> bool {
-        self.session.is_none() && self.deferred.is_none()
+        self.session.is_none() && self.deferred.is_empty()
     }
 
     fn status(&mut self) -> CameraStatus {
@@ -797,6 +889,22 @@ impl Source {
             last_motion: self.last_motion,
             invalid_zones: self.rules.invalid,
         }
+    }
+
+    fn reload(&mut self, refresh: bool, minute: Option<u16>) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return true;
+        };
+        let result = reader.poll(refresh);
+        if result.is_some() || refresh {
+            self.rules.update(
+                result,
+                &self.cam.id,
+                minute,
+                self.feed.as_ref().and_then(|f| f.motion.as_ref()),
+            );
+        }
+        reader.ready
     }
 }
 
@@ -841,20 +949,16 @@ fn main() -> Result<()> {
     let mut sources = cfg
         .camera
         .iter()
-        .map(|c| Source {
-            cam: c.clone(),
-            zone_path: zones::camera_path_resolved(&path, c),
-            feed: None,
-            session: None,
-            deferred: None,
-            retry: Instant::now(),
-            mux_retry: RETRY,
-            denied: false,
-            rules: motion::Rules::default(),
-            detector_stalled: false,
-            last_motion: None,
+        .map(|c| {
+            let reader = if cfg.is_motion(&c.id) {
+                let sidecar = zones::camera_path_resolved(&path, c);
+                Some(ZoneReader::spawn(move || zones::load_profile(&sidecar))?)
+            } else {
+                None
+            };
+            Ok(Source::new(c, reader))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let stop = Arc::new(AtomicBool::new(false));
     let sig = stop.clone();
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
@@ -909,18 +1013,16 @@ fn main() -> Result<()> {
         // on this tick must agree even if the minute changes in the loop.
         let minute = LazyCell::new(hours::local_week_minute);
         for s in &mut sources {
-            if s.feed.is_none() {
-                match s.reap(&output) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(error) => {
-                        s.deferred = None; // Any unsent receipts remain durable.
-                        reason.get_or_insert_with(|| {
-                            error.context(format!("{}: teardown failed", s.cam.id))
-                        });
-                        stop.store(true, Ordering::Relaxed);
-                        continue;
-                    }
+            match s.reap(&output) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    s.deferred.clear(); // Any unsent receipts remain durable.
+                    reason.get_or_insert_with(|| {
+                        error.context(format!("{}: teardown failed", s.cam.id))
+                    });
+                    stop.store(true, Ordering::Relaxed);
+                    continue;
                 }
             }
             if s.denied {
@@ -931,13 +1033,12 @@ fn main() -> Result<()> {
                 && s.feed.is_none()
                 && !stop.load(Ordering::Relaxed)
                 && Instant::now() >= s.retry;
-            if (refresh || connecting) && cfg.is_motion(&s.cam.id) {
-                s.rules.reload(
-                    &s.zone_path,
-                    &s.cam.id,
-                    *minute,
-                    s.feed.as_ref().and_then(|f| f.motion.as_ref()),
-                );
+            if s.reader
+                .as_ref()
+                .is_some_and(|r| refresh || connecting || r.pending)
+                && !s.reload(refresh || connecting, *minute)
+            {
+                continue;
             }
             if connecting {
                 let session = Session::new(&store, &lock);
@@ -993,7 +1094,7 @@ fn main() -> Result<()> {
                 });
             }
             if matches!(state, State::TimedOut { .. }) {
-                s.deferred = f.defer_closes();
+                s.deferred.extend(f.defer_closes());
             }
             match state {
                 State::Running => {}
@@ -1099,6 +1200,67 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
         )?;
         Ok((output, Connection::open(lease.store.root.join("index.db"))?))
+    }
+
+    #[test]
+    fn sidecar_refresh_is_bounded_and_keeps_each_cameras_last_mask() -> Result<()> {
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let (release, blocked) = mpsc::channel();
+        let (attempt, attempts) = mpsc::channel();
+        let reader = ZoneReader::spawn(move || {
+            attempt.send(())?;
+            let sensitivity = blocked.recv_timeout(Duration::from_secs(5))?;
+            ensure!(sensitivity != 0, "Malformed sidecar");
+            Ok(Settings {
+                sensitivity,
+                ..Settings::default()
+            }
+            .into())
+        })?;
+        let mut slow = Source::new(&cfg.camera[0], Some(reader));
+        let mut peer = Source::new(
+            &cfg.camera[1],
+            Some(ZoneReader::spawn(|| {
+                Ok(Settings {
+                    sensitivity: 78,
+                    ..Settings::default()
+                }
+                .into())
+            })?),
+        );
+        let finish = |source: &mut Source| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while source.reader.as_ref().unwrap().pending {
+                source.reload(false, Some(0));
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(!slow.reload(true, Some(0)));
+        attempts.recv_timeout(Duration::from_secs(2))?;
+        assert!(!peer.reload(true, Some(0)));
+        finish(&mut peer);
+        assert_eq!(peer.rules.active().sensitivity, 78);
+        assert!(!slow.reload(true, Some(0)));
+        release.send(21)?;
+        finish(&mut slow);
+        assert!(slow.reload(true, Some(0)));
+        attempts.recv_timeout(Duration::from_secs(2))?;
+        for _ in 0..100 {
+            assert!(slow.reload(true, Some(0)));
+            assert_eq!(slow.rules.active().sensitivity, 21);
+        }
+        release.send(0)?;
+        finish(&mut slow);
+        assert!(slow.rules.invalid && attempts.try_recv().is_err());
+        assert_eq!(slow.rules.active().sensitivity, 21);
+        assert!(slow.reload(true, Some(0)));
+        release.send(37)?;
+        finish(&mut slow);
+        assert!(!slow.rules.invalid);
+        assert_eq!(slow.rules.active().sensitivity, 37);
+        assert_eq!(peer.rules.active().sensitivity, 78);
+        Ok(())
     }
 
     #[test]
@@ -1792,7 +1954,10 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let lease = session(&cfg, temp.path())?;
         let (output, db) = continuous(&lease)?;
-        let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
+        let mut source = Source::new(cam, None);
+        let session = Session::new(&lease.store, &lease._lock);
+        source.session = Some(session.clone());
+        let mut capture = Capture::start(pipe, cam, session.clone(), &Settings::default())?;
         let slots = (0..36).map(|_| output.occupy_slot()).collect::<Vec<_>>();
         let deadline = Instant::now() + Duration::from_secs(5);
         while capture.waiting.is_none() {
@@ -1805,17 +1970,43 @@ mod tests {
             capture.poll(&output, cam)?,
             State::TimedOut { unfinished: true }
         );
-        let mut deferred = capture.defer_closes().unwrap();
+        source.deferred.extend(capture.defer_closes());
         drop(capture);
-        assert!(!deferred.flush(&output, &cam.id)?);
+        // A real outstanding teardown reference must still block reopening.
+        assert!(!source.reap(&output)?);
+        drop(session);
+        while !source.reap(&output)? {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(source.session.is_none());
+        assert_eq!(source.deferred.len(), 1);
+        assert!(!source.drained());
+        if !restart {
+            // The old receipt does not prevent opening the replacement
+            // pipeline, and its retries must continue with that feed active.
+            let pipe = gst::parse_launch(
+                "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+            )?.downcast::<gst::Pipeline>().unwrap();
+            source.session = Some(lease.clone());
+            source.feed = Some(Capture::start(
+                pipe,
+                cam,
+                lease.clone(),
+                &Settings::default(),
+            )?);
+            assert!(source.reap(&output)?);
+            assert!(source.session.is_some() && !source.deferred.is_empty());
+        }
         drop(slots);
         if !restart {
-            while !deferred.flush(&output, &cam.id)? {
-                assert!(Instant::now() < deadline);
+            while !source.deferred.is_empty() {
+                assert!(source.reap(&output)?);
+                assert!(source.session.is_some() && Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        drop(deferred);
+        drop(source);
         output.finish()?;
         assert_eq!(
             db.query_one("SELECT COUNT(*) FROM recordings", [], |r| r

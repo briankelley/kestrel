@@ -1,24 +1,66 @@
 //! Read presentation timestamps from the same video track as the viewer.
-//! No pixel decode and no fixed frame rate assumption. Demux in the reader
-//! thread only when the operator asks to move by a frame.
+//! No pixel decode and no fixed frame rate assumption. Demux only on
+//! demand, independently of the archive reader and playback pipelines.
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use std::{
     fs::File,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 const MAX_SAMPLES: usize = 32_768;
 
+// Bound even a GStreamer state change blocked indefinitely on disk.
+// Repeating a step on the same stuck inode cannot consume a second slot.
+static INDEXING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+struct Permit((u64, u64));
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if let Ok(mut open) = INDEXING.lock() {
+            open.retain(|key| *key != self.0);
+        }
+    }
+}
+
 pub(super) fn read(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
+    index(file, active, demux)
+}
+
+fn index(
+    file: &File,
+    active: &dyn Fn() -> bool,
+    run: impl FnOnce(&File, &dyn Fn() -> bool) -> Result<Vec<f64>> + Send + 'static,
+) -> Result<Vec<f64>> {
     let started = Instant::now();
+    ensure!(active(), "Cancelled");
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && (1..=512 << 20).contains(&meta.len()),
         "Invalid segment"
     );
+    let key = (meta.dev(), meta.ino());
+    let slot = {
+        let mut open = INDEXING
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Frame lookup unavailable"))?;
+        ensure!(open.len() < 4 && !open.contains(&key), "Frame lookup busy");
+        open.push(key);
+        Permit(key)
+    };
+    let file = file.try_clone()?;
+    super::super::isolated(
+        "frame-index",
+        slot,
+        &|| active() && started.elapsed() < Duration::from_secs(3),
+        move |active| run(&file, active),
+    )
+}
+
+fn demux(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
+    let started = Instant::now();
     ensure!(active(), "Cancelled");
     let pipeline = gst::parse_launch(
         "filesrc name=input ! qtdemux name=m m.video_0 ! \
@@ -101,38 +143,100 @@ fn presentation_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<u64
 }
 
 #[cfg(test)]
+pub(in crate::review) fn fixture() -> Result<File> {
+    gst::init()?;
+    let file = tempfile::tempfile_in("/dev/shm")?;
+    let pipeline = gst::parse_launch(
+        "videotestsrc num-buffers=50 pattern=ball ! \
+             video/x-raw,width=160,height=90,framerate=25/1,format=I420 ! \
+             x264enc threads=1 bframes=3 b-adapt=false key-int-max=25 ! \
+             h264parse ! mp4mux ! filesink name=output",
+    )?
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    pipeline
+        .by_name("output")
+        .unwrap()
+        .set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
+    pipeline.set_state(gst::State::Playing)?;
+    let done = pipeline.bus().unwrap().timed_pop_filtered(
+        gst::ClockTime::from_seconds(5),
+        &[gst::MessageType::Error, gst::MessageType::Eos],
+    );
+    pipeline.set_state(gst::State::Null)?;
+    ensure!(
+        done.is_some_and(|m| m.type_() == gst::MessageType::Eos),
+        "Fixture failed"
+    );
+    Ok(file)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn orders_reordered_frames_in_the_playback_clock() -> Result<()> {
-        gst::init()?;
-        let file = tempfile::tempfile_in("/dev/shm")?;
-        let pipeline = gst::parse_launch(
-            "videotestsrc num-buffers=50 pattern=ball ! \
-             video/x-raw,width=160,height=90,framerate=25/1,format=I420 ! \
-             x264enc threads=1 bframes=3 b-adapt=false key-int-max=25 ! \
-             h264parse ! mp4mux ! filesink name=output",
-        )?
-        .downcast::<gst::Pipeline>()
-        .unwrap();
-        pipeline
-            .by_name("output")
-            .unwrap()
-            .set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
-        pipeline.set_state(gst::State::Playing)?;
-        let done = pipeline.bus().unwrap().timed_pop_filtered(
-            gst::ClockTime::from_seconds(5),
-            &[gst::MessageType::Error, gst::MessageType::Eos],
-        );
-        pipeline.set_state(gst::State::Null)?;
-        ensure!(
-            done.is_some_and(|m| m.type_() == gst::MessageType::Eos),
-            "Fixture failed"
-        );
+        let file = fixture()?;
         assert!(read(&file, &|| false).is_err());
         let times = read(&file, &|| true)?;
         assert_eq!(times, (0..50).map(|i| i as f64 / 25.).collect::<Vec<_>>());
         assert!(read(&tempfile::tempfile()?, &|| true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_demux_teardown_cannot_exhaust_private_readers_with_repeated_steps() -> Result<()> {
+        use std::sync::mpsc;
+        let healthy = fixture()?;
+        let mut blocked = Vec::new();
+        for _ in 0..2 {
+            let file = fixture()?;
+            let (running, started) = mpsc::sync_channel(1);
+            let (release, wait) = mpsc::sync_channel(1);
+            let (stopped, done) = mpsc::sync_channel(1);
+            let active = || started.try_recv().is_err();
+            let result = index(&file, &active, move |file, active| {
+                // Hold a streaming thread in a pad probe while NULL waits.
+                let pipeline =
+                    gst::parse_launch("filesrc name=src ! fakesink name=out sync=false")?
+                        .downcast::<gst::Pipeline>()
+                        .unwrap();
+                pipeline
+                    .by_name("src")
+                    .unwrap()
+                    .set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
+                let (signal, entered) = mpsc::sync_channel(1);
+                let wait = Mutex::new(wait);
+                pipeline
+                    .by_name("out")
+                    .unwrap()
+                    .static_pad("sink")
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                        let _ = signal.send(());
+                        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                        gst::PadProbeReturn::Remove
+                    })
+                    .context("No blocking probe")?;
+                pipeline.set_state(gst::State::Playing)?;
+                entered.recv_timeout(Duration::from_secs(2))?;
+                running.send(())?;
+                pipeline.set_state(gst::State::Null)?;
+                stopped.send(active())?;
+                Ok(vec![])
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                read(&file, &|| true).unwrap_err().to_string(),
+                "Frame lookup busy"
+            );
+            blocked.push((release, done));
+        }
+        assert_eq!(read(&healthy, &|| true)?.len(), 50);
+        for (release, done) in blocked {
+            release.send(())?;
+            assert!(!done.recv_timeout(Duration::from_secs(2))?);
+        }
         Ok(())
     }
 }

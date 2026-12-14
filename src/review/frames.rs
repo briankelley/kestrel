@@ -7,6 +7,8 @@ use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 
 mod times;
+#[cfg(test)]
+pub(super) use times::fixture;
 
 /// A comparison target is a wall-clock instant, not necessarily a frame
 /// boundary on the other camera. Trim preroll only for a matching PTS.
@@ -42,6 +44,11 @@ pub(super) struct Steps {
 }
 
 impl Steps {
+    #[cfg(test)]
+    pub(super) fn pending(&self) -> bool {
+        self.loading.get()
+    }
+
     pub fn cancel(&self) {
         self.cancel_lookup();
         self.marker.set(None);
@@ -161,20 +168,29 @@ fn first_later(
     active: &dyn Fn() -> bool,
     load: impl Fn(&Clip) -> Result<Table>,
 ) -> Result<Option<(Table, usize, f64)>> {
+    let mut best = None;
+    let mut distance = f64::INFINITY;
     for (candidate, clip) in clips.iter().enumerate().skip(from) {
         ensure!(active(), "Frame step canceled");
+        if clip.start - covered >= distance {
+            break;
+        }
         if clip.end <= covered {
             continue;
         }
-        let Ok(next) = load(clip) else {
-            ensure!(active(), "Frame step canceled");
-            continue;
-        };
-        if let Some(t) = first_unseen(&next.times, covered - clip.start) {
-            return Ok(Some((next, candidate, t)));
+        let result = load(clip);
+        ensure!(active(), "Frame step canceled");
+        if let Ok(next) = result {
+            let cut = covered - clip.start;
+            if let Some(t) = first_unseen(&next.times, cut) {
+                if t - cut < distance {
+                    distance = t - cut;
+                    best = Some((next, candidate, t));
+                }
+            }
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
 fn previous(intervals: impl Iterator<Item = (f64, f64)>, at: f64) -> Vec<usize> {
@@ -217,6 +233,11 @@ fn first_earlier(
         }
     }
     Ok(best)
+}
+
+enum Found {
+    Loaded(Table, usize, Option<f64>),
+    Window(Table, super::Selection),
 }
 
 enum Request {
@@ -301,6 +322,21 @@ impl Review {
         } else {
             None
         };
+        // Only native motion has a Full event navigator. Do not replace
+        // the paused picture until the new window and its first PTS verify.
+        let window = self
+            .event_bar
+            .current()
+            .filter(|event| {
+                matches!(request, Request::Step { back: false, .. })
+                    && !self.comparing()
+                    && clip.end < event.exact_end
+            })
+            .map(|event| {
+                let mut camera = self.cfg.camera[event.camera].clone();
+                camera.url.clear();
+                (event, camera)
+            });
         let table = steps
             .cache
             .take()
@@ -321,32 +357,52 @@ impl Review {
                 let Request::Step { back, crossing } = request else {
                     let at = at_or_before(&table.times, offset).context("No preceding picture")?;
                     let target = table.times[at];
-                    return Ok((table, i, Some(target)));
+                    return Ok(Found::Loaded(table, i, Some(target)));
                 };
-                let target = if let Some(t) = adjacent(&table.times, offset, back) {
-                    t
-                } else if back {
+                if let Some(t) = adjacent(&table.times, offset, back) {
+                    return Ok(Found::Loaded(table, i, Some(t)));
+                }
+                if back {
                     if let Some((earlier, j, t)) =
                         first_earlier(&clips[..i], table.first_picture(), active, |clip| {
                             Table::load(&open, clip, active)
                         })?
                     {
-                        return Ok((earlier, j, Some(t)));
+                        return Ok(Found::Loaded(earlier, j, Some(t)));
                     }
-                    return Ok((table, i, None));
-                } else if let Some((j, _)) = crossing {
+                    return Ok(Found::Loaded(table, i, None));
+                }
+                let cut = clips[i].end;
+                if let Some((j, _)) = crossing {
                     if let Some((next, candidate, t)) =
-                        first_later(&clips, j, clips[i].end, active, |clip| {
+                        first_later(&clips, j, cut, active, |clip| {
                             Table::load(&open, clip, active)
                         })?
                     {
-                        return Ok((next, candidate, Some(t)));
+                        return Ok(Found::Loaded(next, candidate, Some(t)));
                     }
-                    return Ok((table, i, None));
-                } else {
-                    table.times[table.times.len() - 1]
-                };
-                Ok((table, i, Some(target)))
+                }
+                if let Some((event, camera)) = window {
+                    let clips = db.motion_window(&camera, &event, cut)?;
+                    if let Some((next, index, offset)) =
+                        first_later(&clips, 0, cut, active, |clip| {
+                            Table::load(&open, clip, active)
+                        })?
+                    {
+                        let file = Some(crate::video::PlaybackFile::inspect(open(&clips[index])?)?);
+                        return Ok(Found::Window(
+                            next,
+                            super::Selection {
+                                event,
+                                clips,
+                                index,
+                                offset,
+                                file,
+                            },
+                        ));
+                    }
+                }
+                Ok(Found::Loaded(table, i, None))
             },
             move |result| {
                 let Some(review) = weak.upgrade() else { return };
@@ -361,16 +417,28 @@ impl Review {
                     steps.marker.set(None);
                     return;
                 }
-                if let Some((table, i, target)) = result {
+                if let Some(found) = result {
                     steps.failed.set(false);
-                    if let Some(target) = target {
-                        review.seek_clip(i, target, true);
-                        steps.restore(Some(target), marker);
-                    } else {
-                        review.time.set_text(
-                            &steps.label(review.scale.value(), review.timeline.duration()),
-                        );
-                    }
+                    let table = match found {
+                        Found::Window(table, selection) => {
+                            let offset = selection.offset;
+                            review.clear_feed();
+                            review.install_window(selection);
+                            steps.restore(Some(offset), None);
+                            table
+                        }
+                        Found::Loaded(table, i, target) => {
+                            if let Some(target) = target {
+                                review.seek_clip(i, target, true);
+                                steps.restore(Some(target), marker);
+                            } else {
+                                review.time.set_text(
+                                    &steps.label(review.scale.value(), review.timeline.duration()),
+                                );
+                            }
+                            table
+                        }
+                    };
                     steps.cache.replace(Some(table));
                 } else if marker.is_some() {
                     // Oversized or unsupported clips still have the
@@ -538,6 +606,19 @@ mod tests {
         })?
         .unwrap();
         assert_eq!((i, t), (0, 1.05));
+        let mut overlap = clips.clone();
+        overlap[0].start = 110.;
+        overlap[0].end = 112.;
+        overlap[1].start = 110.25;
+        overlap[1].end = 111.;
+        let (_, i, t) = first_later(&overlap, 0, 110., &|| true, |clip| {
+            Ok(Table {
+                clip: clip.clone(),
+                times: vec![if clip.start == 110. { 0.4 } else { 0. }],
+            })
+        })?
+        .unwrap();
+        assert_eq!((i, t), (1, 0.));
         let active = Cell::new(true);
         assert!(first_later(&clips, 0, 1., &|| active.get(), |clip| {
             assert!(active.replace(false));

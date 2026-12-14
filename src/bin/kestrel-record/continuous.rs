@@ -223,9 +223,15 @@ impl Stage {
         dir.sync_all()?;
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         store.check_catalog(&tx)?;
+        let parent = dir.metadata()?;
+        let still_named = || -> Result<bool> {
+            let part = target(store, &self.path, &self.camera)
+                .context("Unexpected continuous fragment path")?
+                .with_extension("part");
+            Ok(inspect(&part)?.is_some_and(|info| self.identity.matches(&info, &parent)))
+        };
         ensure!(
-            self.identity
-                .matches(&self.file.metadata()?, &dir.metadata()?),
+            self.identity.matches(&self.file.metadata()?, &parent),
             "Continuous fragment changed while reading its header"
         );
         match journal(&tx)? {
@@ -262,7 +268,7 @@ impl Stage {
         // An interruption after commit but before receipt retirement can
         // leave the exact same pending claim in both places.
         if intact()? {
-            return Ok(true);
+            return still_named();
         }
         if !create
             || tx.query_row(
@@ -287,6 +293,11 @@ impl Stage {
             inserted == 1 && intact()?,
             "Continuous journal insert suppressed, changed or path occupied"
         );
+        // Keeping the descriptor open pins the inode, not the directory entry.
+        // Never retire a receipt on the strength of an already displaced file.
+        if !still_named()? {
+            return Ok(false);
+        }
         tx.commit()?;
         Ok(true)
     }
