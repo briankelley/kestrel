@@ -98,10 +98,14 @@ impl Folder {
     }
 
     fn read(&self) -> Result<Option<Original>> {
+        Self::read_at(&self.file)
+    }
+
+    fn read_at(path: &Path) -> Result<Option<Original>> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&self.file)
+            .open(path)
         {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
@@ -149,7 +153,20 @@ impl Folder {
         data: &str,
         verify: impl FnOnce() -> Result<()>,
     ) -> Result<(Saved, File)> {
-        let mut temp = tempfile::NamedTempFile::new_in(self.file.parent().unwrap())?;
+        self.replace_after_check(path, original, data, verify, || Ok(()))
+    }
+
+    fn replace_after_check(
+        &self,
+        path: &Path,
+        original: &Option<Original>,
+        data: &str,
+        verify: impl FnOnce() -> Result<()>,
+        before_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<(Saved, File)> {
+        let mut temp = tempfile::Builder::new()
+            .prefix(".kestrel-profile-recovery-")
+            .tempfile_in(self.file.parent().unwrap())?;
         use std::os::unix::fs::PermissionsExt;
         temp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -163,17 +180,68 @@ impl Folder {
             .context("Someone else is saving. Try again.")?;
         verify()?;
         self.check(path, original)?;
+        before_publish()?;
         let published = if original.is_none() {
             temp.persist_noclobber(&self.file)
                 .map_err(|_| anyhow::anyhow!("Could not create a new camera file."))?
         } else {
-            temp.persist(&self.file)
-                .map_err(|_| anyhow::anyhow!("Could not replace the camera file."))?
+            self.exchange(path, original, data, temp)?
         };
         Ok((
             self.confirm(path, &published, data, File::sync_all),
             published,
         ))
+    }
+
+    // An external restore may ignore the directory lock. Exchange both
+    // names so we can inspect the exact file displaced by this publication.
+    fn exchange(
+        &self,
+        path: &Path,
+        original: &Option<Original>,
+        data: &str,
+        mut temp: tempfile::NamedTempFile,
+    ) -> Result<File> {
+        use nix::fcntl::{renameat2, RenameFlags, AT_FDCWD};
+        let swap = |other: &Path| {
+            renameat2(
+                AT_FDCWD,
+                other,
+                AT_FDCWD,
+                &self.file,
+                RenameFlags::RENAME_EXCHANGE,
+            )
+        };
+        let info = temp.as_file().metadata()?;
+        let draft = Some(Original {
+            data: data.into(),
+            device: info.dev(),
+            inode: info.ino(),
+        });
+        swap(temp.path()).context("Could not safely exchange camera files. Reopen setup.")?;
+        // Drop must never remove another writer's version, even on I/O errors.
+        temp.disable_cleanup(true);
+        let disputed = "Camera file changed. Check the profile and .kestrel-profile-recovery- files in its folder before restarting.";
+        if self.check(path, &draft).is_err() {
+            let _ = self.dir.sync_all();
+            bail!(disputed);
+        }
+        if !matches!(Self::read_at(temp.path()), Ok(ref saved) if saved == original) {
+            // Only restore while our own draft is still installed. If
+            // another writer wins the rollback race, keep their file too.
+            if self.check(path, &draft).is_err()
+                || swap(temp.path()).is_err()
+                || !matches!(Self::read_at(temp.path()), Ok(ref saved) if saved == &draft)
+            {
+                let _ = self.dir.sync_all();
+                bail!(disputed);
+            }
+            std::fs::remove_file(temp.path()).context(disputed)?;
+            self.dir.sync_all().context(disputed)?;
+            bail!("The camera file changed during save. The other version was restored. Reopen setup.");
+        }
+        std::fs::remove_file(temp.path()).context(disputed)?;
+        Ok(temp.into_file())
     }
 
     fn confirm(
