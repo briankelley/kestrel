@@ -126,7 +126,7 @@ impl Detector {
             // The video is continuous. Keep the baseline and at most the
             // last qualifying comparison, never a completed sample from
             // the old period. Leave the raw change maps intact for drafts.
-            self.comparisons = u8::from(self.comparisons > 0 && self.can_carry(settings, &mask));
+            self.comparisons = u8::from(self.comparisons > 0 && self.can_carry(&mask));
         } else {
             self.reset_comparisons();
         }
@@ -134,23 +134,13 @@ impl Detector {
         self.settings.clone_from(settings);
     }
 
-    fn can_carry(&self, settings: &Settings, mask: &CompiledMask) -> bool {
-        // A change on each side of disjoint zones could independently
-        // pass both rules. Require enough pixels watched by both instead.
+    fn can_carry(&self, mask: &CompiledMask) -> bool {
+        // The last comparison must qualify under each complete rule. The
+        // watched areas can differ, even when both see the same movement.
+        // The next frame still needs to pass the incoming rule as usual.
         let old = self.mask.score(&self.changes);
         let new = mask.score(&self.changes);
-        let needed = old.threshold.max(new.threshold);
-        self.settings
-            .mask()
-            .into_iter()
-            .zip(settings.mask())
-            .enumerate()
-            .filter(|(i, (a, b))| {
-                *a && *b && self.changes.changed_at(i % zones::WIDTH, i / zones::WIDTH)
-            })
-            .take(needed)
-            .count()
-            == needed
+        old.changed >= old.threshold && new.changed >= new.threshold
     }
 
     fn reset_comparisons(&mut self) {
@@ -732,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_switch_carries_a_pulse_only_in_the_shared_watch_area() -> Result<()> {
+    fn scheduled_switch_rechecks_the_prior_comparison_under_each_rule() -> Result<()> {
         let (_dir, path, original) = scheduled_fixture()?;
         let mut profile = original.clone();
         // Day watches the left half at 35 pixels, Night the whole frame at one.
@@ -747,7 +737,7 @@ mod tests {
             (359, 360, 35, 0, true),    // The same pulse at dawn.
             (1079, 1080, 34, 1, false), // The old threshold was not met.
             (1079, 1080, 0, 35, false), // Night cannot inherit ignored pixels.
-            (359, 360, 34, 35, false),  // Too few pixels in the common area.
+            (359, 360, 34, 35, false),  // The incoming day rule requires 35 on the left.
         ] {
             let mut rules = Rules::default();
             let motion = synthetic();
@@ -779,6 +769,46 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_switch_preserves_a_pulse_qualifying_in_both_distinct_zones() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let night = &profile.night.as_ref().unwrap().settings;
+        // Day watches the left half, night watches the right. A pulse can
+        // satisfy each rule independently without any shared pixels.
+        for (before, after) in [(1079, 1080), (359, 360)] {
+            for (left, right) in [(35, 1), (34, 1), (35, 0), (0, 1)] {
+                let mut rules = Rules::default();
+                let motion = synthetic();
+                let dark = [0; PIXELS];
+                let mut pulse = dark;
+                pulse[..left].fill(255);
+                let x = zones::WIDTH / 2;
+                pulse[x..x + right].fill(255);
+                let mut pair = Sample::default();
+                assert!(pair.advance(&dark, &pulse));
+                assert!(pair.advance(&pulse, &dark));
+                let both = pair.score(&profile.day).triggered && pair.score(night).triggered;
+                assert_eq!(both, left >= 35 && right >= 1);
+
+                rules.reload(&path, "fixture", Some(before), Some(&motion));
+                let observe =
+                    |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, secs(time));
+                observe(&dark, 0.);
+                observe(&pulse, 1.);
+                rules.reload(&path, "fixture", Some(after), Some(&motion));
+                assert!(motion.sample().is_none());
+                observe(&dark, 2.);
+                let hits = motion.detector.lock().unwrap().hits.clone();
+                assert_eq!(
+                    hits.len(),
+                    usize::from(both),
+                    "minute {after}, {left}/{right}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn scheduled_masks_and_thresholds_change_without_dropping_queued_motion() -> Result<()> {
         let (_dir, path, _) = scheduled_fixture()?;
         let mut rules = Rules::default();
@@ -800,17 +830,17 @@ mod tests {
         observe(3., 34, 0);
         observe(4., 0, 0);
         assert!(motion.detector.lock().unwrap().hits.is_empty());
-        observe(5., 35, 1);
+        observe(5., 35, 0);
         observe(6., 0, 0);
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.)]);
         let last = motion.last_motion();
 
-        // Even though both halves changed at 6 s, the watched areas are
-        // disjoint. The first night comparison is at 7 s, the second at 8 s.
+        // A left-only change at 6 s and a right-only change at 7 s
+        // cannot combine to trigger either rule. Night qualifies at 8 s.
         rules.reload(&path, "fixture", Some(18 * 60), Some(&motion));
         assert!(motion.sample().is_none());
         assert_eq!(motion.last_motion(), last);
-        observe(7., 35, 1);
+        observe(7., 0, 1);
         assert!(motion.sample().is_none());
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.)]);
         observe(8., 0, 0);
