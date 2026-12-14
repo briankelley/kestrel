@@ -190,8 +190,12 @@ fn older_dates_and_labels_remain_searchable_after_the_desktop_limit() -> anyhow:
     )?;
     let m = cfg.store.as_ref().unwrap().join("first.mp4").metadata()?;
     db.execute(
-        "UPDATE motion_clips SET inode=?1,modified=?2 WHERE path='first.mp4'",
-        (m.ino(), format!("{}-{}", m.mtime(), m.mtime_nsec())),
+        "UPDATE motion_clips SET inode=?1,modified=?2,bytes=?3 WHERE path='first.mp4'",
+        (
+            m.ino(),
+            format!("{}-{}", m.mtime(), m.mtime_nsec()),
+            m.len(),
+        ),
     )?;
     for (native, footage) in [(false, false), (true, false), (true, true), (false, true)] {
         let all = Archive::desktop(&cfg, native, footage, None)?;
