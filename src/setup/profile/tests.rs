@@ -441,3 +441,36 @@ fn profile_exchange_never_clobbers_a_concurrent_first_save() -> Result<()> {
     assert_eq!(fs::read_to_string(&path)?, "other");
     Ok(())
 }
+
+#[test]
+fn recorder_cannot_load_a_draft_during_profile_exchange() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("cameras.toml");
+    Profile::read(&path)?.save(&[simple()], &shared())?;
+    let data = fs::read_to_string(&path)?;
+    let folder = Folder::open(&path)?.unwrap();
+    let old = folder.read()?;
+    let mut opened = None;
+    let (saved, _retained) = folder.replace_after_check(
+        &path,
+        &old,
+        &data,
+        || Ok(()),
+        || {
+            let draft = fs::read_dir(temp.path())?
+                .map(|f| f.unwrap().path())
+                .find(|p| p != &path)
+                .unwrap();
+            // Read the staged inode via its temporary name. The lock must
+            // follow it when exchange puts it under the configured name.
+            assert!(Config::load(&draft).is_err());
+            assert!(load_live(&draft).is_err());
+            opened = Some(File::open(&draft)?);
+            Ok(())
+        },
+    )?;
+    assert!(saved == Saved::Done);
+    Config::load(&path)?;
+    assert_eq!(opened.unwrap().metadata()?.ino(), path.metadata()?.ino());
+    Ok(())
+}
