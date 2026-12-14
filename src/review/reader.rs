@@ -3,7 +3,7 @@
 use crate::model::{Archive, ArchiveIdentity, Camera, Clip, Event, Overview};
 use anyhow::Result;
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     fs::File,
     sync::{Arc, Mutex},
 };
@@ -28,18 +28,6 @@ impl Index {
         }
     }
 
-    /// Frame stepping may discover another candidate only after inspecting
-    /// the previous file. Hold the archive solely for each verification.
-    pub fn opener(&self) -> impl Fn(&Clip, &dyn Fn() -> bool) -> Result<File> + Send + 'static {
-        let archive = self.archive.clone();
-        move |clip, active| {
-            archive
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
-                .open_clip_active(clip, active)
-        }
-    }
-
     pub fn same_archive(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
@@ -51,6 +39,7 @@ type Job = Box<dyn FnOnce() + Send>;
 pub(super) struct Reader {
     jobs: RefCell<Option<mpsc::Sender<Job>>>,
     pending: RefCell<Option<glib::JoinHandle<()>>>,
+    private_slots: OnceCell<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Reader {
@@ -107,9 +96,71 @@ impl Reader {
         self.request_then(index, None, read, |value, _| Ok(value), done);
     }
 
-    /// Verify against the pinned index, then release it before CPU work,
-    /// streaming I/O or decoder cleanup. A timeout drops the receiver only.
-    /// Even a wedged decoder still occupies this reader's sole worker.
+    /// Timed operations can block in a checksum read or in decoder
+    /// teardown. Never put either on the shared queue or hold its mutex.
+    /// Keep the slot until teardown actually finishes, even after timeout.
+    pub fn request_private<T: Send + 'static>(
+        &self,
+        index: &Index,
+        cfg: &crate::model::Config,
+        timeout: std::time::Duration,
+        read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        done: impl FnOnce(Option<T>) + 'static,
+    ) {
+        self.cancel();
+        let identity = index.identity;
+        let mut cfg = cfg.clone();
+        cfg.username.clear();
+        cfg.password.clear();
+        cfg.camera.clear();
+        let slots = self
+            .private_slots
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+            .clone();
+        let task = glib::MainContext::ref_thread_default().spawn_local(async move {
+            let wait = async move {
+                let slot = slots.try_acquire_owned().ok()?;
+                let (reply, result) = oneshot::channel();
+                let interest = Arc::new(());
+                let pending = Arc::downgrade(&interest);
+                std::thread::Builder::new()
+                    .name("private-archive".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let active = || !reply.is_closed();
+                        if !active() {
+                            return;
+                        }
+                        let Ok(mut db) = identity.reopen_desktop(&cfg) else {
+                            return;
+                        };
+                        if !active() {
+                            return;
+                        }
+                        let value = db.desktop_read(
+                            move || pending.strong_count() == 0,
+                            |db| read(db, &active),
+                        );
+                        if active() {
+                            let _ = reply.send(value.ok());
+                        }
+                    })
+                    .ok()?;
+                let value = result.await.ok().flatten();
+                drop(interest);
+                value
+            };
+            done(
+                glib::future_with_timeout(timeout, wait)
+                    .await
+                    .ok()
+                    .flatten(),
+            );
+        });
+        self.pending.replace(Some(task));
+    }
+
+    /// Verify against the pinned index, then release it before CPU work.
     pub fn request_then<T: Send + 'static, U: Send + 'static>(
         &self,
         index: &Index,
@@ -319,18 +370,51 @@ mod tests {
     }
 
     #[test]
-    fn verified_file_keeps_the_index_free_for_other_lookups() -> Result<()> {
+    fn stalled_private_reads_cannot_hold_the_shared_index_or_block_the_next_job() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cfg = fixture(temp.path())?;
-        let archive = Archive::open(&cfg)?;
-        let clips = archive.clips(&cfg.camera[0], 10, 25)?;
-        let index = Index::new(archive);
-        let open = index.opener();
-        let _file = open(&clips[0], &|| true)?;
-        assert!(index.archive.try_lock().is_ok());
-        let _second = open(&clips[1], &|| true)?;
-        assert!(index.archive.try_lock().is_ok());
-        Ok(())
+        let index = Index::new(Archive::open(&cfg)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            let (started, running) = sync_channel(1);
+            let (release, wait) = sync_channel(1);
+            let (tx, rx) = oneshot::channel();
+            reader.request_private(
+                &index,
+                &cfg,
+                Duration::from_millis(120),
+                move |_, active| {
+                    started.send(())?;
+                    wait.recv_timeout(Duration::from_secs(3))?;
+                    assert!(!active());
+                    Ok(0)
+                },
+                move |result| {
+                    let _ = tx.send(result);
+                },
+            );
+            ctx.iteration(false);
+            running.recv_timeout(Duration::from_secs(2))?;
+            assert!(index.archive.try_lock().is_ok());
+            assert_eq!(ctx.block_on(rx)?, None);
+            let (tx, rx) = oneshot::channel();
+            reader.request_private(
+                &index,
+                &cfg,
+                Duration::from_secs(1),
+                |_, _| Ok(42),
+                move |result| {
+                    let _ = tx.send(result);
+                },
+            );
+            assert_eq!(ctx.block_on(rx)?, Some(42));
+            release.send(())?;
+            fs::rename(temp.path().join("index.db"), temp.path().join("old.db"))?;
+            fixture(temp.path())?;
+            assert!(index.identity.reopen_desktop(&cfg).is_err());
+            Ok(())
+        })?
     }
 
     #[test]

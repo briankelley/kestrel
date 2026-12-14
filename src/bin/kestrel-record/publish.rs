@@ -36,7 +36,10 @@ fn indexed_bytes(db: &Connection) -> Result<u64> {
 
 // Share only the small observation. Never hold this lock over storage I/O.
 #[derive(Default)]
-struct StorageCache(Mutex<Option<(Instant, Storage)>>);
+struct StorageCache {
+    reading: Mutex<Option<(Instant, Storage)>>,
+    detached: AtomicBool,
+}
 
 impl StorageCache {
     fn check(&self, root: &Path, used_bytes: u64, budget_bytes: u64) -> Result<Storage> {
@@ -48,20 +51,22 @@ impl StorageCache {
             available_bytes,
             stale: false,
         };
-        if let Ok(mut previous) = self.0.lock() {
+        if let Ok(mut previous) = self.reading.lock() {
             *previous = Some((Instant::now(), sample));
         }
         Ok(sample)
     }
 
     fn snapshot(&self) -> Option<Storage> {
-        let (time, mut sample) = (*self.0.try_lock().ok()?)?;
-        sample.stale |= time.elapsed() >= STALE_AFTER;
+        let (time, mut sample) = (*self.reading.try_lock().ok()?)?;
+        // Mount loss is terminal for this writer. A measurement that was
+        // already in flight must never make the detached disk current again.
+        sample.stale |= self.detached.load(Ordering::Acquire) || time.elapsed() >= STALE_AFTER;
         Some(sample)
     }
 
     fn mark_stale(&self) {
-        if let Ok(mut previous) = self.0.lock() {
+        if let Ok(mut previous) = self.reading.lock() {
             if let Some((_, sample)) = previous.as_mut() {
                 sample.stale = true;
             }
@@ -142,9 +147,22 @@ impl Budget {
         });
     }
 
+    #[cfg(test)]
     fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
+        self.expire_until(db, store, cutoff, &AtomicBool::new(false))
+    }
+
+    fn expire_until(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        cutoff: f64,
+        stop: &AtomicBool,
+    ) -> Result<usize> {
         let previous = self.take(db);
-        let batch = self.retention.expire(db, store, cutoff)?;
+        let batch = self
+            .retention
+            .expire_until(db, store, cutoff, || stop.load(Ordering::Relaxed))?;
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
             total.local_changes = db.total_changes();
@@ -304,6 +322,11 @@ impl Failures {
     }
 }
 
+pub(super) enum Admission {
+    Queued(mpsc::Receiver<Finalized>),
+    Busy(Closed),
+}
+
 pub(super) enum Output {
     Continuous(Publisher),
     Motion(Publisher),
@@ -330,9 +353,12 @@ fn maintain(
         let mut measure = || -> Result<_> {
             store.verify_catalog(cfg, db)?;
             let expired = match cutoff {
-                Some(t) => budget.expire(db, store, t)?,
+                Some(t) => budget.expire_until(db, store, t, stop)?,
                 None => 0,
             };
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             let mut used = budget.used(db)?;
             if expired == 0 && used >= limit {
                 // Confirm the full index before reporting a budget stop. Avoid
@@ -340,11 +366,13 @@ fn maintain(
                 budget.total = None;
                 used = budget.used(db)?;
             }
-            Ok((storage.check(&store.media, used, limit)?, expired))
+            Ok(Some((storage.check(&store.media, used, limit)?, expired)))
         };
         // Keep a trustworthy last observation when the limit itself stops
         // capture. Only a failed verification or measurement invalidates it.
-        let (sample, expired) = measure().inspect_err(|_| storage.mark_stale())?;
+        let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
+            return Ok(());
+        };
         let Some(reason) = storage_limit(sample) else {
             return Ok(());
         };
@@ -498,25 +526,29 @@ impl Output {
         }
     }
 
-    pub fn close(&self, camera: &str, closed: Closed) -> Result<mpsc::Receiver<Finalized>> {
+    #[cfg(test)]
+    pub fn occupy_slot(&self) -> impl Drop {
+        Slot::reserve(&self.writer().clips, MAX_CLIPS).unwrap()
+    }
+
+    pub fn close(&self, camera: &str, closed: Closed) -> Result<Admission> {
         let Self::Continuous(writer) = self else {
             bail!("Unexpected continuous recording");
         };
-        let slot = Slot::reserve(&writer.clips, MAX_CLIPS)
-            .context("Continuous writer backlog full. Preserving unfinished files")?;
+        let Some(slot) = Slot::reserve(&writer.clips, MAX_CLIPS) else {
+            return Ok(Admission::Busy(closed));
+        };
         let (reply, completed) = mpsc::sync_channel(1);
-        writer
-            .pending
-            .try_send(Job::Continuous {
-                camera: camera.into(),
-                closed,
-                reply,
-                slot,
-            })
-            .map_err(|_| {
-                anyhow::anyhow!("Continuous writer unavailable. Preserving unfinished files")
-            })?;
-        Ok(completed)
+        match writer.pending.try_send(Job::Continuous {
+            camera: camera.into(),
+            closed,
+            reply,
+            slot,
+        }) {
+            Ok(()) => Ok(Admission::Queued(completed)),
+            Err(TrySendError::Full(Job::Continuous { closed, .. })) => Ok(Admission::Busy(closed)),
+            Err(_) => bail!("Continuous writer unavailable. Preserving unfinished files"),
+        }
     }
 
     pub fn motion(&self) -> Result<&Publisher> {
@@ -529,9 +561,12 @@ impl Output {
     pub fn refresh(&self, cfg: &Config, store: &Store) -> Result<()> {
         // A queued maintenance job may be behind a blocked disk write.
         // Neither mode should keep capturing on a detached mount meanwhile.
-        store
-            .check_mount(cfg)
-            .inspect_err(|_| self.writer().storage.mark_stale())?;
+        store.check_mount(cfg).inspect_err(|_| {
+            self.writer()
+                .storage
+                .detached
+                .store(true, Ordering::Release)
+        })?;
         if let Self::Motion(_) = self {
             ensure!(
                 fs2::available_space(glib::user_runtime_dir())? > super::buffer::RESERVE,
@@ -611,7 +646,7 @@ mod tests {
             (empty.used_bytes, empty.budget_bytes, empty.stale),
             (0, 100, false)
         );
-        cache.0.lock().unwrap().as_mut().unwrap().0 -= STALE_AFTER;
+        cache.reading.lock().unwrap().as_mut().unwrap().0 -= STALE_AFTER;
         assert!(cache.snapshot().unwrap().stale);
         // A valid reading is still current when the budget is exhausted.
         assert!(storage_limit(cache.check(temp.path(), 100, 100)?).is_some());
@@ -1025,6 +1060,9 @@ mod tests {
         let error = output.refresh(&cfg, &store).unwrap_err();
         assert!(error.to_string().contains("mount changed"));
         assert!(output.storage().unwrap().stale);
+        // A previous measurement finishes after refresh observed the loss.
+        output.writer().storage.check(&store.media, 42, 1024)?;
+        assert!(output.storage().unwrap().stale);
         // The capture deadline may already have passed when finish starts.
         let sender = thread::spawn(move || {
             thread::sleep(Duration::from_millis(30));
@@ -1183,6 +1221,31 @@ mod tests {
         assert_eq!(p.maintenance.load(Ordering::Relaxed), 0);
         release.send(())?;
         p.finish(Instant::now() + Duration::from_secs(1))
+    }
+
+    #[test]
+    fn continuous_admission_preserves_the_close_and_distinguishes_writer_failure() -> Result<()> {
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        output.writer().request_maintenance()?;
+        let closed = Closed {
+            path: "waiting.part".into(),
+            fragment: Fragment {
+                timing: None,
+                opened: Instant::now(),
+            },
+            stamp: Some(Duration::from_secs(8)),
+            frame_ns: 42,
+        };
+        let Admission::Busy(closed) = output.close("a", closed)? else {
+            bail!("Full queue accepted clip")
+        };
+        assert_eq!(closed.stamp, Some(Duration::from_secs(8)));
+        assert_eq!(output.pending(), 0);
+        drop(jobs);
+        assert!(output.close("a", closed).is_err());
+        release.send(())?;
+        output.finish()
     }
 
     #[test]

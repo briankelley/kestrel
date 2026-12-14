@@ -135,6 +135,28 @@ impl Archive {
         at: f64,
         active: impl Fn() -> bool,
     ) -> Result<Option<Clip>> {
+        self.lookup_at(cam, at, active, false)
+    }
+
+    /// Jump and comparison must offer only a readable candidate. Keep
+    /// searching older overlaps when a newer seal fails to verify.
+    pub fn verified_clip_at(
+        &self,
+        cam: &Camera,
+        at: f64,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<Clip>> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        self.lookup_at(cam, at, active, true)
+    }
+
+    fn lookup_at(
+        &self,
+        cam: &Camera,
+        at: f64,
+        active: impl Fn() -> bool,
+        verify: bool,
+    ) -> Result<Option<Clip>> {
         ensure!(at.is_finite(), "Invalid playhead time");
         ensure!(active(), "Archive scan canceled");
         let Some(journal) = self.clip_journal(cam)? else {
@@ -149,6 +171,8 @@ impl Archive {
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera=?1 AND r.start_time<=?2 AND r.end_time>?2 {filter}
+               AND typeof(r.start_time) IN ('integer','real')
+               AND typeof(r.end_time) IN ('integer','real')
              ORDER BY r.start_time DESC,r.end_time DESC,r.path {limit}"
         ))?;
         let mut rows = match &self.stream {
@@ -164,7 +188,10 @@ impl Archive {
             );
             examined += 1;
             if let Some(clip) = self.checked_clip(cam, journal, self.stream.is_some(), row)? {
-                return Ok(Some(clip));
+                if !verify || self.open_clip_active(&clip, &active).is_ok() {
+                    return Ok(Some(clip));
+                }
+                ensure!(active(), "Archive scan canceled");
             }
         }
         Ok(None)

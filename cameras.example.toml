@@ -12,7 +12,8 @@
 # store_uuid = '00000000-0000-0000-0000-000000000000'
 
 # Optional. Motion clips only, with automatic expiry after three days.
-# Without retention_hours, no recordings are expired.
+# Omitting retention_hours prevents new expiry claims. Recovery still
+# completes deletions already committed to the journal.
 # motion_only = true
 # retention_hours = 72
 

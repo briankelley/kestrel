@@ -77,6 +77,11 @@ fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> 
         event.camera == selected.camera
             && match (&event.id, &selected.id) {
                 (Some(id), Some(wanted)) => id == wanted,
+                // The first segment in a five-minute recording bucket may expire.
+                (None, None) if selected.label == "footage" => {
+                    event.label == selected.label
+                        && event.start.div_euclid(300) == selected.start.div_euclid(300)
+                }
                 (None, None) => event.start == selected.start && event.label == selected.label,
                 _ => false,
             }
@@ -224,6 +229,7 @@ struct Playback {
     feed: Option<Feed>,
     zoom: Zoom,
     seek: Option<f64>,
+    trim_seek: bool,
     paused: bool,
     finished: bool,
 }
@@ -239,6 +245,19 @@ enum ClipList {
 }
 
 impl Playback {
+    // A GL redraw of a paused sample must return to its exact presentation
+    // timestamp. A later scrub supersedes both the time and the trim flag.
+    fn queue_seek(&mut self, target: Option<f64>, trim: bool) {
+        self.seek = target;
+        self.trim_seek = trim;
+    }
+
+    fn take_seek(&mut self) -> Option<(f64, bool)> {
+        self.seek
+            .take()
+            .map(|target| (target, std::mem::take(&mut self.trim_seek)))
+    }
+
     fn next_clip(&self, alternate: bool) -> Option<(usize, f64)> {
         // A comparison deliberately opens the most recent covering segment.
         // If it was nested, an earlier segment may still have an unseen tail.
@@ -261,7 +280,7 @@ pub struct Review {
     footage: bool,
     cfg: Rc<Config>,
     holder: BoxUi,
-    parked: RefCell<Option<Feed>>,
+    parked: RefCell<Option<tokio::sync::oneshot::Receiver<Feed>>>,
     play: Button,
     speed: ComboBoxText,
     reset: Button,
@@ -531,6 +550,7 @@ impl Review {
                 feed: None,
                 zoom: Zoom::default(),
                 seek: None,
+                trim_seek: false,
                 paused: true,
                 finished: false,
             }),
@@ -1331,12 +1351,9 @@ impl Review {
     fn show_clip(&self, i: usize, offset: f64) {
         self.frames.clear();
         let old = self.player.borrow_mut().feed.take();
-        if let Some(mut feed) = old {
-            if feed.park() {
-                self.parked.replace(Some(feed));
-            } else {
-                self.holder.remove(&feed.widget);
-            }
+        if let Some(feed) = old {
+            self.holder.remove(&feed.widget);
+            self.parked.replace(Some(feed.park()));
         }
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
@@ -1345,7 +1362,7 @@ impl Review {
             p.active = i;
             p.finished = false;
             // A scrub within this clip may update the target before it opens.
-            p.seek = Some(offset);
+            p.queue_seek(Some(offset), false);
             // Let the pending refresh reconcile this target with the latest
             // clips, even if a segment ends or we scrub across a boundary.
             if self.clip_list.get() == ClipList::Refreshing {
@@ -1368,7 +1385,13 @@ impl Review {
     fn start_clip(&self, i: usize, offset: f64, file: Option<std::fs::File>) {
         let mut p = self.player.borrow_mut();
         let Some(mut f) = file.and_then(|file| {
-            if let Some(mut feed) = self.parked.take() {
+            // Reuse only if READY completed before the new file opened.
+            // A still-stopping decoder keeps its own bounded permit.
+            if let Some(mut feed) = self
+                .parked
+                .take()
+                .and_then(|mut ready| ready.try_recv().ok())
+            {
                 feed.reopen(file);
                 return Some(feed);
             }
@@ -1393,7 +1416,8 @@ impl Review {
         p.active = i;
         p.finished = false;
         // Let the first seek set the speed before the new clip starts moving.
-        p.seek = (offset > 0. || p.paused || self.rate() != 1.).then_some(offset);
+        let target = (offset > 0. || p.paused || self.rate() != 1.).then_some(offset);
+        p.queue_seek(target, false);
         if p.seek.is_some() {
             f.preroll();
         } else {
@@ -1422,12 +1446,11 @@ impl Review {
         let zoom = feed.current_zoom();
         // GL transforms need a new preroll. Software zoom redraws the current frame.
         if refresh && feed.hw && !feed.waiting() {
-            p.seek = feed
-                .displayed_time()
-                .or_else(|| feed.position())
-                .or_else(|| {
-                    Some((self.scale.value() + p.clips[0].start - p.clips[p.active].start).max(0.))
-                });
+            let shown = feed.displayed_time();
+            let target = shown.or_else(|| feed.position()).unwrap_or_else(|| {
+                (self.scale.value() + p.clips[0].start - p.clips[p.active].start).max(0.)
+            });
+            p.queue_seek(Some(target), shown.is_some());
         }
         p.zoom = zoom;
         if matches!(change, zoom::Adjustment::Scroll(..)) {
@@ -1458,12 +1481,9 @@ impl Review {
         }
         let Some(f) = p.feed.as_ref() else { return };
         let elapsed = self.scale.value() + p.clips[0].start - p.clips[p.active].start;
-        let offset = if p.paused {
-            f.displayed_time().or_else(|| f.position())
-        } else {
-            f.position()
-        };
-        p.seek = Some(offset.unwrap_or(elapsed).max(0.));
+        let shown = if p.paused { f.displayed_time() } else { None };
+        let offset = shown.or_else(|| f.position());
+        p.queue_seek(Some(offset.unwrap_or(elapsed).max(0.)), shown.is_some());
     }
 
     pub fn toggle(&self) {
@@ -1518,7 +1538,7 @@ impl Review {
         self.scale.set_value(clip.start - p.clips[0].start + offset);
         if i == p.active && !p.finished {
             if p.seek.is_some() || p.feed.as_ref().is_some_and(Feed::waiting) {
-                p.seek = Some(offset);
+                p.queue_seek(Some(offset), frame);
             } else if let Some(f) = &mut p.feed {
                 if !f.seek_at_rate(offset, self.rate(), frame) {
                     drop(p);
@@ -1579,9 +1599,9 @@ impl Review {
         // Honor the latest pending seek before advancing or finishing.
         if matches!(health, Health::Running | Health::Ended) {
             let paused = p.paused;
-            if let Some(target) = p.seek.take() {
+            if let Some((target, trim)) = p.take_seek() {
                 let feed = p.feed.as_mut().unwrap();
-                if !feed.seek_at_rate(target, self.rate(), self.frames.exact(target)) {
+                if !feed.seek_at_rate(target, self.rate(), trim || self.frames.exact(target)) {
                     drop(p);
                     self.blank("Cannot seek in this recording");
                     return;
@@ -1776,6 +1796,30 @@ mod tests {
         std::fs::write(temp.path().join("b.mp4"), b"replacement")?;
         assert_eq!(retained_clip(&list()?, &old[1], 5.), None);
         Ok(())
+    }
+
+    #[test]
+    fn recordings_refresh_tracks_its_camera_and_five_minute_bucket() {
+        let event = |start: i64, camera| Event {
+            id: None,
+            camera,
+            label: "footage".into(),
+            start,
+            end: start + 1,
+            exact_start: start as f64,
+            exact_end: (start + 1) as f64,
+            duration: 1.,
+            thumbnail: None,
+        };
+        let events = [event(305, 1), event(600, 0), event(599, 0)];
+        assert_eq!(
+            refreshed_position(&events, &[0, 1, 2], &event(305, 0)),
+            Some(2)
+        );
+        assert_eq!(
+            refreshed_position(&events, &[0, 1, 2], &event(299, 0)),
+            None
+        );
     }
 
     #[test]

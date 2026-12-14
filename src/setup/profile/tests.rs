@@ -202,6 +202,20 @@ fn refuse_stale_saves_even_if_a_profile_was_restored_byte_for_byte() -> Result<(
 }
 
 #[test]
+fn first_run_never_creates_missing_descendants_under_a_replacement_ancestor() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("base");
+    fs::create_dir(&base)?;
+    let profile = Profile::read(&base.join("config/kestrel/wall.toml"))?;
+    fs::rename(&base, temp.path().join("previous"))?;
+    fs::create_dir(&base)?;
+    assert!(profile.save(&[simple()], &Login::default()).is_err());
+    assert!(!base.join("config").exists());
+    assert!(!temp.path().join("previous/config").exists());
+    Ok(())
+}
+
+#[test]
 fn first_run_cannot_save_into_a_replacement_folder() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let folder = temp.path().join("private");

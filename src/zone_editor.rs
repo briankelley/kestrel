@@ -150,6 +150,10 @@ impl Draft {
             }
         }
     }
+
+    fn needs_image(&self) -> bool {
+        self.outcome != Some(SaveOutcome::VisibleNotSynced) || self.original != self.settings
+    }
 }
 
 struct Publication {
@@ -185,6 +189,8 @@ pub struct Editor {
     test: Preview,
     draft: RefCell<Draft>,
     loading: RefCell<Option<glib::JoinHandle<()>>>,
+    retry: Button,
+    failed_load: RefCell<Option<(PathBuf, Option<Probe>)>>,
     queued_enter: Cell<bool>,
     saving: RefCell<Option<Rc<()>>>,
     cursor: Cell<Option<&'static str>>,
@@ -365,6 +371,9 @@ impl Editor {
         class(&save, "primary");
         buttons.add(&cancel);
         spacer(&buttons);
+        let retry = Button::with_label("Retry load");
+        retry.set_no_show_all(true);
+        buttons.add(&retry);
         if !sample {
             buttons.add(&save);
         }
@@ -393,6 +402,8 @@ impl Editor {
             test,
             draft: RefCell::new(Draft::default()),
             loading: RefCell::default(),
+            retry,
+            failed_load: RefCell::default(),
             queued_enter: Cell::new(false),
             saving: RefCell::default(),
             cursor: Cell::new(None),
@@ -402,6 +413,13 @@ impl Editor {
         e.connect_period();
         let cancel = e.cancel.clone();
         close.connect_clicked(move |_| cancel.emit_clicked());
+        let weak = Rc::downgrade(&e);
+        e.retry.connect_clicked(move |_| {
+            let Some(editor) = weak.upgrade() else { return };
+            if let Some((path, probe)) = editor.failed_load.take() {
+                editor.open(&editor.title.text(), path, probe, editor.aspect.get());
+            }
+        });
         for (button, tool) in [
             (&e.watch, Tool::Watch),
             (&e.ignore, Tool::Ignore),
@@ -532,6 +550,8 @@ impl Editor {
         self.title.set_text(name);
         self.aspect.set(aspect);
         self.controls.hide();
+        self.retry.hide();
+        self.failed_load.take();
         if !self.sample {
             self.cancel.set_label("Cancel");
             self.cancel
@@ -546,15 +566,23 @@ impl Editor {
 
         let name = name.to_owned();
         let weak = Rc::downgrade(self);
+        let retry_path = path.clone();
         let task = desktop_io::read(
             move || Ok(Draft::load(path)),
             move |result| {
                 let Some(editor) = weak.upgrade() else { return };
                 editor.loading.take();
-                let mut draft = result.unwrap_or_else(|_| Draft {
-                    invalid_file: true,
-                    ..Draft::default()
-                });
+                let mut draft = match result {
+                    Ok(draft) => draft,
+                    Err(error) => {
+                        editor.failed_load.replace(Some((retry_path, probe)));
+                        editor.queued_enter.set(false);
+                        editor.feedback.set_text(&error.to_string());
+                        editor.retry.show();
+                        editor.retry.grab_focus();
+                        return;
+                    }
+                };
                 if editor.queued_enter.take() && editor.aspect.get().is_some() {
                     draft.add_centered();
                 }
@@ -628,6 +656,8 @@ impl Editor {
             task.abort();
         }
         self.queued_enter.set(false);
+        self.failed_load.take();
+        self.retry.hide();
         self.saving.take();
         self.controls.set_sensitive(true);
         self.surface.set_sensitive(true);
@@ -653,7 +683,9 @@ impl Editor {
     }
 
     fn busy(&self) -> bool {
-        self.loading.borrow().is_some() || self.saving.borrow().is_some()
+        self.loading.borrow().is_some()
+            || self.saving.borrow().is_some()
+            || self.failed_load.borrow().is_some()
     }
 
     pub fn commit(self: &Rc<Self>, saved: impl FnOnce() + 'static) {
@@ -689,7 +721,8 @@ impl Editor {
             .set_text("Saving… Closing won’t cancel this save.");
         self.feedback.show();
         let weak = Rc::downgrade(self);
-        desktop_io::save(
+        desktop_io::save_for(
+            desktop_io::Setting::Zones(snapshot.path.clone()),
             move || snapshot.save(),
             move |result| {
                 let Some(editor) = weak.upgrade().filter(|_| current.upgrade().is_some()) else {
@@ -823,6 +856,9 @@ impl Editor {
             }
             return false;
         }
+        if self.busy() {
+            return false;
+        }
         let mut d = self.draft.borrow_mut();
         match k {
             key::Return | key::KP_Enter => {
@@ -897,7 +933,7 @@ impl Editor {
             .set_sensitive(d.drag.is_none() && !zones.is_empty());
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
-        } else if self.aspect.get().is_none() {
+        } else if self.aspect.get().is_none() && d.needs_image() {
             "Waiting for the camera image…"
         } else if let Some(problem) = d.schedule_warning() {
             problem
@@ -1090,6 +1126,10 @@ mod tests {
         draft.settings.sensitivity = 87;
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         draft.published(SaveOutcome::VisibleNotSynced);
+        assert!(!draft.needs_image());
+        draft.settings.sensitivity -= 1;
+        assert!(draft.needs_image());
+        draft.settings.sensitivity += 1;
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         let mut newer = Draft::load(path);
         newer.settings.sensitivity = 54;

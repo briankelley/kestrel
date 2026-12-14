@@ -25,6 +25,7 @@ pub(super) struct Companion {
     status: Label,
     child: RefCell<Option<gio::Subprocess>>,
     state: Cell<State>,
+    pub(super) installed: Cell<bool>,
 }
 
 impl Companion {
@@ -41,6 +42,7 @@ impl Companion {
             status,
             child: RefCell::default(),
             state: Cell::new(State::Off),
+            installed: Cell::new(false),
         }
     }
 
@@ -65,15 +67,21 @@ impl Drop for Companion {
     }
 }
 
-fn launch(path: &Path) -> Option<gio::Subprocess> {
+pub(super) fn program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?.with_file_name("kestrel-web");
     let file = program.symlink_metadata().ok()?;
-    if !file.is_file()
+    if file.mode() & 0o111 == 0
+        || !file.is_file()
         || file.mode() & 0o6022 != 0
         || (file.uid() != 0 && file.uid() != nix::unistd::Uid::effective().as_raw())
     {
         return None;
     }
+    Some(program)
+}
+
+fn launch(path: &Path) -> Option<gio::Subprocess> {
+    let program = program()?;
     gio::Subprocess::newv(
         &[
             program.as_os_str(),
@@ -108,9 +116,12 @@ impl Sharing {
         let (caption, enabled, hint) = match server.state.get() {
             State::Off => {
                 let users = self.users.borrow();
-                let ready = !users.is_empty() && users.iter().all(|a| a.valid);
+                let ready =
+                    server.installed.get() && !users.is_empty() && users.iter().all(|a| a.valid);
                 if !server.status.style_context().has_class("signal") && !self.busy.get() {
-                    server.status.set_text(if users.is_empty() {
+                    server.status.set_text(if !server.installed.get() {
+                        "Install kestrel-web beside the viewer"
+                    } else if users.is_empty() {
                         "Create an account first"
                     } else if ready {
                         "Available until you quit the viewer"
@@ -118,7 +129,9 @@ impl Sharing {
                         "Resolve out-of-date accounts first"
                     });
                 }
-                let hint = if ready {
+                let hint = if !server.installed.get() {
+                    "The optional browser companion is unavailable."
+                } else if ready {
                     "Start on this computer only. Stops when you quit the viewer."
                 } else {
                     "Create an account and resolve any out-of-date permissions first."
