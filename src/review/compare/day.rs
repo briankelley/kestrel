@@ -353,6 +353,7 @@ impl Day {
             return;
         };
         let cam = lookup_camera(&review.cfg.camera[camera]);
+        let name = review.cfg.camera[camera].name.clone();
         self.offered.take();
         self.alternate.hide();
         self.checking.set(true);
@@ -373,8 +374,13 @@ impl Day {
                         // activation instead of holding a stale file open.
                         s.offered.set(Some((camera, point.at, until)));
                         s.checking.set(true);
-                        s.detail.set_text("First recording unavailable. A later recording is available in this hour.");
-                        s.alternate.set_label(&format!("Open {}", timeline::format_timestamp(point.at, "%H:%M:%S", &glib::TimeZone::local())));
+                        s.detail.set_text(&format!(
+                            "{name}    ·    First recording unavailable. Open the next one in this hour."
+                        ));
+                        let time = timeline::format_timestamp(
+                            point.at, "%H:%M:%S", &glib::TimeZone::local(),
+                        );
+                        s.alternate.set_label(&format!("Open {time}"));
                         s.alternate.show();
                         s.alternate.grab_focus();
                         return;

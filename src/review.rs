@@ -91,12 +91,12 @@ fn surviving_motion(
     visible: &[usize],
     selected: &Event,
     start: f64,
-    at: f64,
+    offset: f64,
 ) -> Option<usize> {
     if selected.id.is_some()
         || selected.label != "motion"
         || start < selected.exact_start
-        || at >= selected.exact_end
+        || !(0.0..selected.exact_end - start).contains(&offset)
     {
         return None;
     }
@@ -106,7 +106,7 @@ fn surviving_motion(
             && event.id.is_none()
             && event.label == selected.label
             && event.exact_start <= start
-            && at < event.exact_end
+            && offset < event.exact_end - start
     })
 }
 
@@ -897,13 +897,9 @@ impl Review {
                     .cursor()
                     .or_else(|| compare::playhead_offset(&p, self.scale.value()));
                 match (p.clips.get(p.active), position) {
-                    (Some(clip), Some(offset)) => surviving_motion(
-                        &archive.events,
-                        &visible,
-                        previous,
-                        clip.start,
-                        clip.start + offset,
-                    ),
+                    (Some(clip), Some(offset)) => {
+                        surviving_motion(&archive.events, &visible, previous, clip.start, offset)
+                    }
                     _ => direct,
                 }
             });
@@ -1809,16 +1805,21 @@ mod tests {
         events[PAGE].start = 1244;
         assert_eq!(refreshed_position(&events, &visible, &selected), None);
         assert_eq!(
-            surviving_motion(&events, &visible, &selected, 1244., 1249.),
+            surviving_motion(&events, &visible, &selected, 1244., 5.),
             Some(PAGE)
         );
         assert_eq!(
-            surviving_motion(&events, &visible, &selected, 1234., 1239.),
+            surviving_motion(&events, &visible, &selected, 1234., 5.),
             None
         );
         assert_eq!(
-            surviving_motion(&events, &visible, &selected, 1244., 1255.),
+            surviving_motion(&events, &visible, &selected, 1244., 11.),
             None
+        );
+        // Adding a precise PTS to an epoch can round up to the exclusive end.
+        assert_eq!(
+            surviving_motion(&events, &visible, &selected, 1244., 11_f64.next_down()),
+            Some(PAGE)
         );
         events[PAGE] = selected.clone();
         events[PAGE].end += 10;
