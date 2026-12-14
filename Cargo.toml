@@ -42,7 +42,7 @@ path = "src/main.rs"
 
 [dependencies]
 gtk = "0.18"
-glib = "0.18"
+glib = "0.22"
 gst = { package = "gstreamer", version = "0.21", features = ["v1_22"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
