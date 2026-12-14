@@ -171,7 +171,7 @@ impl Copies {
             let weak = weak.clone();
             let time = gtk::current_event_time();
             glib::MainContext::ref_thread_default().spawn_local(async move {
-                let ok = bundle.verify_location(|| {
+                let checked = bundle.verify_location(|| {
                     if let Some(copies) = weak.upgrade() {
                         if copies.saved.borrow().as_ref() == Some(&bundle) {
                             copies.message.set_text("The folder check is taking longer than expected. Check the destination.");
@@ -189,10 +189,8 @@ impl Copies {
                 let Some(parent) = copies.parent.upgrade() else {
                     return;
                 };
-                if !ok {
-                    copies
-                        .message
-                        .set_text("Could not verify the saved folder. Check the destination.");
+                if let Err(message) = checked {
+                    copies.message.set_text(message);
                     return;
                 }
                 let uri = gtk::gio::File::for_path(&*bundle).uri();
@@ -385,17 +383,26 @@ impl Copies {
         heading.add(&label("Cancelling the recording copy…", "heading"));
         body.add(&heading);
         body.add(&label("Cleanup will finish once the disk responds.", "dim"));
-        let hide = Button::with_label("Hide and finish in background");
+        let hide = Button::with_label("Minimize and finish in background");
         let weak = cleanup.downgrade();
         hide.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade() {
-                window.hide();
+                window.iconify();
             }
         });
         body.add(&hide);
+        let exit = Button::with_label("Exit now");
+        let leave = Rc::new(std::cell::Cell::new(false));
+        let requested = leave.clone();
+        exit.connect_clicked(move |_| requested.set(true));
+        body.add(&label(
+            "Exiting now may leave an incomplete copy in the destination folder.",
+            "dim",
+        ));
+        body.add(&exit);
         cleanup.add(&body);
         cleanup.connect_delete_event(|window, _| {
-            window.hide();
+            window.iconify();
             glib::Propagation::Stop
         });
         cleanup.connect_key_press_event(|window, event| {
@@ -404,7 +411,7 @@ impl Copies {
                 || (event.state().contains(ModifierType::CONTROL_MASK)
                     && matches!(event.keyval(), key::q | key::Q))
             {
-                window.hide();
+                window.iconify();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -414,7 +421,7 @@ impl Copies {
         let start = std::time::Instant::now();
         let mut announced = false;
         glib::timeout_add_local(Duration::from_millis(75), move || {
-            if !active() {
+            if leave.get() || !active() {
                 cleanup.hide();
                 done.quit();
                 return glib::ControlFlow::Break;
@@ -432,6 +439,42 @@ impl Copies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn gtk_stalled_copy_exit_does_not_wait_for_the_worker() {
+        gtk::init().unwrap();
+        let clicked = Rc::new(std::cell::Cell::new(false));
+        let found = clicked.clone();
+        let start = std::time::Instant::now();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            for window in Window::list_toplevels()
+                .into_iter()
+                .filter(|w| w.is_visible())
+            {
+                let Ok(window) = window.downcast::<Window>() else {
+                    continue;
+                };
+                if let Some(body) = window
+                    .child()
+                    .and_then(|child| child.downcast::<gtk::Box>().ok())
+                {
+                    for child in body.children() {
+                        if let Ok(button) = child.downcast::<Button>() {
+                            if button.label().as_deref() == Some("Exit now") {
+                                found.set(true);
+                                button.emit_clicked();
+                                return glib::ControlFlow::Break;
+                            }
+                        }
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        Copies::wait_for_cleanup(move || start.elapsed() < Duration::from_secs(5));
+        assert!(clicked.get() && start.elapsed() < Duration::from_secs(4));
+    }
+
     #[test]
     fn published_sync_errors_are_reported_even_during_exit() {
         let path = Bundle::fixture(PathBuf::from("/test/saved"));

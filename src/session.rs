@@ -21,6 +21,13 @@ fn name(config: &Path, display: &str) -> String {
     format!("org.kestrel.Wall.d{:x}", digest.finalize())
 }
 
+fn wayland_name(config: &Path, socket: &str, runtime: &Path) -> String {
+    // Relative Wayland names are resolved under XDG_RUNTIME_DIR. Joining
+    // an absolute socket name preserves its own runtime directory.
+    let full = runtime.join(socket);
+    name(config, &full.to_string_lossy())
+}
+
 // Registration happens before the first-run dialog. During its nested GTK
 // loop there may be no wall yet. Later, an active modal must stay on top.
 fn present() {
@@ -55,7 +62,11 @@ impl Launch {
         let Some(display) = gtk::gdk::Display::default() else {
             return Self::Independent;
         };
-        let id = name(config, &display.name());
+        let id = if display.type_().name() == "GdkWaylandDisplay" {
+            wayland_name(config, &display.name(), &glib::user_runtime_dir())
+        } else {
+            name(config, &display.name())
+        };
         let app = gio::Application::new(Some(&id), gio::ApplicationFlags::empty());
         if app.register(gio::Cancellable::NONE).is_err() {
             // Without a working session bus, keep direct launches available.
@@ -95,6 +106,15 @@ mod tests {
     #[test]
     fn application_name_is_scoped_to_profile_and_display() {
         let path = Path::new("private-profile");
+        let runtime = Path::new("/run/user/42");
+        assert_eq!(
+            wayland_name(path, "wayland-0", runtime),
+            wayland_name(path, "/run/user/42/wayland-0", runtime)
+        );
+        assert_ne!(
+            wayland_name(path, "wayland-0", runtime),
+            wayland_name(path, "wayland-1", runtime)
+        );
         let id = name(path, ":0");
         assert!(gio::Application::id_is_valid(&id));
         assert!(!id.contains("private-profile"));

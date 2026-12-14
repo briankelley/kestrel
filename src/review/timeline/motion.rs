@@ -73,6 +73,7 @@ fn group(
 
 pub(super) fn target(
     runs: &[Run],
+    gaps: &[(f64, f64)],
     elapsed: f64,
     back: bool,
     marker: Option<f64>,
@@ -85,7 +86,11 @@ pub(super) fn target(
             let i = runs.partition_point(|r| r.start <= elapsed);
             runs[..i]
                 .last()
-                .filter(|r| elapsed - r.start < 0.15)
+                .filter(|r| {
+                    let next = gaps.partition_point(|&(_, end)| end <= r.start);
+                    elapsed - r.start < 0.15
+                        && gaps.get(next).is_none_or(|&(start, _)| start > elapsed)
+                })
                 .map_or(elapsed, |r| r.start)
         });
         let i = runs.partition_point(|r| r.start < at);
@@ -143,14 +148,14 @@ mod tests {
         assert_eq!((runs[0].start, runs[0].end), (1., 4.));
         assert!((runs[1].start - 9.9).abs() < 1e-6);
         assert!((runs[1].end - 10.1).abs() < 1e-6);
-        assert_eq!(target(&runs, 0., false, None), Some((0, 1.)));
-        assert_eq!(target(&runs, 1., false, None), Some((0, 9.9)));
-        assert_eq!(target(&runs, 10., false, None), Some((3, 0.2)));
-        assert_eq!(target(&runs, 12., false, None), Some((0, 1.)));
-        assert_eq!(target(&runs, 1.03, true, None), Some((3, 0.2)));
-        assert_eq!(target(&runs, 2., true, None), Some((0, 1.)));
-        assert_eq!(target(&[], 4., false, None), None);
-        assert_eq!(target(&[], 4., true, None), None);
+        assert_eq!(target(&runs, &[], 0., false, None), Some((0, 1.)));
+        assert_eq!(target(&runs, &[], 1., false, None), Some((0, 9.9)));
+        assert_eq!(target(&runs, &[], 10., false, None), Some((3, 0.2)));
+        assert_eq!(target(&runs, &[], 12., false, None), Some((0, 1.)));
+        assert_eq!(target(&runs, &[], 1.03, true, None), Some((3, 0.2)));
+        assert_eq!(target(&runs, &[], 2., true, None), Some((0, 1.)));
+        assert_eq!(target(&[], &[], 4., false, None), None);
+        assert_eq!(target(&[], &[], 4., true, None), None);
     }
 
     #[test]
@@ -166,7 +171,7 @@ mod tests {
             &[],
         );
         for (i, (delta, offset)) in marks.into_iter().enumerate() {
-            assert_eq!(target(&runs, delta, false, None), Some((i, offset)));
+            assert_eq!(target(&runs, &[], delta, false, None), Some((i, offset)));
             assert_eq!(runs[i].start, delta + offset);
         }
     }
@@ -174,16 +179,22 @@ mod tests {
     #[test]
     fn paused_jumps_follow_requests_even_before_the_display_catches_up() {
         let series = [(0., 0.6), (0.7, 0.74), (2., 2.5)];
+        let gaps = [(0.65, 0.7), (1., 2.)];
         let runs = group(
             series.into_iter().map(|(s, t)| (s, std::iter::once(t))),
             0.,
-            &[(0.65, 0.7), (1., 2.)],
+            &gaps,
         );
-        assert_eq!(target(&runs, 0.60, false, None), Some((1, 0.04)));
-        assert_eq!(target(&runs, 0.72, false, None), Some((1, 0.04)));
-        assert_eq!(target(&runs, runs[1].start, true, None), Some((0, 0.6)));
-        let next = |i: usize| target(&runs, 0.4, false, Some(runs[i].start));
-        let prev = |i: usize| target(&runs, 0.4, true, Some(runs[i].start));
+        assert_eq!(target(&runs, &gaps, 0.60, false, None), Some((1, 0.04)));
+        assert_eq!(target(&runs, &gaps, 0.72, false, None), Some((1, 0.04)));
+        assert_eq!(target(&runs, &gaps, 0.72, true, None), Some((0, 0.6)));
+        assert_eq!(target(&runs, &gaps, 0.64, true, None), Some((2, 0.5)));
+        assert_eq!(
+            target(&runs, &gaps, runs[1].start, true, None),
+            Some((0, 0.6))
+        );
+        let next = |i: usize| target(&runs, &gaps, 0.4, false, Some(runs[i].start));
+        let prev = |i: usize| target(&runs, &gaps, 0.4, true, Some(runs[i].start));
         assert_eq!(next(0), Some((1, 0.04)));
         assert_eq!(next(1), Some((2, 0.5)));
         assert_eq!(prev(1), Some((0, 0.6)));

@@ -155,12 +155,19 @@ struct Total {
 /// only by its committed effect on the shared recordings index.
 #[derive(Default)]
 struct Budget {
+    clips: Arc<AtomicUsize>,
     total: Option<Total>,
     retention: events::Retention,
     interrupted: events::Interrupted,
     continuous: continuous::Sweep,
     resume_pages: bool,
     camera_retention: std::collections::HashMap<String, events::Retention>,
+}
+
+// Never spend a whole runtime page hashing old clips ahead of a new save.
+// One productive claim per turn still allows progress under sustained load.
+fn yield_expiry(stop: &AtomicBool, clips: &AtomicUsize, processed: usize) -> bool {
+    stop.load(Ordering::Relaxed) || (processed != 0 && clips.load(Ordering::Relaxed) != 0)
 }
 
 impl Budget {
@@ -219,9 +226,9 @@ impl Budget {
         stop: &AtomicBool,
     ) -> Result<usize> {
         let previous = self.take(db);
-        let batch = self
-            .retention
-            .expire_until(db, store, cutoff, None, || stop.load(Ordering::Relaxed))?;
+        let batch = self.retention.expire_until(db, store, cutoff, None, |n| {
+            yield_expiry(stop, &self.clips, n)
+        })?;
         Ok(self.removed(db, previous, batch))
     }
 
@@ -268,13 +275,15 @@ impl Budget {
         let previous = self.take(db);
         let retry = self
             .interrupted
-            .retry(db, store, || stop.load(Ordering::Relaxed))?;
+            .retry(db, store, |n| yield_expiry(stop, &self.clips, n))?;
         let resumed = self.removed(db, previous, retry);
         if resumed != 0 || stop.load(Ordering::Relaxed) {
             return Ok(resumed);
         }
         let previous = self.take(db);
-        let retry = self.continuous.retry(db, store, stop)?;
+        let retry = self
+            .continuous
+            .retry(db, store, |n| yield_expiry(stop, &self.clips, n))?;
         let resumed = self.removed(db, previous, retry);
         if resumed != 0 || stop.load(Ordering::Relaxed) {
             return Ok(resumed);
@@ -306,11 +315,13 @@ impl Budget {
                 self.camera_retention
                     .entry(cam.id.clone())
                     .or_default()
-                    .expire_until(db, store, cutoff, Some(&cam.id), || {
-                        stop.load(Ordering::Relaxed)
+                    .expire_until(db, store, cutoff, Some(&cam.id), |n| {
+                        yield_expiry(stop, &self.clips, n)
                     })?
             } else {
-                let mut batch = self.continuous.expire(db, store, &cam.id, cutoff, stop)?;
+                let mut batch = self.continuous.expire(db, store, &cam.id, cutoff, |n| {
+                    yield_expiry(stop, &self.clips, n)
+                })?;
                 // A committed but unreadable or disputed claim is not free space.
                 if batch.removed_bytes == 0 {
                     batch.processed = 0;
@@ -573,6 +584,9 @@ fn maintain_batch(
     let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
         return Ok(false);
     };
+    if expired > 0 && budget.clips.load(Ordering::Relaxed) > 0 {
+        return Ok(true);
+    }
     let Some(reason) = storage_limit(sample) else {
         if storage.resume(cfg.any_motion(), || {
             fs2::available_space(glib::user_runtime_dir())
@@ -660,6 +674,7 @@ impl Publisher {
                 break;
             }
         }
+        let clips = budget.clips.clone();
         let checks = storage.clone();
         let failures = Arc::new(Failures::default());
         let report = failures.clone();
@@ -742,7 +757,7 @@ impl Publisher {
             storage,
             failures,
             worker,
-            clips: Arc::default(),
+            clips,
             maintenance: Arc::default(),
         })
     }
@@ -1142,9 +1157,9 @@ mod tests {
              UPDATE kestrel_motion_expiry SET camera='other' WHERE start_time=5;",
         )?;
         let mut retry = events::Interrupted::default();
-        assert_eq!(retry.retry(&db, &store, || false)?.processed, 0);
-        assert_eq!(retry.retry(&db, &store, || true)?.processed, 0);
-        let batch = retry.retry(&db, &store, || false)?;
+        assert_eq!(retry.retry(&db, &store, |_| false)?.processed, 0);
+        assert_eq!(retry.retry(&db, &store, |_| true)?.processed, 0);
+        let batch = retry.retry(&db, &store, |_| false)?;
         assert_eq!((batch.processed, batch.removed_bytes), (1, 6));
         assert!(store.media.join("motion-segment-5.mp4").exists());
         assert!(!store.media.join("motion-segment-6.mp4").exists());
@@ -1773,6 +1788,45 @@ mod tests {
     }
 
     #[test]
+    fn mixed_expiry_yields_to_saves_and_resumes_each_kind_of_claim() -> Result<()> {
+        use kestrel_wall::model::RecordingMode;
+        for interrupted in [false, true] {
+            let (_temp, mut cfg, store, db) = accounting_store()?;
+            let mut budget = Budget::default();
+            cfg.retention_hours = Some(1);
+            let mut policy = cfg.recording_default();
+            policy.mode = RecordingMode::Continuous;
+            cfg.recording.insert("garage".into(), policy);
+            for n in 1..=3 {
+                insert(&mut budget, &db, &cfg, &store, n)?;
+                let part = store.media.join(format!("continuous-garage-1-{n:08}.part"));
+                std::fs::write(&part, b"video")?;
+                continuous::Stage::open(&store, "garage", &part)?.publish(&db, &store, 3., 5.)?;
+            }
+            if interrupted {
+                db.execute_batch(
+                    "UPDATE motion_clips SET state=2 WHERE camera='gate';
+                     INSERT INTO kestrel_motion_expiry
+                     SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+                     FROM motion_clips WHERE state=2;
+                     UPDATE kestrel_continuous_clips SET state=2;",
+                )?;
+            }
+            let slot = Slot::reserve(&budget.clips, MAX_CLIPS).unwrap();
+            for _ in 0..4 {
+                assert_eq!(budget.expire_cameras(&db, &store, &cfg, 7200.)?, 1);
+            }
+            assert_eq!(budget.used(&db)?, 60);
+            drop(slot);
+            // All continuous rows have equal end times. The continuation
+            // must still visit both unprocessed rows on the same page.
+            assert_eq!(budget.expire_cameras(&db, &store, &cfg, 7200.)?, 2);
+            assert_eq!(budget.used(&db)?, 50);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn per_camera_motion_expiry_never_uses_a_neighbors_deadline() -> Result<()> {
         let (_temp, mut cfg, store, db) = accounting_store()?;
         let mut budget = Budget::default();
@@ -2240,6 +2294,7 @@ mod tests {
             insert(&mut budget, &db, &cfg, &store, n)?;
         }
         let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
+        budget.clips = p.clips.clone();
         p.request_maintenance()?;
         let Job::Maintain(slot) = jobs.try_recv()? else {
             panic!("missing maintenance")
@@ -2252,7 +2307,7 @@ mod tests {
             &db,
             &cfg,
             &store,
-            1,
+            u64::MAX,
             &stop,
             &p.storage,
             &mut budget
@@ -2263,7 +2318,7 @@ mod tests {
                 [&cfg.camera[0].id],
                 |r| r.get::<_, u32>(0)
             )?,
-            1
+            32
         );
         let mut ready = VecDeque::new();
         resume_after_saves(&mut ready, &jobs, slot);

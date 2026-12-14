@@ -74,17 +74,31 @@ impl std::ops::Deref for Bundle {
 }
 
 impl Bundle {
-    pub(super) async fn verify_location(&self, slow: impl FnOnce()) -> bool {
+    pub(super) async fn verify_location(&self, slow: impl FnOnce()) -> Result<()> {
         let check = self.clone();
-        let mut task = gtk::gio::spawn_blocking(move || check.verified());
-        match glib::future_with_timeout(std::time::Duration::from_secs(4), &mut task).await {
-            Ok(result) => matches!(result, Ok(true)),
+        Self::check_location(
+            std::time::Duration::from_secs(4),
+            move || check.verified(),
+            slow,
+        )
+        .await
+    }
+
+    async fn check_location(
+        timeout: std::time::Duration,
+        verify: impl FnOnce() -> bool + Send + 'static,
+        slow: impl FnOnce(),
+    ) -> Result<()> {
+        let mut task = gtk::gio::spawn_blocking(verify);
+        match glib::future_with_timeout(timeout, &mut task).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(_) => Err("Could not verify the saved folder. Check the destination."),
             Err(_) => {
                 // Report the timeout now, keeping the button occupied until
                 // the filesystem returns. Never open a late result.
                 slow();
                 let _ = task.await;
-                false
+                Err("Folder check timed out. Try opening the folder again.")
             }
         }
     }
@@ -1626,6 +1640,24 @@ mod tests {
             );
         }
         assert!(VolumePath::resolve(mounts, b"12", Path::new("/unrelated")).is_err());
+    }
+
+    #[test]
+    fn late_folder_success_stays_a_timeout_after_the_worker_finishes() {
+        use std::{sync::mpsc, time::Duration};
+        let context = glib::MainContext::new();
+        context.block_on(async {
+            let (release, waiting) = mpsc::channel();
+            let late = Bundle::check_location(
+                Duration::from_millis(30),
+                move || waiting.recv_timeout(Duration::from_secs(3)).is_ok(),
+                || release.send(()).unwrap(),
+            )
+            .await;
+            let invalid = Bundle::check_location(Duration::from_secs(3), || false, || {}).await;
+            assert!(late.unwrap_err().contains("timed out"));
+            assert!(invalid.unwrap_err().contains("Could not verify"));
+        });
     }
 
     #[test]

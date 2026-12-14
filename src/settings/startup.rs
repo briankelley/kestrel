@@ -48,6 +48,18 @@ impl Login {
     }
 
     fn check_program(&self) -> Result<()> {
+        let owner = nix::unistd::geteuid().as_raw();
+        for dir in self.executable.ancestors().skip(1) {
+            let info = dir.symlink_metadata()?;
+            // A sticky shared ancestor such as /tmp cannot replace an
+            // entry owned by this user or root. Never follow links here.
+            ensure!(
+                info.is_dir()
+                    && (info.uid() == 0 || info.uid() == owner)
+                    && (info.mode() & 0o022 == 0 || info.mode() & 0o1000 != 0),
+                "Use an installation folder other accounts cannot modify"
+            );
+        }
         let info = self.executable.symlink_metadata()?;
         ensure!(
             info.is_file()
@@ -137,8 +149,11 @@ impl Login {
                 }
             }
         }
-        let dir = Self::open_folder(folder)?.context("Missing login folder")?;
-        fs2::FileExt::try_lock_exclusive(&dir)?;
+        let Some(dir) = Self::open_folder(folder)? else {
+            ensure!(!enable, "Missing login folder");
+            return Ok(());
+        };
+        let _guard = crate::desktop_io::DirectoryLock::try_acquire(&dir)?;
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let target = pinned.join(self.target.file_name().context("Missing login filename")?);
         let check_folder = || Self::check_folder(folder, &dir);
@@ -153,6 +168,7 @@ impl Login {
                 temp.write_all(self.entry.as_bytes())?;
                 temp.as_file().sync_all()?;
                 check_folder()?;
+                self.check_program()?;
                 temp.persist_noclobber(&target)?;
             } else {
                 check_folder()?;
@@ -179,6 +195,25 @@ mod tests {
         let config = root.join(".config");
         fs::create_dir_all(&config)?;
         Ok((dir, Login::new(&root, &config, &program)?))
+    }
+
+    #[test]
+    fn unsafe_program_ancestors_block_enable_but_not_disable() -> Result<()> {
+        let (_temp, login) = fixture()?;
+        let bin = login.executable.parent().unwrap();
+        login.set(true)?;
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o775))?;
+        login.set(false)?;
+        assert!(login.set(true).is_err());
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o755))?;
+        let moved = bin.with_file_name("elsewhere");
+        fs::rename(bin, &moved)?;
+        symlink(&moved, bin)?;
+        assert!(login.set(true).is_err());
+        fs::remove_dir(login.target.parent().unwrap())?;
+        login.set(false)?;
+        assert!(!login.enabled()?);
+        Ok(())
     }
 
     #[test]

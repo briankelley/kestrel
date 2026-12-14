@@ -236,6 +236,11 @@ impl EventBar {
                 return glib::Propagation::Stop;
             };
             let bar = &review.event_bar;
+            if review.scanning.borrow().is_some()
+                || review.clip_list.get() == super::ClipList::Refreshing
+            {
+                return glib::Propagation::Stop;
+            }
             let Some(event) = bar.current() else {
                 return glib::Propagation::Stop;
             };
@@ -480,7 +485,8 @@ impl Timeline {
 
     pub fn motion_target(&self, back: bool, marker: Option<f64>) -> Option<(usize, f64)> {
         let track = self.track.borrow();
-        motion::target(&track.as_ref()?.motion, self.scale.value(), back, marker)
+        let track = track.as_ref()?;
+        motion::target(&track.motion, &track.gaps, self.scale.value(), back, marker)
     }
 
     pub fn duration(&self) -> f64 {

@@ -8,6 +8,15 @@ use kestrel_wall::hours::DAY;
 use kestrel_wall::hours::{includes, minute, time};
 const INITIAL: AlertHours = AlertHours(Some((22 * 60, 7 * 60)));
 
+fn window(start: u16, end: u16, quiet: bool) -> String {
+    let state = if quiet { "Quiet" } else { "Active" };
+    format!(
+        "{state} now · Scheduled {}–{} local. Recording is unaffected.",
+        time(start),
+        time(end)
+    )
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(from = "toml::Value", into = "String")]
 pub(crate) struct AlertHours(Option<(u16, u16)>);
@@ -153,13 +162,7 @@ impl Controls {
                     time(b)
                 )
             }
-            Some((a, b)) => {
-                let status = if quiet { "Quiet" } else { "Active hours" };
-                format!(
-                    "{status} until {}. Recording is unaffected.",
-                    time(if quiet { a } else { b })
-                )
-            }
+            Some((a, b)) => window(a, b, quiet),
         };
         if self.note.text() != text {
             self.note.set_text(&text);
@@ -170,6 +173,20 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fall_back_reports_current_state_and_the_entire_window() {
+        // Local 01:59 can be followed by another 01:00.
+        let hours = AlertHours::parse("01:30", "02:30").unwrap();
+        assert_eq!(
+            window(90, 150, !hours.includes(119)),
+            "Active now · Scheduled 01:30–02:30 local. Recording is unaffected."
+        );
+        assert_eq!(
+            window(90, 150, !hours.includes(60)),
+            "Quiet now · Scheduled 01:30–02:30 local. Recording is unaffected."
+        );
+    }
 
     #[test]
     fn daytime_and_overnight_windows_include_start_and_exclude_end() {

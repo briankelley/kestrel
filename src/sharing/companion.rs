@@ -9,8 +9,9 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::sync::{oneshot, Semaphore};
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -23,7 +24,7 @@ enum State {
 pub(super) struct Companion {
     pub toggle: Button,
     status: Label,
-    child: RefCell<Option<gio::Subprocess>>,
+    shutdown: RefCell<Option<oneshot::Sender<()>>>,
     state: Cell<State>,
     pub(super) installed: Cell<bool>,
 }
@@ -40,24 +41,15 @@ impl Companion {
         Self {
             toggle,
             status,
-            child: RefCell::default(),
+            shutdown: RefCell::default(),
             state: Cell::new(State::Off),
             installed: Cell::new(false),
         }
     }
 
     fn stop(&self) {
-        let child = self.child.borrow();
-        if let Some(child) = child.as_ref() {
-            // EOF asks the server to drain. The OS also closes this end
-            // automatically if the desktop process is killed.
-            if child
-                .stdin_pipe()
-                .is_none_or(|stream| stream.close(gio::Cancellable::NONE).is_err())
-            {
-                child.force_exit();
-            }
-        }
+        // The worker owns both the process and all its I/O.
+        self.shutdown.take();
     }
 }
 
@@ -129,7 +121,87 @@ async fn response(stream: &gio::InputStream) -> Option<Vec<u8>> {
     None
 }
 
+const START_LIMIT: Duration = Duration::from_secs(8);
+type Started = Result<(), &'static str>;
+
+struct Startup {
+    stop: oneshot::Sender<()>,
+    ready: oneshot::Receiver<Started>,
+    exited: oneshot::Receiver<()>,
+}
+
+// GSubprocess and its pipes stay on a private GLib context. A timeout
+// during executable lookup or spawn must never start a late session.
+fn begin(
+    spawn: impl FnOnce() -> Option<gio::Subprocess> + Send + 'static,
+    stamp: [u8; 32],
+) -> Option<Startup> {
+    static SLOT: Semaphore = Semaphore::const_new(1);
+    let slot = SLOT.try_acquire().ok()?;
+    let (stop, mut shutdown) = oneshot::channel();
+    let (report, ready) = oneshot::channel();
+    let (done, exited) = oneshot::channel();
+    let deadline = Instant::now() + START_LIMIT;
+    std::thread::Builder::new()
+        .name("web-launch".into())
+        .spawn(move || {
+            let context = glib::MainContext::new();
+            let _ = context.with_thread_default(|| {
+                let Some(child) = spawn() else {
+                    let _ = report.send(Err("Install kestrel-web beside the viewer"));
+                    return;
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || report.is_closed()
+                    || !matches!(
+                        shutdown.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    )
+                {
+                    child.force_exit();
+                } else {
+                    let running = child.clone();
+                    context.spawn_local(async move {
+                        let _ = shutdown.await;
+                        // EOF requests graceful drain, including on viewer exit.
+                        if running
+                            .stdin_pipe()
+                            .is_none_or(|stream| stream.close(gio::Cancellable::NONE).is_err())
+                        {
+                            running.force_exit();
+                        }
+                    });
+                    let reply = context
+                        .block_on(glib::future_with_timeout(remaining, start(&child, stamp)));
+                    let result = match reply.as_ref().ok().and_then(|s| s.as_deref()) {
+                        Some(READY) => Ok(()),
+                        Some(b"PORT_BUSY") => Err("Port 8976 already in use"),
+                        Some(b"PROFILE_CHANGED") => Err("Refresh accounts or reopen the viewer."),
+                        _ => Err("Start failed. Check accounts and setup."),
+                    };
+                    if report.send(result).is_err() || result.is_err() {
+                        child.force_exit();
+                    }
+                }
+                let _ = context.block_on(child.wait_future());
+            });
+            drop(slot);
+            let _ = done.send(());
+        })
+        .ok()?;
+    Some(Startup {
+        stop,
+        ready,
+        exited,
+    })
+}
+
 impl Sharing {
+    pub(crate) fn stop_web(&self) {
+        self.web.stop();
+    }
+
     pub(super) fn sync_web(&self) {
         let server = &self.web;
         let (caption, enabled, hint) = match server.state.get() {
@@ -212,38 +284,44 @@ impl Sharing {
             self.web_state(State::Off, "Check camera settings");
             return;
         };
-        let Some(child) = launch(&self.path) else {
-            self.web_state(State::Off, "Install kestrel-web beside the viewer");
+        self.web_state(State::Starting, "");
+        let path = self.path.clone();
+        let Some(Startup {
+            stop,
+            ready,
+            exited,
+        }) = begin(move || launch(&path), stamp)
+        else {
+            self.web_state(State::Off, "Previous start still finishing. Try again.");
             return;
         };
-        self.web.child.replace(Some(child.clone()));
-        self.web_state(State::Starting, "");
+        self.web.shutdown.replace(Some(stop));
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
-            let result =
-                glib::future_with_timeout(Duration::from_secs(8), start(&child, stamp)).await;
-            let problem = match result.as_ref().ok().and_then(|s| s.as_deref()) {
-                Some(READY) => {
-                    if let Some(panel) = weak.upgrade() {
-                        panel.web_state(State::Running, "http://127.0.0.1:8976/");
-                    }
-                    None
-                }
-                Some(b"PORT_BUSY") => Some("Port 8976 already in use"),
-                Some(b"PROFILE_CHANGED") => Some("Refresh accounts or reopen the viewer."),
-                _ => Some("Start failed. Check accounts and setup."),
-            };
-            if problem.is_some() {
-                child.force_exit();
-            }
-            let _ = child.wait_future().await;
+            let result = glib::future_with_timeout(START_LIMIT, ready).await;
             if let Some(panel) = weak.upgrade() {
-                panel.web.child.take();
+                if panel.web.shutdown.borrow().is_none() {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Ok(()))) => panel.web_state(State::Running, "http://127.0.0.1:8976/"),
+                    other => {
+                        let message = match other {
+                            Ok(Ok(Err(message))) => message,
+                            Err(_) => "Start timed out. Try again.",
+                            _ => "Could not start the browser companion.",
+                        };
+                        panel.web.stop();
+                        panel.web_state(State::Off, message);
+                        return;
+                    }
+                }
+            }
+            let _ = exited.await;
+            if let Some(panel) = weak.upgrade() {
+                panel.web.stop();
                 let stopped = panel.web.state.get() == State::Stopping;
-                panel.web_state(
-                    State::Off,
-                    problem.unwrap_or(if stopped { "" } else { "Companion exited" }),
-                );
+                panel.web_state(State::Off, if stopped { "" } else { "Companion exited" });
             }
         });
     }
@@ -252,6 +330,58 @@ impl Sharing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_launch_keeps_the_ui_free_and_a_single_worker() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let startup = begin(
+            move || {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                None
+            },
+            [0; 32],
+        )
+        .unwrap();
+        let context = glib::MainContext::new();
+        context.block_on(glib::timeout_future(Duration::from_millis(5)));
+        assert!(begin(|| None, [0; 32]).is_none());
+        drop(startup.ready);
+        release.send(()).unwrap();
+        context.block_on(startup.exited).unwrap();
+        // Quit may start a nested export cleanup loop before spawn
+        // returns. The still-live UI receiver must not start a session.
+        let (release, wait) = std::sync::mpsc::channel();
+        let canceled = begin(
+            move || {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                gio::Subprocess::newv(
+                    &["/usr/bin/cat".as_ref()],
+                    gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE,
+                )
+                .ok()
+            },
+            [b'x'; 32],
+        )
+        .unwrap();
+        drop(canceled.stop);
+        release.send(()).unwrap();
+        context.block_on(canceled.exited).unwrap();
+        assert!(context.block_on(canceled.ready).is_err());
+        // Verify a real local child is reaped after a failed handshake.
+        let failed = begin(
+            || {
+                gio::Subprocess::newv(
+                    &["/usr/bin/false".as_ref()],
+                    gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE,
+                )
+                .ok()
+            },
+            [0; 32],
+        )
+        .unwrap();
+        assert!(context.block_on(failed.ready).unwrap().is_err());
+        context.block_on(failed.exited).unwrap();
+    }
 
     #[test]
     fn companion_requires_a_delimiter_within_the_response_limit() {

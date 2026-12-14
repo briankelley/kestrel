@@ -19,16 +19,48 @@ pub(super) struct Alert {
 #[derive(Clone, Copy, Default)]
 struct Observation {
     time: u64,
-    accepted: bool,
+    tick: Option<u64>,
+    lit_until: Option<Instant>,
+}
+
+// Both processes use the same Linux monotonic clock. Keep the original
+// boundary for older recorders whose Unix timestamps are ambiguous after
+// a backward step. Modern reports can establish that a hit was truly new.
+#[derive(Clone, Copy)]
+pub(super) struct Boundary {
+    original: u64,
+    through: u64,
+    tick: u64,
+}
+
+impl Boundary {
+    pub(super) fn new(now: u64) -> Self {
+        Self {
+            original: now,
+            through: now,
+            tick: glib::monotonic_time() as u64,
+        }
+    }
+
+    pub(super) fn observe_clock(&mut self, now: u64) {
+        self.through = self.through.min(now);
+    }
+
+    pub(super) fn allows(self, at: u64, tick: Option<u64>) -> bool {
+        match tick {
+            Some(tick) => tick > self.tick && at > self.through,
+            None => at > self.original,
+        }
+    }
 }
 
 pub(super) struct History {
     seen: Vec<Observation>,
-    enabled_after: Vec<Option<u64>>,
+    enabled_after: Vec<Option<Boundary>>,
     pub entries: VecDeque<Alert>,
     pub generation: u64,
     until: Option<Instant>,
-    muted_through: Option<u64>,
+    muted_through: Option<Boundary>,
 }
 
 impl History {
@@ -47,7 +79,7 @@ impl History {
         if self.remaining(clock, now).is_zero() {
             self.until = Some(clock + SNOOZE);
             for observed in &mut self.seen {
-                observed.accepted = false;
+                observed.lit_until = None;
             }
         } else {
             self.resume(now);
@@ -58,7 +90,7 @@ impl History {
         self.until = None;
         // Recorder timestamps only resolve to seconds. Suppress partial
         // seconds too, including a first delayed snapshot on reconnect.
-        self.muted_through = Some(now);
+        self.muted_through = Some(Boundary::new(now));
     }
 
     pub fn remaining(&mut self, clock: Instant, now: u64) -> Duration {
@@ -72,39 +104,85 @@ impl History {
         // the cutoff through that second, then accept genuinely new hits.
         // Never discard the boundary based on age alone. The recorder
         // can send a retained hit after a later wall-clock rollback.
-        self.muted_through = self.muted_through.map(|end| end.min(now));
+        if let Some(boundary) = &mut self.muted_through {
+            boundary.observe_clock(now);
+        }
         Duration::ZERO
     }
 
     pub fn alert_changed(&mut self, camera: usize, now: u64) {
-        self.seen[camera].accepted = false;
-        self.enabled_after[camera] = Some(now);
+        self.seen[camera].lit_until = None;
+        self.enabled_after[camera] = Some(Boundary::new(now));
+    }
+
+    pub fn schedule_changed(
+        &mut self,
+        previous: super::AlertHours,
+        current: super::AlertHours,
+        now: u64,
+    ) {
+        // A regular scheduled start remains inclusive. An edit that opens
+        // a quiet window suppresses delayed reports through the edit second.
+        if previous != current && !previous.allows(now) && current.allows(now) {
+            self.muted_through = Some(Boundary::new(now));
+        }
+    }
+
+    #[cfg(test)]
+    fn observe(&mut self, camera: usize, at: Option<u64>, now: u64, enabled: bool) -> bool {
+        self.observe_report(camera, at, now, enabled, None, Instant::now())
     }
 
     // Both the bell and the list use this decision. Consume muted, disabled
     // and out-of-hours hits so a setting change cannot replay them later.
-    pub fn observe(&mut self, camera: usize, at: Option<u64>, now: u64, enabled: bool) -> bool {
+    pub fn observe_report(
+        &mut self,
+        camera: usize,
+        at: Option<u64>,
+        now: u64,
+        enabled: bool,
+        tick: Option<u64>,
+        clock: Instant,
+    ) -> bool {
         let cutoff = &mut self.enabled_after[camera];
-        *cutoff = cutoff.map(|time| time.min(now));
-        let Some(at) = at.filter(|&at| at <= now && now - at < HIGHLIGHT) else {
+        if let Some(boundary) = cutoff {
+            boundary.observe_clock(now);
+        }
+        let seen = &mut self.seen[camera];
+        seen.lit_until = seen.lit_until.filter(|&end| clock < end);
+        let Some(at) = at else { return false };
+        let Some(age) = now.checked_sub(at) else {
             return false;
         };
-        let seen = &mut self.seen[camera];
-        let accept = enabled
-            && cutoff.is_none_or(|t| at > t)
-            && self.until.is_none()
-            && self.muted_through.is_none_or(|t| at > t);
-        if at == seen.time {
-            seen.accepted &= accept;
-            return seen.accepted;
-        }
-        if at < seen.time && seen.time <= now {
+        let tick = tick.filter(|&t| t != 0);
+        let order = tick.zip(seen.tick).map(|(a, b)| a.cmp(&b));
+        if order.is_some_and(|o| o.is_lt()) {
             return false;
         }
-        let continuous = seen.accepted && at >= seen.time && at - seen.time < HIGHLIGHT;
+        if age >= HIGHLIGHT {
+            if at == seen.time {
+                seen.lit_until = None;
+            }
+            return false;
+        }
+        let accept = enabled
+            && cutoff.is_none_or(|b| b.allows(at, tick))
+            && self.until.is_none()
+            && self.muted_through.is_none_or(|b| b.allows(at, tick));
+        let newer = order.is_some_and(|o| o.is_gt());
+        if at == seen.time && (!newer || seen.lit_until.is_some()) {
+            seen.lit_until = seen.lit_until.filter(|_| accept);
+            seen.tick = tick.or(seen.tick);
+            return seen.lit_until.is_some();
+        }
+        if !newer && at < seen.time && seen.time <= now {
+            return false;
+        }
+        let continuous = seen.lit_until.is_some() && at >= seen.time && at - seen.time < HIGHLIGHT;
         *seen = Observation {
             time: at,
-            accepted: accept,
+            tick,
+            lit_until: accept.then(|| clock + Duration::from_secs(HIGHLIGHT - age)),
         };
         if accept {
             let previous = continuous
@@ -152,7 +230,7 @@ mod tests {
         assert!(!h.observe(0, Some(35), 33, true));
         assert!(!h.observe(0, Some(32), 40, true));
         h.entries.clear();
-        assert!(h.observe(0, Some(32), 33, true));
+        assert!(!h.observe(0, Some(32), 33, true));
         assert!(h.entries.is_empty());
         assert!(h.observe(0, Some(33), 33, true));
         assert_eq!(h.entries[0].start, 33);
@@ -183,7 +261,8 @@ mod tests {
             assert!(h.remaining(start + Duration::from_secs(66), now).is_zero());
             assert!(!h.observe(0, Some(now - 4), now, true));
             assert!(!h.observe(0, Some(now), now, true));
-            assert!(h.observe(0, Some(now + 1), now + 1, true));
+            let mark = h.muted_through.unwrap().tick + 1;
+            assert!(h.observe_report(0, Some(now + 1), now + 1, true, Some(mark), Instant::now()));
             assert_eq!(h.entries.len(), 1);
         }
     }
@@ -210,7 +289,58 @@ mod tests {
         assert!(h.observe(0, Some(111), 111, true));
         h.alert_changed(0, 120);
         assert!(!h.observe(0, Some(50), 50, true));
-        assert!(h.observe(0, Some(51), 51, true));
+        let mark = h.enabled_after[0].unwrap().tick + 1;
+        assert!(h.observe_report(0, Some(51), 51, true, Some(mark), Instant::now()));
+    }
+
+    #[test]
+    fn clock_rollback_requires_a_new_hit_for_enable_and_resume() {
+        for quiet in [false, true] {
+            let mut h = History::new(1);
+            let clock = Instant::now();
+            let mark = if quiet {
+                h.toggle(clock, 115);
+                h.toggle(clock, 120);
+                h.muted_through.unwrap().tick
+            } else {
+                h.alert_changed(0, 120);
+                h.enabled_after[0].unwrap().tick
+            };
+            h.remaining(clock, 118);
+            assert!(!h.observe_report(0, None, 118, true, None, clock));
+            assert!(!h.observe_report(0, Some(119), 119, true, Some(mark - 1), clock));
+            assert!(!h.observe_report(0, Some(119), 119, true, None, clock));
+            assert!(h.entries.is_empty());
+            // A real hit in the same corrected Unix second is distinguishable.
+            assert!(h.observe_report(0, Some(119), 119, true, Some(mark + 1), clock));
+            assert_eq!(h.generation, 1);
+            assert!(!h.observe_report(0, Some(120), 120, true, Some(mark - 1), clock));
+            assert_eq!(h.generation, 1);
+        }
+    }
+
+    #[test]
+    fn delayed_highlight_expires_once_even_if_the_clock_moves_back() {
+        let mut h = History::new(1);
+        let start = Instant::now();
+        let mut observe = |at, now, elapsed| {
+            h.observe_report(
+                0,
+                Some(at),
+                now,
+                true,
+                Some(at),
+                start + Duration::from_secs(elapsed),
+            )
+        };
+        assert!(observe(100, 106, 0));
+        assert!(observe(100, 104, 1));
+        assert!(!observe(100, 104, 2));
+        assert!(!observe(100, 104, 3));
+        assert!(observe(104, 104, 3));
+        assert!(!observe(104, 112, 4));
+        assert!(!observe(104, 105, 5));
+        assert_eq!(h.generation, 2);
     }
 
     #[test]

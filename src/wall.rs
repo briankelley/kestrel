@@ -264,7 +264,7 @@ impl Wall {
                     let tiles = app.tiles.borrow();
                     let feed = tiles[i].feed.as_ref()?;
                     (!app.arranging() && !app.editing() && feed.current_zoom().scale() > 1.)
-                        .then(|| feed.widget.clone())
+                        .then(|| feed.pan_target())
                 },
                 move |button| {
                     let Some(app) = click.upgrade() else { return };

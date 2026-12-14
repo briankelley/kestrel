@@ -105,7 +105,25 @@ impl KeyOutput {
         Ok(PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd())).join(file))
     }
 
-    fn active(&self, config: &Path, original: &Config) -> bool {
+    fn confirmation(
+        &self,
+        config: &Path,
+        original: &Config,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        let config = config.to_owned();
+        let original = original.clone();
+        let path = self.path.clone();
+        let directory = self.directory.try_clone();
+        move || {
+            let Ok(directory) = directory else {
+                return false;
+            };
+            active_config(&config, &original).is_ok_and(|cfg| cfg == original)
+                && Self { directory, path }.active()
+        }
+    }
+
+    fn active(&self) -> bool {
         let Some(dir) = self.path.parent() else {
             return false;
         };
@@ -116,7 +134,6 @@ impl KeyOutput {
             && now.mode() & 0o077 == 0
             && now.uid() == nix::unistd::Uid::effective().as_raw()
             && (before.dev(), before.ino()) == (now.dev(), now.ino())
-            && active_config(config, original).is_ok_and(|cfg| &cfg == original)
     }
 }
 
@@ -197,7 +214,9 @@ fn run(config: &Path, cfg: &Config, action: Action) -> std::result::Result<Outco
 }
 
 fn publication_error(error: &anyhow::Error, path: &Path, fallback: &str) -> String {
-    if error.is::<accounts::UnconfirmedKey>() {
+    if error.is::<accounts::UnconfirmedGrant>() {
+        format!("Could not confirm account permissions. Keep the previous key and {}. Refresh accounts before retrying.",path.display())
+    } else if error.is::<accounts::UnconfirmedKey>() {
         format!(
             "Account unchanged. Check the unused key at {} before retrying.",
             path.display()
@@ -232,7 +251,7 @@ pub(super) fn run_with_receipt(
                 &name,
                 &output.pinned()?,
                 &rights,
-                || output.active(config, &disk),
+                output.confirmation(config, &disk),
             )
             .map_err(|error|publication_error(&error,&output.path,"Could not create the account. Refresh and check the key folder before retrying."))?;
             Receipt::Created(output.path, change, published)
@@ -240,7 +259,7 @@ pub(super) fn run_with_receipt(
         Action::Update { account, rights } => {
             let disk = disk()?;
             let output = key_path(config, &disk, &account.username)?;
-            let (change, published) = accounts::update_checked_if_current(&disk, &dir, &account, &output.pinned()?, &rights, || output.active(config, &disk))
+            let (change, published) = accounts::update_checked_if_current(&disk, &dir, &account, &output.pinned()?, &rights, output.confirmation(config, &disk))
                 .map_err(|error| publication_error(&error,&output.path,"Could not save permissions. Refresh and check the account and key folder before retrying."))?;
             Receipt::Updated(output.path, change, published)
         }
@@ -409,7 +428,7 @@ mod tests {
                 "viewer",
                 &out.pinned().unwrap(),
                 &["door".into(), String::new(), String::new()],
-                || out.active(&path, &cfg),
+                out.confirmation(&path, &cfg),
             )
         };
         let old = temp.path().join("old");

@@ -243,8 +243,10 @@ impl Day {
         self.detail.set_text("Reading the recording index…");
         let cameras: Vec<_> = review.cfg.camera.iter().map(|c| c.id.clone()).collect();
         let weak = Rc::downgrade(self);
-        self.reader.request_active(
+        self.reader.request_private(
             index,
+            &review.cfg,
+            std::time::Duration::from_secs(10),
             move |db, active| db.recording_day(&cameras, &day, active),
             move |data| {
                 if let Some(s) = weak.upgrade() {

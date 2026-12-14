@@ -317,7 +317,8 @@ fn saving_releases_the_folder_lock_even_with_the_editor_still_open() -> Result<(
     let first = Profile::read(&file)?;
     first.save(&[simple()], &Login::default())?;
     let lock = File::open(temp.path())?;
-    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let guard = crate::desktop_io::DirectoryLock::try_acquire(&lock)?;
+    let _inherited = lock.try_clone()?;
     let second = Profile::read(&file)?;
     let folder = second.folder.as_ref().unwrap();
     let attempt = || {
@@ -330,6 +331,7 @@ fn saving_releases_the_folder_lock_even_with_the_editor_still_open() -> Result<(
         .unwrap()
         .to_string()
         .contains("Someone else"));
+    drop(guard);
     drop(lock);
     assert!(attempt()
         .err()
@@ -361,6 +363,28 @@ fn a_restore_during_the_final_profile_sync_prevents_confirmation() -> Result<()>
             File::create(&path)?.set_permissions(fs::Permissions::from_mode(0o600))
         });
         assert!(matches!(result, Saved::NotSynced));
+    }
+    Ok(())
+}
+
+#[test]
+fn first_open_requires_the_saved_name_inode_and_contents() -> Result<()> {
+    for replace in [true, false] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("new.toml");
+        let profile = Profile::read(&path)?;
+        assert!(profile.save(&[simple()], &Login::default())? == Saved::Done);
+        let (_, opened) = profile.confirmed_live(&path)?;
+        assert_eq!(opened.camera[0].name, "Driveway · 1");
+        if replace {
+            let other = root.path().join("other");
+            fs::copy(&path, &other)?;
+            fs::rename(other, &path)?;
+        } else {
+            let original = fs::read_to_string(&path)?;
+            fs::write(&path, original.replace("Driveway", "Elsewhere"))?;
+        }
+        assert!(profile.confirmed_live(&path).is_err());
     }
     Ok(())
 }

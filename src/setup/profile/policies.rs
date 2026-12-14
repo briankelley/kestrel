@@ -113,7 +113,9 @@ impl Profile {
             data.len() as u64 <= MAX_BYTES && Config::parse(&data)? == expected,
             "Could not verify camera recording settings. Nothing saved."
         );
-        folder.replace(&self.path, &self.original, &data, || Ok(()))
+        folder
+            .replace(&self.path, &self.original, &data, || Ok(()))
+            .map(|(saved, _)| saved)
     }
 }
 

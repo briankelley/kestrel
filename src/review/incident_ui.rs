@@ -701,7 +701,7 @@ impl Dialog {
         self.open.set_sensitive(false);
         let weak = Rc::downgrade(self);
         glib::MainContext::ref_thread_default().spawn_local(async move {
-            let valid = path.verify_location(|| {
+            let checked = path.verify_location(|| {
                 if let Some(ui) = weak.upgrade() {
                     if ui.saved.borrow().as_ref() == Some(&path) {
                         ui.message("The folder check is taking longer than expected. Check the destination.", true);
@@ -713,11 +713,8 @@ impl Dialog {
                 return;
             }
             dialog.open.set_sensitive(true);
-            if !valid {
-                dialog.message(
-                    "Could not verify the saved incident folder. Check the destination.",
-                    true,
-                );
+            if let Err(message) = checked {
+                dialog.message(message, true);
                 return;
             }
             dialog.launch(&path);

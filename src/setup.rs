@@ -661,7 +661,10 @@ pub(crate) fn note(parent: Option<&Window>, message: &str) {
     dialog.close();
 }
 
-pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+fn opening<T: Send + 'static>(
+    parent: Option<&Window>,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Option<anyhow::Result<T>> {
     let dialog = Dialog::new();
     dialog.set_title("Kestrel · Opening profile");
     dialog.set_transient_for(parent);
@@ -687,10 +690,17 @@ pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) 
         }
         glib::Propagation::Proceed
     });
+    dialog.show_all();
+    let result = check(&dialog, work);
+    dialog.hide();
+    dialog.close();
+    result
+}
+
+pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
     let path = path.to_owned();
     let loaded = loaded.map(Path::to_owned);
-    dialog.show_all();
-    let result = check(&dialog, move || {
+    let result = opening(parent, move || {
         let profile = Profile::read(&path)?;
         if let Some(loaded) = loaded {
             anyhow::ensure!(
@@ -700,8 +710,6 @@ pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) 
         }
         Ok(profile)
     });
-    dialog.hide();
-    dialog.close();
     match result? {
         Ok(profile) => Some(profile),
         Err(error) => {
@@ -736,19 +744,20 @@ pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, secti
     }
 }
 
-fn edit(profile: Profile, parent: Option<&Window>) -> bool {
+fn edit(profile: Profile, parent: Option<&Window>) -> Option<Arc<Profile>> {
     let new = profile.is_new();
-    match editor(Arc::new(profile), parent) {
-        Some(Saved::Done) if new => true,
+    let profile = Arc::new(profile);
+    match editor(profile.clone(), parent) {
+        Some(Saved::Done) if new => Some(profile),
         Some(Saved::Done) => {
             note(parent,"Profile saved. Close and reopen the viewer to see the changes. The recorder and web companion will use them on their next start.");
-            false
+            None
         }
         Some(Saved::NotSynced) => {
             note(parent,"The profile was saved, but the disk couldn’t confirm the write. Check your camera file before opening it.");
-            false
+            None
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -777,28 +786,54 @@ pub fn start(
     if matches!(launch, Launch::Existing) {
         return Ok(None);
     }
-    if edit_path.is_none()
-        && path
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    {
-        let Some(profile) = read(path, None, None) else {
-            return Ok(None);
-        };
-        if profile.is_new() {
-            new = Some(profile);
-        }
-    }
-    if new.is_some_and(|profile| !edit(profile, None)) {
-        return Ok(None);
-    }
-    let (path, cfg) = profile::load_live(path).inspect_err(|error| {
+    let open = |saved: Option<Arc<Profile>>| {
+        let path = path.to_owned();
+        opening(None, move || {
+            if let Some(profile) = saved {
+                return profile.confirmed_live(&path).map(Some);
+            }
+            if path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            profile::load_live(&path).map(Some)
+        })
+    };
+    let explain = |error: &anyhow::Error| {
         let title = if default_live {
             "Couldn’t open the default camera file (kestrel/cameras.toml)."
         } else {
             "Couldn’t open the camera file."
         };
         note(None, &format!("{title}\n\n{error}"));
-    })?;
-    Ok(Some((launch, path, cfg)))
+    };
+    let profile = if let Some(profile) = new {
+        profile
+    } else {
+        let Some(result) = open(None) else {
+            return Ok(None);
+        };
+        if let Some((path, cfg)) = result.inspect_err(explain)? {
+            return Ok(Some((launch, path, cfg)));
+        }
+        let Some(profile) = read(path, None, None) else {
+            return Ok(None);
+        };
+        if !profile.is_new() {
+            note(None, "A profile appeared during setup. Reopen the viewer.");
+            return Ok(None);
+        }
+        profile
+    };
+    let Some(saved) = edit(profile, None) else {
+        return Ok(None);
+    };
+    let Some(result) = open(Some(saved)) else {
+        return Ok(None);
+    };
+    Ok(result
+        .inspect_err(explain)?
+        .map(|(path, cfg)| (launch, path, cfg)))
 }

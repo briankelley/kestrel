@@ -506,6 +506,7 @@ fn main() -> anyhow::Result<()> {
     let rev = review.clone();
     let trial = replay.clone();
     let status = monitor.clone();
+    let local_web = sharing.clone();
     let account_changes = sharing.clone();
     window.connect_key_press_event(move |win, e| {
         use gdk::keys::constants as key;
@@ -558,6 +559,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             if m.visible() {
+                if k == key::F11 {
+                    m.close();
+                    drop(m);
+                    toggle();
+                    return glib::Propagation::Stop;
+                }
                 if k == key::Escape {
                     m.close();
                     return glib::Propagation::Stop;
@@ -652,19 +659,24 @@ fn main() -> anyhow::Result<()> {
     window.maximize();
     window.show_all();
     wall.select(None);
-    let mut preferences = None;
+    let settings = Rc::new(RefCell::new(None));
+    let initial_warning = Rc::new(Cell::new(false));
     if default_profile {
-        match wall::Preferences::restore(
+        let target = settings.clone();
+        let failed = initial_warning.clone();
+        wall::Preferences::restore(
             default_path.with_file_name("view.toml"),
-            &wall,
-            motion.then(|| monitor.borrow()).as_deref(),
+            wall.clone(),
+            motion.then(|| monitor.clone()),
             samples,
-        ) {
-            Ok(settings) => preferences = settings,
-            Err(_) => unsaved.show(),
-        }
+            move |result| match result {
+                Ok(settings) => {
+                    target.replace(settings);
+                }
+                Err(_) => failed.set(true),
+            },
+        );
     }
-    let settings = Rc::new(RefCell::new(preferences));
     let on_close = copies.clone();
     let closing = session.clone();
     let close_settings = settings.clone();
@@ -698,7 +710,6 @@ fn main() -> anyhow::Result<()> {
     let mut last_health = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(2))
         .unwrap_or_else(std::time::Instant::now);
-    let initial_warning = unsaved.is_visible();
     let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
     let status = monitor.clone();
@@ -713,7 +724,7 @@ fn main() -> anyhow::Result<()> {
         }
         if last_check.elapsed() >= std::time::Duration::from_millis(400) {
             last_check = std::time::Instant::now();
-            let view_warning = initial_warning
+            let view_warning = initial_warning.get()
                 || autosave
                     .borrow_mut()
                     .as_mut()
@@ -748,6 +759,11 @@ fn main() -> anyhow::Result<()> {
     });
     session.run();
     heartbeat.remove();
+    // The cleanup dialog can dispatch GTK events long after the wall
+    // closes. End any browser session before waiting for the disk.
+    if let Some(panel) = local_web {
+        panel.stop_web();
+    }
     window.hide();
     review.leave();
     library.leave();

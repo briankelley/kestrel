@@ -123,20 +123,27 @@ impl Alerts {
         now: u64,
         enabled: bool,
         selected: &gtk::CheckButton,
+        timing: (Option<u64>, std::time::Instant),
     ) -> bool {
         let mut history = self.history.borrow_mut();
         let before = history.generation;
-        let lit = history.observe(camera, at, now, enabled);
+        let lit = history.observe_report(camera, at, now, enabled, timing.0, timing.1);
         if history.generation != before {
             let hit = history.entries[0];
             let weak = Rc::downgrade(self);
-            self.desktop.motion(camera, hit.last, selected, move || {
-                if let Some(alerts) = weak.upgrade() {
-                    if let Some(open) = alerts.open.get() {
-                        open(camera, hit.last as i64);
+            self.desktop.motion(
+                camera,
+                hit.last,
+                timing.0.filter(|&t| t != 0),
+                selected,
+                move || {
+                    if let Some(alerts) = weak.upgrade() {
+                        if let Some(open) = alerts.open.get() {
+                            open(camera, hit.last as i64);
+                        }
                     }
-                }
-            });
+                },
+            );
         }
         lit
     }
@@ -206,6 +213,17 @@ impl Alerts {
             self.list.add(&line);
         }
         self.list.show_all();
+    }
+
+    pub(super) fn schedule_changed(
+        &self,
+        previous: super::AlertHours,
+        current: super::AlertHours,
+        now: u64,
+    ) {
+        self.history
+            .borrow_mut()
+            .schedule_changed(previous, current, now);
     }
 
     pub fn tick(self: &Rc<Self>, now: u64) -> bool {

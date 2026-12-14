@@ -1,5 +1,6 @@
 //! Optional, viewer-only desktop notices. Never send camera names, source
 //! details or images to the notification daemon, even for click-to-review.
+use super::history::Boundary;
 use crate::widgets::*;
 use gtk::{gio, prelude::*, Button, CheckButton, ComboBoxText, Label};
 use std::{
@@ -109,6 +110,7 @@ impl Delivery {
 struct Motion {
     camera: usize,
     at: u64,
+    tick: Option<u64>,
     selected: glib::WeakRef<CheckButton>,
     review: Box<dyn Fn()>,
 }
@@ -126,7 +128,7 @@ pub(super) struct Desktop {
     test: Button,
     note: Label,
     quiet: Cell<bool>,
-    since: Cell<Option<u64>>,
+    since: Cell<Option<Boundary>>,
     testing: Cell<bool>,
     delivery: RefCell<Vec<Delivery>>,
 }
@@ -174,7 +176,7 @@ impl Desktop {
         let weak = Rc::downgrade(&panel);
         panel.enabled.connect_toggled(move |_| {
             if let Some(panel) = weak.upgrade() {
-                panel.since.set(Some(super::now()));
+                panel.since.set(Some(Boundary::new(super::now())));
                 panel.note.set_text(NOTE);
                 panel.update();
             }
@@ -211,12 +213,11 @@ impl Desktop {
     }
 
     pub fn tick(&self, now: u64, quiet: bool) {
-        // Do not replay activity from before desktop opt-in. Forget the
-        // cutoff after the recorder highlight period, even on a clock step.
-        if let Some(since) = self.since.get() {
-            let cutoff = since.min(now);
-            self.since
-                .set((now - cutoff < super::history::HIGHLIGHT).then_some(cutoff));
+        // A recorder can retain a hit long after it leaves the wall.
+        // Keep the opt-in boundary even across a backward clock step.
+        if let Some(mut since) = self.since.get() {
+            since.observe_clock(now);
+            self.since.set(Some(since));
         }
         if self.quiet.replace(quiet) != quiet {
             self.update();
@@ -241,18 +242,20 @@ impl Desktop {
         self: &Rc<Self>,
         camera: usize,
         at: u64,
+        tick: Option<u64>,
         selected: &CheckButton,
         review: impl Fn() + 'static,
     ) {
         let options = self.options();
         if options.enabled
             && !self.quiet.get()
-            && self.since.get().is_none_or(|since| at > since)
+            && self.since.get().is_none_or(|since| since.allows(at, tick))
             && self.delivery.borrow_mut()[camera].reserve(Instant::now(), options.repeat_seconds)
         {
             self.send(Some(Motion {
                 camera,
                 at,
+                tick,
                 selected: selected.downgrade(),
                 review: Box::new(review),
             }));
@@ -318,7 +321,11 @@ impl Desktop {
             || self.quiet.get()
             || crate::desktop_io::closing()
             || motion.as_ref().is_some_and(|m| {
-                !m.selected() || self.since.get().is_some_and(|since| m.at <= since)
+                !m.selected()
+                    || self
+                        .since
+                        .get()
+                        .is_some_and(|since| !since.allows(m.at, m.tick))
             })
         {
             return None;
@@ -438,6 +445,18 @@ fn message(sound: bool, test: bool) -> glib::Variant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_opt_in_rejects_an_old_hit_after_clock_rollback() {
+        let old = glib::monotonic_time() as u64;
+        let mut since = Boundary::new(120);
+        since.observe_clock(180);
+        since.observe_clock(118);
+        assert!(!since.allows(119, Some(old)));
+        assert!(!since.allows(119, None));
+        assert!(since.allows(119, Some(glib::monotonic_time() as u64 + 1)));
+        assert!(since.allows(121, None));
+    }
 
     #[test]
     fn repeat_limit_is_per_camera_and_does_not_extend_on_a_suppressed_hit() {
