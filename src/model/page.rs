@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 // One extra index row distinguishes a complete search from an exhausted
 // budget. Never turn an unexamined tail into a gap or a paging boundary.
-const MAX_CANDIDATES: usize = 1024;
+pub(super) const MAX_CANDIDATES: usize = 1024;
+pub(super) const MAX_IMPORTED_TEXT: usize = 8 * 1024 * 1024;
 const EXHAUSTED: &str = "Too many unavailable recordings in this search";
 
 pub(super) fn deadline() -> Instant {
@@ -27,6 +28,10 @@ pub(super) fn limit_query_work(db: &mut rusqlite::Connection, end: Instant) -> R
 pub struct EventKey {
     pub start: f64,
     pub id: Option<String>,
+    /// Imported end and label are kept only inside a session cursor.
+    /// Inline keys from older clients do not contain these fields.
+    #[serde(skip)]
+    pub details: Option<(f64, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row: Option<i64>,
 }
@@ -36,6 +41,7 @@ impl From<&Event> for EventKey {
         Self {
             start: event.exact_start,
             id: event.id.clone(),
+            details: Some((event.exact_end, event.label.clone())),
             row: event.row,
         }
     }
@@ -47,6 +53,7 @@ impl From<Moment> for EventKey {
             start: at.0,
             row: None,
             id: None,
+            details: None,
         }
     }
 }
@@ -91,14 +98,20 @@ impl EventPage {
                     "DESC",
                 )
             }
-            Self::Older(_) | Self::Newer(_) => {
+            Self::Older(key) | Self::Newer(key) => {
                 let (op, direction) = if matches!(self, Self::Newer(_)) {
                     (">", "ASC")
                 } else {
                     ("<", "DESC")
                 };
                 // Match SQLite's NULL-first ascending order for imported IDs.
-                let predicate = if imported {
+                let predicate = if imported && key.details.is_some() {
+                    format!(
+                        "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,
+                              end_time,label COLLATE BINARY,position) {op}
+                             (:start,:tie IS NOT NULL,COALESCE(:tie,''),:end,:label,COALESCE(:row,1))"
+                    )
+                } else if imported {
                     format!(
                         "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,position) {op}
                              (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
@@ -325,7 +338,18 @@ impl Archive {
         } else {
             ""
         };
+        // Match nearestClip in the browser. At a tie a native event
+        // displays its clips earliest first. A clip ending at the target
+        // seeks 100 ms back, so an adjacent clip wins at the exact cut.
+        let jump = self.motion_listing && at.is_some() && !matches!(detail, PageDetail::Follow(_));
         let order = match at {
+            Some(when) if jump => {
+                args.push(when.0.into());
+                "CASE WHEN r.start_time>:at THEN r.start_time-:at
+                      WHEN r.end_time>:at THEN 0
+                      ELSE ABS(:at-(r.start_time+MAX(0,r.end_time-r.start_time-0.1))) END,
+                 w.first DESC,r.start_time,r.path"
+            }
             Some(when) => {
                 args.push(when.0.into());
                 "MAX(0,r.start_time-:at,:at-r.end_time),r.end_time<=:at,r.start_time DESC,w.pos,r.path"
@@ -377,6 +401,13 @@ impl Archive {
             if let Some(clip) =
                 self.checked_media(cam, journal, self.motion_listing, row, with_marks)?
             {
+                // Verify only the winning Jump candidate. Skip a failed
+                // seal before it can consume an event or clip slot. Other
+                // clips are checked on demand when playback opens them.
+                if jump && clips.is_empty() && self.open_clip_active(&clip, &active).is_err() {
+                    ensure!(active(), "Archive scan canceled");
+                    continue;
+                }
                 if !included[index] {
                     count += 1;
                     included[index] = true;
