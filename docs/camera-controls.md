@@ -30,7 +30,7 @@ The preview shows what the camera currently sends. Moving controls only changes 
 
 Kestrel checks the serial number just before sending the page and includes an HTTP `If-Match` condition when the camera supplies a usable strong ETag. Firmware can omit or ignore this condition. The device serial check and the write are separate requests. Replacing or reassigning the device between them can direct the change to the replacement. If you cannot keep the device and editor stable, cancel the change.
 
-Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. A timeout or a failed verification can mean the new values took effect. **Reload** and inspect them before trying again. Kestrel never automatically retries or rolls back a write.
+Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. Kestrel can verify a value even if the camera no longer offers it for editing. For example, a camera may report H265 after you select H.265. A timeout or a failed verification can mean the new values took effect. **Reload** and inspect them before trying again. Kestrel never automatically retries or rolls back a write.
 
 **Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
 
