@@ -117,7 +117,8 @@ fn main() -> anyhow::Result<()> {
     let interactive = default_live || options.setup;
     let (launch, path, cfg) = if interactive {
         desktop()?;
-        let Some(start) = setup::start(&launch_path, options.setup, default_live)? else {
+        let edit_path = options.setup.then_some(options.path.as_path());
+        let Some(start) = setup::start(&launch_path, edit_path, default_live)? else {
             return Ok(());
         };
         start

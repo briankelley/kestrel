@@ -187,7 +187,7 @@ fn check_destination(location: &Location, old: &Config, cfg: &Config) -> Result<
     let path = cfg.store.as_ref().context("Missing recording folder")?;
     ensure!(
         old.store_uuid == cfg.store_uuid
-            && (cfg.store_uuid.is_none() || path.as_os_str() == location.root().as_os_str())
+            && (cfg.store_uuid.is_none() || path == location.root())
             && path.canonicalize()? == location.root(),
         "Recording folder changed. Check the folder again."
     );
@@ -200,7 +200,8 @@ fn check_destination(location: &Location, old: &Config, cfg: &Config) -> Result<
 
 fn relaxes_expiry(old: &Config, cfg: &Config) -> bool {
     old.store == cfg.store
-        && old.motion_only == cfg.motion_only
+        && old.store_uuid == cfg.store_uuid
+        && (cfg.motion_only || cfg.retention_hours.is_none())
         && old
             .retention_hours
             .is_some_and(|before| cfg.retention_hours.is_none_or(|after| after > before))
@@ -330,6 +331,33 @@ mod tests {
     }
 
     #[test]
+    fn continuous_can_stop_expiry_on_the_same_store_even_below_reserve() -> Result<()> {
+        let (root, file, mut draft) = fixture()?;
+        let source = fs::read_to_string(&file)?;
+        fs::write(
+            &file,
+            format!(
+                "store='{}'\nmotion_only=true\nretention_hours=72\n{source}",
+                draft.path.display()
+            ),
+        )?;
+        draft.motion = false;
+        draft.hours = None;
+        let stale = plan(&file, &draft)?;
+        let original = root.path().join("original");
+        fs::rename(&draft.path, &original)?;
+        fs::DirBuilder::new().mode(0o700).create(&draft.path)?;
+        assert!(stale.save(false).is_err());
+        assert_eq!(Config::load(&file)?.retention_hours, Some(72));
+        fs::remove_dir(&draft.path)?;
+        fs::rename(original, &draft.path)?;
+        assert!(plan(&file, &draft)?.save(false)? == Saved::Done);
+        let saved = Config::load(&file)?;
+        assert!(saved.retention_hours.is_none() && !saved.motion_only);
+        Ok(())
+    }
+
+    #[test]
     fn only_extending_or_disabling_existing_expiry_can_bypass_the_space_check() -> Result<()> {
         let (_root, file, draft) = fixture()?;
         let mut old = Config::load(&file)?;
@@ -346,7 +374,10 @@ mod tests {
             cfg.retention_hours = hours;
             assert_eq!(relaxes_expiry(&old, &cfg), allowed);
             cfg.motion_only = false;
+            assert_eq!(relaxes_expiry(&old, &cfg), hours.is_none());
+            cfg.store_uuid = Some("changed".into());
             assert!(!relaxes_expiry(&old, &cfg));
+            cfg.store_uuid = old.store_uuid.clone();
             cfg.motion_only = true;
             cfg.store = Some("/other".into());
             assert!(!relaxes_expiry(&old, &cfg));

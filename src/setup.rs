@@ -692,12 +692,14 @@ fn edit(profile: Profile, parent: Option<&Window>) -> bool {
 /// even when that file was moved or damaged while the wall was running.
 pub fn start(
     path: &Path,
-    explicit: bool,
+    edit_path: Option<&Path>,
     default_live: bool,
 ) -> anyhow::Result<Option<(Launch, PathBuf, Config)>> {
     let mut new = None;
-    if explicit {
-        let Some(profile) = read(path, None, None) else {
+    if let Some(edit_path) = edit_path {
+        // The wall's session key may name a symlink. Respect the direct
+        // filename the user supplied to the editor and its no-link checks.
+        let Some(profile) = read(edit_path, None, None) else {
             return Ok(None);
         };
         if !profile.is_new() {
@@ -710,7 +712,7 @@ pub fn start(
     if matches!(launch, Launch::Existing) {
         return Ok(None);
     }
-    if !explicit
+    if edit_path.is_none()
         && path
             .symlink_metadata()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
