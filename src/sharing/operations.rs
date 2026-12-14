@@ -67,7 +67,10 @@ impl Outcome {
             Receipt::Revoked(change, _) => ("Access revoked.", change),
         };
         let mut message = message.to_owned();
-        let sync_failed = *change == Change::VisibleNotSynced;
+        let sync_failed = change.sync_failed();
+        if change.cleanup_pending() {
+            message.push_str(" An old account file remains. Check the private account folder before another change.");
+        }
         if sync_failed {
             message.push_str(" Folder sync failed. Verify after restart.");
         }
@@ -83,7 +86,10 @@ impl Outcome {
                 Receipt::Revoked(..) => " Remove any saved copies of the old key.",
             });
         }
-        Some((message, sync_failed || self.users.is_err()))
+        Some((
+            message,
+            sync_failed || change.cleanup_pending() || self.users.is_err(),
+        ))
     }
 }
 
@@ -176,7 +182,11 @@ fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<KeyOutput> {
         .flatten()
     {
         let root = planned_path(root).map_err(|_| PRIVATE)?;
-        if folder.starts_with(&root) || root.starts_with(&folder) {
+        let access = accounts::resolved_directory(config);
+        if [&folder, &access]
+            .iter()
+            .any(|path| path.starts_with(&root) || root.starts_with(path))
+        {
             return Err(PRIVATE);
         }
     }
@@ -291,9 +301,12 @@ pub(super) fn perform(
             Receipt::Revoked(change, expected)
         }
     };
+    // Publication unlocks the form. Reserve the read before notifying GTK
+    // so a redundant refresh cannot discard this receipt or its reload.
+    let slot = reload.try_acquire();
     deliver(&receipt);
     let receipt = Some(receipt);
-    let Ok(_slot) = reload.try_acquire() else {
+    let Ok(_slot) = slot else {
         return Ok(Outcome {
             users: Err(BUSY),
             receipt,
@@ -325,6 +338,22 @@ mod tests {
         );
     }
     #[test]
+    fn publishing_a_receipt_already_reserves_the_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let reload = tokio::sync::Semaphore::new(1);
+        let issue = Action::Issue {
+            name: "viewer".into(),
+            rights: ["door".into(), String::new(), String::new()],
+        };
+        let result = perform(&path, &cfg, issue, &reload, |_| {
+            assert_eq!(reload.available_permits(), 0);
+        }).unwrap();
+        assert_eq!(result.users.unwrap().len(), 1);
+        assert_eq!(reload.available_permits(), 1);
+    }
+
+    #[test]
     fn post_mutation_reload_cannot_trap_checked_revoke() {
         let temp = tempfile::tempdir().unwrap();
         let (path, cfg) = example(temp.path());
@@ -351,6 +380,21 @@ mod tests {
             .users
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn account_storage_cannot_share_a_recording_directory_or_its_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, mut cfg) = example(temp.path());
+        let access = accounts::resolved_directory(&path);
+        cfg.store = Some(access.clone());
+        assert!(key_path(&path, &cfg, "reader").is_err());
+        assert!(!access.exists());
+        fs::create_dir(&access).unwrap();
+        let alias = temp.path().join("recordings");
+        std::os::unix::fs::symlink(&access, &alias).unwrap();
+        cfg.store = Some(alias);
+        assert!(key_path(&path, &cfg, "reader").is_err());
     }
 
     #[test]
@@ -673,6 +717,12 @@ mod tests {
         fs::remove_file(&corrupt).unwrap();
         accounts::revoke_checked(&dir, &account).unwrap();
         fs::write(&corrupt, b"invalid").unwrap();
+        let cleanup = Outcome {
+            users: Ok(Vec::new()),
+            receipt: Some(Receipt::Revoked(Change::CleanupPending, account.clone())),
+        };
+        let (notice, warning) = cleanup.notice().unwrap();
+        assert!(warning && notice.contains("old account file") && !notice.contains("sync failed"));
         let stale = Outcome::reload(
             &cfg,
             &dir,

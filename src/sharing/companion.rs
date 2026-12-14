@@ -122,6 +122,7 @@ async fn response(stream: &gio::InputStream) -> Option<Vec<u8>> {
 }
 
 const START_LIMIT: Duration = Duration::from_secs(8);
+const STOP_LIMIT: Duration = Duration::from_secs(3);
 type Started = Result<(), &'static str>;
 
 struct Startup {
@@ -170,7 +171,12 @@ fn begin(
                             .is_none_or(|stream| stream.close(gio::Cancellable::NONE).is_err())
                         {
                             running.force_exit();
+                            return;
                         }
+                        // This private context runs until wait_future reaps the
+                        // owned process. Give EOF a bounded grace period.
+                        glib::timeout_future(STOP_LIMIT).await;
+                        running.force_exit();
                     });
                     let reply = context
                         .block_on(glib::future_with_timeout(remaining, start(&child, stamp)));
@@ -381,6 +387,22 @@ mod tests {
         .unwrap();
         assert!(context.block_on(failed.ready).unwrap().is_err());
         context.block_on(failed.exited).unwrap();
+        // This private child acknowledges startup, then ignores stdin EOF.
+        let stalled = begin(
+            || gio::Subprocess::newv(
+                &["/bin/sh".as_ref(), "-c".as_ref(),
+                  "head -c 32 >/dev/null; echo 'Kestrel web companion on http://127.0.0.1:8976/'; exec sleep 15".as_ref()],
+                gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE,
+            ).ok(),
+            [1; 32],
+        ).unwrap();
+        context.block_on(stalled.ready).unwrap().unwrap();
+        let start = Instant::now();
+        drop(stalled.stop);
+        context.block_on(stalled.exited).unwrap();
+        assert!(start.elapsed() < STOP_LIMIT + Duration::from_secs(3));
+        let next = begin(|| None, [0; 32]).unwrap();
+        context.block_on(next.exited).unwrap();
     }
 
     #[test]
