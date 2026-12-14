@@ -104,6 +104,8 @@ pub(super) struct Card {
     compared: Cell<Option<Format>>,
     reading: Cell<Option<usize>>,
     status: Label,
+    page_error: Label,
+    page_request: Cell<u64>,
     levels: Label,
     formats: Vec<Cell<Option<Format>>>,
     motion: Label,
@@ -173,6 +175,15 @@ impl Card {
     fn message(&self, text: &str, warning: bool) {
         self.status.set_text(text);
         super::style(&self.status, "signal", warning);
+    }
+
+    // A retry or leaving the card invalidates earlier browser callbacks,
+    // even if the user opens the same camera again before they finish.
+    fn reset_page(&self) -> u64 {
+        let request = self.page_request.get().wrapping_add(1);
+        self.page_request.set(request);
+        self.page_error.hide();
+        request
     }
 
     fn update(&self, survey: &Survey) {
@@ -271,14 +282,18 @@ fn connect_actions(
         let Some(url) = isapi::portal(&devices[i]) else {
             return;
         };
+        let request = selected.reset_page();
         let view = selected.clone();
         gtk::gio::AppInfo::launch_default_for_uri_async(
             &url,
             None::<&gtk::gio::AppLaunchContext>,
             None::<&gtk::gio::Cancellable>,
             move |result| {
-                if result.is_err() && view.selected.get() == Some(i) {
-                    view.message("Could not open the camera page in a browser.", true);
+                if result.is_err()
+                    && view.selected.get() == Some(i)
+                    && view.page_request.get() == request
+                {
+                    view.page_error.show();
                 }
             },
         );
@@ -424,8 +439,19 @@ pub(super) fn attach(
         action.set_no_show_all(true);
         actions.add(action);
     }
-    let status = text(&actions, "dim");
+    let messages = col(2);
+    messages.set_valign(gtk::Align::Center);
+    let status = text(&messages, "dim");
     status.set_max_width_chars(40);
+    let page_error = text(&messages, "dim");
+    class(&page_error, "signal");
+    page_error.set_no_show_all(true);
+    page_error.set_max_width_chars(40);
+    page_error.set_text("Could not open the camera page in a browser.");
+    if let Some(accessible) = page_error.accessible() {
+        accessible.set_role(gtk::atk::Role::Alert);
+    }
+    actions.add(&messages);
     detail.add(&actions);
     stack.add_named(&detail, "device");
     let display = Rc::new(Card {
@@ -438,10 +464,16 @@ pub(super) fn attach(
         compared: Cell::new(None),
         reading: Cell::new(None),
         status,
+        page_error,
+        page_request: Cell::new(0),
         levels,
         formats: vec![Cell::new(None); cfg.camera.len()],
         motion,
         image,
+    });
+    let card = display.clone();
+    detail.connect_unmap(move |_| {
+        card.reset_page();
     });
     let surveys = Rc::new(RefCell::new(Vec::<Option<Survey>>::new()));
     let pending = Rc::new(Cell::new(Refresh::Idle));
