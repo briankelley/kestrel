@@ -92,7 +92,22 @@ pub(super) fn compile(
     let index = stage.created.len() - 1;
     let result = render(stage, cameras, chapters, state, &file, reserve).and_then(|rendered| {
         state.control.check()?;
-        file.sync_all().map_err(write_error)?;
+        // A delayed write failure on the optional file can omit that file
+        // only. The required reports and originals still have to sync.
+        let sync = || {
+            #[cfg(test)]
+            if let Some(error) = state.sync_movie_error {
+                return Err(error.into());
+            }
+            file.sync_all()
+        };
+        sync().map_err(|error| {
+            if write_error(error) == SPACE {
+                SPACE
+            } else {
+                MOVIE_WRITE
+            }
+        })?;
         Ok(rendered)
     });
     state.control.check()?;

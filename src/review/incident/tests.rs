@@ -439,6 +439,46 @@ fn unavailable_preview_leaves_originals_and_a_complete_private_report() -> anyho
 }
 
 #[test]
+fn redundant_legacy_separators_cannot_exhaust_the_selection() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.media.join("name.mp4"), b"clip")?;
+    f.db.execute_batch(
+        "ALTER TABLE recordings RENAME TO unused;
+         CREATE VIEW recordings AS WITH RECURSIVE n(i) AS (
+           VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<257)
+         SELECT 'gate' AS camera,
+           '/media/frigate/recordings/'||replace(hex(zeroblob(32768)),'0','/')||'name.mp4' AS path,
+           1.0 AS start_time,4.0 AS end_time FROM n;",
+    )?;
+    let spec = f.spec(false);
+    assert!(matches!(
+        spec.scan(&mut spec.archive().unwrap(), &ample()),
+        Err(MANY)
+    ));
+    assert_eq!(fs::read_dir(f.output)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn aliases_of_one_import_keep_only_the_selected_verified_entry() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "a.mp4", 1., 4.)?;
+    std::os::unix::fs::symlink("a.mp4", f.media.join("b.mp4"))?;
+    f.add("gate", "b.mp4", 1., 4.)?;
+    let spec = f.spec(false);
+    let mut archive = spec.archive().unwrap();
+    let selected = spec.scan(&mut archive, &ample()).unwrap();
+    assert_eq!(selected.parts.len(), 1);
+    let clip = &selected.parts[0].clip;
+    archive.recheck_publication(clip)?;
+    f.db.execute("UPDATE recordings SET end_time=4.5 WHERE path='b.mp4'", [])?;
+    assert!(spec.scan(&mut archive, &ample()).is_err());
+    f.db.execute("DELETE FROM recordings WHERE path='a.mp4'", [])?;
+    assert!(archive.recheck_publication(clip).is_err());
+    Ok(())
+}
+
+#[test]
 fn conflicting_camera_rows_are_rejected_and_retired_membership_is_rechecked() -> anyhow::Result<()>
 {
     let f = Fixture::new()?;
@@ -648,6 +688,31 @@ fn shared_store_is_rechecked_before_the_next_write() -> anyhow::Result<()> {
     assert_eq!(f.spec(false).save(&state), Err(super::super::SPACE));
     assert_eq!(state.control.copied.load(Ordering::Relaxed), 0);
     assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn delayed_movie_write_failure_keeps_both_reports_and_originals() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    sample(&f.media.join("source.mp4"), "h264", "ball", 10)?;
+    f.add("gate", "source.mp4", 1., 3.)?;
+    let mut state = ample();
+    state.sync_movie_error = Some(Errno::EIO);
+    let Status::Complete(dir) = f.spec(true).save(&state).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        fs::read(dir.join("000001.mp4"))?,
+        fs::read(f.media.join("source.mp4"))?
+    );
+    assert!(!dir.join("incident.mp4").exists());
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    assert!(report["compilation"].is_null());
+    assert!(report["compilation_unavailable"]
+        .as_str()
+        .unwrap()
+        .contains("could not be written"));
+    assert!(dir.join("index.html").is_file());
     Ok(())
 }
 

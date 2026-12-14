@@ -343,6 +343,16 @@ impl Clip {
             && a.len() == b.len()
             && matches!((a.modified(), b.modified()), (Ok(x), Ok(y)) if x == y)
     }
+
+    /// Deduplicate aliases only after matching the camera. Keep the chosen
+    /// catalog spelling for every subsequent open and publication check.
+    pub fn same_export_source(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.end == other.end
+            && seal::unchanged(&self.identity, &other.identity)
+            && self.journal.as_ref().map(|(_, stamp)| stamp)
+                == other.journal.as_ref().map(|(_, stamp)| stamp)
+    }
 }
 
 #[derive(Clone)]
@@ -1381,6 +1391,19 @@ impl Archive {
         camera: &Camera,
         range: std::ops::Range<f64>,
         active: impl Fn() -> bool,
+        visit: impl FnMut(Clip),
+    ) -> Result<()> {
+        self.visit_recordings_bounded(camera, range, active, |_| true, visit)
+    }
+
+    /// Charge the request-wide metadata budget before copying path text.
+    /// A legacy prefix may hide an arbitrarily long run of separators.
+    pub fn visit_recordings_bounded(
+        &self,
+        camera: &Camera,
+        range: std::ops::Range<f64>,
+        active: impl Fn() -> bool,
+        mut charge: impl FnMut(usize) -> bool,
         mut visit: impl FnMut(Clip),
     ) -> Result<()> {
         ensure!(self.stream.is_none(), "Desktop archive required");
@@ -1389,6 +1412,16 @@ impl Archive {
             "Invalid incident window"
         );
         self.scan_clips(camera, range, ClipScan::Incident, active, |journal, row| {
+            if let Ok(indexed) = row.get_ref(0)?.as_str() {
+                // The retained clip can own both the original SQL value and
+                // a root-prefixed playback path, plus its camera key.
+                let size = indexed
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(self.root.as_os_str().len() + 1)
+                    .saturating_add(camera.id.len());
+                ensure!(charge(size), "Incident metadata budget exceeded");
+            }
             // Coverage requires read access, but keep checksum verification
             // for the actual copy. Incident files need no timeline marks.
             if let Some(mut clip) = self.checked_media(camera, journal, false, row, false)? {
@@ -2046,7 +2079,7 @@ mod tests {
         cfg.archive_db = Some(dir.path().join("index.db"));
         let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
         db.execute_batch(
-            "CREATE TABLE originals(camera,path,start_time,end_time);
+            "CREATE TABLE originals(camera TEXT COLLATE NOCASE,path TEXT COLLATE RTRIM,start_time,end_time);
              CREATE VIEW recordings AS SELECT * FROM originals;
              WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)
              INSERT INTO originals SELECT 'other','unused',i,i+1 FROM n;",
@@ -2054,7 +2087,11 @@ mod tests {
         for i in 0..48 {
             let file = format!("clip-{i}.mp4");
             fs::write(dir.path().join(&file), b"sample")?;
-            db.execute("INSERT INTO originals VALUES('gate',?1,?2,?2+1)", (file, i))?;
+            let camera = if i % 2 == 0 { "GATE" } else { "gate" };
+            db.execute(
+                "INSERT INTO originals VALUES(?3,?1,?2,?2+1)",
+                (file, i, camera),
+            )?;
         }
         let mut reader = Archive::imported_reader(&cfg)?;
         let mut clips = Vec::new();
@@ -2079,6 +2116,8 @@ mod tests {
         assert!(work < 180, "Unexpected full scans, {work} progress ticks");
         db.execute_batch("INSERT INTO originals VALUES('other','unrelated',5,7)")?;
         reader.recheck_publication(&clips[0])?;
+        db.execute_batch("UPDATE originals SET path='clip-1.mp4 ' WHERE path='clip-1.mp4'")?;
+        reader.recheck_publication(&clips[1])?;
         db.execute_batch("UPDATE originals SET end_time=1.25 WHERE path='clip-0.mp4'")?;
         assert!(reader.recheck_publication(&clips[0]).is_err());
         Ok(())
