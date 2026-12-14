@@ -586,11 +586,7 @@ impl Review {
                     }
                 }
             },
-            move |change| {
-                if let Some(review) = adjust.upgrade() {
-                    review.zoom(change);
-                }
-            },
+            move |change| adjust.upgrade().is_some_and(|review| review.zoom(change)),
         );
         let weak = Rc::downgrade(&r);
         r.reset.connect_clicked(move |_| {
@@ -1483,15 +1479,17 @@ impl Review {
             self.reset.set_label(&format!("{scale:.1}×"));
         }
     }
-    fn zoom(&self, change: zoom::Adjustment) {
+    fn zoom(&self, change: zoom::Adjustment) -> bool {
         let mut p = self.player.borrow_mut();
         if p.finished {
-            return;
+            return false;
         }
         let refresh = p.paused && p.seek.is_none();
-        let Some(feed) = p.feed.as_mut() else { return };
+        let Some(feed) = p.feed.as_mut() else {
+            return false;
+        };
         let Some(scale) = feed.zoom(change) else {
-            return;
+            return false;
         };
         let zoom = feed.current_zoom();
         // GL transforms need a new preroll. Software zoom redraws the current frame.
@@ -1506,6 +1504,7 @@ impl Review {
         if matches!(change, zoom::Adjustment::Scroll(..)) {
             self.show_zoom(scale);
         }
+        true
     }
     fn rate(&self) -> f64 {
         SPEEDS[self.speed.active().unwrap_or(NORMAL) as usize]
