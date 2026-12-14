@@ -59,8 +59,6 @@ struct Handle {
 
 #[derive(Default)]
 struct Handles {
-    current: HashMap<String, Handle>,
-    recent: VecDeque<(String, Handle)>,
     // A tab can inspect several other cameras while paused. Keep these
     // one-clip lookups separate so they never evict either playback page.
     comparisons: VecDeque<(String, Handle)>,
@@ -73,6 +71,8 @@ struct Handles {
 #[derive(Default)]
 struct History {
     tab: u128,
+    current: HashMap<String, Handle>,
+    recent: VecDeque<(String, Handle)>,
     // Current and previous displayed pages. An empty turn only advances
     // one edge, leaving both the displayed page and the other edge live.
     cursors: [Vec<Arc<SavedKey>>; 2],
@@ -228,9 +228,9 @@ impl SavedKey {
     }
 }
 
-impl Handles {
-    // Retain one more page's worth of displaced handles for in-progress
-    // playback while a refresh or a second tab replaces this page.
+impl History {
+    // A refresh in this tab can displace one page of in-progress playback.
+    // A different tab must never consume that allowance.
     fn publish(&mut self, index: HashMap<String, Handle>) {
         self.recent.retain(|(id, _)| !index.contains_key(id));
         self.recent.extend(
@@ -242,16 +242,24 @@ impl Handles {
             .drain(..self.recent.len().saturating_sub(MAX_CLIPS));
         self.current = index;
     }
+}
 
+// Native browser range requests carry no X-Kestrel-Tab header. Resolve
+// only within this session, and still require the authorized camera.
+impl Handles {
     fn lookup(&self, id: &str) -> Option<&Handle> {
-        self.current.get(id).or_else(|| {
-            self.recent
-                .iter()
-                .chain(&self.comparisons)
-                .chain(&self.originals)
-                .find(|(key, _)| key == id)
-                .map(|(_, entry)| entry)
-        })
+        self.tabs
+            .iter()
+            .find_map(|tab| tab.current.get(id))
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .flat_map(|tab| &tab.recent)
+                    .chain(&self.comparisons)
+                    .chain(&self.originals)
+                    .find(|(key, _)| key == id)
+                    .map(|(_, entry)| entry)
+            })
     }
 
     fn get(&self, camera: usize, id: &str) -> Option<&Clip> {
@@ -316,7 +324,7 @@ impl Conversions {
             // The final metadata check can block past cancellation. Only
             // this closure runs under the converter lock on a cache miss.
             anyhow::ensure!(active(), "Conversion expired");
-            super::compat::convert(&input, cam, deadline)
+            super::compat::convert(&input, cam, deadline, active)
         })
     }
 
@@ -712,8 +720,8 @@ impl Catalog {
             handles.originals.push_front((id, original));
             handles.originals.truncate(QUOTA_SIZE);
         }
-        // Rotate only the requesting document's cursors. Evict the least
-        // recently used history when a new tab exceeds the session limit.
+        // Rotate only the requesting document's clips and cursors. Evict
+        // the least recently used tab above the session limit.
         let mut history = handles
             .tabs
             .iter()
@@ -728,14 +736,19 @@ impl Catalog {
             // This is bounded even across arbitrarily many missing pages.
             history.empty_turns[turn as usize] = page.cursors;
         } else {
-            handles.publish(index);
+            history.publish(index);
             history.cursors.rotate_right(1);
             history.cursors[0] = page.cursors;
             history.empty_turns = Default::default();
         }
         handles.tabs.insert(0, history);
-        handles.tabs.truncate(MAX_TABS);
+        let retired = if handles.tabs.len() > MAX_TABS {
+            handles.tabs.pop()
+        } else {
+            None
+        };
         drop(handles);
+        drop(retired);
         let mut body = json!({"older":page.older,"newer":page.newer});
         body["events"] = Value::Array(events);
         Ok(body)
@@ -1549,10 +1562,11 @@ mod tests {
             assert!(clips[1].get("motion").is_none());
             assert!(!data.to_string().contains("[7654"));
             let handles = catalog.handles.lock().unwrap();
-            assert!(handles
-                .current
-                .values()
-                .all(|h| h.clip.motion_times().next().is_none()));
+            assert!(handles.tabs[0].current.values().all(|h| h
+                .clip
+                .motion_times()
+                .next()
+                .is_none()));
         }
         let imported = catalog.list(&cfg, 0, true, None)?;
         assert!(imported["events"]
@@ -1749,7 +1763,10 @@ mod tests {
             }
             let id = near[0]["id"].as_str().unwrap();
             assert_eq!(catalog.file(&cfg, 0, sample, id)?.0.metadata()?.len(), 4);
-            assert_eq!(catalog.handles.lock().unwrap().current.len(), MAX_CLIPS);
+            assert_eq!(
+                catalog.handles.lock().unwrap().tabs[0].current.len(),
+                MAX_CLIPS
+            );
             // The ordinary recent page still prioritizes new events.
             let latest = catalog.list(&cfg, 0, sample, None)?;
             let latest = latest["events"].as_array().unwrap();
@@ -1847,6 +1864,40 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_pages_in_another_tab_cannot_evict_playback() -> Result<()> {
+        let (_root, cfg) = playback_fixture()?;
+        let catalog = Catalog::default();
+        let build = || Page::build(&cfg, 0, true, &EventPage::Latest, &|| true);
+        let current = catalog.publish(1, build()?, None).unwrap();
+        let id = current["events"][0]["clips"][0]["id"].as_str().unwrap();
+        for turn in 1..=2 {
+            let mut page = build()?;
+            let clips = &mut page.events[0].clips;
+            let first = clips.pop().unwrap();
+            for i in 0..MAX_CLIPS {
+                clips.push(PendingClip {
+                    fingerprint: Sha256::digest((turn * MAX_CLIPS + i).to_be_bytes()).into(),
+                    row: first.row.clone(),
+                    handle: first.handle.clone(),
+                });
+            }
+            catalog.publish(2, page, None).unwrap();
+        }
+        // A browser range request has the cookie and URL, not the tab header.
+        catalog.file(&cfg, 0, true, id)?;
+        assert!(catalog.file(&cfg, 1, true, id).is_err());
+        assert!(Catalog::default().file(&cfg, 0, true, id).is_err());
+        for tab in 3..=MAX_TABS + 1 {
+            let mut empty = build()?;
+            empty.events.clear();
+            catalog.publish(tab as u128, empty, None).unwrap();
+        }
+        assert_eq!(catalog.handles.lock().unwrap().tabs.len(), MAX_TABS);
+        assert!(catalog.file(&cfg, 0, true, id).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn comparison_original_survives_displacement_but_stays_scoped() -> Result<()> {
         let (_root, cfg) = playback_fixture()?;
         let catalog = Catalog::default();
@@ -1862,7 +1913,7 @@ mod tests {
         let page = || Page::build(&cfg, 0, true, &EventPage::Latest, &|| true);
         {
             let mut index = catalog.handles.lock().unwrap();
-            let handle = index.current[id].clone();
+            let handle = index.tabs[0].current[id].clone();
             index
                 .originals
                 .extend((0..QUOTA_SIZE).map(|i| (i.to_string(), handle.clone())));
@@ -1893,14 +1944,14 @@ mod tests {
             let mut index = catalog.handles.lock().unwrap();
             assert_eq!(index.originals.front().unwrap().0, id);
             assert_eq!(index.originals.len(), QUOTA_SIZE);
-            let handle = index.current[id].clone();
-            index.publish(
+            let handle = index.tabs[0].current[id].clone();
+            index.tabs[0].publish(
                 (0..MAX_CLIPS)
                     .map(|i| (i.to_string(), handle.clone()))
                     .collect(),
             );
         }
-        catalog.handles.lock().unwrap().publish(HashMap::new());
+        catalog.handles.lock().unwrap().tabs[0].publish(HashMap::new());
         assert!(catalog.file(&cfg, 0, true, id).is_ok());
         assert!(catalog.file(&cfg, 1, true, id).is_err());
         assert!(Catalog::default().file(&cfg, 0, true, id).is_err());
@@ -2220,8 +2271,10 @@ mod tests {
             ),
             Err(StatusCode::CONFLICT)
         );
-        assert!(catalog.handles.lock().unwrap().current.contains_key(id));
-        assert!(catalog.handles.lock().unwrap().recent.is_empty());
+        assert!(catalog.handles.lock().unwrap().tabs[0]
+            .current
+            .contains_key(id));
+        assert!(catalog.handles.lock().unwrap().tabs[0].recent.is_empty());
         for cancel in [true, false] {
             let worker = catalog.clone();
             let (entered, started) = tokio::sync::oneshot::channel();
@@ -2263,8 +2316,8 @@ mod tests {
             release.send(())?;
             assert!(!done.await?);
             let handles = catalog.handles.lock().unwrap();
-            assert!(handles.current.contains_key(id));
-            assert!(handles.recent.is_empty());
+            assert!(handles.tabs[0].current.contains_key(id));
+            assert!(handles.tabs[0].recent.is_empty());
         }
         assert!(catalog.file(&cfg, 0, true, id).is_ok());
         Ok(())

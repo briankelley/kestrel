@@ -77,10 +77,10 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        Self::read_config(File::open(path).context("Cannot open the camera configuration")?)
+        Self::read_config(&File::open(path).context("Cannot open the camera configuration")?)
     }
 
-    pub(crate) fn read_config(file: File) -> Result<Self> {
+    pub(crate) fn read_config(file: &File) -> Result<Self> {
         use std::io::Read;
         const LIMIT: u64 = 1024 * 1024;
         let mut data = Vec::new();

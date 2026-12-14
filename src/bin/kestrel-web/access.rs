@@ -70,10 +70,33 @@ struct Active {
     sessions: HashMap<String, Session>,
     failures: Vec<Instant>,
     last_checked: String,
-    paired: bool,
+    terminal: TerminalState,
+}
+
+#[derive(Default, PartialEq)]
+enum TerminalState {
+    #[default]
+    Waiting,
+    Paired,
+    Closed,
 }
 
 impl Active {
+    // Keep the first observation of expiry under the same lock as key
+    // redemption. Clock corrections cannot reopen an expired grant or an
+    // in-flight response, even before the shutdown task gets its next turn.
+    fn terminal_open(&mut self, started: TerminalStart) -> bool {
+        let open = match self.terminal {
+            TerminalState::Waiting => started.elapsed() < PAIR_WINDOW,
+            TerminalState::Paired => !self.sessions.is_empty() && started.elapsed() < TTL,
+            TerminalState::Closed => false,
+        };
+        if !open {
+            self.terminal = TerminalState::Closed;
+        }
+        open
+    }
+
     // Publish grants, session retirements and quota changes as one operation.
     // Never let a replacement account inherit cookies or old playback handles.
     fn publish(&mut self, mut users: Grants) -> Result<Vec<Session>> {
@@ -242,7 +265,7 @@ impl TerminalStart {
     fn elapsed(self) -> Duration {
         self.monotonic
             .elapsed()
-            .max(self.wall.elapsed().unwrap_or(Duration::MAX))
+            .max(self.wall.elapsed().unwrap_or_default())
     }
 }
 
@@ -258,12 +281,11 @@ pub(crate) struct TerminalGrant {
 
 impl TerminalGrant {
     pub(crate) fn current(&self) -> bool {
-        self.started.elapsed() < TTL
-            && self.active.upgrade().is_some_and(|active| {
-                active
-                    .lock()
-                    .is_ok_and(|state| state.paired && !state.sessions.is_empty())
+        self.active.upgrade().is_some_and(|active| {
+            active.lock().is_ok_and(|mut state| {
+                state.terminal_open(self.started) && state.terminal == TerminalState::Paired
             })
+        })
     }
 }
 
@@ -346,13 +368,9 @@ impl Access {
     pub fn terminal_done(&self) -> bool {
         match self.source {
             Source::Saved(_) => false,
-            Source::Terminal { started } => self.lock().map_or(true, |active| {
-                if active.paired {
-                    active.sessions.is_empty() || started.elapsed() >= TTL
-                } else {
-                    started.elapsed() >= PAIR_WINDOW
-                }
-            }),
+            Source::Terminal { started } => !self
+                .lock()
+                .is_ok_and(|mut state| state.terminal_open(started)),
         }
     }
 
@@ -370,7 +388,7 @@ impl Access {
         if matches!(self.source, Source::Terminal { .. }) {
             if let Ok(mut state) = self.lock() {
                 // Stop redemption too, including a login in flight at EOF.
-                state.paired = true;
+                state.terminal = TerminalState::Closed;
                 let retired = std::mem::take(&mut state.sessions);
                 drop(state);
                 drop(retired);
@@ -381,7 +399,7 @@ impl Access {
     fn current(&self, profile: &Profile) -> Result<bool, StatusCode> {
         match &self.source {
             Source::Saved(saved) => confirm(&saved.dir, &self.active, profile),
-            Source::Terminal { started } => Ok(started.elapsed() < TTL),
+            Source::Terminal { started } => Ok(self.lock()?.terminal_open(*started)),
         }
     }
 
@@ -399,7 +417,12 @@ impl Access {
     }
 
     fn media(&self, profile: &Profile, download: bool) -> Result<Lease, StatusCode> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
+        if let Source::Terminal { started } = self.source {
+            if !state.terminal_open(started) || state.terminal != TerminalState::Paired {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        }
         if state
             .users
             .get(&profile.username)
@@ -488,10 +511,10 @@ impl Access {
             // Serialize redemption with admission. A concurrent second login
             // and a replay after sign-out must both fail.
             if let Source::Terminal { started } = self.source {
-                if active.paired || started.elapsed() >= PAIR_WINDOW {
+                if !active.terminal_open(started) || active.terminal != TerminalState::Waiting {
                     return Err(active.failed_login());
                 }
-                active.paired = true;
+                active.terminal = TerminalState::Paired;
             }
             let count = active.users.len();
             let (other, retired) = active.admit(id.clone(), profile.username, count);
@@ -530,9 +553,12 @@ impl Access {
                 .ok_or(StatusCode::UNAUTHORIZED)?;
             (grant.profile.clone(), record.catalog.clone())
         };
-        if !self.current(&profile)?
-            || self
-                .lock()?
+        if !self.current(&profile)? {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let active = self.lock()?;
+        if active.terminal == TerminalState::Closed
+            || active
                 .sessions
                 .get(id)
                 .is_none_or(|s| s.issued.elapsed() >= TTL || !Arc::ptr_eq(&s.catalog, &catalog))
@@ -680,7 +706,7 @@ camera = [
         let location = crate::Location {
             launch: path.clone(),
             resolved: path.clone(),
-            terminal_file: Some(crate::ConfigStamp::read(&path)?),
+            terminal_file: Some(path.symlink_metadata()?),
             changed: Default::default(),
         };
         assert!(location.check(&access).is_ok());
@@ -726,6 +752,82 @@ camera = [
         let (stopped, key) = Access::terminal(&cfg, "a", "")?;
         stopped.stop_terminal();
         assert!(stopped.login(credentials("away", &key)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_expiry_observed_by_any_reader_survives_clock_correction() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for check in ["user", "body", "shutdown"] {
+            let (mut access, key) = Access::terminal(&cfg, "a", "")?;
+            let cookie = sign_in(&access, "away", &key);
+            let profile = access.user(&cookie).unwrap().0;
+            let pending = access.terminal_grant().unwrap();
+            let start = TerminalStart::now();
+            access.source = Source::Terminal {
+                started: TerminalStart {
+                    wall: start.wall - TTL,
+                    ..start
+                },
+            };
+            match check {
+                "user" => assert!(matches!(
+                    access.user(&cookie),
+                    Err(StatusCode::UNAUTHORIZED)
+                )),
+                "body" => assert!(!access.terminal_grant().unwrap().current()),
+                _ => assert!(access.terminal_done()),
+            }
+            access.source = Source::Terminal { started: start };
+            assert!(!pending.current(), "{check} expiry was reversed");
+            assert!(access.terminal_done());
+            assert!(matches!(
+                access.user(&cookie),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+            assert!(matches!(
+                access.download(&profile),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_expired_during_admission_cannot_be_redeemed_after_clock_correction() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for check in ["check", "admit", "shutdown", "before", "rollback"] {
+            let (mut access, key) = Access::terminal(&cfg, "a", "")?;
+            let input = || credentials("away", &key);
+            let checked = access.check_login(input()).unwrap();
+            let start = TerminalStart::now();
+            let wall = match check {
+                "before" => start.wall - (PAIR_WINDOW - Duration::from_secs(20)),
+                "rollback" => start.wall + Duration::from_secs(20),
+                _ => start.wall - PAIR_WINDOW,
+            };
+            access.source = Source::Terminal {
+                started: TerminalStart { wall, ..start },
+            };
+            match check {
+                "check" => assert!(matches!(
+                    access.check_login(input()),
+                    Err(StatusCode::UNAUTHORIZED)
+                )),
+                "admit" => assert!(matches!(
+                    access.admit_login(checked, Instant::now() + Duration::from_secs(5)),
+                    Err(StatusCode::UNAUTHORIZED)
+                )),
+                "before" | "rollback" => assert!(!access.terminal_done()),
+                _ => assert!(access.terminal_done()),
+            }
+            access.source = Source::Terminal { started: start };
+            let valid = matches!(check, "before" | "rollback");
+            assert_eq!(access.login(input()).is_ok(), valid, "{check}");
+            assert_eq!(access.terminal_done(), !valid);
+        }
         Ok(())
     }
 
@@ -929,11 +1031,19 @@ camera = [
     }
 
     #[test]
-    fn quiet_maintenance_releases_expired_catalogs_without_a_login() -> Result<()> {
+    fn expiry_releases_catalogs_even_when_the_account_watcher_stalls() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (access, reader, operator) = two_accounts(root.path())?;
         let old = sign_in(&access, "reader", &reader);
         let current = sign_in(&access, "operator", &operator);
+        let (ready, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        access
+            .saved()
+            .sweep
+            .send(watch::Work::Pause(ready, resume))
+            .unwrap();
+        blocked.recv_timeout(Duration::from_secs(2))?;
         let stale = {
             let mut active = access.lock().unwrap();
             let record = active.sessions.get_mut(session(&old).unwrap()).unwrap();
@@ -947,6 +1057,7 @@ camera = [
         assert!(stale.upgrade().is_none());
         assert_eq!(access.lock().unwrap().sessions.len(), 1);
         assert!(access.user(&current).is_ok());
+        release.send(())?;
         Ok(())
     }
 

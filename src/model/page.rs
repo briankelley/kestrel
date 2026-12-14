@@ -44,6 +44,7 @@ pub struct ClipKey {
     start: f64,
     end: f64,
     path: String,
+    inclusive: bool,
 }
 
 impl ClipKey {
@@ -58,6 +59,7 @@ impl ClipKey {
             start: clip.start,
             end: clip.end,
             path: path.clone(),
+            inclusive: false,
         })
     }
 }
@@ -393,12 +395,17 @@ impl Archive {
             let Some(window) = event.window(at) else {
                 continue;
             };
-            spans.push("(?,?,?,?)");
+            // Match the browser's displayed half-open event bounds, including
+            // the rounding used for a fractional native trigger.
+            let contains =
+                at.is_some_and(|when| event.start as f64 <= when.0 && when.0 < event.end as f64);
+            spans.push("(?,?,?,?,?)");
             args.extend([
                 Value::Integer(index as i64),
                 Value::Real(event.exact_start),
                 Value::Real(window.start),
                 Value::Real(window.end),
+                Value::Integer(i64::from(contains)),
             ]);
         }
         if spans.is_empty() || limit == 0 {
@@ -428,7 +435,12 @@ impl Archive {
             None
         };
         let boundary = if let Some(key) = resume {
-            let op = if forwards { ">" } else { "<" };
+            let op = match (forwards, key.inclusive) {
+                (true, false) => ">",
+                (true, true) => ">=",
+                (false, false) => "<",
+                (false, true) => "<=",
+            };
             args.extend([key.start.into(), key.end.into(), key.path.clone().into()]);
             format!(
                 "AND (w.pos<>0 OR (r.start_time,r.end_time,r.path COLLATE BINARY) {op} (?,?,?))"
@@ -445,14 +457,14 @@ impl Archive {
         } else {
             ""
         };
-        // Match nearestClip in the browser. At a tie a native event
-        // displays its clips earliest first. A clip ending at the target
-        // seeks 100 ms back, so an adjacent clip wins at the exact cut.
+        // Match nearestClip in the browser. Prefer an event containing the
+        // playhead only on a distance tie, then follow display order. A clip
+        // ending at the target seeks 100 ms back, so the next clip wins.
         let jump = self.motion_listing && at.is_some() && !matches!(detail, PageDetail::Follow(_));
         let order = if let Some(when) = at {
             args.push(when.0.into());
             let ties = if jump {
-                "w.first DESC,r.start_time,r.path"
+                "w.contains_at DESC,w.first DESC,r.start_time,r.path"
             } else {
                 "r.end_time<=:at,r.start_time DESC,w.pos,r.path"
             };
@@ -480,7 +492,7 @@ impl Archive {
             IMPORTED_BOUNDS
         };
         let mut query = self.db.prepare_cached(&format!(
-            "WITH windows(pos,first,lo,hi) AS (VALUES {})
+            "WITH windows(pos,first,lo,hi,contains_at) AS (VALUES {})
              SELECT r.path,r.start_time,r.end_time,w.pos
              FROM windows w JOIN recordings r ON r.camera=? {lower}
                 AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
@@ -533,8 +545,17 @@ impl Archive {
         }
         let mut result = Timeline::default();
         if matches!(detail, PageDetail::Timeline(_)) {
-            if let Some((0, first)) = clips.first().filter(|_| resume.is_some()) {
-                result.previous = Some(ClipKey::from_clip(first)?);
+            if let Some(boundary) = resume {
+                result.previous = Some(match clips.first() {
+                    Some((0, first)) => ClipKey::from_clip(first)?,
+                    // Retention can empty just the unseen side of a split
+                    // event. Reverse from the last displayed clip, including
+                    // that clip, without applying its key to another event.
+                    _ => ClipKey {
+                        inclusive: true,
+                        ..boundary.clone()
+                    },
+                });
             }
             // One index-only lookahead does not open another file or
             // exceed the candidate budget, even on its very last row.

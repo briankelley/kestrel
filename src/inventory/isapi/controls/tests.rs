@@ -399,6 +399,7 @@ enum Behavior {
     IgnoredReadOnly,
     ReloadVideo(&'static str, Offer),
     LostVideoReply(Offer),
+    InvalidVideoReply(&'static str),
     ReloadImage,
     ReloadMotion,
 }
@@ -612,6 +613,7 @@ fn fixture<T>(
         Behavior::Video(..)
         | Behavior::ReloadVideo(..)
         | Behavior::LostVideoReply(_)
+        | Behavior::InvalidVideoReply(_)
         | Behavior::ReplayVideo => (
             Section::Video,
             "Streaming/channels/101",
@@ -685,6 +687,11 @@ fn fixture<T>(
             if matches!(behavior, Behavior::LostVideoReply(_)) && request.starts_with("PUT ") {
                 // Read the whole PUT, then close without an HTTP reply.
                 return respond(&listener, request, "");
+            }
+            if let Behavior::InvalidVideoReply(response) = behavior {
+                if request.starts_with("PUT ") {
+                    return respond(&listener, request, response);
+                }
             }
             let conditional = matches!(
                 behavior,
@@ -772,7 +779,7 @@ fn fixture<T>(
                 assert_eq!(received, updated);
                 if code == 1 {
                     match behavior {
-                        Behavior::ReplayVideo => {
+                        Behavior::ReplayVideo | Behavior::InvalidVideoReply(_) => {
                             let reported = updated.replace(">30<", ">5000<");
                             read("a", &reported, Offer::Unavailable);
                         }
@@ -946,6 +953,43 @@ fn unavailable_grid_edits_still_show_the_exact_reported_cells() {
     assert!(draft.grid.is_none());
     draft.grid = old.reported_grid().cloned();
     assert_eq!(new.edit(&draft), Err(INVALID));
+}
+
+const TRUNCATED: &str =
+    "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n<Response";
+
+#[test]
+fn a_truncated_read_cannot_offer_a_transport_downgrade() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut socket = BufReader::new(listener.accept().unwrap().0);
+        assert!(receive(&mut socket, "GET / ").1.is_empty());
+        socket.get_mut().write_all(TRUNCATED.as_bytes()).unwrap();
+    });
+    let failure = transport::loopback(&url, "", "").unwrap_err();
+    server.join().unwrap();
+    let cfg = Config::parse(&plain_profile()).unwrap();
+    let target = Target::new(Path::new("demo"), &cfg, 0).unwrap();
+    assert_eq!(failure, INVALID);
+    assert!(!target.offer_legacy_http(failure));
+}
+
+#[test]
+fn invalid_put_replies_still_show_effective_video_timing_without_acknowledging_the_write() {
+    for reply in [
+        TRUNCATED,
+        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n<wrong>",
+    ] {
+        let (page, result) = simulate(Behavior::InvalidVideoReply(reply)).unwrap();
+        assert_eq!(result.status, Readback::Unconfirmed);
+        assert!(!result.verified());
+        assert_eq!(page.codec(), Some("h265"));
+        assert!(result.timing_warning.unwrap().contains("unsafe timing"));
+        assert!(page
+            .readings()
+            .contains(&("Keyframe interval", "5000".into())));
+    }
 }
 
 #[test]
@@ -1296,6 +1340,29 @@ fn explicit_option_lists_never_fall_back_to_a_range() {
     assert!(page.edit(&draft).is_err());
     let range = parse(Section::Video, VIDEO, &cap("")).unwrap();
     assert!(range.edit(&draft).is_ok());
+}
+
+#[test]
+fn codec_only_readback_compares_decimal_intervals_in_both_directions() {
+    let caps = VIDEO_CAP.replace("</Video>", r#"<GovLength opt="30,31"/></Video>"#);
+    for (before, after, status) in [
+        ("030", "30", Readback::Verified),
+        ("30", "030", Readback::Verified),
+        ("030", "31", Readback::Adjusted),
+    ] {
+        let source = VIDEO.replace(">30<", &format!(">{before}<"));
+        let page = parse(Section::Video, &source, &caps).unwrap();
+        let mut draft = page.draft();
+        draft.values[0] = "H.265".into();
+        assert_eq!(draft.values[2], before);
+        let submitted = page.edit(&draft).unwrap();
+        assert_eq!(submitted, source.replace("H.264", "H.265"));
+        let effective = submitted.replace(&format!(">{before}<"), &format!(">{after}<"));
+        let reported = parse(Section::Video, &effective, &caps).unwrap();
+        assert_eq!(page.readback(&draft, &reported).unwrap().status, status);
+        draft.values[2] = "0030".into();
+        assert_eq!(page.edit(&draft), Err(INVALID));
+    }
 }
 
 #[test]
