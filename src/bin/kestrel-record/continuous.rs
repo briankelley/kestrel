@@ -5,7 +5,9 @@
 mod expiry;
 use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
-pub(super) use expiry::{expire, recover_expiry};
+#[cfg(test)]
+pub(super) use expiry::expire;
+pub(super) use expiry::{recover_expiry, Sweep};
 use kestrel_wall::mp4;
 use nix::{fcntl::OFlag, unistd::Uid};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};

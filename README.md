@@ -226,7 +226,7 @@ Choose **Review** beside an alert to open the first observed second paused. For 
 
 ### Storage and recovery
 
-Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording selects new clips for expiration only under a per-camera policy with a deletion deadline. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
+Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. If the storage limit is reached, Kestrel pauses while protected footage or an interrupted continuous deletion can still free space. It retries unreadable claims and resumes only after confirming enough space is available. Otherwise it stops and needs a restart after space is freed. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording selects new clips for expiration only under a per-camera policy with a deletion deadline. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
@@ -237,6 +237,8 @@ New recordings carry a SHA-256 checksum in the recorder journal. Kestrel checks 
 For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
 
 ### Upgrades and rollback
+
+Update the viewer and recorder together. Bookmark and classifier changes use a local socket in the recording folder’s private `.kestrel-control` directory. Keep the directory private and run both programs as the same user.
 
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
 

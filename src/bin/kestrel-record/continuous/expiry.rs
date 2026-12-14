@@ -5,7 +5,13 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::OptionalExtension;
-use std::{cell::Cell, io, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    cell::Cell,
+    io,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 const TABLE: &str = "CREATE TABLE kestrel_continuous_clips(
     path TEXT NOT NULL PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
@@ -38,7 +44,9 @@ fn init(db: &Connection) -> Result<()> {
     }
     db.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS kestrel_continuous_store_expiry
-        ON kestrel_continuous_clips(camera,state,directory_inode,{PARENT},end_time);"
+        ON kestrel_continuous_clips(camera,state,directory_inode,{PARENT},end_time);
+         CREATE INDEX IF NOT EXISTS kestrel_continuous_retiring
+        ON kestrel_continuous_clips(state) WHERE state=2;"
     ))?;
     Ok(())
 }
@@ -257,75 +265,170 @@ impl Claim {
 const COLUMNS: &str =
     "c.path,c.camera,c.start_time,c.end_time,c.bytes,c.inode,c.modified,c.directory_inode";
 
-pub(crate) fn recover_expiry(db: &Connection, store: &Store) -> Result<()> {
-    init(db)?;
-    let claims = db
-        .prepare(&format!(
-            "SELECT {COLUMNS} FROM main.kestrel_continuous_clips c WHERE c.state=2"
-        ))?
-        .query_map([], Claim::read)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut held = 0;
-    for claim in claims {
-        if let Some(claim) = claim {
-            if claim.finish(db, store)? {
-                continue;
+const PAGE: usize = 32;
+
+// Interrupted operations have already passed their own policy check. Retry
+// them independently of later camera deletions or policy changes. The partial
+// index seeks only claims, including when the file has already been moved.
+#[derive(Default)]
+pub(crate) struct Sweep {
+    pending: Option<i64>,
+    cameras: std::collections::HashMap<String, (f64, i64)>,
+}
+
+impl Sweep {
+    pub fn revisit_holds(&mut self) {
+        // An explicit release can make a previously scanned row eligible.
+        // Leave interrupted work moving forward independently.
+        self.cameras.clear();
+    }
+
+    pub fn unfinished(&self, db: &Connection) -> Result<bool> {
+        Ok(!self.cameras.is_empty()
+            || self.pending.is_some()
+            || (db.table_exists(Some("main"), "kestrel_continuous_clips")?
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips WHERE state=2)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?))
+    }
+
+    pub fn retry(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        stop: &AtomicBool,
+    ) -> Result<events::Batch> {
+        let mut batch = events::Batch {
+            processed: 0,
+            removed_bytes: 0,
+        };
+        if !db.table_exists(Some("main"), "kestrel_continuous_clips")? {
+            return Ok(batch);
+        }
+        let claims = db
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS},c.rowid FROM main.kestrel_continuous_clips c
+             WHERE state=2 AND rowid>=?1 ORDER BY rowid LIMIT ?2"
+            ))?
+            .query_map((self.pending.unwrap_or(i64::MIN), PAGE), |r| {
+                Ok((r.get::<_, i64>(8)?, Claim::read(r)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.pending = None;
+        for (index, (rowid, claim)) in claims.into_iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                self.pending = Some(rowid);
+                break;
+            }
+            if index + 1 == PAGE {
+                self.pending = rowid.checked_add(1);
+            }
+            if let Some(claim) = claim {
+                if claim.finish(db, store)? {
+                    batch.processed += 1;
+                    batch.removed_bytes = batch
+                        .removed_bytes
+                        .checked_add(claim.identity.bytes)
+                        .context("Invalid expiry total")?;
+                }
             }
         }
-        held += 1;
+        Ok(batch)
     }
+
+    pub fn expire(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        camera: &str,
+        cutoff: f64,
+        stop: &AtomicBool,
+    ) -> Result<events::Batch> {
+        let parent = store.root.join("");
+        let parent = parent.to_str().context("Invalid continuous path")?;
+        let inode = store.media.metadata()?.ino();
+        let (end, id) = self.cameras.remove(camera).unwrap_or_default();
+        let mut claims = Vec::new();
+        let mut visited = 0;
+        // Two seeks handle arbitrarily many ties without re-reading a prefix
+        // at the same timestamp. Count raw rows *before* decoding, joining
+        // recordings or inspecting pins. Claim::claim still verifies both
+        // tables under an immediate transaction before touching any file.
+        for seek in ["c.end_time=?5 AND c.rowid>?6", "c.end_time>?5"] {
+            let mut q = db.prepare_cached(&format!(
+                "SELECT {COLUMNS},c.rowid FROM main.kestrel_continuous_clips c
+                  INDEXED BY kestrel_continuous_store_expiry
+                  WHERE c.camera=?1 AND c.state=1 AND c.end_time<?2
+                  AND c.directory_inode=?3 AND {PARENT}=?4 AND {seek}
+                  ORDER BY c.end_time,c.rowid LIMIT ?7"
+            ))?;
+            let mut rows = q.query((camera, cutoff, inode, parent, end, id, PAGE - visited))?;
+            while let Some(row) = rows.next()? {
+                visited += 1;
+                if visited == PAGE {
+                    self.cameras
+                        .insert(camera.to_owned(), (row.get(3)?, row.get(8)?));
+                }
+                if let Some(claim) = Claim::read(row)? {
+                    if claim.eligible(store)? {
+                        claims.push(claim);
+                    }
+                }
+            }
+            if visited == PAGE {
+                break;
+            }
+        }
+        let mut batch = events::Batch {
+            processed: 0,
+            removed_bytes: 0,
+        };
+        for claim in claims {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if claim.claim(db, store)? {
+                batch.processed += 1;
+                if claim.finish(db, store)? {
+                    batch.removed_bytes = batch
+                        .removed_bytes
+                        .checked_add(claim.identity.bytes)
+                        .context("Invalid expiry total")?;
+                }
+            }
+        }
+        Ok(batch)
+    }
+}
+
+pub(crate) fn recover_expiry(db: &Connection, store: &Store) -> Result<()> {
+    init(db)?;
+    let mut sweep = Sweep::default();
+    loop {
+        sweep.retry(db, store, &AtomicBool::new(false))?;
+        if sweep.pending.is_none() {
+            break;
+        }
+    }
+    let held: i64 = db.query_row(
+        "SELECT count(*) FROM main.kestrel_continuous_clips WHERE state=2",
+        [],
+        |r| r.get(0),
+    )?;
     if held != 0 {
         eprintln!("Holding {held} continuous expiry claim(s) for inspection.");
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn expire(
     db: &Connection,
     store: &Store,
     camera: &str,
     cutoff: f64,
 ) -> Result<events::Batch> {
-    let mut batch = Vec::new();
-    {
-        // A legacy camera/time index can still exist after an upgrade.
-        // Seek directly to this store even if the planner has stale statistics.
-        let mut q = db.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM main.kestrel_continuous_clips c
-             INDEXED BY kestrel_continuous_store_expiry
-             JOIN main.recordings USING(path,camera,start_time,end_time,bytes)
-             WHERE c.camera=?1 AND c.state=1 AND c.end_time<?2
-             AND c.directory_inode=?3 AND {PARENT}=?4
-             AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=c.path)
-             ORDER BY c.end_time"
-        ))?;
-        let parent = store.root.join(""); // Include the final slash, as in PARENT.
-        let parent = parent.to_str().context("Invalid continuous path")?;
-        let mut rows = q.query((camera, cutoff, store.media.metadata()?.ino(), parent))?;
-        while batch.len() < 32 {
-            let Some(row) = rows.next()? else { break };
-            let Some(claim) = Claim::read(row)? else {
-                continue;
-            };
-            if claim.eligible(store)? {
-                batch.push(claim);
-            }
-        }
-    }
-    let mut processed = 0;
-    let mut removed_bytes = 0_u64;
-    for claim in batch {
-        if claim.claim(db, store)? {
-            processed += 1;
-            if claim.finish(db, store)? {
-                removed_bytes = removed_bytes
-                    .checked_add(claim.identity.bytes)
-                    .ok_or_else(|| anyhow::anyhow!("Invalid expiry total"))?;
-            }
-        }
-    }
-    Ok(events::Batch {
-        processed,
-        removed_bytes,
-    })
+    Sweep::default().expire(db, store, camera, cutoff, &AtomicBool::new(false))
 }

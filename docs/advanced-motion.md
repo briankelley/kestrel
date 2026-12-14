@@ -19,7 +19,7 @@ Open **Motion filters**. All three filters start off. They affect the selected r
 | --- | --- | --- |
 | **Hold · seconds** | After the first qualifying pair, motion must continue in the same area for this much additional time, up to 10 seconds. A failed check or stream break restarts the timer. | Try a short hold for insects or very brief movement. A long hold can miss a fast crossing. |
 | **Size · pixels** | In each comparison, at least this many changed pixels must touch, including diagonally. The detector uses a 160 × 90 grid. | Scattered noise can reach a sensitivity threshold and still fail this check. The size describes a moving patch, so a distant person may occupy very few pixels. |
-| **Ignore lighting changes** | Reject a pair if either comparison changes at least 75% of the full frame, including pixels outside the Watch areas. | Useful when a lamp switches on or the camera changes night mode. It can also suppress real motion during a flash. |
+| **Ignore lighting changes** | Reject a pair if either comparison changes at least 75% of the full frame, including pixels outside the Watch areas. | Useful when a lamp switches on or the camera changes night mode. It can also suppress real motion during a flash. With this filter enabled, choose a minimum patch below 10,800 pixels. |
 
 Set either numeric filter to zero to disable it. The editor warns if no watched region is large enough for the size setting. Check smaller individual areas too, since a size that works for the driveway can be too large for the gate.
 
