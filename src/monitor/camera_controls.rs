@@ -170,15 +170,23 @@ impl Panel {
         let dirty = self.dirty();
         self.reset.set_sensitive(dirty && !self.busy.get());
         self.apply.set_sensitive(dirty && !self.busy.get());
-        if self.edit.borrow().is_some() && !self.busy.get() {
-            self.message(
-                if dirty {
-                    "Unsaved changes on this page"
-                } else {
-                    "Settings match the camera."
-                },
-                false,
-            );
+        if self.busy.get() {
+            return;
+        }
+        if let Some(edit) = self.edit.borrow().as_ref() {
+            let warning = edit.page.timing_warning();
+            let read_only = edit.page.fields().is_empty() && self.mask.grid.borrow().is_none();
+            match (dirty, warning) {
+                (true, Some(text)) => {
+                    self.message(&format!("Unsaved changes on this page.\n{text}"), true)
+                }
+                (_, Some(text)) => self.message(text, true),
+                (true, _) => self.message("Unsaved changes on this page", false),
+                _ if read_only => {
+                    self.message("Read only. Reload to check for editable controls.", false)
+                }
+                _ => self.message("Settings match the camera.", false),
+            }
         }
     }
 
@@ -229,7 +237,7 @@ impl Panel {
                 match result.unwrap_or(Err("Camera settings are busy. Try again shortly.")) {
                     Ok(page) => {
                         panel.start_preview(&page);
-                        panel.display(page, None);
+                        panel.display(page);
                     }
                     Err(message) => {
                         if panel.feed.borrow().is_none() {
@@ -355,7 +363,7 @@ impl Panel {
         }
     }
 
-    fn display(self: &Rc<Self>, page: Page, confirmed: Option<&Edits>) {
+    fn display(self: &Rc<Self>, page: Page) {
         for child in self.form.children() {
             self.form.remove(&child);
         }
@@ -364,28 +372,11 @@ impl Panel {
         for (i, field) in page.fields().iter().enumerate() {
             self.add_field(i, field);
         }
+        for (label, value) in page.readings() {
+            self.form
+                .add(&copy(&format!("{label}  ·  {value}"), "zone-copy"));
+        }
         if page.fields().is_empty() && self.mask.grid.borrow().is_none() {
-            // Each edited value has passed readback. Show those values
-            // without recreating the previous page's editing permissions.
-            if let Some(edit) = confirmed {
-                for (field, value) in edit.page.fields().iter().zip(&edit.values) {
-                    if !field.codec() && field.current() != value {
-                        self.form.add(&copy(
-                            &format!("{}  ·  {}", field.label, field.display(value)),
-                            "zone-copy",
-                        ));
-                    }
-                }
-            }
-            if let Some(codec) = page.codec() {
-                let encoding = match codec {
-                    "h264" => "H.264",
-                    "h265" => "H.265",
-                    _ => "Unsupported",
-                };
-                self.form
-                    .add(&copy(&format!("Encoding  ·  {encoding}"), "zone-copy"));
-            }
             self.form.add(&copy(
                 "Read only. Editable controls are unavailable. Reload to check again.",
                 "signal",
@@ -652,7 +643,7 @@ impl Panel {
                             panel.stop_preview();
                             panel.start_preview(&page);
                         }
-                        panel.display(page, prior.as_ref());
+                        panel.display(page);
                         let legacy = panel
                             .target
                             .borrow()
@@ -858,7 +849,7 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
     panel.reset.connect_clicked(move |_| {
         if let Some(p) = weak.upgrade() {
             if let Some(edit) = p.edit.take() {
-                p.display(edit.page, None);
+                p.display(edit.page);
             }
         }
     });
