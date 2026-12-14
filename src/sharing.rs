@@ -634,7 +634,7 @@ impl Sharing {
                     v
                 }
                 Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(_) => Err("Unable to load local accounts. Try again."),
+                Err(_) => Err("Unable to load local accounts. Try again.".into()),
             };
             panel.busy.set(false);
             panel.changing.set(false);
@@ -651,7 +651,7 @@ impl Sharing {
                     } else {
                         panel.unseen_change.set(!panel.window.is_visible());
                     }
-                    panel.message(message, true);
+                    panel.message(&message, true);
                 }
             }
             glib::ControlFlow::Break

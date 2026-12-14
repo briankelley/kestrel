@@ -12,7 +12,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::mpsc,
@@ -382,6 +382,9 @@ impl Profile {
 
 fn stage_profile(profiles: &File, body: &str) -> Result<tempfile::NamedTempFile> {
     let mut profile = tempfile::NamedTempFile::new_in(pinned(profiles))?;
+    profile
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     profile.write_all(body.as_bytes())?;
     profile.as_file().sync_all()?;
     Ok(profile)
@@ -499,14 +502,22 @@ pub fn update_checked_if_current(
     let change = install_key(&profiles, output, &key, |check_key| {
         let locked = lock_current(dir, &profiles)?;
         scan_profiles(&locked, profile.path().file_name())?;
-        ensure!(read(&path)?.1 == revision, STALE);
+        let (_, selected) = read_pinned(&path)?;
+        ensure!(selected.revision == revision, STALE);
         check_key()?;
         ensure!(current(), "Camera configuration or key folder changed");
         verify_directory(dir, &locked)?;
-        let file = profile.persist(&path)?;
+        let (file, stage) = profile.into_parts();
+        let clean = selected.retire(&path, || move_new(&stage, &path))?;
+        let _ = stage.keep();
         published = grant.published(&file, &body);
+        let change = outcome(profiles.sync_all());
         drop(locked);
-        Ok(outcome(profiles.sync_all()))
+        Ok(if clean {
+            change
+        } else {
+            Change::VisibleNotSynced
+        })
     })?;
     Ok((change, published))
 }
@@ -530,6 +541,15 @@ fn install_key(
         Path::symlink_metadata,
     )
 }
+
+#[derive(Debug)]
+pub struct UnconfirmedKey;
+impl std::fmt::Display for UnconfirmedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not verify the key in time. Account unchanged. Check the unused key file before retrying.")
+    }
+}
+impl std::error::Error for UnconfirmedKey {}
 
 struct KeyChecks {
     slots: Semaphore,
@@ -571,6 +591,9 @@ fn install_key_with(
         .context("Choose a new file for the key")?;
     let path = pinned(&key_dir).join(filename);
     let mut staged = tempfile::NamedTempFile::new_in(pinned(&key_dir))?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     writeln!(staged, "{key}")?;
     staged.as_file().sync_all()?;
     let original = staged.as_file().metadata()?;
@@ -585,6 +608,7 @@ fn install_key_with(
             current.is_file()
                 && current.nlink() == 1
                 && private(current)
+                && current.mode() & 0o777 == 0o600
                 && current.dev() == original.dev()
                 && current.ino() == original.ino()
                 && current.len() == original.len()
@@ -624,7 +648,7 @@ fn install_key_with(
                 })?;
             recv.recv_timeout(checks.timeout).map_err(|_| {
                 uncertain.set(true);
-                anyhow::anyhow!("Could not verify the key in time. Account unchanged. Check the unused key file before retrying.")
+                UnconfirmedKey
             })?
         })
     };
@@ -646,6 +670,11 @@ fn install_key_with(
 }
 
 fn read(path: &Path) -> Result<(Profile, [u8; 32])> {
+    let (user, pin) = read_pinned(path)?;
+    Ok((user, pin.revision))
+}
+
+fn read_pinned(path: &Path) -> Result<(Profile, Selected)> {
     let f = File::options()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -673,7 +702,78 @@ fn read(path: &Path) -> Result<(Profile, [u8; 32])> {
             && now.ctime_nsec() == info.ctime_nsec(),
         "Web access profile changed while reading"
     );
-    Ok((user, profile_revision(&info, &text)))
+    Ok((
+        user,
+        Selected {
+            revision: profile_revision(&info, &text),
+            file: f,
+            info,
+        },
+    ))
+}
+
+struct Selected {
+    revision: [u8; 32],
+    file: File,
+    info: fs::Metadata,
+}
+
+fn move_new(from: &Path, to: &Path) -> Result<()> {
+    use nix::fcntl::{renameat2, RenameFlags, AT_FDCWD};
+    renameat2(AT_FDCWD, from, AT_FDCWD, to, RenameFlags::RENAME_NOREPLACE)?;
+    Ok(())
+}
+
+impl Selected {
+    // Pin the inode through the move. Rename updates ctime, so check the
+    // bytes against the original revision and the original metadata.
+    fn matches(&self, path: &Path) -> Result<bool> {
+        use std::os::unix::fs::FileExt;
+        let info = path.symlink_metadata()?;
+        if !info.is_file()
+            || info.nlink() != 1
+            || !private(&info)
+            || (info.dev(), info.ino(), info.len(), info.modified()?)
+                != (
+                    self.info.dev(),
+                    self.info.ino(),
+                    self.info.len(),
+                    self.info.modified()?,
+                )
+        {
+            return Ok(false);
+        }
+        let mut bytes = vec![0; self.info.len() as usize];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        Ok(
+            profile_revision(&self.info, std::str::from_utf8(&bytes)?) == self.revision
+                && crate::seal::unchanged(&info, &path.symlink_metadata()?),
+        )
+    }
+
+    // Readers share the directory lock. An unlocked restore may still
+    // intervene. Keep its data under a private, non-authorizing name if
+    // the public name is already occupied again when we roll back.
+    fn retire(&self, path: &Path, install: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)?;
+        let hidden = path.with_file_name(format!(".retired-{:032x}", u128::from_le_bytes(nonce)));
+        move_new(path, &hidden)?;
+        let apply = || -> Result<()> {
+            ensure!(
+                self.matches(&hidden)?,
+                "Web account changed during publication"
+            );
+            install()
+        };
+        if let Err(error) = apply() {
+            move_new(&hidden, path).context(
+                "Account changed again. Check the retained .retired- profile before retrying",
+            )?;
+            return Err(error);
+        }
+        Ok(self.matches(&hidden).unwrap_or(false) && fs::remove_file(&hidden).is_ok())
+    }
 }
 
 fn profile_revision(info: &fs::Metadata, text: &str) -> [u8; 32] {
@@ -790,17 +890,22 @@ fn remove(
     // Listing and granting need the full directory. Revocation only needs
     // this exact, private, uniquely linked profile at its verified filename.
     let path = pinned(&profiles).join(format!("{name}.toml"));
-    let (_, revision) = read(&path)?;
+    let (_, selected) = read_pinned(&path)?;
     if let Some(expected) = expected {
         ensure!(
-            revision == expected.revision,
+            selected.revision == expected.revision,
             "Web account changed. Refresh and select it again"
         );
     }
     active()?;
     verify_directory(dir, &profiles)?;
-    fs::remove_file(path)?;
-    Ok(outcome(profiles.sync_all()))
+    let clean = selected.retire(&path, || Ok(()))?;
+    let change = outcome(profiles.sync_all());
+    Ok(if clean {
+        change
+    } else {
+        Change::VisibleNotSynced
+    })
 }
 
 /// The CLI can revoke a named profile without a readable camera config.
@@ -884,6 +989,70 @@ camera = [
             &["a".into(), "b".into(), "a".into()],
         )?;
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn restrictive_umask_preserves_readable_private_files() -> Result<()> {
+        // umask is process-wide. Isolate this check from parallel tests.
+        const CHILD: &str = "KESTREL_TEST_PRIVATE_UMASK";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("accounts::tests::restrictive_umask_preserves_readable_private_files")
+                .env(CHILD, "yes")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(tmp.path())?;
+        let key = tmp.path().join("other.key");
+        nix::sys::stat::umask(nix::sys::stat::Mode::S_IRUSR);
+        issue(
+            &cfg,
+            &dir,
+            "other",
+            &key,
+            &["a".into(), "".into(), "".into()],
+        )?;
+        for path in [key, dir.join("other.toml")] {
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+            assert!(File::open(path)?.metadata()?.len() > 0);
+        }
+        assert_eq!(list(&cfg, &dir)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_during_the_final_check_is_never_overwritten_or_revoked() -> Result<()> {
+        for update in [true, false] {
+            let tmp = tempfile::tempdir()?;
+            let (cfg, dir) = issue_test_account(tmp.path())?;
+            let selected = list(&cfg, &dir)?.remove(0);
+            let path = dir.join("reader.toml");
+            let replacement = tmp.path().join("replacement");
+            fs::copy(&path, &replacement)?;
+            let other = File::open(&replacement)?;
+            let restore = || fs::rename(&replacement, &path);
+            let output = tmp.path().join("new.key");
+            let failed = if update {
+                update_checked_if_current(
+                    &cfg,
+                    &dir,
+                    &selected,
+                    &output,
+                    &["b".into(), "".into(), "".into()],
+                    || restore().is_ok(),
+                )
+                .is_err()
+            } else {
+                remove(&dir, "reader", Some(&selected), || Ok(restore()?)).is_err()
+            };
+            assert!(failed && !output.exists());
+            assert_eq!(path.metadata()?.ino(), other.metadata()?.ino());
+            assert_eq!(list(&cfg, &dir)?.len(), 1);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1157,7 +1326,7 @@ camera = [
             });
             started.recv_timeout(Duration::from_secs(2))?;
             let failure = result.recv_timeout(Duration::from_secs(2))?.unwrap_err();
-            assert!(failure.to_string().contains("unused key"));
+            assert!(failure.is::<UnconfirmedKey>() && failure.to_string().contains("unused key"));
             // The probe is deliberately still blocked. Another file handle
             // can already acquire the same lock used by revocation.
             let unlocked = open_directory(&dir)?.unwrap();
