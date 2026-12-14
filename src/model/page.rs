@@ -122,6 +122,12 @@ impl Event {
     }
 }
 
+enum PageDetail<'a> {
+    Ordinary,
+    Marked,
+    Follow(&'a Clip),
+}
+
 impl Archive {
     /// Find one playable recording at the playhead. The end is exclusive,
     /// so an adjoining clip wins exactly at the cut. A newer, missing clip
@@ -140,14 +146,14 @@ impl Archive {
     }
 
     /// Jump and comparison must offer only a readable candidate. Keep
-    /// searching older overlaps when a newer seal fails to verify.
+    /// searching older overlaps when a newer seal fails to verify. A
+    /// stream reader retains its source restriction and candidate budget.
     pub fn verified_clip_at(
         &self,
         cam: &Camera,
         at: f64,
         active: impl Fn() -> bool,
     ) -> Result<Option<Clip>> {
-        ensure!(self.stream.is_none(), "Desktop archive required");
         self.lookup_at(cam, at, active, true)
     }
 
@@ -209,7 +215,7 @@ impl Archive {
         limit: usize,
         active: impl Fn() -> bool,
     ) -> Result<Vec<(usize, Clip)>> {
-        self.read_page(cam, camera, at, limit, active, self.stream.is_none())
+        self.read_page(cam, camera, at, limit, active, PageDetail::Ordinary)
     }
 
     /// Opt in only when listing one authorized stream's published events.
@@ -226,7 +232,39 @@ impl Archive {
             self.stream.is_some() && self.motion_listing,
             "Scoped motion archive required"
         );
-        self.read_page(cam, camera, at, limit, active, true)
+        self.read_page(cam, camera, at, limit, active, PageDetail::Marked)
+    }
+
+    /// Reopen the original comparison in this page's archive, then rank it
+    /// first within the same authorized event windows. A missing target must
+    /// never cause the client to switch to another recording.
+    pub fn follow_page_clips(
+        &self,
+        cam: &Camera,
+        camera: usize,
+        at: Moment,
+        limit: usize,
+        target: &Clip,
+        active: impl Fn() -> bool,
+    ) -> Result<Vec<(usize, Clip)>> {
+        ensure!(
+            !self.identity.native || (self.stream.is_some() && self.motion_listing),
+            "Scoped motion archive required"
+        );
+        if !(target.start <= at.0 && at.0 < target.end)
+            || self.open_clip_active(target, &active).is_err()
+        {
+            ensure!(active(), "Archive scan canceled");
+            return Ok(Vec::new());
+        }
+        self.read_page(
+            cam,
+            camera,
+            Some(at),
+            limit,
+            active,
+            PageDetail::Follow(target),
+        )
     }
 
     fn read_page(
@@ -236,8 +274,9 @@ impl Archive {
         at: Option<Moment>,
         limit: usize,
         active: impl Fn() -> bool,
-        with_marks: bool,
+        detail: PageDetail<'_>,
     ) -> Result<Vec<(usize, Clip)>> {
+        let with_marks = self.stream.is_none() || !matches!(detail, PageDetail::Ordinary);
         ensure!(
             self.events.len() <= if at.is_some() { MAX_CANDIDATES } else { 50 } && limit <= 512,
             "Oversized playback page"
@@ -272,6 +311,20 @@ impl Archive {
         if let Some(stream) = &self.stream {
             args.push(stream.source.clone().into());
         }
+        // Use the original index key, not the resolved filesystem path.
+        // Imported rows can reference the same file for different spans.
+        let priority = if let PageDetail::Follow(clip) = detail {
+            let path = clip
+                .journal
+                .as_ref()
+                .map(|(key, _)| &key.path)
+                .or_else(|| clip.indexed.as_ref().map(|(_, _, path)| path))
+                .ok_or_else(|| anyhow::anyhow!("Missing recording identity"))?;
+            args.extend([path.clone().into(), clip.start.into(), clip.end.into()]);
+            "(r.path COLLATE BINARY=? AND r.start_time=? AND r.end_time=?) DESC,"
+        } else {
+            ""
+        };
         let order = match at {
             Some(when) => {
                 args.push(when.0.into());
@@ -292,7 +345,7 @@ impl Archive {
              FROM windows w JOIN recordings r ON r.camera=? {lower}
                 AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
                 AND r.end_time>w.lo {}
-             ORDER BY {order} LIMIT {}",
+             ORDER BY {priority}{order} LIMIT {}",
             spans.join(","),
             self.clip_filter(),
             MAX_CANDIDATES + 1
@@ -307,15 +360,24 @@ impl Archive {
             }
             ensure!(active(), "Archive scan canceled");
             let Some(row) = rows.next()? else { break };
+            // At the event cap, more rows only fill already selected
+            // events. A requested comparison is ranked first, so reaching
+            // this budget cannot change whether the target is listed.
+            if examined == MAX_CANDIDATES
+                && at.is_some()
+                && (count == 50 || matches!(detail, PageDetail::Follow(_)))
+            {
+                break;
+            }
             ensure!(examined < MAX_CANDIDATES, EXHAUSTED);
+            let index = row.get::<_, usize>(3)?;
+            if count == 50 && !included[index] {
+                continue;
+            }
             if let Some(clip) =
                 self.checked_media(cam, journal, self.motion_listing, row, with_marks)?
             {
-                let index = row.get::<_, usize>(3)?;
                 if !included[index] {
-                    if count == 50 {
-                        break;
-                    }
                     count += 1;
                     included[index] = true;
                 }

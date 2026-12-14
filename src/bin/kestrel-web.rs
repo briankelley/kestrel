@@ -619,6 +619,10 @@ async fn list_events(
             }
         }
     }
+    let priority = target
+        .as_ref()
+        .map(|(id, at)| catalog.follow_target(index, id, *at))
+        .transpose()?;
     let permit = app.access.reader(&user)?;
     catalog
         .list_before(
@@ -629,7 +633,14 @@ async fn list_events(
                     Query::Direct(page) => (page, None),
                     Query::Saved(key, direction) => (direction(key.read()?), Some(key)),
                 };
-                let mut result = media::Page::build(&app.config, index, app.sample, &page, active)?;
+                let mut result = media::Page::ranked(
+                    &app.config,
+                    index,
+                    app.sample,
+                    &page,
+                    priority.as_ref(),
+                    active,
+                )?;
                 // Refresh resubmits the query for the displayed page.
                 result.cursors.extend(refresh);
                 Ok(result)
