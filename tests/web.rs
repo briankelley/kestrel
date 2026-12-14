@@ -221,7 +221,12 @@ impl Server {
         let origin = format!("http://{host}");
         let mut headers = HashMap::from([("Host", host.as_str())]);
         if !cookie.is_empty() {
-            headers.insert("Cookie", cookie);
+            if let Some((value, proof)) = cookie.split_once('|') {
+                headers.insert("Cookie", value);
+                headers.insert("X-Kestrel-Session", proof);
+            } else {
+                headers.insert("Cookie", cookie);
+            }
         }
         if data.is_some() {
             headers.insert("Content-Type", "application/json");
@@ -283,11 +288,17 @@ impl Server {
             .request("POST /api/login", "", Some(&body), &[])?
             .expect(204);
         let value = &res.headers["set-cookie"];
-        assert!(value.starts_with("kestrel_session=") && !value.contains(key));
+        assert!(
+            value.starts_with(&format!("kestrel_session_{}=", self.addr.port()))
+                && !value.contains(key)
+        );
+        let proof = &res.headers["x-kestrel-session"];
+        assert_eq!(proof.len(), 64);
+        assert!(!value.contains(proof) && proof != key);
         for attribute in ["HttpOnly", "SameSite=Strict", "Path=/api"] {
             assert!(value.split("; ").any(|a| a == attribute));
         }
-        Ok(value.split(';').next().unwrap().to_owned())
+        Ok(format!("{}|{proof}", value.split(';').next().unwrap()))
     }
 }
 
@@ -334,6 +345,58 @@ fn switching_a_launch_link_cannot_revoke_another_site_or_restore_sessions() -> R
         .success());
     server.get("/api/cameras", &cookie)?.expect(401);
     other.get("/api/cameras", &other_cookie)?.expect(200);
+    Ok(())
+}
+
+#[test]
+fn other_loopback_ports_cannot_reuse_a_cookie_or_a_different_sessions_clip() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let first = server.login("reader", &key)?;
+    let second = server.login("reader", &key)?;
+    let (cookie, proof) = first.split_once('|').unwrap();
+    let (other, _) = second.split_once('|').unwrap();
+    server.get("/api/cameras", cookie)?.expect(401);
+    server
+        .get("/api/cameras/a/events", &format!("{other}|{proof}"))?
+        .expect(401);
+    server
+        .request("POST /api/logout", cookie, Some(&json!({})), &[])?
+        .expect(401);
+    let path = "/api/cameras/a/events";
+    let clips = server.get(path, &first)?.expect(200).json()?;
+    let id = clips["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("Missing clip")?;
+    let clip = format!("/api/cameras/a/clips/{id}");
+    let alias = server.get(path, &second)?.expect(200).json()?;
+    assert_ne!(alias["events"][0]["clips"][0]["id"], id);
+    // A media element does not attach the custom header to range requests.
+    let bytes = server
+        .request(
+            &format!("GET {clip}"),
+            cookie,
+            None,
+            &[("Range", "bytes=0-2")],
+        )?
+        .expect(206);
+    assert_eq!(bytes.body, b"012");
+    server.get(&clip, other)?.expect(404);
+    server
+        .get(&format!("{clip}/compatible"), other)?
+        .expect(404);
+    server.get(&clip, "")?.expect(401);
+    let another = f.server(false)?;
+    let different = another.login("reader", &key)?;
+    let (parallel, _) = different.split_once('|').unwrap();
+    server
+        .get("/api/cameras", &format!("{parallel}; {cookie}|{proof}"))?
+        .expect(200);
+    server
+        .get("/api/cameras", &format!("{cookie}; {cookie}|{proof}"))?
+        .expect(401);
+    another.get("/api/cameras", &first)?.expect(401);
     Ok(())
 }
 
