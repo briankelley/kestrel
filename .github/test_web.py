@@ -995,6 +995,56 @@ class WebInteractions(unittest.TestCase):
         self.assertNotIn("if-none-match", restored.value.headers)
         page.wait_for_selector(".tile:visible.ready")
 
+    def test_stale_grid_bitmap_closes_after_focus_without_replacing_the_picture(self):
+        page = self.page
+        page.click("#events-tab")
+        page.set_viewport_size(dict(width=390, height=480))
+        # Suspend only the old grid decode, after the request's first
+        # ownership check. Other cameras and the focused image decode normally.
+        grid = page.evaluate("""() => {
+            const canvas = document.createElement("canvas");
+            canvas.width = 48;
+            canvas.height = 24;
+            const create = window.createImageBitmap;
+            const draw = CanvasRenderingContext2D.prototype.drawImage;
+            window.stalePaint = false;
+            CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+                if (args[0] === window.oldGrid) window.stalePaint = true;
+                return draw.apply(this, args);
+            };
+            window.createImageBitmap = async (...args) => {
+                const bitmap = await create(...args);
+                if (bitmap.width === 48) {
+                    window.oldGrid = bitmap;
+                    await new Promise(resolve => window.releaseGrid = resolve);
+                }
+                return bitmap;
+            };
+            return canvas.toDataURL("image/jpeg");
+        }""")
+        small = base64.b64decode(grid.split(",")[1])
+
+        def preview(route):
+            if route.request.headers.get("x-kestrel-preview") == "tile":
+                route.fulfill(body=small, content_type="image/jpeg", headers={"ETag": '"small"'})
+            elif route.request.headers.get("if-none-match") == '"full"':
+                route.fulfill(status=304, headers={"ETag": '"full"'})
+            else:
+                route.fulfill(body=self.preview, content_type="image/jpeg", headers={"ETag": '"full"'})
+
+        page.route("**/0/preview.jpg", preview)
+        page.click("#live-tab")
+        page.wait_for_function("() => !!window.releaseGrid")
+        page.click(".tile:first-child")
+        canvas = page.locator(".tile:visible.ready canvas")
+        self.assertEqual(canvas.evaluate("c => c.width"), 300)
+        with page.expect_request("**/0/preview.jpg") as poll:
+            page.evaluate("releaseGrid()")
+        self.assertEqual(poll.value.headers.get("if-none-match"), '"full"')
+        self.assertEqual(page.evaluate("oldGrid.width"), 0)
+        self.assertFalse(page.evaluate("stalePaint"))
+        self.assertEqual(canvas.evaluate("c => c.width"), 300)
+
     def test_repeated_imported_id_keeps_the_paused_clip_on_refresh(self):
         page = self.page
         self.video = synthetic_clip()
@@ -1212,6 +1262,44 @@ class WebInteractions(unittest.TestCase):
         self.assertIsNone(page.get_attribute("#download-clip", "href"))
         self.assertEqual(page.locator(".event").count(), 0)
         self.assertTrue(page.locator("#older-events").evaluate("e => e.hidden"))
+
+    def test_expired_first_cursor_offers_latest_and_preserves_the_playhead(self):
+        page = self.page
+        page.set_viewport_size(dict(width=320, height=568))
+        self.video = synthetic_clip()
+        events = [dict(id=str(t), start=t, end=t + 8,
+                       clips=[dict(id="test", start=t, end=t + 8)]) for t in range(500, 0, -10)]
+        older = dict(cursor="opaque")
+        queries = []
+
+        def search(route):
+            queries.append(route.request.post_data_json)
+            if route.request.method == "GET":
+                route.fulfill(json=dict(events=events, older=older))
+            else:
+                route.fulfill(status=410)
+
+        page.route("**/0/events", search)
+        page.click("#events-tab")
+        page.wait_for_selector("#compare:enabled")
+        self.seek_comparison_frame(2.25)
+        self.assertFalse(page.is_visible("#recent-events"))
+        page.click("#older-events")
+        page.wait_for_selector("#event-note:has-text('expired')")
+        self.assertTrue(page.is_visible("#recent-events"))
+        self.assertTrue(page.eval_on_selector("#recent-events", """button => {
+            const box = button.getBoundingClientRect();
+            const scroll = document.getElementById("event-scroll").getBoundingClientRect();
+            return box.top >= scroll.top && box.bottom <= scroll.bottom;
+        }"""))
+        self.assertTrue(page.locator("video").evaluate("v => v.paused && v.currentTime === 2.25"))
+        self.assertEqual(page.locator(".event").count(), 50)
+        self.assertEqual(queries, [None, dict(older=older)])
+        page.click("#recent-events")
+        page.wait_for_selector("#refresh:enabled")
+        self.assertIsNone(queries[2])
+        self.assertFalse(page.is_visible("#recent-events"))
+        self.assertEqual(page.inner_text("#event-note"), "")
 
     def test_jump_into_a_gap_waits_for_an_explicit_page_request(self):
         page = self.page
@@ -1609,6 +1697,41 @@ class WebInteractions(unittest.TestCase):
             page.select_option("#camera", "4")
         self.assertEqual(switched.value.post_data_json, {"at": 103.5})
 
+    def test_imported_comparison_carries_only_the_playhead_outside_the_jump_calendar(self):
+        page = self.page
+        self.video = synthetic_clip()
+        start = 253402300800
+        at = start + 1.125
+
+        def event(clip_id):
+            return dict(id=None, start=start, end=start + 8,
+                        clips=[dict(id=clip_id, start=start, end=start + 8)])
+
+        self.events = [event("test")]
+        page.route("**/2/compare", lambda r: r.fulfill(json=dict(username="sample", clip=event("other")["clips"][0])))
+        page.route("**/2/clips/other", self.serve_video)
+        page.route("**/4/clips/third", self.serve_video)
+        page.click("#events-tab")
+        page.wait_for_selector("#compare:enabled")
+        self.seek_comparison_frame(1.125)
+        page.click("#compare")
+        page.wait_for_selector("#compare-open:enabled")
+        self.events = [event("other")]
+        with page.expect_request("**/2/events") as followed:
+            page.click("#compare-open")
+        self.assertEqual(followed.value.post_data_json, dict(at=at, target="other", keep="test"))
+        page.wait_for_function("() => document.querySelector('video').currentSrc.endsWith('/2/clips/other')")
+        self.events = [event("third")]
+        for action in (lambda: page.select_option("#camera", "4"), lambda: page.click("#refresh")):
+            with page.expect_request("**/4/events") as lookup:
+                action()
+            self.assertEqual(lookup.value.post_data_json, dict(playhead=at))
+            page.wait_for_selector("#refresh:enabled")
+            page.wait_for_function("""() => {
+                const v = document.querySelector("video");
+                return v.currentSrc.endsWith("/4/clips/third") && !v.seeking && v.paused && v.currentTime === 1.125;
+            }""")
+
     def test_compare_never_substitutes_an_adjacent_or_replaced_clip(self):
         page = self.start_comparison_fixture()
         pending = []
@@ -1846,7 +1969,7 @@ class WebInteractions(unittest.TestCase):
 
     def test_oversized_zone_draft_can_be_reduced_and_retried(self):
         page = self.open_zone_editor()
-        for status, message in [(413, "Remove some"), (503, "Reopen the editor")]:
+        for status, message in [(413, "Remove some"), (429, "busy")]:
             page.route("**/0/zones", lambda r: r.fulfill(status=status), times=1)
             page.click("#save")
             page.wait_for_selector(f"#editor-message:has-text('{message}')")
@@ -1904,6 +2027,46 @@ class WebInteractions(unittest.TestCase):
             elif reply["json"]["durable"]:
                 self.assertEqual(request.value.headers["if-match"], '"new"')
             pending.pop().fulfill(**reply)
+        page.wait_for_selector("#editor", state="hidden")
+
+    def test_unconfirmed_zone_save_requires_reload_and_a_fresh_checked_write(self):
+        page = self.open_zone_editor()
+        page.press("#sensitivity", "ArrowRight")
+        pending = []
+        page.route("**/0/zones", pending.append)
+
+        def submit(method):
+            with page.expect_request("**/0/zones"):
+                page.click("#save")
+            request = pending.pop()
+            self.assertEqual(request.request.method, method)
+            return request
+
+        initial = submit("PUT")
+        self.assertEqual(initial.request.headers["if-match"], '"original"')
+        initial.fulfill(status=503)
+        page.wait_for_selector("#save:enabled:text('Reload zones')")
+        self.assertIn("may already be active", page.inner_text("#editor-message"))
+        self.assertTrue(page.is_disabled("#sensitivity"))
+        submit("GET").fulfill(status=503)
+        page.wait_for_selector("#save:enabled:text('Reload zones')")
+        self.assertEqual(page.input_value("#sensitivity"), "51")
+        self.assertIn("Draft kept", page.inner_text("#editor-message"))
+        submit("GET").fulfill(headers={"ETag": '"visible"'}, json=dict(zones=[], sensitivity=52))
+        page.wait_for_selector("#save:enabled:text('Save zones')")
+        self.assertIn("save again", page.inner_text("#editor-message").lower())
+        self.assertEqual(page.input_value("#sensitivity"), "52")
+        current = submit("PUT")
+        self.assertEqual(current.request.headers["if-match"], '"visible"')
+        self.assertEqual(current.request.post_data_json, dict(zones=[], sensitivity=52))
+        current.abort("connectionfailed")
+        page.wait_for_selector("#save:enabled:text('Reload zones')")
+        self.assertIn("may already be active", page.inner_text("#editor-message"))
+        submit("GET").fulfill(headers={"ETag": '"after-loss"'}, json=dict(zones=[], sensitivity=52))
+        page.wait_for_selector("#save:enabled:text('Save zones')")
+        final = submit("PUT")
+        self.assertEqual(final.request.headers["if-match"], '"after-loss"')
+        final.fulfill(json=dict(durable=True))
         page.wait_for_selector("#editor", state="hidden")
 
     def test_zone_conflict_keeps_the_draft_until_a_versioned_reload_succeeds(self):
