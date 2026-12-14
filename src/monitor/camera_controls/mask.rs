@@ -505,20 +505,42 @@ mod tests {
     fn a_grid_drag_belongs_to_its_initiating_button() -> anyhow::Result<()> {
         gtk::init()?;
         let mask = Mask::new();
-        let frame = Frame::fit((400, 400), 1.).unwrap();
+        let window = gtk::OffscreenWindow::new();
+        window.add(&mask.surface);
+        mask.surface.set_size_request(400, 400);
+        mask.preview(Some(1.));
+        window.show_all();
         for (button, other, watching) in [(1, 3, true), (3, 1, true), (1, 3, false)] {
+            let watch = button == 1 && watching;
+            // Every drag should change exactly the top-left four cells.
+            let original =
+                Grid::from_hex(4, 4, if watch { "00000000" } else { "F0F0F0F0" }).unwrap();
+            mask.load(Some(original.clone()));
             mask.watching.set(watching);
+            let frame = mask.frame().unwrap();
+            let end = (frame.left + frame.w * 0.375, frame.top + frame.h * 0.375);
             mask.press(frame, (0, 0), button);
-            assert!(!mask.release(2, (100., 100.)));
-            mask.press(frame, (1, 1), other);
-            assert!(!mask.release(other, (200., 200.)));
-            let active = mask.drag.get().unwrap();
-            assert_eq!(active.start, (0, 0));
-            assert_eq!(active.watch, button == 1 && watching);
-            assert!(mask.release(button, (300., 300.)));
+            assert!(!mask.release(2, end));
+            mask.press(frame, (3, 3), other);
+            assert!(!mask.release(other, end));
+            assert!(mask.grid.borrow().as_ref() == Some(&original));
+            assert!(mask.history.borrow().is_empty());
+            assert!(mask.release(button, end));
             assert!(mask.drag.get().is_none());
-            assert!(!mask.release(button, (300., 300.)));
+            assert!(!mask.release(button, end));
+            assert!(mask.history.borrow().as_slice() == [original]);
+            let grid = mask.grid.borrow();
+            let edited = grid.as_ref().unwrap();
+            for y in 0..4 {
+                for x in 0..4 {
+                    assert_eq!(
+                        edited.watched(x, y),
+                        if x < 2 && y < 2 { watch } else { !watch }
+                    );
+                }
+            }
         }
+        window.close();
         Ok(())
     }
 

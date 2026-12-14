@@ -20,6 +20,11 @@ const GRID: &str = r#"<MotionDetection><enabled>false</enabled><regionType>grid<
 const GRID_CAP: &str = r#"<MotionDetection><enabled opt="true,false"/><MotionDetectionLayout>
 <sensitivityLevel min="0" max="100" step="20"/><layout><gridMap/></layout></MotionDetectionLayout></MotionDetection>"#;
 
+const MISMATCHED: Confirmation = Confirmation {
+    status: Readback::Mismatch,
+    timing_warning: None,
+};
+
 fn parse(section: Section, xml: &str, caps: &str) -> Result<Page> {
     Page::parse(section, 101, [0; 32], xml.to_owned(), Some(caps.to_owned()))?.editable()
 }
@@ -228,15 +233,15 @@ fn motion_grid_starts_at_upper_left_and_preserves_padding_at_right() {
         GRID_CAP,
     )
     .unwrap();
-    assert_eq!(page.readback(&draft, &wrong), Err(UNCONFIRMED));
+    assert_eq!(page.readback(&draft, &wrong), Ok(MISMATCHED));
     let resized = parse(
         Section::Motion,
         &changed.replace(">10</columnGranularity>", ">11</columnGranularity>"),
         GRID_CAP,
     )
     .unwrap();
-    assert_eq!(page.readback(&draft, &resized), Err(UNCONFIRMED));
-    assert_eq!(page.readback(&draft, &page), Err(UNCONFIRMED));
+    assert_eq!(page.readback(&draft, &resized), Ok(MISMATCHED));
+    assert_eq!(page.readback(&draft, &page), Ok(MISMATCHED));
     for bad in ["80", "807F40EF00", "GG7F4000", "807F40é"] {
         let partial = parse(Section::Motion, &GRID.replace("807F4000", bad), GRID_CAP).unwrap();
         assert!(partial.grid.is_none());
@@ -265,10 +270,10 @@ fn motion_enabled_interprets_numeric_readback_without_widening_edits() {
             .verified());
         assert_eq!(
             check(&format!("<enabled>{opposite}</enabled>")),
-            Err(UNCONFIRMED)
+            Ok(MISMATCHED)
         );
-        assert_eq!(check(""), Err(UNCONFIRMED));
-        assert_eq!(check("<enabled>bogus</enabled>"), Err(UNCONFIRMED));
+        assert_eq!(check(""), Ok(MISMATCHED));
+        assert_eq!(check("<enabled>bogus</enabled>"), Ok(MISMATCHED));
     }
 }
 
@@ -329,7 +334,7 @@ fn sensitivity_readback_cannot_silently_erase_the_grid() {
         Ok(Readback::Adjusted)
     );
     draft.grid.as_mut().unwrap().set(8, 1, true);
-    assert_eq!(page.readback(&draft, &reset), Err(UNCONFIRMED));
+    assert_eq!(page.readback(&draft, &reset), Ok(MISMATCHED));
 }
 
 #[test]
@@ -384,6 +389,7 @@ enum Offer {
 enum Behavior {
     Accept,
     ReplaceLate,
+    Canceled,
     Conditional,
     ConditionalReplaced,
     ReplayVideo,
@@ -397,6 +403,8 @@ enum Behavior {
     WrongDevice,
     WrongPage,
     IgnoredReadOnly,
+    IgnoredRate,
+    IgnoredGrid,
     ReloadVideo(&'static str, Offer),
     LostVideoReply(Offer),
     InvalidVideoReply(&'static str),
@@ -470,7 +478,7 @@ fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
         );
         assert_eq!(
             transport::put(&url, "user", "test", IMAGE, None, VerifiedHttps),
-            Err(INVALID)
+            Err(transport::Failure::NotSent(INVALID))
         );
     }
     assert_eq!(
@@ -622,6 +630,22 @@ fn fixture<T>(
             "H.264",
             "H.265",
         ),
+        Behavior::IgnoredRate => (
+            Section::Video,
+            "Streaming/channels/101",
+            VIDEO,
+            VIDEO_CAP,
+            "2000",
+            "1000",
+        ),
+        Behavior::IgnoredGrid => (
+            Section::Motion,
+            "System/Video/inputs/channels/1/motionDetection",
+            GRID,
+            GRID_CAP,
+            "807F4000",
+            "807F4080",
+        ),
         Behavior::ReloadMotion => (
             Section::Motion,
             "System/Video/inputs/channels/1/motionDetection",
@@ -641,7 +665,11 @@ fn fixture<T>(
     };
     // Keep the listener open through apply. If a capability refusal is
     // ignored, even a failed follow-up request will queue a connection.
-    let guard = matches!(behavior, Behavior::BeforeWrite(_)).then(|| listener.try_clone().unwrap());
+    let guard = matches!(
+        behavior,
+        Behavior::BeforeWrite(_) | Behavior::Canceled | Behavior::Reject
+    )
+    .then(|| listener.try_clone().unwrap());
     let (send, done) = mpsc::channel();
     thread::spawn(move || {
         let replay = std::cell::Cell::<Option<(String, String)>>::default();
@@ -768,6 +796,10 @@ fn fixture<T>(
                     "GET /ISAPI/System/deviceInfo ",
                     "<DeviceInfo><serialNumber>a</serialNumber></DeviceInfo>",
                 );
+                if matches!(behavior, Behavior::Canceled) {
+                    send.send(()).unwrap();
+                    return;
+                }
                 let code = if matches!(behavior, Behavior::Reject) {
                     4
                 } else {
@@ -790,6 +822,12 @@ fn fixture<T>(
                             read("a", &updated.replace("<id>1", "<id>2"), Offer::Unavailable)
                         }
                         Behavior::IgnoredReadOnly => read("a", original, Offer::Unavailable),
+                        Behavior::IgnoredRate => {
+                            read("a", &original.replace("H.264", "H.265"), Offer::Normal)
+                        }
+                        Behavior::IgnoredGrid => {
+                            read("a", &original.replace(from, "00000000"), Offer::Normal)
+                        }
                         Behavior::Accept => read("a", &updated, Offer::Normal),
                         Behavior::LostVideoReply(offer) => {
                             let reported =
@@ -817,7 +855,7 @@ fn fixture<T>(
         assert_eq!(
             guard.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
-            "A request followed the failed capabilities GET"
+            "A request followed a failed precondition"
         );
     }
     result
@@ -833,6 +871,22 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
 }
 
 #[test]
+fn cancel_after_final_identity_check_prevents_the_put() {
+    let mut checked = false;
+    let result = fixture(Behavior::Canceled, |target, section, to| {
+        let page = target.read(section)?;
+        let mut draft = page.draft();
+        draft.values[0] = to.trim().into();
+        target.apply_if(&page, &draft, || {
+            checked = true;
+            false
+        })
+    });
+    assert!(checked);
+    assert_eq!(result.err(), Some("Save canceled before sending changes."));
+}
+
+#[test]
 fn digest_put_requires_unchanged_origin_and_verified_readback() {
     let (page, result) = simulate(Behavior::Accept).unwrap();
     assert_eq!(page.draft().values, ["45"]);
@@ -840,11 +894,10 @@ fn digest_put_requires_unchanged_origin_and_verified_readback() {
     for failure in [Behavior::Replace, Behavior::Edited, Behavior::ReplaceLate] {
         assert_eq!(simulate(failure).err(), Some(CHANGED));
     }
-    for failure in [
-        Behavior::Ignore,
-        Behavior::Reject,
-        Behavior::ConditionalReplaced,
-    ] {
+    let (actual, result) = simulate(Behavior::Ignore).unwrap();
+    assert_eq!(actual.draft().values, ["30"]);
+    assert_eq!(result, MISMATCHED);
+    for failure in [Behavior::Reject, Behavior::ConditionalReplaced] {
         assert_eq!(simulate(failure).err(), Some(UNCONFIRMED));
     }
 }
@@ -888,11 +941,11 @@ fn capabilities_outage_cannot_skip_verification_or_lower_pre_write_guards() {
             Some(UNSUPPORTED)
         );
     }
-    for behavior in [
-        Behavior::WrongDevice,
-        Behavior::WrongPage,
-        Behavior::IgnoredReadOnly,
-    ] {
+    let (actual, status) = simulate(Behavior::IgnoredReadOnly).unwrap();
+    assert_eq!(status, MISMATCHED);
+    assert!(actual.fields().is_empty());
+    assert!(actual.readings().contains(&("Brightness", "30".into())));
+    for behavior in [Behavior::WrongDevice, Behavior::WrongPage] {
         assert_eq!(simulate(behavior).err(), Some(UNCONFIRMED));
     }
 }
@@ -976,9 +1029,38 @@ fn a_truncated_read_cannot_offer_a_transport_downgrade() {
 }
 
 #[test]
+fn acknowledged_mismatches_return_the_effective_codec_and_grid() {
+    for behavior in [Behavior::IgnoredRate, Behavior::IgnoredGrid] {
+        let (page, confirmation) = fixture(behavior, |target, section, to| {
+            let page = target.read(section)?;
+            let mut draft = page.draft();
+            if section == Section::Video {
+                draft.values[1] = to.into();
+            } else {
+                draft.grid.as_mut().unwrap().set(8, 1, true);
+            }
+            target.apply(&page, &draft)
+        })
+        .unwrap();
+        assert_eq!(confirmation.status, Readback::Mismatch);
+        assert!(!confirmation.verified());
+        assert!(confirmation.timing_warning.is_none());
+        if page.section == Section::Video {
+            assert_eq!(page.codec(), Some("h265"));
+            assert_eq!(page.draft().values, ["H.265", "2000"]);
+        } else {
+            assert_eq!(page.draft().grid.unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
 fn invalid_put_replies_still_show_effective_video_timing_without_acknowledging_the_write() {
     for reply in [
         TRUNCATED,
+        "HTTP/1.1 303 See Other\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n<wrong>",
     ] {
         let (page, result) = simulate(Behavior::InvalidVideoReply(reply)).unwrap();
@@ -1223,7 +1305,7 @@ fn unsafe_revision_values_stop_before_contact() {
                 Some(revision),
                 transport::WriteMode::VerifiedHttps
             ),
-            Err(INVALID)
+            Err(transport::Failure::NotSent(INVALID))
         );
     }
 }
@@ -1417,7 +1499,7 @@ fn readback_compares_reported_fields_instead_of_the_editable_subset() {
         updated.replace("<videoCodecType>H.265</videoCodecType>", ""),
         updated.replace(">1000<", ">1001<"),
     ] {
-        assert_eq!(check(&wrong, VIDEO_CAP), Err(UNCONFIRMED));
+        assert_eq!(check(&wrong, VIDEO_CAP), Ok(MISMATCHED));
     }
 }
 

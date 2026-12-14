@@ -326,15 +326,65 @@ const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(2);
 static SIGN_INS: Semaphore = Semaphore::const_new(4);
 static SESSION_CHECKS: Semaphore = Semaphore::const_new(16);
 
+struct WorkerDeadline {
+    at: Instant,
+    #[cfg(test)]
+    expire_on: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl From<Instant> for WorkerDeadline {
+    fn from(at: Instant) -> Self {
+        Self {
+            at,
+            #[cfg(test)]
+            expire_on: None,
+        }
+    }
+}
+
+impl WorkerDeadline {
+    // Start the worker first. Tests can then trigger the real Tokio timeout
+    // while it holds its permit at a specific, observable step.
+    async fn wait<F: std::future::Future>(
+        self,
+        worker: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let at = self.at;
+        #[cfg(test)]
+        let at = if let Some(entered) = self.expire_on {
+            tokio::time::timeout_at(at.into(), entered)
+                .await
+                .expect("Worker never reached the blocked step")
+                .expect("Worker exited before the blocked step");
+            Instant::now()
+        } else {
+            at
+        };
+        tokio::time::timeout_at(at.into(), worker).await
+    }
+
+    #[cfg(test)]
+    fn after_step() -> (tokio::sync::oneshot::Sender<()>, Self) {
+        let (signal, entered) = tokio::sync::oneshot::channel();
+        let deadline = Self {
+            at: Instant::now() + Duration::from_secs(30),
+            expire_on: Some(entered),
+        };
+        (signal, deadline)
+    }
+}
+
 async fn account_before<T: Send + 'static>(
     slots: &'static Semaphore,
-    deadline: Instant,
+    until: impl Into<WorkerDeadline>,
     check: impl FnOnce() -> WebResult<T> + Send + 'static,
 ) -> WebResult<T> {
+    let timer = until.into();
+    let deadline = timer.at;
     let permit = slots
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let result = open_before(deadline, move || {
+    let result = open_before(timer, move || {
         let _permit = permit;
         if Instant::now() >= deadline {
             return Err(StatusCode::GATEWAY_TIMEOUT);
@@ -540,9 +590,11 @@ static ZONE_WORKERS: Semaphore = Semaphore::const_new(4);
 // request loses its wait, never the capacity held by a stalled worker.
 async fn zone_before<T: Send + 'static>(
     slots: &'static Semaphore,
-    deadline: Instant,
+    until: impl Into<WorkerDeadline>,
     work: impl FnOnce(&dyn Fn() -> bool) -> WebResult<T> + Send + 'static,
 ) -> WebResult<T> {
+    let timer = until.into();
+    let deadline = timer.at;
     let permit = slots
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
@@ -558,7 +610,8 @@ async fn zone_before<T: Send + 'static>(
             }
         })
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let result = tokio::time::timeout_at(deadline.into(), wait)
+    let result = timer
+        .wait(wait)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -981,10 +1034,12 @@ async fn clip(
 // after the bus timed out. End the HTTP wait independently. A detached worker
 // retains its reader permits, but source I/O never owns the converter.
 async fn open_before<T: Send + 'static>(
-    deadline: Instant,
+    deadline: impl Into<WorkerDeadline>,
     open: impl FnOnce() -> WebResult<T> + Send + 'static,
 ) -> WebResult<T> {
-    tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(open))
+    deadline
+        .into()
+        .wait(tokio::task::spawn_blocking(open))
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -1047,7 +1102,7 @@ fn routes(app: Shared) -> Router {
 fn viewer_session() -> Result<([u8; 32], tokio::sync::oneshot::Receiver<()>)> {
     let mut stamp = [0; 32];
     io::stdin().read_exact(&mut stamp)?;
-    Ok((stamp, stop_on_input()?))
+    Ok((stamp, stop_on_input(None)?))
 }
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -1064,14 +1119,28 @@ fn shutdown_watchdog(expired: impl FnOnce() + Send + 'static) -> io::Result<()> 
     Ok(())
 }
 
-fn stop_on_input() -> Result<tokio::sync::oneshot::Receiver<()>> {
+fn signal_input_stop(
+    mut input: impl Read,
+    terminal: Option<access::TerminalGrant>,
+    stop: tokio::sync::oneshot::Sender<()>,
+) {
+    let _ = input.read_exact(&mut [0]);
+    if let Some(grant) = terminal {
+        grant.revoke();
+    }
+    let _ = stop.send(());
+}
+
+fn stop_on_input(
+    terminal: Option<access::TerminalGrant>,
+) -> Result<tokio::sync::oneshot::Receiver<()>> {
     let (stop, stopped) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("desktop".into())
         .spawn(move || {
-            let _ = io::stdin().read_exact(&mut [0]);
-            let _ = stop.send(());
-            // A stalled client or media pipeline cannot keep serving indefinitely.
+            signal_input_stop(io::stdin(), terminal, stop);
+            // The reader only latches revocation. This hard deadline stays
+            // independent of the async shutdown task and session cleanup.
             std::thread::sleep(SHUTDOWN_GRACE);
             std::process::exit(0);
         })?;
@@ -1144,7 +1213,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let (access, pairing_key) = if args.away {
-        let (access, key) = access::Access::terminal(&cfg, &args.rights[0], &args.rights[1])?;
+        let (access, key) =
+            access::Access::prepare_terminal(&cfg, &args.rights[0], &args.rights[1])?;
         (access, Some(key))
     } else {
         (access::Access::load(&path, &cfg)?, None)
@@ -1210,14 +1280,6 @@ async fn main() -> Result<()> {
         sample: args.sample,
         conversions: media::Conversions::default(),
     });
-    // Archive and preview setup can take time. Recheck the launch alias
-    // and the descriptor version before serving or printing a pairing key.
-    if args.away {
-        ensure!(
-            app.location.check(&app.access).is_ok(),
-            "Configuration changed during startup"
-        );
-    }
     let cache = Arc::downgrade(&app);
     tokio::spawn(async move {
         loop {
@@ -1228,16 +1290,28 @@ async fn main() -> Result<()> {
             app.conversions.reap();
         }
     });
-    let terminal = Arc::downgrade(&app);
-    let server = axum::serve(listener, routes(app));
     println!("Kestrel web companion on http://127.0.0.1:{port}/");
-    if let Some(key) = pairing_key {
-        let mut stopped = stop_on_input()?;
+    let input = if let Some(key) = pairing_key {
+        let stopped = stop_on_input(app.access.terminal_grant())?;
         println!("Forward local port {port} to 127.0.0.1:{port} in your SSH client.");
         println!("Account   away");
+        // Archive and preview setup can take time. Check the launch alias
+        // and descriptor version before starting the five-minute clock.
+        ensure!(
+            app.location.check(&app.access).is_ok(),
+            "Configuration changed during startup"
+        );
+        app.access.begin_pairing()?;
         println!("Key       {key}");
         drop(key);
         println!("One sign-in within 5 minutes. Sign out or press Enter to stop. Maximum 8 hours.");
+        Some(stopped)
+    } else {
+        None
+    };
+    let terminal = Arc::downgrade(&app);
+    let server = axum::serve(listener, routes(app));
+    if let Some(mut stopped) = input {
         let finish = async move {
             loop {
                 tokio::select! {
@@ -1251,11 +1325,11 @@ async fn main() -> Result<()> {
             }
             // The process owns no recorder and has no durable account to remove.
             // Stop serving even if a browser keeps an old download open.
-            if let Some(app) = terminal.upgrade() {
-                app.access.stop_terminal();
-            }
             if shutdown_watchdog(|| std::process::exit(0)).is_err() {
                 std::process::exit(1);
+            }
+            if let Some(app) = terminal.upgrade() {
+                app.access.stop_terminal();
             }
         };
         server.with_graceful_shutdown(finish).await?;
@@ -1306,17 +1380,15 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let worker = zone.clone();
         // Save the same values, then block confirmation past the HTTP deadline.
-        let result = zone_before(
-            &POOL,
-            Instant::now() + Duration::from_millis(500),
-            move |active| {
-                worker.save(&headers, &input, active, |path, original, draft| {
-                    let saved = zones::save_checked(path, original, draft)?;
-                    wait.recv_timeout(Duration::from_secs(5))?;
-                    Ok(saved)
-                })
-            },
-        )
+        let (published, deadline) = WorkerDeadline::after_step();
+        let result = zone_before(&POOL, deadline, move |active| {
+            worker.save(&headers, &input, active, |path, original, draft| {
+                let saved = zones::save_checked(path, original, draft)?;
+                published.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5))?;
+                Ok(saved)
+            })
+        })
         .await;
         assert_reload(result).await?;
         assert_eq!(zone.read().unwrap_err(), StatusCode::CONFLICT);

@@ -795,6 +795,7 @@ fn main() -> anyhow::Result<()> {
     library.leave();
     wall.stop();
     copies.shutdown();
+    desktop_io::finish_camera();
     Ok(())
 }
 
