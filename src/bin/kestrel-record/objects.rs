@@ -3,9 +3,9 @@
 //! the original sealed clip and the same camera's current classifier policy.
 use super::{motion::Segment, Camera, Config, Store};
 use anyhow::{ensure, Context, Result};
-use kestrel_wall::model::stream_identity;
+use kestrel_wall::model::{stream_identity, Classifier};
 use nix::sys::memfd::{memfd_create, MFdFlags};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
     collections::HashMap,
     fs::File,
@@ -125,6 +125,74 @@ struct Job {
 impl Job {
     fn active(&self) -> bool {
         self.policy.strong_count() != 0
+    }
+
+    // Publication has already committed. Save the scores and success status
+    // together, then check both the original binding and the final label row
+    // after any triggers have run.
+    fn save_labels(
+        &self,
+        db: &Connection,
+        policy: &Policy,
+        [person, vehicle, animal]: [u8; 3],
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        let current = || {
+            tx.query_row(
+                "SELECT m.start_time FROM main.motion_clips m
+                 JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
+                 JOIN main.motion_origins o ON o.path=m.path
+                 JOIN main.kestrel_classifiers c ON c.camera=m.camera AND c.source=o.source
+                 WHERE m.state=1 AND m.path=?1 AND m.camera=?2 AND m.modified=?3
+                   AND o.source=?4 AND c.threshold=?5",
+                (
+                    &self.path,
+                    &self.camera,
+                    &self.stamp,
+                    &policy.source,
+                    self.threshold,
+                ),
+                |r| r.get::<_, f64>(0),
+            )
+            .optional()
+        };
+        let Some(start) = current()? else {
+            // Expiry or a policy change can legitimately win this race.
+            return Ok(());
+        };
+        let expected = (
+            &self.path,
+            &self.camera,
+            &self.stamp,
+            start,
+            person,
+            vehicle,
+            animal,
+        );
+        let inserted = tx.execute(
+            "INSERT OR REPLACE INTO main.kestrel_objects
+             (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            expected,
+        )?;
+        ensure!(inserted == 1, "Classifier insert suppressed");
+        let updated = tx.execute(
+            "UPDATE main.kestrel_classifiers SET status='GPU active',last_seen=?2 WHERE camera=?1",
+            (&self.camera, super::now()),
+        )?;
+        ensure!(updated == 1, "Classifier status update suppressed");
+        let verified: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_objects
+             WHERE path=?1 AND camera=?2 AND stamp=?3 AND start_time=?4
+               AND person=?5 AND vehicle=?6 AND animal=?7)",
+            expected,
+            |r| r.get(0),
+        )?;
+        ensure!(
+            verified && current()? == Some(start),
+            "Object labels changed during save"
+        );
+        tx.commit()?;
+        Ok(())
     }
 
     fn analyze(&self, worker: &mut Worker) -> Result<[u8; 3]> {
@@ -250,10 +318,14 @@ impl Objects {
 
     pub fn reload(&mut self, db: &Connection, cfg: &Config) {
         let mut previous = std::mem::take(&mut self.enabled);
+        if !Classifier::supports_samples(db) {
+            self.queue = None;
+            return;
+        }
         for cam in cfg.camera.iter().filter(|cam| cfg.is_motion(&cam.id)) {
             let source = stream_identity(cam);
             if let Ok(threshold) = db.query_row(
-                "SELECT threshold FROM kestrel_classifiers
+                "SELECT threshold FROM main.kestrel_classifiers
                  WHERE camera=?1 AND source=?2 AND threshold BETWEEN 10 AND 99",
                 (&cam.id, &source),
                 |r| r.get::<_, u8>(0),
@@ -282,6 +354,9 @@ impl Objects {
         let Some(policy) = self.enabled.get(&camera.id) else {
             return;
         };
+        if !Classifier::supports_samples(db) {
+            return;
+        }
         let send = || -> Result<()> {
             let stem = segment
                 .path
@@ -294,10 +369,16 @@ impl Objects {
                 .to_str()
                 .context("Path")?
                 .to_owned();
-            let sample:Option<(String,Vec<u8>)>=db.query_row(
-                "SELECT m.modified,o.kestrel_trigger_ms FROM motion_clips m JOIN motion_origins o USING(path)
-                 WHERE m.path=?1 AND m.state=1 AND length(o.kestrel_trigger_ms) BETWEEN 4 AND 8192",
-                [&path],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let sample: Option<(String, Vec<u8>)> = db
+                .query_row(
+                    "SELECT m.modified,o.kestrel_trigger_ms
+                     FROM main.motion_clips m JOIN main.motion_origins o USING(path)
+                     WHERE m.path=?1 AND m.camera=?2 AND o.source=?3
+                       AND m.state=1 AND length(o.kestrel_trigger_ms) BETWEEN 4 AND 8192",
+                    (&path, &camera.id, &policy.source),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
             let Some((stamp, packed)) = sample else {
                 return Ok(());
             };
@@ -332,25 +413,30 @@ impl Objects {
     pub fn receive(&mut self, db: &Connection, store: &Store, cfg: &Config) {
         let Some(queue) = &self.queue else { return };
         while let Ok((job, score)) = queue.rx.try_recv() {
-            if !job.active() || store.verify_catalog(cfg, db).is_err() {
+            let Some(policy) = job.policy.upgrade() else {
+                continue;
+            };
+            if store.verify_catalog(cfg, db).is_err() || !Classifier::supports_samples(db) {
                 continue;
             }
-            let status = if let Some([person, vehicle, animal]) = score {
-                let inserted=db.execute("INSERT OR REPLACE INTO kestrel_objects(path,camera,stamp,start_time,person,vehicle,animal)
-                    SELECT m.path,m.camera,m.modified,m.start_time,?4,?5,?6 FROM motion_clips m JOIN recordings r USING(path,camera,start_time,end_time,bytes)
-                    WHERE m.state=1 AND m.path=?1 AND m.camera=?2 AND m.modified=?3",
-                    (&job.path,&job.camera,&job.stamp,person,vehicle,animal));
-                match inserted {
-                    Ok(0) => continue,
-                    Ok(_) => "GPU active",
-                    Err(_) => "Could not save labels",
+            let status = if let Some(scores) = score {
+                if job.save_labels(db, &policy, scores).is_ok() {
+                    continue;
                 }
+                "Could not save labels"
             } else {
                 "Check GPU, model and decoder"
             };
             let _ = db.execute(
-                "UPDATE kestrel_classifiers SET status=?2,last_seen=?3 WHERE camera=?1",
-                (&job.camera, status, super::now()),
+                "UPDATE main.kestrel_classifiers SET status=?2,last_seen=?3
+                 WHERE camera=?1 AND source=?4 AND threshold=?5",
+                (
+                    &job.camera,
+                    status,
+                    super::now(),
+                    &policy.source,
+                    job.threshold,
+                ),
             );
         }
     }
@@ -378,6 +464,7 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time);",
         )?;
+        db.execute_batch(kestrel_wall::model::MARKED_ORIGINS)?;
         super::super::desk::tables(&db)?;
         for c in &cfg.camera {
             db.execute(
@@ -418,6 +505,100 @@ mod tests {
         cfg.camera[0].url.push('2');
         objects.reload(&db, &cfg);
         assert!(!objects.enabled.contains_key("a"));
+        db.execute_batch(
+            "DROP TABLE motion_origins;
+             CREATE TABLE motion_origins(path TEXT PRIMARY KEY,source TEXT NOT NULL);",
+        )?;
+        objects.reload(&db, &cfg);
+        assert!(objects.enabled.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_verifies_label_scores_and_identity_after_publication() -> Result<()> {
+        let mut cfg = Config::parse(
+            "motion_only=true
+             [[camera]]
+             id='a'
+             name='A'
+             url='rtsp://127.0.0.1/a'
+             codec='h264'",
+        )?;
+        let temp = tempfile::tempdir()?;
+        cfg.store = Some(temp.path().join("recordings"));
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time,bytes);
+             INSERT INTO recordings VALUES('clip','a',1,2,4);",
+        )?;
+        super::super::events::init(&db)?;
+        super::super::desk::tables(&db)?;
+        let source = stream_identity(&cfg.camera[0]);
+        db.execute(
+            "INSERT INTO motion_origins(path,source) VALUES ('clip',?1)",
+            [&source],
+        )?;
+        db.execute_batch("INSERT INTO motion_clips VALUES('clip','a',1,2,4,10,'stamp',1)")?;
+        db.execute(
+            "INSERT INTO kestrel_classifiers(camera,source,threshold,status)
+             VALUES('a',?1,50,'Waiting for motion')",
+            [&source],
+        )?;
+        // Feed a synthetic reply through the writer without starting any GPU worker.
+        let mut objects = Objects::new(&db, &cfg);
+        let policy = Arc::downgrade(&objects.enabled["a"]);
+        let (results, rx) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue {
+            tx: mpsc::sync_channel(1).0,
+            rx,
+        });
+        let mut classify = || -> Result<String> {
+            let job = Job {
+                camera: "a".into(),
+                path: "clip".into(),
+                stamp: "stamp".into(),
+                frames: vec![0],
+                clip: tempfile::tempfile()?,
+                threshold: 50,
+                policy: policy.clone(),
+            };
+            results.send((job, Some([93, 0, 0]))).unwrap();
+            objects.receive(&db, &store, &cfg);
+            Ok(db.query_row("SELECT status FROM kestrel_classifiers", [], |r| r.get(0))?)
+        };
+        db.execute_batch("UPDATE motion_clips SET modified='replacement'")?;
+        assert_eq!(classify()?, "Waiting for motion");
+        db.execute_batch("UPDATE motion_clips SET modified='stamp'")?;
+        for trigger in [
+            "AFTER INSERT ON kestrel_objects BEGIN UPDATE kestrel_objects SET person=0,vehicle=87; END",
+            "AFTER INSERT ON kestrel_objects BEGIN UPDATE kestrel_objects SET stamp='other'; END",
+            "AFTER INSERT ON kestrel_objects BEGIN UPDATE motion_clips SET modified='other'; END",
+            "BEFORE INSERT ON kestrel_objects BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE kestrel_objects SET animal=80; END",
+        ] {
+            db.execute_batch(&format!("CREATE TEMP TRIGGER alter_labels {trigger};"))?;
+            assert_eq!(classify()?, "Could not save labels");
+            let intact: bool = db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM kestrel_objects)
+                 AND EXISTS(SELECT 1 FROM recordings JOIN motion_clips USING(path)
+                            WHERE path='clip' AND modified='stamp')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(intact);
+            db.execute_batch("DROP TRIGGER alter_labels")?;
+        }
+        assert_eq!(classify()?, "GPU active");
+        assert_eq!(
+            db.query_row(
+                "SELECT person,vehicle,animal FROM kestrel_objects",
+                [],
+                |r| Ok([r.get::<_, u8>(0)?, r.get(1)?, r.get(2)?])
+            )?,
+            [93, 0, 0]
+        );
         Ok(())
     }
     #[test]

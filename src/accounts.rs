@@ -930,15 +930,21 @@ camera = [
     }
 
     #[test]
-    fn inherited_directory_handles_do_not_extend_a_finished_edit() -> Result<()> {
+    fn publication_unlock_is_not_delayed_by_a_duplicate_directory_descriptor() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (_, dir) = issue_test_account(root.path())?;
-        let next = open_directory(&dir)?.unwrap();
-        let current = lock_directory(&dir)?;
-        let _inherited = current.try_clone()?;
-        assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
-        drop(current);
-        next.try_lock()?;
+        for shared in [false, true] {
+            let locked = acquire(&dir, open_directory(&dir)?.unwrap(), shared)?;
+            // Model a concurrent child between fork and close-on-exec. The
+            // duplicate shares the same open file description as the parent.
+            let inherited = locked.try_clone()?;
+            let other = open_directory(&dir)?.unwrap();
+            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+            drop(locked);
+            other.try_lock()?;
+            drop(inherited);
+            other.unlock()?;
+        }
         Ok(())
     }
 

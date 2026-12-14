@@ -43,6 +43,7 @@ pub enum Answer {
     Unavailable,
     Invalid,
     Failed,
+    NoMotionSamples,
 }
 impl Answer {
     pub fn message(self) -> &'static str {
@@ -57,6 +58,7 @@ impl Answer {
             }
             Self::Invalid => "Check the camera, time range and settings.",
             Self::Failed => "Could not save. Check recorder storage.",
+            Self::NoMotionSamples => crate::model::Classifier::NO_SAMPLES,
         }
     }
 }
