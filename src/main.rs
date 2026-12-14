@@ -489,6 +489,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             if m.visible() {
+                if k == key::F11 {
+                    m.close();
+                    drop(m);
+                    toggle();
+                    return glib::Propagation::Stop;
+                }
                 if k == key::Escape {
                     m.close();
                     return glib::Propagation::Stop;
@@ -582,19 +588,24 @@ fn main() -> anyhow::Result<()> {
     window.maximize();
     window.show_all();
     wall.select(None);
-    let mut preferences = None;
+    let settings = Rc::new(RefCell::new(None));
+    let initial_warning = Rc::new(Cell::new(false));
     if default_profile {
-        match wall::Preferences::restore(
+        let target = settings.clone();
+        let failed = initial_warning.clone();
+        wall::Preferences::restore(
             default_path.with_file_name("view.toml"),
-            &wall,
-            motion.then(|| monitor.borrow()).as_deref(),
+            wall.clone(),
+            motion.then(|| monitor.clone()),
             samples,
-        ) {
-            Ok(settings) => preferences = settings,
-            Err(_) => unsaved.show(),
-        }
+            move |result| match result {
+                Ok(settings) => {
+                    target.replace(settings);
+                }
+                Err(_) => failed.set(true),
+            },
+        );
     }
-    let settings = Rc::new(RefCell::new(preferences));
     let on_close = copies.clone();
     let closing = session.clone();
     let close_settings = settings.clone();
@@ -625,7 +636,6 @@ fn main() -> anyhow::Result<()> {
         glib::Propagation::Stop
     });
     let autosave = settings.clone();
-    let initial_warning = unsaved.is_visible();
     let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
     let status = monitor.clone();
@@ -640,7 +650,7 @@ fn main() -> anyhow::Result<()> {
         }
         if last_check.elapsed() >= std::time::Duration::from_millis(400) {
             last_check = std::time::Instant::now();
-            let view_warning = initial_warning
+            let view_warning = initial_warning.get()
                 || autosave
                     .borrow_mut()
                     .as_mut()

@@ -186,6 +186,16 @@ struct BtrfsInfo {
 const _: () = assert!(std::mem::size_of::<BtrfsInfo>() == 1024);
 nix::ioctl_read!(btrfs_info, 0x94, 31, BtrfsInfo);
 
+// linux/btrfs.h, BTRFS_IOC_GET_SUBVOL_INFO starts with the current
+// subvolume's persistent tree ID. The kernel fills the entire structure.
+#[repr(C)]
+struct BtrfsSubvolume {
+    tree_id: u64,
+    remaining: [u8; 496],
+}
+const _: () = assert!(std::mem::size_of::<BtrfsSubvolume>() == 504);
+nix::ioctl_read!(btrfs_subvolume, 0x94, 60, BtrfsSubvolume);
+
 fn format_fsid(bytes: [u8; 16]) -> String {
     let n = u128::from_be_bytes(bytes);
     format!(
@@ -231,17 +241,41 @@ impl Volume {
 // Unlike ctime, creation time is unchanged by writing the catalog or
 // moving a directory. Device numbers can be reassigned across restarts.
 fn directory_identity(directory: &File) -> Result<String> {
-    use sha2::{Digest, Sha256};
     let info = directory.metadata()?;
     let created = info
         .created()
         .context("Cannot verify creation time on this recording disk")?
         .duration_since(std::time::UNIX_EPOCH)?;
-    let id = Sha256::new()
-        .chain_update(info.ino().to_be_bytes())
-        .chain_update(created.as_nanos().to_be_bytes())
-        .finalize();
-    Ok(format!("{id:x}"))
+    // Snapshots copy both inode numbers and birth times. Include the tree
+    // within its own filesystem and fail closed if we can't identify it.
+    let volume = Volume::from_directory(directory)?;
+    let subvolume = if let Volume::Btrfs(fsid) = &volume {
+        let mut sub = BtrfsSubvolume {
+            tree_id: 0,
+            remaining: [0; 496],
+        };
+        // SAFETY: the pinned directory is live, the full output buffer is
+        // writable and zeroed, and the ioctl retains no pointers.
+        unsafe { btrfs_subvolume(directory.as_raw_fd(), &mut sub) }
+            .context("Cannot verify the recording folder's Btrfs subvolume")?;
+        ensure!(sub.tree_id != 0, "Unknown recording subvolume");
+        Some((fsid.as_str(), sub.tree_id))
+    } else {
+        None
+    };
+    Ok(directory_digest(info.ino(), created.as_nanos(), subvolume))
+}
+
+fn directory_digest(inode: u64, created: u128, subvolume: Option<(&str, u64)>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new()
+        .chain_update(inode.to_be_bytes())
+        .chain_update(created.to_be_bytes());
+    if let Some((fsid, tree_id)) = subvolume {
+        hash.update(fsid.as_bytes());
+        hash.update(tree_id.to_be_bytes());
+    }
+    format!("{:x}", hash.finalize())
 }
 
 pub(crate) fn verify_uuid(directory: &File, cfg: &Config) -> Result<()> {
@@ -313,6 +347,28 @@ mod tests {
 
     fn create(path: &Path) -> io::Result<()> {
         fs::DirBuilder::new().mode(0o700).create(path)
+    }
+
+    #[test]
+    fn uppercase_folder_digest_verifies_only_the_selected_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store");
+        create(&path)?;
+        let identity = Location::inspect(&profile(&path)?)?.identity()?;
+        let parse = |id: &str| {
+            Config::parse(&format!(
+                "store='{}'\nstore_identity='{id}'\n{}",
+                path.display(),
+                include_str!("../cameras.example.toml")
+            ))
+        };
+        assert!(parse(&"Z".repeat(64)).is_err());
+        let cfg = parse(&identity.to_ascii_uppercase())?;
+        Location::for_recorder(&cfg)?;
+        fs::rename(&path, dir.path().join("old"))?;
+        create(&path)?;
+        assert!(Location::for_recorder(&cfg).is_err());
+        Ok(())
     }
 
     #[test]
@@ -396,6 +452,20 @@ mod tests {
         assert!(folder.recheck(&cfg).is_err());
         assert!(Location::inspect(&cfg)?.empty()?);
         Ok(())
+    }
+
+    #[test]
+    fn btrfs_snapshots_with_copied_inode_and_birth_time_are_distinct() {
+        let legacy = directory_digest(256, 1000, None);
+        assert_eq!(
+            legacy,
+            "b1c888dc792f2bc22068910987f93961f3c33034807292545526d1d362eaac8b"
+        );
+        let digest = |volume, tree| directory_digest(256, 1000, Some((volume, tree)));
+        let original = digest("pool", 300);
+        assert_ne!(original, legacy);
+        assert_ne!(original, digest("pool", 301));
+        assert_ne!(original, digest("other", 300));
     }
 
     #[test]

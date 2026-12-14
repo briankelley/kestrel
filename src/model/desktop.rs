@@ -84,7 +84,9 @@ impl Archive {
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(selected.map(|c| &c.id)))?;
         while let Some(row) = rows.next()? {
-            let id = row.get_ref(0)?.as_str()?;
+            let Ok(id) = row.get_ref(0)?.as_str() else {
+                continue;
+            };
             let Some(camera) = cameras.iter().position(|c| c.id == id) else {
                 continue;
             };
@@ -204,6 +206,37 @@ pub struct DesktopFilter {
     /// Local hour, 0 through 23. Either occurrence of a repeated hour matches.
     pub hour: Option<u8>,
     pub label: Option<String>,
+}
+
+impl DesktopFilter {
+    /// The contiguous local hour or day containing a scan match. Coalesce
+    /// adjoining UTC intervals when the clocks repeat an hour. Never let
+    /// padded event footage cross the exclusive upper boundary on open.
+    pub fn playback_range(&self, at: i64, zone: TimeZone) -> Result<Range<i64>> {
+        ensure!((0..253_402_300_800).contains(&at), "Invalid event time");
+        let offset = zone.offset(zone.find_interval(TimeType::Universal, at));
+        let mut scan = Scan::new(self, zone)?;
+        let day = scan
+            .day
+            .unwrap_or_else(|| (at + i64::from(offset)).div_euclid(DAY) * DAY);
+        let from = day + scan.hour.unwrap_or(0);
+        let until = from + if scan.hour.is_some() { HOUR } else { DAY };
+        let mut matched: Option<Range<i64>> = None;
+        for (local, offset) in scan.clock.local(from - DAY..until + DAY) {
+            let part = local.start.max(from) - offset..local.end.min(until) - offset;
+            if part.is_empty() {
+                continue;
+            }
+            match &mut matched {
+                Some(range) if range.end == part.start => range.end = part.end,
+                Some(range) if range.contains(&at) => break,
+                _ => matched = Some(part),
+            }
+        }
+        matched
+            .filter(|range| range.contains(&at))
+            .ok_or_else(|| anyhow::anyhow!("Local playback interval changed"))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -369,7 +402,8 @@ impl<'a> Scan<'a> {
     }
 
     fn match_time(&mut self, label: &str, start: f64, end: f64) -> Option<i64> {
-        if !(0.0..253_402_300_800.0).contains(&start) || !(start..=253_402_300_800.0).contains(&end)
+        if !(-62_135_596_800.0..253_402_300_800.0).contains(&start)
+            || !(start..=253_402_300_800.0).contains(&end)
         {
             return None;
         }
@@ -393,7 +427,7 @@ impl<'a> Scan<'a> {
         }
         self.overview
             .seek
-            .push((target > start as i64).then_some(target));
+            .push((target > start.floor() as i64).then_some(target));
         true
     }
 
@@ -484,6 +518,53 @@ mod tests {
         db.execute_batch("ALTER TABLE motion_clips RENAME TO original")?;
         assert_eq!(all, list(&DesktopFilter::default())?);
         assert_eq!(filtered, list(&hour)?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_camera_values_do_not_hide_published_motion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(camera,start_time,end_time,state);
+             INSERT INTO motion_clips VALUES ('gate',100,110,1),(NULL,101,120,1),
+              (X'FF',103,125,1),(CAST(X'80' AS TEXT),0,80,1),(42,90,100,1);",
+        )?;
+        for camera in [None, Some(0)] {
+            let reader = Archive::desktop(&cfg, true, false, camera)?;
+            assert_eq!(reader.events.len(), 1);
+            let row = &reader.events[0];
+            assert_eq!((row.camera, row.start, row.end), (0, 100, 110));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pre_epoch_rows_have_a_date_and_remain_selectable() -> Result<()> {
+        let filter = DesktopFilter::default();
+        let mut scan = Scan::new(&filter, TimeZone::utc())?;
+        assert!(scan.accepts("person", -3600.5, -3599.));
+        for invalid in [
+            -62_135_596_801.,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            253_402_300_800.,
+        ] {
+            assert!(!scan.accepts("invalid", invalid, invalid));
+        }
+        let overview = scan.finish();
+        assert_eq!(overview.days, ["1969-12-31"]);
+        assert_eq!(overview.labels, ["person"]);
+        let filter = DesktopFilter {
+            day: Some(overview.days[0].clone()),
+            hour: Some(23),
+            label: None,
+        };
+        let mut scan = Scan::new(&filter, TimeZone::utc())?;
+        assert!(scan.accepts("person", -3600.5, -3599.));
+        assert_eq!(scan.finish().seek, [Some(-3600)]);
         Ok(())
     }
 
@@ -613,9 +694,13 @@ mod tests {
         assert_eq!(next.finish().seek, [Some(spring)]);
         filter.day = Some("2025-11-02".into());
         filter.hour = Some(1);
-        let mut repeated = Scan::new(&filter, zone)?;
+        let mut repeated = Scan::new(&filter, zone.clone())?;
         let fall = unix("2025-11-02T06:00:00Z");
         for instant in [fall + 60, fall - 60] {
+            assert_eq!(
+                filter.playback_range(instant, zone.clone())?,
+                fall - HOUR..fall + HOUR
+            );
             assert!(repeated.accepts("motion", instant as f64, (instant + 1) as f64));
         }
         assert!(repeated.accepts("motion", (fall - HOUR - 60) as f64, (fall + 60) as f64));
@@ -629,6 +714,7 @@ mod tests {
             hour: Some(0),
             ..Default::default()
         };
+        assert_eq!(filter.playback_range(86400, TimeZone::utc())?, 86400..90000);
         let mut scan = Scan::new(&filter, TimeZone::utc())?;
         assert!(!scan.accepts("motion", 86300., 86400.));
         assert!(scan.accepts("motion", 86300., 86400.125));
