@@ -1329,6 +1329,11 @@ mod tests {
              INSERT INTO kestrel_protected SELECT path,2 FROM motion_clips WHERE state=2;",
         )?;
         events::prepare_index(&db, &cfg, &store)?;
+        let generation: [u8; 16] = db.query_row(
+            "SELECT generation FROM kestrel_notebook WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
         assert!(events::protected(
             &db,
             store.root.join(file.file_name().unwrap()).to_str().unwrap()
@@ -1347,6 +1352,7 @@ mod tests {
                         &client,
                         &Action::Protect {
                             id: 1,
+                            generation,
                             protect: false,
                         },
                     )
