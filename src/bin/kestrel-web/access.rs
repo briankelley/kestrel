@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use subtle::ConstantTimeEq;
 
@@ -191,7 +191,30 @@ struct Saved {
 
 enum Source {
     Saved(Saved),
-    Terminal { started: Instant },
+    Terminal { started: TerminalStart },
+}
+
+// Linux monotonic time pauses during suspend. Expire on either clock
+// so sleeping the host or winding back its clock cannot buy extra access.
+#[derive(Clone, Copy)]
+struct TerminalStart {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl TerminalStart {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    fn elapsed(self) -> Duration {
+        self.monotonic
+            .elapsed()
+            .max(self.wall.elapsed().unwrap_or(Duration::MAX))
+    }
 }
 
 const PAIR_WINDOW: Duration = Duration::from_secs(300);
@@ -260,7 +283,7 @@ impl Access {
         Ok((
             Self {
                 source: Source::Terminal {
-                    started: Instant::now(),
+                    started: TerminalStart::now(),
                 },
                 dummy: KeyDigest::hash(""),
                 active: Arc::new(Mutex::new(state)),
@@ -522,6 +545,26 @@ camera = [
     }
 
     #[test]
+    fn sleeping_through_the_limit_ends_existing_browser_access() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        let (mut access, key) = Access::terminal(&cfg, "a", "")?;
+        let cookie = sign_in(&access, "away", &key);
+        access.source = Source::Terminal {
+            started: TerminalStart {
+                wall: SystemTime::now() - TTL,
+                ..TerminalStart::now()
+            },
+        };
+        assert!(access.terminal_done());
+        assert!(matches!(
+            access.user(&cookie),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn terminal_key_has_a_short_window_and_one_winner() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, _) = issue_test_account(root.path())?;
@@ -536,13 +579,19 @@ camera = [
         });
         assert_ne!(attempts[0], attempts[1]);
         access.source = Source::Terminal {
-            started: Instant::now() - TTL,
+            started: TerminalStart {
+                monotonic: Instant::now() - TTL,
+                ..TerminalStart::now()
+            },
         };
         assert!(access.terminal_done());
 
         let (mut access, key) = Access::terminal(&cfg, "*", "")?;
         access.source = Source::Terminal {
-            started: Instant::now() - PAIR_WINDOW,
+            started: TerminalStart {
+                wall: SystemTime::now() - PAIR_WINDOW,
+                ..TerminalStart::now()
+            },
         };
         assert!(access.terminal_done());
         assert!(access.login(credentials("away", &key)).is_err());

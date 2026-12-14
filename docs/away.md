@@ -18,7 +18,7 @@ You can also press **W → Away…** in Kestrel for these instructions. That but
 Replace `user@workstation` with the SSH destination you already use. The terminal is required so the key cannot be written to a redirected output file.
 
 ```sh
-ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:8976:127.0.0.1:8976 user@workstation 'kestrel-web --away'
+ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:8976:127.0.0.1:8976 user@workstation 'exec "$HOME/.local/bin/kestrel-web" --away'
 ```
 
 Use the same browser sign-in as above. If either end reports that the port is busy, stop and use a different port throughout, including the browser address and the server option `--port`. Check the SSH forwarding result before entering the key.
