@@ -204,7 +204,15 @@ impl EventPage {
                              (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
                     )
                 } else if self.edge().is_some() {
-                    format!("AND start_time {op} pivot")
+                    // Native groups are disjoint. Retention can change a
+                    // group's start or split it even when the edge expires.
+                    // Keep all groups on this side of the recording time,
+                    // including any group still spanning the cut.
+                    if matches!(self, Self::Newer(_)) {
+                        "AND end_time > ?4".to_owned()
+                    } else {
+                        "AND start_time <= ?4".to_owned()
+                    }
                 } else {
                     format!("AND start_time {op} :start")
                 };
@@ -494,27 +502,34 @@ impl Archive {
         // If the boundary event was removed, the first remaining event
         // must still start at its own edge, without a foreign clip filter.
         let resume = if let PageDetail::Timeline(page) = detail {
-            page.boundary()
-                .filter(|key| {
-                    self.events.first().is_some_and(|event| {
-                        if self.identity.native {
-                            // Native groups have a unique start. Their end
-                            // can move as adjacent recordings are published.
-                            return event.exact_start == self.native_resume.unwrap_or(key.start);
-                        }
-                        event.exact_start == key.start
-                            && event.id == key.id
-                            && event.row == key.row
-                            && key.details.as_ref().is_some_and(|(end, label)| {
-                                event.exact_end == *end && event.label == *label
-                            })
-                    })
-                })
-                .and_then(|key| key.clip.as_ref()?.edge.as_ref())
+            page.boundary().and_then(|key| {
+                let edge = key.clip.as_ref()?.edge.as_ref()?;
+                let event = self.events.first()?;
+                let same = if self.identity.native {
+                    event.exact_start <= edge.start && edge.start < event.exact_end
+                } else {
+                    event.exact_start == key.start
+                        && event.id == key.id
+                        && event.row == key.row
+                        && key.details.as_ref().is_some_and(|(end, label)| {
+                            event.exact_end == *end && event.label == *label
+                        })
+                };
+                same.then_some(edge)
+            })
         } else {
             None
         };
-        let boundary = if let Some(key) = resume {
+        let boundary = if let Some(key) =
+            resume.filter(|_| self.identity.native && !self.native_edge_present)
+        {
+            // The clip is gone, but a surviving group can still span its
+            // time. Include all ties without imposing a stale end or path
+            // on another recording, and do not repeat the opposite side.
+            let op = if forwards { ">=" } else { "<=" };
+            args.push(key.start.into());
+            format!("AND (w.pos<>0 OR r.start_time {op} ?)")
+        } else if let Some(key) = resume {
             let op = match (forwards, key.inclusive) {
                 (true, false) => ">",
                 (true, true) => ">=",

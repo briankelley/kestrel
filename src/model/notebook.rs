@@ -1,5 +1,5 @@
 //! Read only desktop annotations on the same native recording disk.
-use super::{stream_identity, Archive, ArchiveIdentity, Camera, Clip, ClipScan};
+use super::{stream_identity, Archive, ArchiveIdentity, Camera, Clip, ClipQuery};
 use anyhow::{ensure, Result};
 use rusqlite::OptionalExtension;
 use std::{fs::File, ops::Range, os::unix::fs::MetadataExt};
@@ -216,7 +216,7 @@ impl Archive {
         self.scan_clips(
             camera,
             window,
-            ClipScan::Bookmark,
+            ClipQuery::Bookmark,
             false,
             &active,
             |journal, row| {

@@ -30,6 +30,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 use still::Still;
+use tokio::sync::Semaphore;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const CANCELLED: &str = "Copy cancelled";
@@ -74,10 +75,15 @@ impl std::ops::Deref for Bundle {
     }
 }
 
+// A filesystem call can outlive the dialog and its timeout. Keep the
+// permit on the worker, including after its receiver has been dropped.
+static LOCATION_CHECKS: Semaphore = Semaphore::const_new(4);
+
 impl Bundle {
     pub(super) async fn verify_location(&self, slow: impl FnOnce()) -> Result<()> {
         let check = self.clone();
         Self::check_location(
+            &LOCATION_CHECKS,
             std::time::Duration::from_secs(4),
             move || check.verified(),
             slow,
@@ -86,6 +92,7 @@ impl Bundle {
     }
 
     async fn check_location(
+        slots: &'static Semaphore,
         timeout: std::time::Duration,
         verify: impl FnOnce() -> bool + Send + 'static,
         slow: impl FnOnce(),
@@ -93,17 +100,22 @@ impl Bundle {
         use std::time::Instant;
         const TIMEOUT: &str = "Folder check timed out. Try checking the location again.";
         let deadline = Instant::now() + timeout;
-        let mut task = gtk::gio::spawn_blocking(move || (verify(), Instant::now()));
-        match glib::future_with_timeout(timeout, &mut task).await {
+        let slot = slots
+            .try_acquire()
+            .map_err(|_| "Other folder checks are still running. Try again later.")?;
+        let task = gtk::gio::spawn_blocking(move || {
+            let _slot = slot;
+            (verify(), Instant::now())
+        });
+        match glib::future_with_timeout(timeout, task).await {
             // GTK can see both futures ready when it resumes processing.
             Ok(Ok((_, completed))) if completed >= deadline => Err(TIMEOUT),
             Ok(Ok((true, _))) => Ok(()),
             Ok(_) => Err("Could not verify the saved folder. Check the destination."),
             Err(_) => {
-                // Report the timeout now, keeping the button occupied until
-                // the filesystem returns. Never use a late result.
+                // The receiver is gone. A late result cannot reach the
+                // controller or keep Show location disabled for a new copy.
                 slow();
-                let _ = task.await;
                 Err(TIMEOUT)
             }
         }
@@ -1419,16 +1431,41 @@ mod tests {
     }
 
     #[test]
-    fn a_clipped_pts_cannot_make_a_distant_picture_acceptable() {
+    fn still_saves_the_original_slow_frame_covering_the_playhead() {
         let (f, _, _) = jpeg_fixture(1);
         let mut request = f.request(true);
         request.clips.truncate(1);
-        request
-            .select_frame(&f.config.camera[0], 0.75, false)
-            .unwrap();
-        assert_eq!(request.save(&ample()), Err(still::DECODE));
-        assert!(f.empty());
+        for start in [0., 1.] {
+            request
+                .select_frame(&f.config.camera[0], start + 0.75, false)
+                .unwrap();
+            let Status::Complete(path) = request.save(&ample()).unwrap() else {
+                panic!()
+            };
+            let index = fs::read_to_string(path.join("index.txt")).unwrap();
+            assert!(index.contains(&format!(
+                "Time  {}",
+                still::timestamp(1.25 + start).unwrap()
+            )));
+            assert!(path.join("frame.jpg").is_file());
+        }
     }
+
+    #[test]
+    fn a_clipped_pts_cannot_make_a_finished_picture_acceptable() {
+        let (f, _, _) = jpeg_fixture(5);
+        let mut request = f.request(true);
+        request.clips.truncate(1);
+        // The index extends to 2.25 s, but the last frame ends at 2.0 s.
+        for offset in [2., 2.1] {
+            request
+                .select_frame(&f.config.camera[0], offset, false)
+                .unwrap();
+            assert_eq!(request.save(&ample()), Err(still::DECODE));
+            assert!(f.empty());
+        }
+    }
+
     #[test]
     fn still_export_uses_original_pts_in_large_imports() {
         let (f, source, _) = jpeg_fixture(5);
@@ -2029,6 +2066,28 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_readback_can_clean_untouched_output_only() {
+        for name in ["000001.mp4", "frame.jpg", "index.txt"] {
+            let fixture = Fixture::new();
+            let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+            let mut file = stage.create(name).unwrap();
+            let bytes = vec![7; 130_000];
+            file.write_all(&bytes).unwrap();
+            file.sync_all().unwrap();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let control = ample();
+            control.cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(
+                stage.seal_media(name, &file, bytes.len() as u64, &digest, &control),
+                Err(CANCELLED)
+            );
+            assert_eq!(stage.publish("bundle", &control, || Ok(())), Err(CANCELLED));
+            assert!(stage.cleanup(), "{name}");
+            assert!(fixture.empty());
+        }
+    }
+
+    #[test]
     fn a_cancelled_checksum_cannot_authorize_deleting_an_edit() {
         let fixture = Fixture::new();
         let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
@@ -2108,6 +2167,44 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_location_check_releases_the_caller_before_the_disk() {
+        use std::sync::mpsc;
+        static SLOTS: Semaphore = Semaphore::const_new(2);
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let (release, waiting) = mpsc::channel();
+                    let blocked = Bundle::check_location(
+                        &SLOTS,
+                        Duration::from_millis(30),
+                        move || waiting.recv_timeout(Duration::from_secs(3)).is_ok(),
+                        || {},
+                    )
+                    .await;
+                    assert!(blocked.unwrap_err().contains("timed out"));
+                    assert!(
+                        Bundle::check_location(&SLOTS, Duration::from_secs(2), || true, || {})
+                            .await
+                            .is_ok()
+                    );
+                    assert_eq!(SLOTS.available_permits(), 1);
+                    let _last = SLOTS.try_acquire().unwrap();
+                    assert!(
+                        Bundle::check_location(&SLOTS, Duration::from_secs(2), || true, || {})
+                            .await
+                            .unwrap_err()
+                            .contains("still running")
+                    );
+                    // A stale success on the slow disk can arrive only after the
+                    // healthy disk has been checked.
+                    assert!(release.send(()).is_ok());
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn late_folder_success_stays_a_timeout_after_the_worker_finishes() {
         use std::sync::mpsc;
         let context = glib::MainContext::new();
@@ -2116,13 +2213,19 @@ mod tests {
                 context.block_on(async {
                     let (release, waiting) = mpsc::channel();
                     let late = Bundle::check_location(
+                        &LOCATION_CHECKS,
                         Duration::from_millis(30),
                         move || waiting.recv_timeout(Duration::from_secs(3)).is_ok(),
                         || release.send(()).unwrap(),
                     )
                     .await;
-                    let invalid =
-                        Bundle::check_location(Duration::from_secs(3), || false, || {}).await;
+                    let invalid = Bundle::check_location(
+                        &LOCATION_CHECKS,
+                        Duration::from_secs(3),
+                        || false,
+                        || {},
+                    )
+                    .await;
                     assert!(late.unwrap_err().contains("timed out"));
                     assert!(invalid.unwrap_err().contains("Could not verify"));
                 })
@@ -2136,6 +2239,7 @@ mod tests {
         context
             .with_thread_default(|| {
                 let task = context.spawn_local(Bundle::check_location(
+                    &LOCATION_CHECKS,
                     Duration::from_millis(30),
                     || {
                         thread::sleep(Duration::from_millis(60));

@@ -153,12 +153,16 @@ impl History {
         // Only edits inside the highlight window can affect a new hit.
         // Keep detection order even across a backwards wall-clock step.
         let tick = glib::monotonic_time() as u64;
-        self.schedules
-            .retain(|&(_, end, _)| tick.saturating_sub(end) < HIGHLIGHT * 1_000_000);
+        self.forget_old_edits(tick);
         self.schedules.push_back((now, tick, previous));
         if !previous.allows(now) && current.allows(now) {
             self.muted_through = Some(Boundary::new(now));
         }
+    }
+
+    fn forget_old_edits(&mut self, tick: u64) {
+        self.schedules
+            .retain(|&(_, end, _)| tick.saturating_sub(end) < HIGHLIGHT * 1_000_000);
     }
 
     #[cfg(test)]
@@ -177,6 +181,9 @@ impl History {
         tick: Option<u64>,
         clock: Instant,
     ) -> bool {
+        // Legacy reports only have a wall timestamp. A stale edit can
+        // otherwise become applicable again after a clock correction.
+        self.forget_old_edits(glib::monotonic_time() as u64);
         let cutoff = &mut self.enabled_after[camera];
         if let Some(boundary) = cutoff {
             boundary.observe_clock(now);
@@ -205,7 +212,12 @@ impl History {
                     time: at,
                     tick: tick.or(seen.tick),
                     lit_until: None,
-                    accepted: false,
+                    // Expiry only ends the highlight. Preserve grouping
+                    // for the same accepted detection, never a new hit.
+                    accepted: enabled
+                        && seen.accepted
+                        && at == seen.time
+                        && order.is_none_or(|o| o.is_eq()),
                 };
             }
             return false;
@@ -414,6 +426,34 @@ mod tests {
         let clock = Instant::now();
         assert!(!h.observe_report(1, Some(100), 101, true, Some(tick - 10_000_000), clock));
         assert!(h.observe_report(1, Some(101), 101, true, Some(tick), clock));
+    }
+
+    #[test]
+    fn an_expired_highlight_can_still_group_close_detections() {
+        let mut h = History::new(1);
+        assert!(h.observe(0, Some(100), 100, true));
+        assert!(!h.observe(0, Some(100), 108, true));
+        assert!(h.seen[0].lit_until.is_none());
+        assert!(h.observe(0, Some(107), 108, true));
+        assert_eq!(h.entries.len(), 1);
+        assert_eq!((h.entries[0].start, h.entries[0].last), (100, 107));
+        assert!(!h.observe(0, Some(115), 123, true));
+        assert!(h.observe(0, Some(122), 123, true));
+        assert_eq!(h.entries[0].start, 122);
+    }
+
+    #[test]
+    fn legacy_hits_ignore_expired_edits_after_a_clock_rollback() {
+        use super::super::AlertHours;
+        let mut h = History::new(1);
+        let old = AlertHours::from(toml::Value::String("11:00-13:00".into()));
+        let noon = glib::DateTime::from_local(2025, 1, 14, 12, 0, 0.)
+            .unwrap()
+            .to_unix() as u64;
+        h.schedule_changed(old, AlertHours::default(), noon);
+        h.schedules[0].1 = glib::monotonic_time() as u64 - 9_000_000;
+        let ten = noon - 7200;
+        assert!(h.observe(0, Some(ten), ten, true));
     }
 
     #[test]

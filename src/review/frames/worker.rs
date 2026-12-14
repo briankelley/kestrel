@@ -71,6 +71,19 @@ fn stalled_teardown(file: File) -> Result<()> {
     bail!("Expected a blocked shutdown")
 }
 
+// Keep the same plugin search path as the viewer without copying its
+// credentials, display session or arbitrary environment into the helper.
+pub(super) fn plugin_paths() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    [
+        "GST_PLUGIN_SYSTEM_PATH_1_0",
+        "GST_PLUGIN_SYSTEM_PATH",
+        "GST_PLUGIN_PATH_1_0",
+        "GST_PLUGIN_PATH",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+}
+
 pub(super) fn lookup(
     file: &File,
     target: Option<u64>,
@@ -80,6 +93,7 @@ pub(super) fn lookup(
     let mut command = Command::new("/proc/self/exe");
     command
         .env_clear()
+        .envs(plugin_paths())
         .env(
             REQUEST,
             target.map_or_else(|| "all".into(), |ns| ns.to_string()),
