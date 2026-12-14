@@ -16,7 +16,6 @@ use super::{
 use crate::model::Camera;
 use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
 use std::{
-    cell::Cell,
     collections::{HashMap, HashSet},
     ops::Range,
     os::unix::fs::MetadataExt,
@@ -270,7 +269,7 @@ impl Spec {
         let mut coverage = vec![Vec::<Range<f64>>::new(); self.config.camera.len()];
         // Count even unusable rows so a malformed import cannot exhaust the
         // worker with coincident entries. Never silently truncate a result.
-        let rows = Cell::new(0usize);
+        let mut rows = 0;
         let mut remaining = Some(MAX_PATH_BYTES);
         let control = state.control.clone();
         let mut seen = HashMap::new();
@@ -284,13 +283,11 @@ impl Spec {
                     archive.visit_recordings_bounded(
                         camera,
                         self.window.clone(),
-                        || {
-                            rows.set(rows.get() + 1);
-                            rows.get() <= MAX_ROWS && state.running()
-                        },
+                        || state.running(),
                         |bytes| {
+                            rows += 1;
                             remaining = remaining.and_then(|left| left.checked_sub(bytes));
-                            remaining.is_some()
+                            rows <= MAX_ROWS && remaining.is_some()
                         },
                         |clip| {
                             // The row already counted against MAX_ROWS. It
@@ -334,7 +331,7 @@ impl Spec {
             },
         );
         state.control.check()?;
-        if rows.get() > MAX_ROWS || remaining.is_none() {
+        if rows > MAX_ROWS || remaining.is_none() {
             return Err(MANY);
         }
         scanned.map_err(|_| SOURCE)?;

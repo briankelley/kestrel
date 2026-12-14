@@ -3,7 +3,45 @@
 use super::{Archive, Clip};
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
-use std::{cell::Cell, collections::HashMap};
+use std::{cell::Cell, cmp::Ordering, collections::HashMap};
+
+// Match recording order without duplicating path text. The sequence
+// number preserves duplicate rows for the later identity checks.
+pub(super) struct Admitted(pub(super) Clip, pub(super) usize);
+
+impl Admitted {
+    fn path(&self) -> Option<&str> {
+        self.0
+            .indexed
+            .as_ref()
+            .map(|(_, _, path)| path.as_str())
+            .or_else(|| self.0.journal.as_ref().map(|(key, _)| key.path.as_str()))
+    }
+}
+
+impl Ord for Admitted {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .start
+            .total_cmp(&other.0.start)
+            .then_with(|| other.0.end.total_cmp(&self.0.end))
+            .then_with(|| self.path().cmp(&other.path()))
+            .then_with(|| self.1.cmp(&other.1))
+    }
+}
+
+impl PartialOrd for Admitted {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Admitted {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Admitted {}
 
 #[derive(Eq, Hash, PartialEq)]
 struct Entry {
