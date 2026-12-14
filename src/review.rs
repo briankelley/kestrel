@@ -2193,7 +2193,6 @@ mod tests {
         let event = |start: i64, camera| Event {
             row: None,
             id: None,
-            row: None,
             camera,
             label: "footage".into(),
             start,
@@ -2219,7 +2218,6 @@ mod tests {
         let selected = Event {
             row: None,
             id: None,
-            row: None,
             camera: 2,
             label: "motion".into(),
             start: 1234,

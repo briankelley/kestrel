@@ -119,7 +119,6 @@ impl Archive {
             self.events.push(Event {
                 row: None,
                 id: None,
-                row: None,
                 camera,
                 label: "motion".to_owned(),
                 exact_start: span.start,
