@@ -1,7 +1,7 @@
 //! Save committed wall preferences on change. A scheduled reboot can end a
 //! desktop session without ever delivering the window's normal close event.
 use super::Wall;
-use crate::monitor::{AlertHours, Monitor};
+use crate::monitor::{AlertHours, Monitor, Notifications};
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::{File, OpenOptions},
@@ -29,6 +29,8 @@ struct ViewSettings {
     alert_hours: AlertHours,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Notifications::unchanged")]
+    notifications: Notifications,
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -93,7 +95,7 @@ impl ViewSettings {
     fn apply(&self, wall: &Wall, monitor: Option<&Monitor>) {
         wall.restore_order(&self.order);
         if let Some(m) = monitor {
-            m.restore(&self.alerts, self.alert_hours);
+            m.restore(&self.alerts, self.alert_hours, self.notifications);
         }
         if wall.balanced.get() != self.balanced {
             wall.toggle_layout();
@@ -111,6 +113,10 @@ impl ViewSettings {
             alerts: monitor
                 .map(Monitor::enabled)
                 .or_else(|| previous.map(|p| p.alerts.clone()))
+                .unwrap_or_default(),
+            notifications: monitor
+                .and_then(Monitor::notifications)
+                .or_else(|| previous.map(|p| p.notifications))
                 .unwrap_or_default(),
             alert_hours: monitor
                 .and_then(Monitor::alert_hours)
@@ -267,6 +273,33 @@ mod tests {
         let saved = toml::to_string(&view).unwrap();
         assert!(saved.contains("22:30-07:15"));
         assert!(view == toml::from_str::<ViewSettings>(&saved).unwrap());
+    }
+
+    #[test]
+    fn desktop_alerts_are_opt_in_and_malformed_values_do_not_break_existing_preferences() {
+        let base = "balanced=true\nlabels=false\nalerts=['gate']\n";
+        for extra in [
+            "",
+            "notifications=true",
+            "[notifications]\nenabled=true",
+            "[notifications]\nenabled=true\nsound=true\nrepeat_seconds=0",
+        ] {
+            let view: ViewSettings = toml::from_str(&format!("{base}{extra}")).unwrap();
+            assert!(view.notifications.unchanged());
+            assert!(view.balanced && !view.labels);
+            assert_eq!(view.alerts, ["gate"]);
+            assert!(!toml::to_string(&view).unwrap().contains("notifications"));
+        }
+        for seconds in [30, 60, 300, 900] {
+            let extra =
+                format!("[notifications]\nenabled=true\nsound=false\nrepeat_seconds={seconds}");
+            let view: ViewSettings = toml::from_str(&format!("{base}{extra}")).unwrap();
+            assert!(!view.notifications.unchanged());
+            let saved = toml::to_string(&view).unwrap();
+            assert!(saved.contains("enabled = true"));
+            assert!(saved.contains(&format!("repeat_seconds = {seconds}")));
+            assert!(view == toml::from_str::<ViewSettings>(&saved).unwrap());
+        }
     }
 
     fn settings() -> ViewSettings {

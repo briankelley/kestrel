@@ -1,5 +1,5 @@
-//! Read-only recorder health. No camera connections, media scans, popup alerts
-//! or external notification service. The wall remains usable without a recorder.
+//! Read-only recorder health and opt-in desktop alerts. Stream details are
+//! passive. Only an explicit device refresh contacts the camera from this panel.
 use crate::{wall::Wall, widgets::*};
 use gtk::{prelude::*, Align, Button, CheckButton, Label, Popover};
 use kestrel_wall::{
@@ -17,8 +17,10 @@ mod alerts;
 mod devices;
 mod health;
 mod history;
+mod notifications;
 mod schedule;
 mod streams;
+pub(crate) use notifications::Notifications;
 pub(crate) use schedule::AlertHours;
 
 struct Row {
@@ -440,7 +442,30 @@ impl Monitor {
         if let Some(alerts) = &self.alerts {
             let panel = self.panel.downgrade();
             let open = open.clone();
+            let button = self.button.downgrade();
             alerts.connect(move |i, at| {
+                // A desktop click may arrive while a modal dialog or an
+                // editor owns the wall. Never displace an unfinished edit.
+                let Some(button) = button.upgrade() else {
+                    return;
+                };
+                if !button.is_sensitive()
+                    || crate::desktop_io::closing()
+                    || gtk::Window::list_toplevels().iter().any(|w| {
+                        w.is_visible()
+                            && w.downcast_ref::<gtk::Window>()
+                                .is_some_and(|w| w.is_modal())
+                    })
+                {
+                    return;
+                }
+                if let Some(window) = button
+                    .toplevel()
+                    .and_then(|w| w.downcast::<gtk::Window>().ok())
+                {
+                    window.deiconify();
+                    window.present();
+                }
                 if let Some(panel) = panel.upgrade() {
                     panel.hide();
                     open(i, Some(at));
@@ -468,7 +493,13 @@ impl Monitor {
     pub fn alert_hours(&self) -> Option<AlertHours> {
         self.schedule.as_ref().map(schedule::Controls::hours)
     }
-    pub fn restore(&self, keys: &[String], hours: AlertHours) {
+    pub fn notifications(&self) -> Option<Notifications> {
+        self.alerts.as_ref().map(|a| a.desktop.options())
+    }
+    pub fn restore(&self, keys: &[String], hours: AlertHours, notifications: Notifications) {
+        if let Some(a) = &self.alerts {
+            a.desktop.restore(notifications);
+        }
         for r in &self.rows {
             r.alert.set_active(keys.contains(&r.key));
         }
@@ -485,6 +516,9 @@ impl Monitor {
         let hours = self.alert_hours().unwrap_or_default();
         let paused = self.alerts.as_ref().is_some_and(|a| a.tick(now));
         let quiet = paused || !hours.allows(now);
+        if let Some(a) = &self.alerts {
+            a.desktop.tick(now, quiet);
+        }
         if let Some(controls) = &self.schedule {
             if self.panel.is_visible() {
                 controls.update(hours, quiet, paused);
@@ -515,7 +549,7 @@ impl Monitor {
                     .filter(|s| s.state == State::Watching)
                     .and_then(|s| s.last_motion);
                 let enabled = !quiet && row.alert.is_active() && recent(status, now, hours);
-                a.history.borrow_mut().observe(i, at, now, enabled)
+                a.observe(i, at, now, enabled, &row.alert)
             });
             flagged |= lit;
             wall.highlight(i, lit);
