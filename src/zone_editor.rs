@@ -1210,7 +1210,7 @@ mod tests {
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
         assert!(zones::load(&path).is_err());
         drop(lock);
-        assert_eq!(zones::load(&path)?, draft.original);
+        assert_eq!(zones::load_profile(&path)?, draft.original);
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(zones::load(&path)?.sensitivity, 79);
         Ok(())
