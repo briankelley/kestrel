@@ -1439,27 +1439,34 @@ impl Archive {
             range.start.is_finite() && range.end.is_finite() && range.start < range.end,
             "Invalid incident window"
         );
-        self.scan_clips(camera, range, ClipScan::Incident, active, |journal, row| {
-            if let Ok(indexed) = row.get_ref(0)?.as_str() {
-                // The retained clip can own both the original SQL value and
-                // a root-prefixed playback path, plus its camera key.
-                let size = indexed
-                    .len()
-                    .saturating_mul(2)
-                    .saturating_add(self.root.as_os_str().len() + 1)
-                    .saturating_add(camera.id.len());
-                ensure!(charge(size), "Incident metadata budget exceeded");
-            }
-            // Coverage requires read access, but keep checksum verification
-            // for the actual copy. Incident files need no timeline marks.
-            if let Some(mut clip) = self.checked_media(camera, journal, false, row, false)? {
-                clip.imported_rowid = row.get(3)?;
-                if self.open_candidate(&clip).is_ok() {
-                    visit(clip);
+        self.scan_clips(
+            camera,
+            range,
+            ClipScan::Incident,
+            false,
+            active,
+            |journal, row| {
+                if let Ok(indexed) = row.get_ref(0)?.as_str() {
+                    // The retained clip can own both the original SQL value and
+                    // a root-prefixed playback path, plus its camera key.
+                    let size = indexed
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(self.root.as_os_str().len() + 1)
+                        .saturating_add(camera.id.len());
+                    ensure!(charge(size), "Incident metadata budget exceeded");
                 }
-            }
-            Ok(None::<()>)
-        })?;
+                // Coverage requires read access, but keep checksum verification
+                // for the actual copy. Incident files need no timeline marks.
+                if let Some(mut clip) = self.checked_media(camera, journal, false, row, false)? {
+                    clip.imported_rowid = row.get(3)?;
+                    if self.open_candidate(&clip).is_ok() {
+                        visit(clip);
+                    }
+                }
+                Ok(None::<()>)
+            },
+        )?;
         Ok(())
     }
 
@@ -1477,7 +1484,7 @@ impl Archive {
         } else {
             ClipScan::Overlap
         };
-        self.scan_clips(cam, range, scan, active, |journal, row| {
+        self.scan_clips(cam, range, scan, motion, active, |journal, row| {
             if let Some(clip) = self.checked_clip(cam, journal, motion, row)? {
                 visit(clip);
             }
@@ -1509,6 +1516,7 @@ impl Archive {
         cam: &Camera,
         range: std::ops::Range<f64>,
         scan: ClipScan,
+        motion: bool,
         active: impl Fn() -> bool,
         mut select: impl FnMut(bool, &rusqlite::Row<'_>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {

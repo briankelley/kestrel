@@ -136,6 +136,7 @@ impl Archive {
             camera,
             window,
             ClipScan::Overlap,
+            false,
             &active,
             |journal, row| {
                 let Some(clip) = self.checked_media(camera, journal, false, row, false)? else {
