@@ -461,6 +461,62 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#account:enabled")
         self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
 
+    def test_stale_login_reset_cannot_cancel_a_pending_sign_out(self):
+        page = self.page
+        pending = []
+        page.route("**/api/logout", pending.append)
+
+        def replay_reset():
+            # A prior login notification can arrive after this tab has
+            # started retiring a newer session. Wait for actual delivery.
+            page.evaluate("""() => new Promise(resolve => {
+                const name = "kestrel-session";
+                if (!window.BroadcastChannel) {
+                    dispatchEvent(new StorageEvent("storage", {key: name, newValue: "reset"}));
+                    return resolve();
+                }
+                const observer = new BroadcastChannel(name);
+                observer.onmessage = e => {
+                    if (e.data === "delivered") { observer.close(); resolve(); }
+                };
+                const sender = new BroadcastChannel(name);
+                sender.postMessage("reset");
+                sender.postMessage("delivered");
+                sender.close();
+            })""")
+            self.assertFalse(page.is_visible("#app"))
+            self.assertFalse(page.is_visible("#credentials"))
+            self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "logout:" + proof)
+            self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-logout-pending')"), attempt)
+
+        for fallback in [False, True]:
+            if fallback:
+                page.add_init_script("window.BroadcastChannel = undefined")
+                page.reload()
+                page.wait_for_selector(".tile.ready")
+            before = self.calls["/api/cameras"]
+            with page.expect_request("**/api/logout") as logout:
+                page.click("#logout")
+            proof = logout.value.headers["x-kestrel-session"]
+            attempt = page.evaluate("sessionStorage.getItem('kestrel-logout-pending')")
+            self.assertTrue(attempt)
+            replay_reset()
+            self.assertFalse(page.is_visible("#retry-logout"))
+            pending.pop().abort("connectionfailed")
+            page.wait_for_selector("#retry-logout")
+            replay_reset()
+            self.assertTrue(page.is_visible("#retry-logout"))
+            page.reload()
+            with page.expect_request("**/api/logout") as retry:
+                page.click("#retry-logout")
+            self.assertEqual(retry.value.headers["x-kestrel-session"], proof)
+            replay_reset()
+            pending.pop().fulfill(status=204)
+            page.wait_for_selector("#account:enabled")
+            self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+            self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-logout-pending')"))
+            self.assertEqual(self.calls["/api/cameras"], before)
+
     def test_retry_sign_out_after_failure_and_reload(self):
         page = self.page
         page.click("#logout")
