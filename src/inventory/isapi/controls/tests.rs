@@ -195,6 +195,34 @@ fn motion_grid_starts_at_upper_left_and_preserves_padding_at_right() {
 }
 
 #[test]
+fn motion_enabled_interprets_numeric_readback_without_widening_edits() {
+    for (old, new, number, opposite) in [("false", "true", "1", "0"), ("true", "false", "0", "1")] {
+        let original = GRID.replace("false", old);
+        let page = parse(Section::Motion, &original, GRID_CAP).unwrap();
+        let mut draft = page.draft();
+        draft.values[0] = number.into();
+        assert!(page.edit(&draft).is_err());
+        draft.values[0] = new.into();
+        let edited = page.edit(&draft).unwrap();
+        assert!(edited.contains(&format!("<enabled>{new}</enabled>")));
+        let check = |text: &str| {
+            let source = edited.replace(&format!("<enabled>{new}</enabled>"), text);
+            let returned = Page::parse(Section::Motion, 101, [0; 32], source, None).unwrap();
+            page.readback(&draft, &returned)
+        };
+        assert!(check(&format!("<enabled>{number}</enabled>"))
+            .unwrap()
+            .verified());
+        assert_eq!(
+            check(&format!("<enabled>{opposite}</enabled>")),
+            Err(UNCONFIRMED)
+        );
+        assert_eq!(check(""), Err(UNCONFIRMED));
+        assert_eq!(check("<enabled>bogus</enabled>"), Err(UNCONFIRMED));
+    }
+}
+
+#[test]
 fn sensitivity_readback_cannot_silently_erase_the_grid() {
     let page = parse(Section::Motion, GRID, GRID_CAP).unwrap();
     let mut draft = page.draft();
@@ -273,6 +301,15 @@ fn each_row_of_a_22_column_grid_keeps_its_two_padding_bits() {
 }
 
 #[derive(Clone, Copy)]
+enum Offer {
+    Normal,
+    Missing,
+    Unavailable,
+    Invalid,
+    WrongChannel,
+}
+
+#[derive(Clone, Copy)]
 enum Behavior {
     Accept,
     ReplaceLate,
@@ -281,7 +318,13 @@ enum Behavior {
     Replace,
     Edited,
     Reject,
-    Video(&'static str),
+    Video(&'static str, Offer),
+    ReadOnly(Offer),
+    BeforeWrite(Offer),
+    WrongDevice,
+    WrongPage,
+    IgnoredReadOnly,
+    ReloadVideo(&'static str, Offer),
 }
 
 const PROFILE: &str = r#"
@@ -406,7 +449,10 @@ fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
 
 // Exercise the actual Digest exchange, including curl's initial empty PUT,
 // in a synthetic private profile. Production origins cannot target loopback.
-fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
+fn fixture<T>(
+    behavior: Behavior,
+    run: impl FnOnce(&Target, Section, &str) -> Result<T>,
+) -> Result<T> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demo.toml");
     let profile = plain_profile();
@@ -416,7 +462,7 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     target.origin = format!("http://{}/", listener.local_addr().unwrap());
     let (section, endpoint, original, caps, from, to) = match behavior {
-        Behavior::Video(_) => (
+        Behavior::Video(..) | Behavior::ReloadVideo(..) => (
             Section::Video,
             "Streaming/channels/101",
             VIDEO,
@@ -455,37 +501,49 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
             );
             respond(&listener, request, &response)
         };
-        let read = |serial: &str, source: &str, controls: bool| {
+        let read = |serial: &str, source: &str, controls: Offer| {
             exchange(
                 "GET /ISAPI/System/deviceInfo ",
                 &format!("<DeviceInfo><serialNumber>{serial}</serialNumber></DeviceInfo>"),
             );
             exchange(&format!("GET /ISAPI/{endpoint} "), source);
             let request = format!("GET /ISAPI/{endpoint}/capabilities ");
-            if controls {
-                exchange(&request, caps);
-            } else {
-                respond(
+            match controls {
+                Offer::Normal => exchange(&request, caps),
+                Offer::Invalid => exchange(&request, "<invalid"),
+                Offer::WrongChannel => exchange(&request, &caps.replacen("><", "><id>99</id><", 1)),
+                Offer::Missing => respond(
                     &listener,
                     &request,
                     "HTTP/1.1 404 Unsupported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                );
-            }
+                ),
+                Offer::Unavailable => respond(
+                    &listener,
+                    &request,
+                    "HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                ),
+            };
         };
-        read("a", original, true);
+        if let Behavior::ReloadVideo(codec, offer) = behavior {
+            read("a", &original.replace(from, codec), offer);
+            send.send(()).unwrap();
+            return;
+        }
+        read("a", original, Offer::Normal);
         let updated = original.replace(from, to);
         match behavior {
-            Behavior::Replace => read("b", original, true),
-            Behavior::Edited => read("a", &updated, true),
+            Behavior::BeforeWrite(offer) => read("a", original, offer),
+            Behavior::Replace => read("b", original, Offer::Normal),
+            Behavior::Edited => read("a", &updated, Offer::Normal),
             Behavior::ReplaceLate => {
-                read("a", original, true);
+                read("a", original, Offer::Normal);
                 exchange(
                     "GET /ISAPI/System/deviceInfo ",
                     "<DeviceInfo><serialNumber>b</serialNumber></DeviceInfo>",
                 );
             }
             _ => {
-                read("a", original, true);
+                read("a", original, Offer::Normal);
                 exchange(
                     "GET /ISAPI/System/deviceInfo ",
                     "<DeviceInfo><serialNumber>a</serialNumber></DeviceInfo>",
@@ -501,26 +559,38 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
                 assert_eq!(received, updated);
                 if code == 1 && !matches!(behavior, Behavior::Conditional) {
                     match behavior {
-                        Behavior::Accept => read("a", &updated, true),
-                        Behavior::Video(interval) => {
+                        Behavior::ReadOnly(offer) => read("a", &updated, offer),
+                        Behavior::WrongDevice => read("b", &updated, Offer::Unavailable),
+                        Behavior::WrongPage => {
+                            read("a", &updated.replace("<id>1", "<id>2"), Offer::Unavailable)
+                        }
+                        Behavior::IgnoredReadOnly => read("a", original, Offer::Unavailable),
+                        Behavior::Accept => read("a", &updated, Offer::Normal),
+                        Behavior::Video(interval, offer) => {
                             let reported = updated
                                 .replace("H.265", "H265")
                                 .replace(">30<", &format!(">{interval}<"));
-                            read("a", &reported, false);
+                            read("a", &reported, offer);
                         }
-                        _ => read("a", original, true),
+                        _ => read("a", original, Offer::Normal),
                     }
                 }
             }
         }
         send.send(()).unwrap();
     });
-    let page = target.read(section).unwrap();
-    let mut draft = page.draft();
-    draft.values[0] = to.trim().into();
-    let result = target.apply(&page, &draft);
+    let result = run(&target, section, to);
     done.recv_timeout(Duration::from_secs(5)).unwrap();
     result
+}
+
+fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
+    fixture(behavior, |target, section, to| {
+        let page = target.read(section)?;
+        let mut draft = page.draft();
+        draft.values[0] = to.trim().into();
+        target.apply(&page, &draft)
+    })
 }
 
 #[test]
@@ -543,14 +613,57 @@ fn digest_put_requires_unchanged_origin_and_verified_readback() {
 
 #[test]
 fn digest_video_readback_survives_withdrawn_capabilities_and_still_checks_timing() {
-    let (page, result) = simulate(Behavior::Video("0030")).unwrap();
+    let (page, result) = simulate(Behavior::Video("0030", Offer::Missing)).unwrap();
     assert!(result.verified());
     assert_eq!(page.codec(), Some("h265"));
     assert_eq!(page.editable().err(), Some(UNSUPPORTED));
-    assert!(simulate(Behavior::Video("5000"))
+    assert!(simulate(Behavior::Video("5000", Offer::Missing))
         .err()
         .unwrap()
         .contains("unsafe timing"));
+}
+
+#[test]
+fn capabilities_outage_cannot_skip_verification_or_lower_pre_write_guards() {
+    for offer in [Offer::Unavailable, Offer::Invalid, Offer::WrongChannel] {
+        let (page, readback) = simulate(Behavior::ReadOnly(offer)).unwrap();
+        assert!(readback.verified());
+        assert!(page.fields().is_empty() && page.draft().grid.is_none());
+        assert!(page.edit(&page.draft()).is_err());
+        assert!(simulate(Behavior::BeforeWrite(offer)).is_err());
+    }
+    for behavior in [
+        Behavior::WrongDevice,
+        Behavior::WrongPage,
+        Behavior::IgnoredReadOnly,
+    ] {
+        assert_eq!(simulate(behavior).err(), Some(UNCONFIRMED));
+    }
+}
+
+#[test]
+fn unsafe_effective_timing_survives_a_failed_capability_refresh() {
+    for offer in [Offer::Unavailable, Offer::Invalid, Offer::WrongChannel] {
+        assert!(simulate(Behavior::Video("5000", offer))
+            .err()
+            .unwrap()
+            .contains("unsafe timing"));
+    }
+}
+
+#[test]
+fn video_reload_reports_the_codec_even_when_the_page_is_read_only() {
+    for offer in [Offer::Missing, Offer::Unavailable, Offer::Invalid] {
+        for (reported, expected) in [("H.264", "h264"), ("H265", "h265")] {
+            let page = fixture(
+                Behavior::ReloadVideo(reported, offer),
+                |target, section, _| target.read(section),
+            )
+            .unwrap();
+            assert_eq!(page.codec(), Some(expected));
+            assert_eq!(page.editable().err(), Some(UNSUPPORTED));
+        }
+    }
 }
 
 #[test]
@@ -595,6 +708,55 @@ fn one_writer_per_device_across_channels_profiles_and_protocols() {
     while other.reserve().is_err() {
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn busy_retry_checks_freshness_before_writing() {
+    let result = fixture(Behavior::Edited, |target, section, _| {
+        let page = target.read(section)?;
+        let mut draft = page.draft();
+        draft.values[0] = "45".into();
+        let held = target.reserve()?;
+        assert_eq!(target.apply(&page, &draft).err(), Some(BUSY));
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match target.apply(&page, &draft) {
+                Err(BUSY) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                result => return result,
+            }
+        }
+    });
+    assert_eq!(result.err(), Some(CHANGED));
+}
+
+#[test]
+fn frame_rate_ranges_keep_hundredths_in_the_draft_and_xml() {
+    for (min, max, step, current, next, shown) in [
+        (500, 2000, 100, 1000, 1200, "12 fps"),
+        (100, 600, 25, 275, 325, "3.25 fps"),
+    ] {
+        let source = VIDEO.replace(">2000<", &format!(">{current}<"));
+        let caps = VIDEO_CAP.replace(
+            "opt=\"500,1000,2000\"",
+            &format!("min=\"{min}\" max=\"{max}\" step=\"{step}\""),
+        );
+        let page = parse(Section::Video, &source, &caps).unwrap();
+        let mut draft = page.draft();
+        let field = &page.fields()[1];
+        assert!(field.frame_rate());
+        assert_eq!(draft.values[1], current.to_string());
+        draft.values[1] = (next + 1).to_string();
+        assert_eq!(page.edit(&draft), Err(INVALID));
+        draft.values[1] = next.to_string();
+        assert_eq!(field.display(&draft.values[1]), shown);
+        assert!(page
+            .edit(&draft)
+            .unwrap()
+            .contains(&format!("<maxFrameRate>{next}</maxFrameRate>")));
     }
 }
 
