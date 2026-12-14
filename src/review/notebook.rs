@@ -616,7 +616,10 @@ impl Review {
 fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
     gtk::init().unwrap();
-    let temp = tempfile::tempdir()?;
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let mut cfg = Config::parse(
         "[[camera]]\nid='gate'\nname='Gate'\nurl='rtsp://127.0.0.1/1'\ncodec='h264'",
     )?;
