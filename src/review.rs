@@ -1,6 +1,6 @@
 use crate::{
     model::*,
-    video::*,
+    video::{PlaybackFile, *},
     widgets::*,
     zoom::{self, Zoom},
 };
@@ -1554,7 +1554,11 @@ impl Review {
             a,
             &self.cfg,
             std::time::Duration::from_secs(10),
-            move |archive, active| archive.open_clip_active(&clip, active),
+            move |archive, active| {
+                archive
+                    .open_clip_active(&clip, active)
+                    .map(PlaybackFile::inspect)
+            },
             move |file| {
                 if let Some(review) = weak.upgrade() {
                     let offset = review.player.borrow().seek.unwrap_or(offset);
@@ -1563,20 +1567,25 @@ impl Review {
             },
         );
     }
-    fn start_clip(&self, i: usize, offset: f64, file: Option<std::fs::File>) {
+    fn start_clip(&self, i: usize, offset: f64, file: Option<PlaybackFile>) {
         let Some(file) = file else {
             self.blank("Cannot open video");
             return;
         };
-        // Reuse only if READY completed before the new file opened.
-        if let Some(mut feed) = self
+        // Reuse only if READY completed before the new file opened and
+        // both descriptors have the same verified stream format.
+        let ready = self
             .parked
             .take()
-            .and_then(|mut ready| ready.try_recv().ok())
-        {
-            feed.reopen(file);
-            return self.attach_clip(i, offset, feed);
-        }
+            .and_then(|mut ready| ready.try_recv().ok());
+        let file = if let Some(mut feed) = ready {
+            match feed.reopen(file) {
+                Ok(()) => return self.attach_clip(i, offset, feed),
+                Err(file) => file,
+            }
+        } else {
+            file
+        };
         {
             // Retain scrubs and pause changes while a slot becomes available.
             let mut p = self.player.borrow_mut();

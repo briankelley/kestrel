@@ -87,11 +87,20 @@ fn is_default_profile(path: &std::path::Path, default: &std::path::Path) -> std:
         || matches!((path.canonicalize(), default.canonicalize()), (Ok(p), Ok(d)) if p == d))
 }
 
-fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<std::fs::File>>> {
+fn sample_files(
+    archive: &Archive,
+    cfg: &Config,
+) -> anyhow::Result<Vec<Option<video::PlaybackFile>>> {
+    // Inspect the verified files once at startup, before the GTK event loop.
     let clips: Vec<_> = cfg
         .camera
         .iter()
-        .map(|cam| archive.sample_file(cam).ok())
+        .map(|cam| {
+            archive
+                .sample_file(cam)
+                .map(video::PlaybackFile::inspect)
+                .ok()
+        })
         .collect();
     anyhow::ensure!(
         clips.iter().any(Option::is_some),
@@ -805,6 +814,9 @@ mod tests {
         )?;
         let archive = Archive::imported_reader(&cfg)?;
         assert!(sample_files(&archive, &cfg).is_err());
+        fs::create_dir(dir.path().join("missing.mp4"))?;
+        assert!(sample_files(&archive, &cfg).is_err());
+        fs::remove_dir(dir.path().join("missing.mp4"))?;
         fs::write(dir.path().join("missing.mp4"), "test")?;
         let samples = sample_files(&archive, &cfg)?;
         assert!(samples[0].is_some() && samples[1].is_none());

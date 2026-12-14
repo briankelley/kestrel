@@ -20,7 +20,7 @@ pub(super) const DECODE: &str =
 pub(super) struct Still {
     pub offset: f64,
     pub exact: bool,
-    codec: &'static str,
+    fallback_codec: &'static str,
     square: bool,
 }
 
@@ -47,7 +47,7 @@ impl Still {
         Ok(Self {
             offset,
             exact,
-            codec,
+            fallback_codec: codec,
             square: cam.force_square_pixels,
         })
     }
@@ -117,7 +117,9 @@ impl Still {
     }
 
     fn sample(self, input: &File, control: &Control) -> Result<gst::Sample> {
-        let codec = self.codec;
+        control.check()?;
+        let codec = kestrel_wall::mp4::playback_codec(input).unwrap_or(self.fallback_codec);
+        control.check()?;
         // JPEG viewers generally assume square pixels. Fit non-square video
         // before encoding unless the operator explicitly overrides the PAR.
         let convert = if self.square {
@@ -181,5 +183,71 @@ impl Still {
         })();
         pipeline.set_state(gst::State::Null).map_err(|_| DECODE)?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_export_follows_the_clip_after_a_profile_codec_change() -> anyhow::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        gst::init()?;
+        for (recorded, live, encoder) in [
+            ("h264", "h265", "x264enc threads=1"),
+            (
+                "h265",
+                "h264",
+                "x265enc option-string=pools=none:frame-threads=1",
+            ),
+        ] {
+            let input = tempfile::tempfile()?;
+            let pipeline = gst::parse_launch(&format!(
+                "videotestsrc num-buffers=8 pattern=ball ! \
+                 video/x-raw,format=I420,width=160,height=90,framerate=5/1 ! \
+                 {encoder} tune=zerolatency speed-preset=ultrafast ! {recorded}parse ! \
+                 mp4mux ! filesink name=output"
+            ))?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            pipeline
+                .by_name("output")
+                .unwrap()
+                .set_property("location", format!("/proc/self/fd/{}", input.as_raw_fd()));
+            pipeline.set_state(gst::State::Playing)?;
+            let message = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(6),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            pipeline.set_state(gst::State::Null)?;
+            assert_eq!(message.unwrap().type_(), gst::MessageType::Eos);
+            let camera = Camera {
+                id: "fixture".into(),
+                name: "Test".into(),
+                url: String::new(),
+                codec: live.into(),
+                force_square_pixels: false,
+            };
+            let still = Still::new(&camera, 0.4, true).unwrap();
+            let sample = still.sample(&input, &Control::default()).unwrap();
+            let frame = sample.buffer().unwrap().map_readable()?;
+            assert!(frame.as_slice().starts_with(&[0xff, 0xd8]));
+            // A path-only descriptor deterministically fails the optional
+            // positional read. filesrc can still read this same fixture.
+            let pinned = File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_PATH)
+                .open(format!("/proc/self/fd/{}", input.as_raw_fd()))?;
+            assert!(kestrel_wall::mp4::video_codec(&pinned).is_err());
+            let matching = Camera {
+                codec: recorded.into(),
+                ..camera
+            };
+            let fallback = Still::new(&matching, 0.4, true).unwrap();
+            let sample = fallback.sample(&pinned, &Control::default()).unwrap();
+            assert!(sample.buffer().unwrap().size() > 0);
+        }
+        Ok(())
     }
 }
