@@ -1,24 +1,12 @@
 //! Local wall highlights only. The recorder and camera settings never see this.
 use crate::widgets::*;
-use gtk::{gdk, prelude::*, ComboBoxText, Entry, Label};
+use gtk::{prelude::*, ComboBoxText, Entry, Label};
 use std::cell::Cell;
 
-const DAY: u16 = 24 * 60;
+#[cfg(test)]
+use kestrel_wall::hours::DAY;
+use kestrel_wall::hours::{includes, minute, time};
 const INITIAL: AlertHours = AlertHours(Some((22 * 60, 7 * 60)));
-
-fn time(minute: u16) -> String {
-    format!("{:02}:{:02}", minute / 60, minute % 60)
-}
-
-fn minute(text: &str) -> Option<u16> {
-    let (hh, mm) = text.split_once(':')?;
-    if hh.len() != 2 || mm.len() != 2 || !hh.bytes().chain(mm.bytes()).all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let h = hh.parse::<u16>().ok()?;
-    let m = mm.parse::<u16>().ok()?;
-    (h < 24 && m < 60).then_some(h * 60 + m)
-}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(from = "toml::Value", into = "String")]
@@ -37,8 +25,7 @@ impl AlertHours {
     fn includes(self, minute: u16) -> bool {
         match self.0 {
             None => true,
-            Some((a, b)) if a < b => (a..b).contains(&minute),
-            Some((a, b)) => minute >= a || minute < b,
+            Some((a, b)) => includes(a, b, minute),
         }
     }
 
@@ -72,56 +59,16 @@ impl From<AlertHours> for String {
     }
 }
 
-fn step(entry: &Entry, delta: i32) {
-    if let Some(current) = minute(&entry.text()) {
-        entry.set_text(&time(shift(current, delta)));
-        entry.select_region(0, -1);
-    }
-}
-
-fn shift(minute: u16, delta: i32) -> u16 {
-    (i32::from(minute) + delta).rem_euclid(i32::from(DAY)) as u16
-}
-
 fn clock(line: &gtk::Box, name: &str) -> Entry {
     let group = row(2);
     let previous = button("left", "", &format!("{name} 15 minutes earlier"));
     let next = button("right", "", &format!("{name} 15 minutes later"));
-    let entry = Entry::new();
-    entry.set_width_chars(5);
-    entry.set_max_width_chars(5);
-    entry.set_max_length(5);
-    entry.set_tooltip_text(Some(&format!(
-        "{name} in local time (HH:MM). Up and Down adjust by 15 minutes."
-    )));
-    if let Some(accessible) = entry.accessible() {
-        accessible.set_name(name);
-    }
-    let style = gtk::CssProvider::new();
-    let _ = style.load_from_data(
-        b"
-        entry { background:#1e242c; color:#ecf0f6; border:1px solid #394250;
-                border-radius:5px; padding:2px 7px; min-height:22px; }
-        entry:focus { border-color:#81ebc1; }
-    ",
-    );
-    entry
-        .style_context()
-        .add_provider(&style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let entry = time_entry(name);
     for (button, delta) in [(&previous, -15), (&next, 15)] {
         class(button, "history-link");
         let input = entry.clone();
-        button.connect_clicked(move |_| step(&input, delta));
+        button.connect_clicked(move |_| step_time(&input, delta));
     }
-    entry.connect_key_press_event(|entry, e| {
-        use gdk::keys::constants as key;
-        match e.keyval() {
-            key::Up => step(entry, 15),
-            key::Down => step(entry, -15),
-            _ => return glib::Propagation::Proceed,
-        }
-        glib::Propagation::Stop
-    });
     group.add(&previous);
     group.add(&entry);
     group.add(&next);
@@ -236,8 +183,8 @@ mod tests {
         let last_minute = AlertHours::parse("23:59", "00:00").unwrap();
         assert!(!last_minute.includes(0));
         assert!(last_minute.includes(1439));
-        assert_eq!(time(shift(1439, 15)), "00:14");
-        assert_eq!(time(shift(0, -15)), "23:45");
+        assert_eq!(time(shift_minutes(1439, 15)), "00:14");
+        assert_eq!(time(shift_minutes(0, -15)), "23:45");
     }
 
     #[test]

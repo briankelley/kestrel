@@ -30,13 +30,13 @@ impl Index {
 
     /// Frame stepping may discover another candidate only after inspecting
     /// the previous file. Hold the archive solely for each verification.
-    pub fn opener(&self) -> impl Fn(&Clip) -> Result<File> + Send + 'static {
+    pub fn opener(&self) -> impl Fn(&Clip, &dyn Fn() -> bool) -> Result<File> + Send + 'static {
         let archive = self.archive.clone();
-        move |clip| {
+        move |clip, active| {
             archive
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
-                .open_clip(clip)
+                .open_clip_active(clip, active)
         }
     }
 
@@ -326,9 +326,9 @@ mod tests {
         let clips = archive.clips(&cfg.camera[0], 10, 25)?;
         let index = Index::new(archive);
         let open = index.opener();
-        let _file = open(&clips[0])?;
+        let _file = open(&clips[0], &|| true)?;
         assert!(index.archive.try_lock().is_ok());
-        let _second = open(&clips[1])?;
+        let _second = open(&clips[1], &|| true)?;
         assert!(index.archive.try_lock().is_ok());
         Ok(())
     }

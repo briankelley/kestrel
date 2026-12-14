@@ -1,5 +1,6 @@
 use gtk::prelude::*;
-use gtk::{Align, Box as BoxUi, Button, Image, Label, Orientation};
+use gtk::{gdk, Align, Box as BoxUi, Button, Entry, Image, Label, Orientation};
+use kestrel_wall::hours::{minute, time, DAY};
 pub fn class(w: &impl IsA<gtk::Widget>, s: &str) {
     w.style_context().add_class(s);
 }
@@ -128,4 +129,51 @@ pub fn placeholder(heading: &str, detail: &str) -> BoxUi {
     b.add(&label(heading, "heading"));
     b.add(&label(detail, "dim"));
     b
+}
+
+pub(crate) fn step_time(entry: &Entry, delta: i32) {
+    if let Some(current) = minute(&entry.text()) {
+        entry.set_text(&time(shift_minutes(current, delta)));
+        entry.select_region(0, -1);
+    }
+}
+
+pub(crate) fn shift_minutes(minute: u16, delta: i32) -> u16 {
+    (i32::from(minute) + delta).rem_euclid(i32::from(DAY)) as u16
+}
+
+pub(crate) fn time_entry(name: &str) -> Entry {
+    let entry = Entry::new();
+    entry.set_width_chars(5);
+    entry.set_max_width_chars(5);
+    // Keep an extra character so a malformed paste cannot be silently
+    // truncated into a valid five-character time.
+    entry.set_max_length(6);
+    entry.set_tooltip_text(Some(&format!(
+        "{name} in local time (HH:MM). Up and Down adjust by 15 minutes."
+    )));
+    if let Some(accessible) = entry.accessible() {
+        accessible.set_name(name);
+    }
+    let style = gtk::CssProvider::new();
+    let _ = style.load_from_data(
+        b"
+        entry { background:#1e242c; color:#ecf0f6; border:1px solid #394250;
+                border-radius:5px; padding:2px 7px; min-height:22px; }
+        entry:focus { border-color:#81ebc1; }
+    ",
+    );
+    entry
+        .style_context()
+        .add_provider(&style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    entry.connect_key_press_event(|entry, e| {
+        use gdk::keys::constants as key;
+        match e.keyval() {
+            key::Up => step_time(entry, 15),
+            key::Down => step_time(entry, -15),
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    entry
 }

@@ -7,6 +7,7 @@ use crate::{
 mod history;
 mod interaction;
 mod labels;
+mod period;
 mod preview;
 mod trail;
 use gtk::{cairo, gdk, gdk::keys::constants as key, prelude::*, Button, Label};
@@ -101,7 +102,8 @@ fn usable(z: &Zone) -> bool {
 #[derive(Default)]
 pub(crate) struct Draft {
     path: PathBuf,
-    original: Settings,
+    original: zones::Profile,
+    period: period::Period,
     settings: Settings,
     history: Vec<Change>,
     slider: Slider,
@@ -114,26 +116,27 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub(crate) fn load(path: PathBuf) -> Self {
-        let loaded = zones::load(&path);
-        let invalid_file = loaded.is_err();
-        let settings = loaded.unwrap_or_default();
+        Self::load_at(path, kestrel_wall::hours::local_minute())
+    }
+
+    pub(crate) fn load_at(path: PathBuf, minute: Option<u16>) -> Self {
+        let loaded = zones::load_profile(&path);
         Self {
             path,
-            original: settings.clone(),
-            settings,
-            invalid_file,
-            ..Self::default()
+            invalid_file: loaded.is_err(),
+            ..Self::from_profile(loaded.unwrap_or_default(), minute)
         }
     }
 
     fn snapshot(&self) -> anyhow::Result<Publication> {
         anyhow::ensure!(!self.invalid_file, "Invalid motion settings file");
         anyhow::ensure!(self.drag.is_none(), "Finish drawing the zone first");
-        self.settings.validate()?;
+        let settings = self.profile()?;
+        settings.validate()?;
         Ok(Publication {
             path: self.path.clone(),
             original: self.original.clone(),
-            settings: self.settings.clone(),
+            settings,
         })
     }
 
@@ -142,20 +145,22 @@ impl Draft {
         if outcome == SaveOutcome::VisibleNotSynced {
             // The rename already succeeded. A retry must compare against the
             // newly visible settings and still detect another writer.
-            self.original.clone_from(&self.settings);
+            if let Ok(profile) = self.profile() {
+                self.original = profile;
+            }
         }
     }
 }
 
 struct Publication {
     path: PathBuf,
-    original: Settings,
-    settings: Settings,
+    original: zones::Profile,
+    settings: zones::Profile,
 }
 
 impl Publication {
     fn save(self) -> anyhow::Result<SaveOutcome> {
-        zones::save_checked(&self.path, &self.original, &self.settings)
+        zones::save_profile_checked(&self.path, &self.original, &self.settings)
     }
 }
 
@@ -174,6 +179,8 @@ pub struct Editor {
     summary: Label,
     feedback: Label,
     sensitivity: gtk::Scale,
+    trigger: Label,
+    period: period::Controls,
     controls: gtk::ScrolledWindow,
     test: Preview,
     draft: RefCell<Draft>,
@@ -183,6 +190,21 @@ pub struct Editor {
     cursor: Cell<Option<&'static str>>,
     aspect: Cell<Option<f64>>,
     sample: bool,
+}
+
+fn save_feedback(warning: &str, outcome: Option<SaveOutcome>) -> String {
+    let notice = match outcome {
+        Some(SaveOutcome::VisibleNotSynced) =>
+            "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry.",
+        Some(SaveOutcome::Conflict) =>
+            "Another save is in progress or the settings changed. Retry or reopen Motion zones to reload.",
+        _ => return warning.to_owned(),
+    };
+    if warning.is_empty() {
+        notice.to_owned()
+    } else {
+        format!("{notice}\n{warning}")
+    }
 }
 
 fn copy(text: &str, style: &str) -> Label {
@@ -243,6 +265,7 @@ impl Editor {
         let body = col(10);
         controls.add(&body);
         panel.pack_start(&controls, true, true, 0);
+        let period = period::Controls::new(&body);
         let hint = copy("", "zone-copy");
         body.add(&hint);
         let tools = row(6);
@@ -288,6 +311,9 @@ impl Editor {
         sensitivity.set_can_focus(true);
         sensitivity.set_round_digits(0);
         body.add(&sensitivity);
+        let trigger = copy("", "zone-copy");
+        trigger.set_tooltip_text(Some("Number of watched pixels that must change in each of two consecutive comparisons of the 160 × 90 detection image."));
+        body.add(&trigger);
         let explanation = copy("Higher values detect smaller changes.", "zone-copy");
         body.add(&explanation);
         sensitivity.set_tooltip_text(Some(
@@ -361,6 +387,8 @@ impl Editor {
             summary,
             feedback,
             sensitivity,
+            trigger,
+            period,
             controls,
             test,
             draft: RefCell::new(Draft::default()),
@@ -371,6 +399,7 @@ impl Editor {
             aspect: Cell::new(None),
             sample,
         });
+        e.connect_period();
         let cancel = e.cancel.clone();
         close.connect_clicked(move |_| cancel.emit_clicked());
         for (button, tool) in [
@@ -529,7 +558,7 @@ impl Editor {
                 if editor.queued_enter.take() && editor.aspect.get().is_some() {
                     draft.add_centered();
                 }
-                editor.test.start(probe, &draft.original);
+                editor.test.start(probe, draft.baseline());
                 // A reconnect or resize may have changed the aspect while loading.
                 editor.begin(&name, draft, editor.aspect.get());
             },
@@ -543,7 +572,7 @@ impl Editor {
         draft: Draft,
         samples: impl Iterator<Item = &'a kestrel_wall::changes::Sample>,
     ) {
-        self.test.recorded(samples, &draft.original);
+        self.test.recorded(samples, draft.baseline());
         self.begin(name, draft, None);
     }
 
@@ -572,6 +601,7 @@ impl Editor {
     }
 
     fn begin(&self, name: &str, draft: Draft, aspect: Option<f64>) {
+        self.period.restore(&draft);
         let sensitivity = draft.settings.sensitivity;
         *self.draft.borrow_mut() = draft;
         self.title.set_text(name);
@@ -684,7 +714,7 @@ impl Editor {
                     Ok(outcome) => {
                         editor.draft.borrow_mut().published(outcome);
                         if outcome == SaveOutcome::VisibleNotSynced {
-                            editor.test.published(&editor.draft.borrow().original);
+                            editor.test.published(editor.draft.borrow().baseline());
                             editor.cancel.set_label("Close");
                             editor
                                 .cancel
@@ -744,7 +774,10 @@ impl Editor {
             self.watch.upcast_ref(),
             self.ignore.upcast_ref(),
             self.edit.upcast_ref(),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.period.focus_controls())
+        {
             let weak = Rc::downgrade(self);
             let on_picture = widget == picture;
             let down = held.clone();
@@ -857,6 +890,7 @@ impl Editor {
             };
             accessible.set_name(&name);
         }
+        self.period.update(&d);
         let coverage = self.update_summary(&d.settings);
         self.update_undo();
         self.clear
@@ -865,18 +899,14 @@ impl Editor {
             "The saved file is unreadable. It will be preserved."
         } else if self.aspect.get().is_none() {
             "Waiting for the camera image…"
+        } else if let Some(problem) = d.schedule_warning() {
+            problem
         } else if coverage == 0. {
             "Leave some of the picture active."
         } else {
             ""
         };
-        self.feedback.set_text(match (warning, d.outcome) {
-            ("", Some(SaveOutcome::VisibleNotSynced)) =>
-                "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry.",
-            ("", Some(SaveOutcome::Conflict)) =>
-                "Another save is in progress or the settings changed. Try Save again. If this persists, reopen Motion zones to reload.",
-            _ => warning
-        });
+        self.feedback.set_text(&save_feedback(warning, d.outcome));
         self.feedback.set_visible(!self.feedback.text().is_empty());
         self.save
             .set_sensitive(!self.sample && d.drag.is_none() && warning.is_empty());
@@ -887,9 +917,14 @@ impl Editor {
     fn update_summary(&self, settings: &Settings) -> f64 {
         let zones = &settings.zones;
         let included = zones.iter().filter(|z| !z.exclude).count();
-        let coverage = settings.mask().into_iter().filter(|p| *p).count() as f64
-            / (zones::WIDTH * zones::HEIGHT) as f64
-            * 100.;
+        let watched = settings.mask().into_iter().filter(|p| *p).count();
+        let pixels = settings.effective_threshold(watched);
+        let unit = if pixels == 1 { "pixel" } else { "pixels" };
+        let threshold = format!("{pixels} changed {unit} · 2 checks");
+        if self.trigger.text().as_str() != threshold {
+            self.trigger.set_text(&threshold);
+        }
+        let coverage = watched as f64 / (zones::WIDTH * zones::HEIGHT) as f64 * 100.;
         let desc = if zones.is_empty() {
             "Watching the full frame".to_string()
         } else {
@@ -984,6 +1019,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn losing_video_cannot_hide_an_uncertain_save() {
+        let waiting = "Waiting for the camera image…";
+        let notice = save_feedback(waiting, Some(SaveOutcome::VisibleNotSynced));
+        assert!(notice.contains("disk sync failed") && notice.contains(waiting));
+        assert!(save_feedback(waiting, Some(SaveOutcome::Conflict)).contains("reload"));
+        assert_eq!(save_feedback(waiting, None), waiting);
+    }
+
+    #[test]
     fn a_drag_can_be_scored_without_committing_the_zone() {
         let mut draft = Draft::default();
         let f = Frame::fit((800, 450), 16. / 9.).unwrap();
@@ -1067,7 +1111,7 @@ mod tests {
         let lock = std::fs::File::open(path.parent().unwrap())?;
         lock.lock()?;
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
-        assert_eq!(zones::load(&path)?, draft.original);
+        assert_eq!(zones::load(&path)?, draft.original.day);
         drop(lock);
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(zones::load(&path)?.sensitivity, 79);
@@ -1086,7 +1130,7 @@ mod tests {
         assert_eq!(first.snapshot()?.save()?, SaveOutcome::Conflict);
         assert_eq!(zones::load(&path)?, other.settings);
         let mut reopened = Draft::load(path.clone());
-        assert_eq!(reopened.original, other.settings);
+        assert_eq!(reopened.original.day, other.settings);
         reopened.settings.sensitivity = 60;
         assert_eq!(reopened.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(first.snapshot()?.save()?, SaveOutcome::Conflict);

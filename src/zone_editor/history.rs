@@ -145,6 +145,7 @@ impl Editor {
                     return;
                 }
                 value.set_text(&amount.to_string());
+                editor.update_summary(&editor.draft.borrow().settings);
                 editor.update_undo();
                 editor.update_test();
             }
