@@ -2,7 +2,7 @@
 
 Kestrel is a native Linux camera wall and recorder written in Rust. Click a tile to see that camera full screen. Scroll over a detail to zoom in, or click again to return to the wall. Switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
 
-The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording. An optional [local web companion](docs/web.md) provides browser viewing, per-camera access and motion zone editing.
+The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording. An optional [local web companion](docs/web.md) provides browser viewing, per-camera access and motion zone editing. For temporary viewing from another computer, use [Away with PuTTY or OpenSSH](docs/away.md).
 
 ## Try it without cameras
 

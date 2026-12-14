@@ -1,5 +1,6 @@
 //! The desktop owner's view of the loopback companion's per-camera grants.
 //! Changes and revocation check the exact account the operator reviewed.
+mod away;
 mod companion;
 mod operations;
 use crate::{model::Config, widgets::*};
@@ -145,6 +146,10 @@ impl Sharing {
         header.add(&label("Web access", "heading"));
         spacer(&header);
         let web = companion::Companion::new(&header);
+        let away = Button::with_label("Away…");
+        class(&away, "outline");
+        away.set_tooltip_text(Some("View cameras through your own SSH session"));
+        header.add(&away);
         let close = button("close", "Close", "Return to the viewer  (Esc)");
         close.set_can_focus(true);
         class(&close, "outline");
@@ -245,6 +250,13 @@ impl Sharing {
             unseen_change: Cell::default(),
             cfg,
             path,
+        });
+        let weak = Rc::downgrade(&panel);
+        away.connect_clicked(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                let default = glib::user_config_dir().join("kestrel/cameras.toml");
+                away::show(&panel.window, panel.path == default);
+            }
         });
         let weak = Rc::downgrade(&panel);
         panel.web.toggle.connect_clicked(move |_| {

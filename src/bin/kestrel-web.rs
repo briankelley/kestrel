@@ -26,7 +26,7 @@ use kestrel_wall::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     net::Ipv4Addr,
     path::PathBuf,
     sync::{
@@ -38,8 +38,13 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 
 const HELP: &str = "Usage: kestrel-web [CONFIG] [--port 8976] [--sample]
+       kestrel-web [CONFIG] --away [--live IDS] [--events IDS] [--port 8976]
        kestrel-web [CONFIG] --issue NAME --key-out NEW_FILE [--live IDS] [--events IDS] [--zones IDS]
        kestrel-web [CONFIG] --revoke NAME
+
+--away opens a temporary viewer in an interactive terminal. One key, one browser.
+By default it grants all cameras live only. Supplying either permission replaces that default.
+Forward the same loopback port over SSH. Press Enter to stop. See docs/away.md.
 
 Use comma-separated camera IDs or '*' for all currently configured cameras.
 Grant --live to an account before granting --zones on the same camera.
@@ -53,6 +58,7 @@ struct Args {
     path: Option<PathBuf>,
     sample: bool,
     viewer: bool,
+    away: bool,
     port: Option<u16>,
     issue: Option<String>,
     revoke: Option<String>,
@@ -73,6 +79,7 @@ impl Args {
                 "-h" | "--help" => return Ok(None),
                 "--port" if opts.port.is_none() => opts.port = Some(value()?.parse()?),
                 "--sample" if !opts.sample => opts.sample = true,
+                "--away" if !opts.away => opts.away = true,
                 "--viewer-session" if !opts.viewer => opts.viewer = true,
                 "--issue" if opts.issue.is_none() => opts.issue = Some(value()?),
                 "--revoke" if opts.revoke.is_none() => opts.revoke = Some(value()?),
@@ -93,8 +100,8 @@ impl Args {
             "Use --issue together with --key-out"
         );
         ensure!(
-            opts.issue.is_some() || opts.rights.iter().all(String::is_empty),
-            "Use permission options with --issue"
+            opts.issue.is_some() || opts.away || opts.rights.iter().all(String::is_empty),
+            "Use permission options with --issue or --away"
         );
         ensure!(
             (!opts.sample && !opts.viewer && opts.port.is_none())
@@ -105,6 +112,18 @@ impl Args {
             !opts.viewer || (opts.path.is_some() && !opts.sample),
             "Desktop sessions require a live configuration"
         );
+        if opts.away {
+            ensure!(
+                !opts.viewer
+                    && opts.issue.is_none()
+                    && opts.revoke.is_none()
+                    && opts.rights[2].is_empty(),
+                "Temporary viewing cannot edit zones, manage accounts or run as a desktop session"
+            );
+            if opts.rights.iter().all(String::is_empty) {
+                opts.rights[0] = "*".into();
+            }
+        }
         Ok(Some(opts))
     }
 }
@@ -115,16 +134,39 @@ impl Args {
 struct Location {
     launch: PathBuf,
     resolved: PathBuf,
+    terminal_file: Option<ConfigStamp>,
     changed: AtomicBool,
+}
+
+/// A terminal grant has no account directory to watch. Retire it when
+/// the operator replaces or edits the configuration used to grant access.
+#[derive(PartialEq)]
+struct ConfigStamp(u64, u64, i64, i64);
+
+impl ConfigStamp {
+    fn read(path: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let info = path.symlink_metadata()?;
+        ensure!(info.is_file(), "Choose a configuration file");
+        Ok(Self(
+            info.dev(),
+            info.ino(),
+            info.ctime(),
+            info.ctime_nsec(),
+        ))
+    }
 }
 
 impl Location {
     fn check(&self) -> WebResult<()> {
         if !self.changed.load(Ordering::Acquire)
-            && !self
+            && (!self
                 .launch
                 .canonicalize()
                 .is_ok_and(|path| path == self.resolved)
+                || self.terminal_file.as_ref().is_some_and(|stamp| {
+                    !ConfigStamp::read(&self.resolved).is_ok_and(|current| current == *stamp)
+                }))
             && !self.changed.swap(true, Ordering::AcqRel)
         {
             eprintln!("Camera configuration moved or unavailable. Restart the web companion.");
@@ -699,6 +741,10 @@ fn routes(app: Shared) -> Router {
 fn viewer_session() -> Result<([u8; 32], tokio::sync::oneshot::Receiver<()>)> {
     let mut stamp = [0; 32];
     io::stdin().read_exact(&mut stamp)?;
+    Ok((stamp, stop_on_input()?))
+}
+
+fn stop_on_input() -> Result<tokio::sync::oneshot::Receiver<()>> {
     let (stop, stopped) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("desktop".into())
@@ -709,7 +755,7 @@ fn viewer_session() -> Result<([u8; 32], tokio::sync::oneshot::Receiver<()>)> {
             std::thread::sleep(Duration::from_secs(2));
             std::process::exit(0);
         })?;
-    Ok((stamp, stopped))
+    Ok(stopped)
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -718,6 +764,10 @@ async fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
+    ensure!(
+        !args.away || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        "Use --away from an interactive terminal with no output redirection"
+    );
     let launch = args
         .path
         .unwrap_or_else(|| glib::user_config_dir().join("kestrel/cameras.toml"));
@@ -736,7 +786,14 @@ async fn main() -> Result<()> {
         "The desktop configuration moved"
     );
     let dir = accounts::resolved_directory(&path);
+    let terminal_file = args.away.then(|| ConfigStamp::read(&path)).transpose()?;
     let cfg = Arc::new(accounts::load_resolved(&path)?);
+    if let Some(stamp) = &terminal_file {
+        ensure!(
+            ConfigStamp::read(&path)? == *stamp,
+            "Configuration changed during startup"
+        );
+    }
     if let (Some(name), Some(output)) = (args.issue, args.output) {
         let change = accounts::issue(&cfg, &dir, &name, &output, &args.rights)?;
         println!("Web account created. The new private key file is needed to sign in.");
@@ -745,7 +802,12 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let access = access::Access::load(&path, &cfg)?;
+    let (access, pairing_key) = if args.away {
+        let (access, key) = access::Access::terminal(&cfg, &args.rights[0], &args.rights[1])?;
+        (access, Some(key))
+    } else {
+        (access::Access::load(&path, &cfg)?, None)
+    };
     if let Some((stamp, _)) = &viewer {
         if !access.matches_viewer(&cfg, *stamp) {
             println!("PROFILE_CHANGED");
@@ -796,6 +858,7 @@ async fn main() -> Result<()> {
         location: Location {
             launch,
             resolved: path,
+            terminal_file,
             changed: AtomicBool::new(false),
         },
         config: cfg,
@@ -814,9 +877,36 @@ async fn main() -> Result<()> {
             app.conversions.reap();
         }
     });
+    let terminal = Arc::downgrade(&app);
     let server = axum::serve(listener, routes(app));
     println!("Kestrel web companion on http://127.0.0.1:{port}/");
-    if let Some((_, stopped)) = viewer {
+    if let Some(key) = pairing_key {
+        let mut stopped = stop_on_input()?;
+        println!("Forward local port {port} to 127.0.0.1:{port} in your SSH client.");
+        println!("Account   away");
+        println!("Key       {key}");
+        drop(key);
+        println!("One sign-in within 5 minutes. Sign out or press Enter to stop. Maximum 8 hours.");
+        let finish = async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        if terminal.upgrade().is_none_or(|app| app.location.changed.load(Ordering::Acquire) || app.access.terminal_done()) {
+                            break;
+                        }
+                    }
+                }
+            }
+            // The process owns no recorder and has no durable account to remove.
+            // Stop serving even if a browser keeps an old download open.
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                std::process::exit(0);
+            });
+        };
+        server.with_graceful_shutdown(finish).await?;
+    } else if let Some((_, stopped)) = viewer {
         server
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
@@ -831,6 +921,47 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn away_is_explicit_read_only_and_does_not_extend_a_selection() {
+        let parse = |line: &str| Args::parse(line.split_whitespace().map(String::from));
+        for bad in [
+            "--away --zones *",
+            "--away --issue away --key-out key",
+            "--away --revoke reader",
+            "profile --away --viewer-session",
+            "--away --away",
+            "--live a",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        let default = parse("--away").unwrap().unwrap();
+        assert!(default.away);
+        assert_eq!(default.rights, ["*", "", ""]);
+        let one = parse("profile --events a --away").unwrap().unwrap();
+        assert_eq!(one.rights, ["", "a", ""]);
+    }
+
+    #[test]
+    fn terminal_permissions_expire_if_the_profile_is_replaced() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?.join("profile");
+        std::fs::write(&path, "one")?;
+        let location = Location {
+            launch: path.clone(),
+            resolved: path.clone(),
+            terminal_file: Some(ConfigStamp::read(&path)?),
+            changed: AtomicBool::new(false),
+        };
+        assert!(location.check().is_ok());
+        let backup = tmp.path().join("old");
+        std::fs::rename(&path, &backup)?;
+        std::fs::write(&path, "two")?;
+        assert_eq!(location.check(), Err(StatusCode::UNAUTHORIZED));
+        std::fs::rename(backup, &path)?;
+        assert_eq!(location.check(), Err(StatusCode::UNAUTHORIZED));
+        Ok(())
+    }
 
     #[test]
     fn motion_highlights_expire_and_reject_future_timestamps() {

@@ -320,6 +320,34 @@ fn grants(cfg: &Config, ids: &str) -> Result<Vec<String>> {
     Ok(result)
 }
 
+/// One interactive viewer. Its random proof never enters a saved profile.
+/// Reuse the same ID limits, duplicate checks and stream binding as disk grants.
+pub fn temporary_viewer(
+    cfg: &Config,
+    live: &str,
+    events: &str,
+    proof: &KeyDigest,
+) -> Result<Account> {
+    let profile = Profile {
+        username: "away".into(),
+        live: grants(cfg, live)?,
+        events: grants(cfg, events)?,
+        zones: Vec::new(),
+        key_sha256: proof.0.clone(),
+        binding_sha256: None,
+    };
+    profile.validate()?;
+    let revision = Sha256::digest(profile.binding(cfg)?.as_bytes()).into();
+    Ok(Account {
+        username: profile.username,
+        live: profile.live,
+        events: profile.events,
+        zones: profile.zones,
+        valid: true,
+        revision,
+    })
+}
+
 fn profile_body(
     cfg: &Config,
     name: &str,

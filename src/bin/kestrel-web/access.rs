@@ -66,6 +66,7 @@ struct Active {
     sessions: HashMap<String, Session>,
     failures: Vec<Instant>,
     last_checked: String,
+    paired: bool,
 }
 
 impl Active {
@@ -178,11 +179,22 @@ impl Active {
 }
 
 pub struct Access {
-    dir: PathBuf,
+    source: Source,
     dummy: KeyDigest,
     active: Arc<Mutex<Active>>,
+}
+
+struct Saved {
+    dir: PathBuf,
     sweep: mpsc::SyncSender<watch::Work>,
 }
+
+enum Source {
+    Saved(Saved),
+    Terminal { started: Instant },
+}
+
+const PAIR_WINDOW: Duration = Duration::from_secs(300);
 
 fn confirm(dir: &Path, active: &Mutex<Active>, profile: &Profile) -> Result<bool, StatusCode> {
     if accounts::current(dir, profile)
@@ -225,11 +237,56 @@ impl Access {
         let active = Arc::new(Mutex::new(state));
         let sweep = watch.start(active.clone())?;
         Ok(Self {
-            dir: accounts::resolved_directory(config),
+            source: Source::Saved(Saved {
+                dir: accounts::resolved_directory(config),
+                sweep,
+            }),
             dummy: KeyDigest::hash(""),
             active,
-            sweep,
         })
+    }
+
+    /// Only the local CLI can request this source. It does not load or watch
+    /// saved accounts. In particular a saved user called "away" is unrelated.
+    pub fn terminal(cfg: &Config, live: &str, events: &str) -> Result<(Self, String)> {
+        let key = token()?;
+        let proof = KeyDigest::hash(&key);
+        let profile = accounts::temporary_viewer(cfg, live, events, &proof)?;
+        let mut state = Active::default();
+        state.publish(HashMap::from([(
+            profile.username.clone(),
+            Grant { profile, proof },
+        )]))?;
+        Ok((
+            Self {
+                source: Source::Terminal {
+                    started: Instant::now(),
+                },
+                dummy: KeyDigest::hash(""),
+                active: Arc::new(Mutex::new(state)),
+            },
+            key,
+        ))
+    }
+
+    pub fn terminal_done(&self) -> bool {
+        match self.source {
+            Source::Saved(_) => false,
+            Source::Terminal { started } => self.lock().map_or(true, |active| {
+                if active.paired {
+                    active.sessions.is_empty() || started.elapsed() >= TTL
+                } else {
+                    started.elapsed() >= PAIR_WINDOW
+                }
+            }),
+        }
+    }
+
+    fn current(&self, profile: &Profile) -> Result<bool, StatusCode> {
+        match &self.source {
+            Source::Saved(saved) => confirm(&saved.dir, &self.active, profile),
+            Source::Terminal { started } => Ok(started.elapsed() < TTL),
+        }
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Active>, StatusCode> {
@@ -289,13 +346,15 @@ impl Access {
             && input.key.bytes().all(|b| b.is_ascii_hexdigit())
             && !self.lock()?.limited()
         {
-            watch::poll(&self.sweep);
-            profile = matches(&*self.lock()?);
+            if let Source::Saved(saved) = &self.source {
+                watch::poll(&saved.sweep);
+                profile = matches(&*self.lock()?);
+            }
         }
         let Some(profile) = profile else {
             return Err(self.lock()?.failed_login());
         };
-        if !confirm(&self.dir, &self.active, &profile)? {
+        if !self.current(&profile)? {
             return Err(self.lock()?.failed_login());
         }
         let id = token().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -308,13 +367,21 @@ impl Access {
             {
                 return Err(active.failed_login());
             }
+            // Serialize redemption with admission. A concurrent second login
+            // and a replay after sign-out must both fail.
+            if let Source::Terminal { started } = self.source {
+                if active.paired || started.elapsed() >= PAIR_WINDOW {
+                    return Err(active.failed_login());
+                }
+                active.paired = true;
+            }
             let count = active.users.len();
             active
                 .admit(id.clone(), input.username, count)
                 .map(|name| active.users[&name].profile.clone())
         };
-        if let Some(profile) = other {
-            let _ = self.sweep.try_send(watch::Work::Check(profile));
+        if let (Some(profile), Source::Saved(saved)) = (other, &self.source) {
+            let _ = saved.sweep.try_send(watch::Work::Check(profile));
         }
         Ok(format!(
             "kestrel_session={id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age={}",
@@ -340,7 +407,7 @@ impl Access {
                 .ok_or(StatusCode::UNAUTHORIZED)?;
             (grant.profile.clone(), record.catalog.clone())
         };
-        if !confirm(&self.dir, &self.active, &profile)? || !self.lock()?.sessions.contains_key(id) {
+        if !self.current(&profile)? || !self.lock()?.sessions.contains_key(id) {
             return Err(StatusCode::UNAUTHORIZED);
         }
         Ok((profile, catalog))
@@ -359,6 +426,15 @@ mod tests {
     use anyhow::Context;
     use kestrel_wall::accounts::{directory, issue, revoke};
     use std::{fs, os::unix::fs::symlink};
+
+    impl Access {
+        fn saved(&self) -> &Saved {
+            match &self.source {
+                Source::Saved(saved) => saved,
+                Source::Terminal { .. } => panic!("Expected saved access"),
+            }
+        }
+    }
 
     fn issue_test_account(root: &Path) -> Result<(Config, PathBuf)> {
         let path = root.join("cameras.toml");
@@ -421,6 +497,59 @@ camera = [
     }
 
     #[test]
+    fn one_terminal_sign_in_does_not_load_or_create_saved_grants() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let before = accounts::list(&cfg, &dir)?;
+        let (access, key) = Access::terminal(&cfg, "a", "b")?;
+        assert!(!access.terminal_done());
+        let saved = fs::read_to_string(root.path().join("key"))?;
+        assert!(access.login(credentials("reader", saved.trim())).is_err());
+        assert!(access.login(credentials("other", &key)).is_err());
+        let first = sign_in(&access, "away", &key);
+        let account = access.user(&first).unwrap().0;
+        assert_eq!(account.live, ["a"]);
+        assert_eq!(account.events, ["b"]);
+        assert!(account.zones.is_empty());
+        assert!(!access.terminal_done());
+        assert!(access.login(credentials("away", &key)).is_err());
+        access.logout(&first);
+        assert!(access.terminal_done());
+        assert!(access.login(credentials("away", &key)).is_err());
+        assert!(access.user(&first).is_err());
+        assert!(before == accounts::list(&cfg, &dir)?);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_key_has_a_short_window_and_one_winner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        assert!(Access::terminal(&cfg, "unknown", "").is_err());
+        assert!(Access::terminal(&cfg, "b,b", "").is_err());
+        let (mut access, key) = Access::terminal(&cfg, "*", "")?;
+        let attempts = std::thread::scope(|s| {
+            let try_key = || access.login(credentials("away", &key)).is_ok();
+            let first = s.spawn(try_key);
+            let second = s.spawn(try_key);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_ne!(attempts[0], attempts[1]);
+        access.source = Source::Terminal {
+            started: Instant::now() - TTL,
+        };
+        assert!(access.terminal_done());
+
+        let (mut access, key) = Access::terminal(&cfg, "*", "")?;
+        access.source = Source::Terminal {
+            started: Instant::now() - PAIR_WINDOW,
+        };
+        assert!(access.terminal_done());
+        assert!(access.login(credentials("away", &key)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn invalid_names_share_a_bounded_limit_without_locking_out_valid_keys() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (access, reader, operator) = two_accounts(root.path())?;
@@ -436,7 +565,7 @@ camera = [
         let cookie = sign_in(&access, "operator", &operator);
         assert_eq!(access.user(&cookie).unwrap().0.username, "operator");
         assert_eq!(invalid("missing"), StatusCode::TOO_MANY_REQUESTS);
-        revoke(&access.dir, "reader")?;
+        revoke(&access.saved().dir, "reader")?;
         assert_eq!(
             access.login(credentials("reader", &reader)),
             Err(StatusCode::TOO_MANY_REQUESTS)
@@ -510,7 +639,7 @@ camera = [
         let stale = sign_in(&access, "reader", &reader);
         assert_eq!(access.active.lock().unwrap().sessions.len(), 1);
         sign_in(&access, "reader", &reader);
-        revoke(&access.dir, "reader")?;
+        revoke(&access.saved().dir, "reader")?;
         let retained = sign_in(&access, "operator", &operator);
         let deadline = Instant::now() + Duration::from_secs(2);
         while access.active.lock().unwrap().sessions.len() > 1 && Instant::now() < deadline {
@@ -530,8 +659,8 @@ camera = [
         let other = sign_in(&access, "reader", &reader);
         // Block directory access without modifying the profiles themselves.
         let backup = root.path().join("saved");
-        fs::rename(&access.dir, &backup)?;
-        fs::write(&access.dir, b"unavailable")?;
+        fs::rename(&access.saved().dir, &backup)?;
+        fs::write(&access.saved().dir, b"unavailable")?;
         assert!(matches!(
             access.user(&first),
             Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -541,10 +670,10 @@ camera = [
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert_eq!(access.active.lock().unwrap().sessions.len(), 2);
-        fs::remove_file(&access.dir)?;
-        fs::rename(backup, &access.dir)?;
+        fs::remove_file(&access.saved().dir)?;
+        fs::rename(backup, &access.saved().dir)?;
         assert!(access.user(&other).is_ok() && access.user(&first).is_ok());
-        revoke(&access.dir, "reader")?;
+        revoke(&access.saved().dir, "reader")?;
         assert!(matches!(access.user(&first), Err(StatusCode::UNAUTHORIZED)));
         assert!(access.active.lock().unwrap().sessions.is_empty());
         Ok(())
@@ -555,7 +684,10 @@ camera = [
         let root = tempfile::tempdir()?;
         let (mut access, reader, operator) = two_accounts(root.path())?;
         let (tx, rx) = mpsc::sync_channel(1);
-        access.sweep = tx;
+        let Source::Saved(saved) = &mut access.source else {
+            anyhow::bail!("Expected saved access")
+        };
+        saved.sweep = tx;
         let existing = sign_in(&access, "reader", &reader);
         sign_in(&access, "operator", &operator);
         let (send, receive) = mpsc::channel();
@@ -809,9 +941,9 @@ camera = [
         let root = tempfile::tempdir()?;
         let (access, reader, operator) = two_accounts(root.path())?;
         let existing = sign_in(&access, "reader", &reader);
-        let lock = fs::File::open(&access.dir)?;
+        let lock = fs::File::open(&access.saved().dir)?;
         lock.lock()?;
-        fs::write(access.dir.join("staging"), [])?;
+        fs::write(access.saved().dir.join("staging"), [])?;
         let (done, result) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -836,11 +968,11 @@ camera = [
         let (access, reader, operator) = two_accounts(root.path())?;
         let cookie = sign_in(&access, "reader", &reader);
         let other = sign_in(&access, "operator", &operator);
-        let file = access.dir.join("reader.toml");
+        let file = access.saved().dir.join("reader.toml");
         let copy = root.path().join("restore");
         fs::copy(&file, &copy)?;
         fs::rename(&copy, &file)?;
-        watch::poll(&access.sweep);
+        watch::poll(&access.saved().sweep);
         assert!(matches!(
             access.user(&cookie),
             Err(StatusCode::UNAUTHORIZED)
