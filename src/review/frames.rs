@@ -43,9 +43,15 @@ pub(super) struct Steps {
 
 impl Steps {
     pub fn cancel(&self) {
+        self.cancel_lookup();
+        self.cursor.set(None);
+    }
+
+    // A library refresh can retain the paused feed and its precise PTS.
+    // Marker offsets, on the other hand, are relative to the old timeline.
+    pub fn cancel_lookup(&self) {
         self.reader.cancel();
         self.loading.set(false);
-        self.cursor.set(None);
         self.marker.set(None);
         self.queued.set(0);
         self.failed.set(false);
@@ -344,6 +350,20 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshing_cancels_pending_lookups_without_rounding_the_settled_cursor() {
+        let steps = Steps::default();
+        steps.restore(Some(0.123456789), Some(4.0));
+        steps.loading.set(true);
+        steps.queued.set(2);
+        steps.cancel_lookup();
+        assert!(!steps.loading.get() && steps.queued.get() == 0);
+        assert!(steps.exact(0.123456789));
+        assert!(steps.marker.get().is_none());
+        steps.clear();
+        assert!(steps.cursor().is_none());
+    }
 
     #[test]
     fn a_playing_marker_only_compensates_for_a_picture_before_the_hit() {

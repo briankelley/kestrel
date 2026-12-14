@@ -83,6 +83,39 @@ fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> 
     })
 }
 
+// Retention may trim the leading clips off a native motion run. Its
+// successor has no stable event ID, so use the current clip and playhead
+// only to nominate a row. Reconciliation still verifies the recording.
+fn surviving_motion(
+    events: &[Event],
+    visible: &[usize],
+    selected: &Event,
+    start: f64,
+    at: f64,
+) -> Option<usize> {
+    if selected.id.is_some()
+        || selected.label != "motion"
+        || start < selected.exact_start
+        || at >= selected.exact_end
+    {
+        return None;
+    }
+    visible.iter().position(|&id| {
+        let event = &events[id];
+        event.camera == selected.camera
+            && event.id.is_none()
+            && event.label == selected.label
+            && event.exact_start <= start
+            && at < event.exact_end
+    })
+}
+
+fn retained_clip(clips: &[Clip], current: &Clip, offset: f64) -> Option<usize> {
+    clips.iter().position(|clip| {
+        clip.same_recording(current) && (0.0..clip.end - clip.start).contains(&offset)
+    })
+}
+
 #[derive(Clone, Default)]
 enum OnLoad {
     #[default]
@@ -833,14 +866,14 @@ impl Review {
         }
         self.archive.replace(archive);
         self.update_days(filters.day.as_deref());
-        self.populate_with_selection(selected, matches!(filters.on_load, OnLoad::Play));
+        self.populate_with_selection(selected, matches!(filters.on_load, OnLoad::Play), preserve);
         if let (OnLoad::Alert(at), Some(camera)) = (filters.on_load, filters.camera) {
             if scan.use_native && self.archive.borrow().is_some() {
                 self.jump_to_alert(camera, at);
             }
         }
     }
-    fn populate_with_selection(&self, selected: Option<Event>, autoplay: bool) {
+    fn populate_with_selection(&self, selected: Option<Event>, autoplay: bool, preserve: bool) {
         let db = self.archive.borrow();
         let total = db.as_ref().map_or(0, |a| a.events.len());
         let visible = (0..total).collect::<Vec<_>>();
@@ -854,14 +887,33 @@ impl Review {
             .as_ref()
             .zip(db.as_ref())
             .and_then(|(previous, archive)| {
-                refreshed_position(&archive.events, &visible, previous)
+                let direct = refreshed_position(&archive.events, &visible, previous);
+                if !preserve || !self.native_motion() {
+                    return direct;
+                }
+                let p = self.player.borrow();
+                let position = self
+                    .frames
+                    .cursor()
+                    .or_else(|| compare::playhead_offset(&p, self.scale.value()));
+                match (p.clips.get(p.active), position) {
+                    (Some(clip), Some(offset)) => surviving_motion(
+                        &archive.events,
+                        &visible,
+                        previous,
+                        clip.start,
+                        clip.start + offset,
+                    ),
+                    _ => direct,
+                }
             });
         let position = matched.unwrap_or(0);
         let keep_playing = matched.is_some() && !self.player.borrow().clips.is_empty();
         self.visible.replace(visible);
         self.show_page(
             position / PAGE * PAGE,
-            (autoplay || total == 0).then_some(position % PAGE),
+            (total == 0 || (autoplay && (!preserve || matched.is_some())))
+                .then_some(position % PAGE),
             keep_playing,
         );
     }
@@ -1109,11 +1161,14 @@ impl Review {
         self.holder.pack_start(&w, true, true, 0);
         w.show_all();
     }
+    fn native_motion(&self) -> bool {
+        !self.footage && self.source.active_id().as_deref() == Some("native")
+    }
     fn select(&self, n: usize, refresh: bool) {
-        self.frames.cancel();
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
         if refresh {
+            self.frames.cancel_lookup();
             self.clip_list.set(ClipList::Refreshing);
             self.save.set_sensitive(false);
         } else {
@@ -1175,6 +1230,9 @@ impl Review {
             return;
         };
         if clips.is_empty() {
+            if refresh {
+                self.list.unselect_all();
+            }
             self.blank("Recording unavailable");
             return;
         }
@@ -1183,6 +1241,11 @@ impl Review {
         self.play.set_sensitive(true);
         if refresh && self.reconcile(&mut clips) {
             self.clip_list.set(ClipList::Ready);
+            return;
+        }
+        if refresh && self.native_motion() {
+            self.list.unselect_all();
+            self.blank("Recording expired. Choose another result.");
             return;
         }
         // A refresh that cannot keep the same position starts a new
@@ -1223,11 +1286,19 @@ impl Review {
         let Some(current) = p.clips.get(p.active) else {
             return false;
         };
-        let position = p
-            .seek
-            .or_else(|| p.feed.as_ref()?.position())
-            .map_or(p.clips[0].start + self.scale.value(), |t| current.start + t);
-        let same = clips.iter().position(|clip| clip.same_recording(current));
+        let offset = self
+            .frames
+            .cursor()
+            .or_else(|| compare::playhead_offset(&p, self.scale.value()))
+            .or(p.seek)
+            .unwrap_or_else(|| self.scale.value() - (current.start - p.clips[0].start));
+        let position = current.start + offset;
+        let same = retained_clip(clips, current, offset);
+        // Native motion runs can change their bounds as retention advances.
+        // An overlapping replacement is not the file being watched.
+        if self.native_motion() && same.is_none() {
+            return false;
+        }
         let Some(i) = same.or_else(|| {
             clips
                 .iter()
@@ -1235,9 +1306,13 @@ impl Review {
         }) else {
             return false;
         };
-        let offset = position - clips[i].start;
+        let offset = if same.is_some() {
+            offset
+        } else {
+            position - clips[i].start
+        };
         p.active = i;
-        let elapsed = (position - clips[0].start).max(0.);
+        let elapsed = ((clips[i].start - clips[0].start) + offset).max(0.);
         self.scale.set_value(elapsed);
         self.time.set_text(&format!(
             "{}  /  {}",
@@ -1681,6 +1756,32 @@ mod tests {
     }
 
     #[test]
+    fn retention_requires_the_same_verified_recording_and_an_in_range_cursor() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','a.mp4',100,110),('gate','b.mp4',110,120);",
+        )?;
+        for name in ["a.mp4", "b.mp4"] {
+            std::fs::write(temp.path().join(name), b"fixture")?;
+        }
+        let archive = Archive::motion_reader(&cfg)?;
+        let list = || archive.clips(&cfg.camera[0], 100, 120);
+        let old = list()?;
+        db.execute("DELETE FROM recordings WHERE start_time=100", [])?;
+        let retained = list()?;
+        assert_eq!(retained_clip(&retained, &old[1], 5.), Some(0));
+        assert_eq!(retained_clip(&retained, &old[1], 10.), None);
+        std::fs::write(temp.path().join("b.mp4"), b"replacement")?;
+        assert_eq!(retained_clip(&list()?, &old[1], 5.), None);
+        Ok(())
+    }
+
+    #[test]
     fn refreshing_retains_the_same_event_across_page_boundaries() {
         let selected = Event {
             id: None,
@@ -1703,6 +1804,22 @@ mod tests {
         events.push(selected.clone());
         let visible = (0..events.len()).collect::<Vec<_>>();
         assert_eq!(refreshed_position(&events, &visible, &selected), Some(PAGE));
+        events[PAGE].exact_start = 1244.;
+        events[PAGE].start = 1244;
+        assert_eq!(refreshed_position(&events, &visible, &selected), None);
+        assert_eq!(
+            surviving_motion(&events, &visible, &selected, 1244., 1249.),
+            Some(PAGE)
+        );
+        assert_eq!(
+            surviving_motion(&events, &visible, &selected, 1234., 1239.),
+            None
+        );
+        assert_eq!(
+            surviving_motion(&events, &visible, &selected, 1244., 1255.),
+            None
+        );
+        events[PAGE] = selected.clone();
         events[PAGE].end += 10;
         assert_eq!(refreshed_position(&events, &visible, &selected), Some(PAGE));
         assert_eq!(
