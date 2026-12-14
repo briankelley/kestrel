@@ -62,12 +62,14 @@ struct Handles {
     // A tab can inspect several other cameras while paused. Keep these
     // one-clip lookups separate so they never evict either playback page.
     comparisons: VecDeque<(String, Handle)>,
-    // Exactly two page generations, including pages with no playable files.
+    // Current and previous displayed pages. An empty turn only advances
+    // one edge, leaving both the displayed page and the other edge live.
     cursors: [Vec<Arc<SavedKey>>; 2],
+    empty_turns: [Vec<Arc<SavedKey>>; 2],
 }
 
-// Imported keys never leave the server. Keep short IDs in memory, but
-// use anonymous files for IDs larger than the inline budget. Both writing
+// Imported keys never leave the server. Keep short text in memory,
+// spilling larger IDs and labels into anonymous files. Both writing
 // and reading run in the bounded archive worker. Preserve the exact bytes
 // without their potentially much larger escaped JSON representation.
 pub(super) struct SavedKey {
@@ -75,12 +77,38 @@ pub(super) struct SavedKey {
     token: String,
     start: f64,
     row: Option<i64>,
-    id: SavedId,
+    id: Option<SavedText>,
+    details: Option<(f64, SavedText)>,
 }
 
-enum SavedId {
-    Inline(Option<String>),
+enum SavedText {
+    Inline(String),
     Large { file: File, length: usize },
+}
+
+impl SavedText {
+    fn save(text: String) -> Result<Self> {
+        if text.len() <= INLINE_ID {
+            return Ok(Self::Inline(text));
+        }
+        let file = tempfile::tempfile()?;
+        file.write_all_at(text.as_bytes(), 0)?;
+        Ok(Self::Large {
+            file,
+            length: text.len(),
+        })
+    }
+
+    fn read(&self) -> Result<String> {
+        match self {
+            Self::Inline(text) => Ok(text.clone()),
+            Self::Large { file, length } => {
+                let mut bytes = vec![0; *length];
+                file.read_exact_at(&mut bytes, 0)?;
+                Ok(String::from_utf8(bytes)?)
+            }
+        }
+    }
 }
 
 impl SavedKey {
@@ -99,40 +127,29 @@ impl SavedKey {
         let mut random = [0; 32];
         getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("Cannot initialize cursor"))?;
         let token = format!("{:x}", Sha256::digest(random));
-        let id = match key.id {
-            Some(id) if id.len() > INLINE_ID => {
-                let file = tempfile::tempfile()?;
-                file.write_all_at(id.as_bytes(), 0)?;
-                SavedId::Large {
-                    file,
-                    length: id.len(),
-                }
-            }
-            id => SavedId::Inline(id),
-        };
         let boundary = json!({"cursor":token});
         saved.push(Arc::new(Self {
             camera,
             token,
             start: key.start,
             row: key.row,
-            id,
+            id: key.id.map(SavedText::save).transpose()?,
+            details: match key.details {
+                Some((end, label)) => Some((end, SavedText::save(label)?)),
+                None => None,
+            },
         }));
         Ok(boundary)
     }
 
     pub(super) fn read(&self) -> Result<EventKey> {
-        let id = match &self.id {
-            SavedId::Inline(id) => id.clone(),
-            SavedId::Large { file, length } => {
-                let mut bytes = vec![0; *length];
-                file.read_exact_at(&mut bytes, 0)?;
-                Some(String::from_utf8(bytes)?)
-            }
-        };
         Ok(EventKey {
             start: self.start,
-            id,
+            id: self.id.as_ref().map(SavedText::read).transpose()?,
+            details: match &self.details {
+                Some((end, label)) => Some((*end, label.read()?)),
+                None => None,
+            },
             row: self.row,
         })
     }
@@ -210,9 +227,14 @@ impl Conversions {
         if let Some(hit) = self.lookup(&key)? {
             return Ok(Some(hit));
         }
-        let input = super::compat::snapshot(file, active)?;
+        let input = super::compat::snapshot(file, &active)?;
         source.checked_parts()?;
-        self.cached_or_convert(key, || super::compat::convert(&input, cam, deadline))
+        self.cached_or_convert(key, || {
+            // The final metadata check can block past cancellation. Only
+            // this closure runs under the converter lock on a cache miss.
+            anyhow::ensure!(active(), "Conversion expired");
+            super::compat::convert(&input, cam, deadline)
+        })
     }
 
     fn lookup(&self, key: &str) -> Result<Option<File>> {
@@ -265,7 +287,13 @@ impl Conversions {
     }
 }
 
+enum Turn {
+    Older,
+    Newer,
+}
+
 pub(super) struct Page {
+    turn: Option<Turn>,
     events: Vec<PendingEvent>,
     older: Value,
     newer: Value,
@@ -304,10 +332,13 @@ fn fingerprint(cam: &Camera, clip: &Clip) -> [u8; 32] {
 // across starts, and even the same exact start and ID can occur twice.
 fn event_fingerprint(event: &Event) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"kestrel-event-v1");
+    hash.update(b"kestrel-event-v2");
     hash.update(event.camera.to_be_bytes());
     hash.update(event.exact_start.to_be_bytes());
+    hash.update(event.exact_end.to_be_bytes());
     hash.update(event.row.unwrap_or(1).to_be_bytes());
+    hash.update(event.label.len().to_be_bytes());
+    hash.update(event.label.as_bytes());
     hash.update([u8::from(event.id.is_some())]);
     if let Some(id) = &event.id {
         hash.update(id.as_bytes());
@@ -428,6 +459,8 @@ impl Page {
             b.exact_start
                 .total_cmp(&a.exact_start)
                 .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| b.exact_end.total_cmp(&a.exact_end))
+                .then_with(|| b.label.cmp(&a.label))
                 .then_with(|| b.row.cmp(&a.row))
         });
         // Advance over unavailable recordings, even across a whole page.
@@ -458,6 +491,11 @@ impl Page {
         };
         let mut cursors = Vec::new();
         Ok(Self {
+            turn: match page {
+                EventPage::Older(_) => Some(Turn::Older),
+                EventPage::Newer(_) => Some(Turn::Newer),
+                _ => None,
+            },
             events: events.into_iter().map(|(_, row)| row).collect(),
             older: SavedKey::encode(camera, sample, older, &mut cursors)?,
             newer: SavedKey::encode(camera, sample, newer, &mut cursors)?,
@@ -480,11 +518,14 @@ impl Catalog {
     }
 
     pub(super) fn cursor(&self, camera: usize, token: &str) -> Result<Arc<SavedKey>, StatusCode> {
-        self.handles
+        let handles = self
+            .handles
             .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        handles
             .cursors
             .iter()
+            .chain(&handles.empty_turns)
             .flatten()
             .find(|key| key.camera == camera && key.token == token)
             .cloned()
@@ -536,9 +577,16 @@ impl Catalog {
             .handles
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        handles.publish(index);
-        handles.cursors.rotate_right(1);
-        handles.cursors[0] = page.cursors;
+        if let Some(turn) = page.turn.filter(|_| events.is_empty()) {
+            // Keep at most the last response and its query per direction.
+            // This is bounded even across arbitrarily many missing pages.
+            handles.empty_turns[turn as usize] = page.cursors;
+        } else {
+            handles.publish(index);
+            handles.cursors.rotate_right(1);
+            handles.cursors[0] = page.cursors;
+            handles.empty_turns = Default::default();
+        }
         drop(handles);
         let mut body = json!({"older":page.older,"newer":page.newer});
         body["events"] = Value::Array(events);
@@ -1023,6 +1071,37 @@ mod tests {
     }
 
     #[test]
+    fn a_canceled_final_source_check_cannot_start_an_uncached_conversion() -> Result<()> {
+        let (_root, cfg) = playback_fixture()?;
+        let catalog = Catalog::default();
+        let page = catalog.list(&cfg, 0, true, None)?;
+        let id = page["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let (source, _) = catalog.file_active(&cfg, 0, true, id, || true)?;
+        let conversions = Conversions::default();
+        let checked = std::cell::Cell::new(false);
+        let err = conversions
+            .compatible(
+                &cfg.camera[0],
+                source,
+                Instant::now() + Duration::from_secs(3),
+                || {
+                    let reading = conversions.converter.try_lock().is_ok();
+                    checked.set(!reading);
+                    reading
+                },
+            )
+            .unwrap_err();
+        assert!(
+            checked.get(),
+            "missing cancellation check under converter lock"
+        );
+        assert!(err.to_string().contains("expired"));
+        assert!(conversions.compatible.lock().unwrap().is_empty());
+        assert!(conversions.converter.try_lock().is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn one_slow_conversion_does_not_hold_cached_seeks_or_queue_other_readers() -> Result<()> {
         use std::io::{Read, Write};
         let catalog = Conversions::default();
@@ -1448,6 +1527,120 @@ mod tests {
     }
 
     #[test]
+    fn jump_limits_imported_metadata_before_collecting_all_candidates() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        let db = rusqlite::Connection::open(root.path().join("index.db"))?;
+        // Build a small catalog whose view expands to over 8 MiB of IDs.
+        db.execute_batch(
+            "DROP VIEW event;
+             CREATE VIEW event AS
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<9)
+             SELECT printf('%01048576d',i) AS id,'gate' AS camera,'test' AS label,
+                 1 AS start_time,3 AS end_time FROM n;",
+        )?;
+        let page = Catalog::default().list(&cfg, 0, true, Moment::new(2));
+        assert!(matches!(page, Err(error) if error.to_string().contains("metadata")));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_imported_rows_do_not_hide_the_next_page() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        let db = rusqlite::Connection::open(root.path().join("index.db"))?;
+        db.execute_batch(
+            "DROP VIEW event;
+             CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES('ok','gate','test',1,3);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<55)
+             INSERT INTO event SELECT 'bad','gate',NULL,2,3 FROM n;
+             INSERT INTO event VALUES('bad','gate',CAST(x'ff' AS TEXT),2,3),
+                 (CAST(x'ff' AS TEXT),'gate','invalid',2,3), ('bad','gate','invalid',5,4);",
+        )?;
+        let page = Catalog::default().list(&cfg, 0, true, None)?;
+        assert_eq!(page["events"][0]["start"], 1);
+        assert_eq!(page["older"], Value::Null);
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1025)
+             INSERT INTO event SELECT 'bad','gate',CAST(x'ff' AS TEXT),2,3 FROM n;",
+        )?;
+        let result = Catalog::default().list(&cfg, 0, true, None);
+        assert!(matches!(result, Err(error) if error.to_string().contains("scan budget")));
+        Ok(())
+    }
+
+    #[test]
+    fn tied_detection_keeps_its_identity_and_boundary_when_peers_change() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        let db = rusqlite::Connection::open(root.path().join("index.db"))?;
+        db.execute_batch(
+            "DROP VIEW event;
+             CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES('same','gate','test',1,2),('same','gate','test',1,3);",
+        )?;
+        let catalog = Catalog::default();
+        let label = "long private label".repeat(5000);
+        db.execute("UPDATE event SET label=?1 WHERE end_time=3", [&label])?;
+        let before = catalog.list(&cfg, 0, true, Moment::new(2))?;
+        assert!(!before.to_string().contains("private label"));
+        let boundary = catalog
+            .cursor(0, before["newer"]["cursor"].as_str().unwrap())
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO event VALUES('same','gate','test',1,1.5),('same','gate','early',1,3);",
+        )?;
+        let after = catalog.list(&cfg, 0, true, None)?;
+        assert_eq!(after["events"][0], before["events"][0]);
+        assert_eq!(after["events"][2], before["events"][1]);
+        let key = boundary.read()?;
+        assert_eq!(key.details, Some((3., label)));
+        let older = Page::build(&cfg, 0, true, &EventPage::Older(key), &|| true)?;
+        assert_eq!(older.events.len(), 3);
+        assert_eq!(older.events[0].row["end"], 3);
+        assert_eq!(older.events[1].row["end"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn jump_checks_the_first_playback_candidate_before_accepting_an_overlap() -> Result<()> {
+        let (root, mut cfg) = playback_fixture()?;
+        cfg.store = cfg.recordings.clone();
+        let db = rusqlite::Connection::open(root.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera TEXT,start_time REAL,end_time REAL,
+                bytes INTEGER,inode INTEGER,modified TEXT,state INTEGER);
+             CREATE TABLE motion_origins(path TEXT PRIMARY KEY,source TEXT NOT NULL);
+             INSERT INTO recordings VALUES('gate','later.mp4',2,4);",
+        )?;
+        std::fs::write(root.path().join("later.mp4"), b"good")?;
+        for name in ["fixture.mp4", "later.mp4"] {
+            let path = root.path().join(name);
+            let info = path.metadata()?;
+            let stamp = kestrel_wall::seal::create(&File::open(&path)?, &info)?;
+            db.execute(
+                "INSERT INTO motion_clips SELECT path,camera,start_time,end_time,4,?1,?2,1
+                 FROM recordings WHERE path=?3",
+                (info.ino(), stamp, name),
+            )?;
+            if name == "fixture.mp4" {
+                std::fs::write(&path, b"edit")?;
+                File::open(&path)?.set_modified(info.modified()?)?;
+            }
+        }
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,?1 FROM recordings",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        // Both clips cover t=2. The browser opens the earlier start in
+        // a tie, even if SQL visited the later start first.
+        let catalog = Catalog::default();
+        let page = catalog.list(&cfg, 0, false, Moment::new(2))?;
+        let clip = &page["events"][0]["clips"][0];
+        assert_eq!(clip["start"], 2.);
+        catalog.file(&cfg, 0, false, clip["id"].as_str().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
     fn conversions_only_share_the_file_version_verified_by_each_session() -> Result<()> {
         let (root, mut cfg) = playback_fixture()?;
         cfg.store = cfg.recordings.clone();
@@ -1574,6 +1767,7 @@ mod tests {
         // Even a full, successfully built page must not publish until a
         // requested comparison target is found. Current and recent stay put.
         let empty = Page {
+            turn: None,
             events: vec![],
             older: Value::Null,
             newer: Value::Null,
@@ -1604,6 +1798,7 @@ mod tests {
                             blocked.recv_timeout(Duration::from_secs(3))?;
                             let _ = finished.send(active());
                             Ok(Page {
+                                turn: None,
                                 events: Vec::new(),
                                 older: Value::Null,
                                 newer: Value::Null,

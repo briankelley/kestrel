@@ -55,7 +55,9 @@ Each of up to 64 accounts can use two to eight sessions. Signing in at the limit
 
 Keep watching in the tab you signed into. Kestrel keeps a second sign-in check in that tab’s session storage. If the browser disables storage, refreshing can require another sign-in. Each browser session receives different playback links for the same video. Keep those links private.
 
-Changing accounts or signing out asks other open tabs on the same origin to clear their views. A visible tab also checks access about every 20 seconds, even on a paused event or comparison. It hides pictures when you switch away or a check fails. On return it verifies access before showing them again. If the connection drops, wait for the automatic retry or choose **Retry**. Playback resumes paused. Close all tabs on shared machines.
+Changing accounts asks other tabs on the same origin to clear their views. Signing out also clears duplicate tabs that share that login. A visible tab checks access about every 20 seconds, even on a paused event or comparison. It hides pictures when you switch away or a check fails. On return it verifies access before showing them again.
+
+If Kestrel cannot verify access when you first open or reload the page, choose **Retry** after reconnecting or **Sign out** to end the session. During playback you can also wait for an automatic retry. Playback resumes paused. Close all tabs on shared machines.
 
 To revoke an account, use the command below. If you supplied a config path, use the original concrete path for revocation even if the config file is now missing. New requests from that account are rejected. Playback already in progress may have buffered data. Revocation cannot recall a downloaded clip. Remove saved copies of the retired key.
 
