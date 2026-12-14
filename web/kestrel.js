@@ -1094,7 +1094,7 @@ document.addEventListener("keydown", event => {
   if (!accessStatus.hidden && event.key === "Escape") return leaveFullscreen();
   if (!session || viewBlocked() || event.defaultPrevented || event.isComposing ||
       event.altKey || $("activity-dialog").open || $("jump-dialog").open || $("compare-dialog").open) return;
-  if (canEditZones() && zoneKey(event)) return;
+  if (editor?.ready && !editor.saving && zoneKey(event)) return;
   if (event.ctrlKey || event.metaKey) return;
   const reviewing = !$("history").hidden;
   if (event.key === "Escape") {
@@ -1953,13 +1953,24 @@ async function loadEvents({jump = false, turn = null} = {}) {
     }
     // A busy camera can push a playing clip off Latest between refreshes.
     // Make at most one bounded lookup and require the same recording.
+    let lookupFailed = false;
     const hasClip = result => result.events.some(row =>
       matchesSelection(row) && row.clips.some(clip => clip.id === activeClip?.id));
     if (refresh && activeClip && at === null && (data.older || data.newer) && !hasClip(data)) {
       const when = playbackPosition();
       const inRange = session.sample ? when >= -8640000000000 && when < 8640000000000 :
         when >= 0 && when < 253402300800;
-      const nearby = inRange ? await read(eventSearch(when)) : null;
+      let nearby = null;
+      if (inRange) {
+        try {
+          nearby = await read(eventSearch(when));
+        } catch (error) {
+          // The first response already advanced the server's page history.
+          // Keep its cursors unless access changed or navigation superseded it.
+          if (["401", "403", "404"].includes(error.message)) throw error;
+          lookupFailed = true;
+        }
+      }
       if (controller !== eventRequest) return;
       if (nearby && hasClip(nearby)) {
         data = nearby;
@@ -1971,6 +1982,7 @@ async function loadEvents({jump = false, turn = null} = {}) {
     setPage(page, data);
     const rows = data.events;
     displayEvents(rows, at === null ? null : nearestClip(rows, at), refresh, jump ? "jump" : turn);
+    if (lookupFailed) $("event-note").textContent = "Events refreshed. Couldn’t find the previous playback position.";
   } catch (error) {
     if (controller !== eventRequest) return;
     if (["403", "404"].includes(error.message)) {
@@ -2461,6 +2473,8 @@ function addZone() {
 
 function zoneKey(event) {
   const key = event.key;
+  // A lost preview leaves the draft and selection intact. Escape can
+  // finish that selection even while frame-dependent edits are paused.
   if (key === "Escape" && !event.ctrlKey && !event.metaKey) {
     if (event.repeat) return true;
     if (editor.drag) cancelZoneDrag();
@@ -2468,6 +2482,7 @@ function zoneKey(event) {
     else return false;
     return true;
   }
+  if (!canEditZones()) return false;
   const modifier = event.ctrlKey || event.metaKey;
   if (!(event.target instanceof Element) || (!event.target.matches("body, #tools button, .tile") &&
       !(modifier && event.target === $("sensitivity")))) return false;
