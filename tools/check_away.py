@@ -7,6 +7,7 @@ import pty
 import re
 import select
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -91,6 +92,36 @@ def trial(config, mode):
         os.close(slave)
 
 
+def stalled_startup(config, catalog, key):
+    # SQLite's busy wait during sample lookup comes before the key is
+    # displayed. Synchronize with the actual open, not a startup delay.
+    master, slave = pty.openpty()
+    try:
+        command = [BINARY, config, "--sample", "--away", "--port", "0"]
+        child = subprocess.Popen(command, stdin=slave, stdout=slave)
+        try:
+            descriptors = Path(f"/proc/{child.pid}/fd")
+            until = time.monotonic() + 10
+            while time.monotonic() < until:
+                check(child.poll() is None, "Exited before opening the locked catalog")
+                if any(file.resolve() == catalog for file in descriptors.iterdir()):
+                    break
+                time.sleep(.02)
+            else:
+                raise RuntimeError("Did not reach the locked sample archive")
+            os.write(master, key)
+            check(child.wait(timeout=5) == 0, "Did not stop during archive setup")
+            if select.select([master], [], [], 0)[0]:
+                check(b"Key " not in os.read(master, 4096), "Printed key during stalled setup")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         profile = Path(tmp) / "test.toml"
@@ -103,6 +134,16 @@ def main():
         for mode in ["logout", "replace", "enter"]:
             trial(profile, mode)
         check(list(profile.parent.iterdir()) == [profile], "Unexpected persistent data")
+        catalog = Path(tmp) / "sample.db"
+        profile.write_text(f"archive_db='{catalog}'\nrecordings='{tmp}'\n" + profile.read_text())
+        db = sqlite3.connect(catalog)
+        try:
+            db.execute("CREATE TABLE recordings(camera,path,start_time,end_time)")
+            db.execute("BEGIN EXCLUSIVE")
+            for key in [b"\n", b"\x04"]:  # Enter and terminal EOF
+                stalled_startup(profile, catalog, key)
+        finally:
+            db.close()
     print("Verified terminal pairing, key reuse denial, camera scope, sign-out, profile changes and exit.")
 
 

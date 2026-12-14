@@ -1136,6 +1136,14 @@ fn stop_on_input(
     Ok(stopped)
 }
 
+fn display_key(access: &access::Access, key: &str, mut out: impl io::Write) -> Result<()> {
+    writeln!(out, "Key       {key}")?;
+    out.flush()?;
+    // A paused terminal can block the write. Start the clock only once
+    // the key is visible, and never reopen a grant revoked during output.
+    access.begin_pairing()
+}
+
 // Inherited by accepted Linux sockets. This also expires a zero-window
 // connection when HTTP stops polling the body and its disk-read timer.
 fn bound_writes(listener: &tokio::net::TcpListener) -> Result<()> {
@@ -1201,10 +1209,13 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let (access, pairing_key) = if args.away {
+    let (access, pairing) = if args.away {
         let (access, key) =
             access::Access::prepare_terminal(&cfg, &args.rights[0], &args.rights[1])?;
-        (access, Some(key))
+        // The input watchdog also bounds shutdown if a sample archive
+        // or another synchronous startup step stalls.
+        let stopped = stop_on_input(access.terminal_grant())?;
+        (access, Some((key, stopped)))
     } else {
         (access::Access::load(&path, &cfg)?, None)
     };
@@ -1280,9 +1291,9 @@ async fn main() -> Result<()> {
         }
     });
     println!("Kestrel web companion on http://127.0.0.1:{port}/");
-    let input = if let Some(key) = pairing_key {
-        let stopped = stop_on_input(app.access.terminal_grant())?;
+    let input = if let Some((key, mut stopped)) = pairing {
         println!("Forward local port {port} to 127.0.0.1:{port} in your SSH client.");
+        println!("One sign-in within 5 minutes. Sign out or press Enter to stop. Maximum 8 hours.");
         println!("Account   away");
         // Archive and preview setup can take time. Check the launch alias
         // and descriptor version before starting the five-minute clock.
@@ -1290,10 +1301,13 @@ async fn main() -> Result<()> {
             app.location.check(&app.access).is_ok(),
             "Configuration changed during startup"
         );
-        app.access.begin_pairing()?;
-        println!("Key       {key}");
-        drop(key);
-        println!("One sign-in within 5 minutes. Sign out or press Enter to stop. Maximum 8 hours.");
+        if !matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            return Ok(());
+        }
+        display_key(&app.access, &key, io::stdout())?;
         Some(stopped)
     } else {
         None
