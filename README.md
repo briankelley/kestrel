@@ -209,7 +209,15 @@ Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips unt
 
 For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
 
-Use a single recorder service for upgrades. Older recorders rely on the name `recorder.lock`. Never remove or replace it while capture is running. Before switching back to an older recorder, stop capture cleanly. Following an interrupted write or deletion, let the newer recorder recover on the original store first. An older release may ignore pending motion files or underestimate disk usage. A successful `--check-store` alone only verifies the storage location and free space.
+### Upgrades and rollback
+
+Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
+
+Follow these steps to roll back.
+
+1. Stop capture cleanly. If a write or deletion was interrupted, run the newer recorder on the original store first, verify recovery and stop it cleanly. A successful `--check-store` only confirms the storage location and free space. Older versions can miss pending files or underestimate disk usage.
+2. Restore a profile compatible with the older release. It may reject `motion_only`, `retention_hours` or `store_uuid`. Check the camera list, mounted disk, destination and recording limits before starting. If the old version cannot enforce the disk check or motion policy you need, stay on the newer version.
+3. Start only the matching older recorder. Verify a new clip from each expected camera plays and appears in the index. Footage missed while recording was stopped cannot be recovered.
 
 Use a local Linux filesystem with atomic no-overwrite renames. Leave the recorder’s private `.kestrel-expiring` directory in place. It holds files while the recorder verifies them before deletion. If a file or index entry conflicts with the journal, the recorder preserves the disputed files and reports the conflict in the `motion_disputes` table. Persistent I/O failures can still lose clips waiting in memory.
 

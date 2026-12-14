@@ -1,6 +1,6 @@
 # Working on Kestrel
 
-You can take a change from investigation through implementation, tests and a pull request. A human maintainer decides what merges. Apply these instructions to every worktree and pass the relevant constraints to anyone working on part of the change.
+You can implement and test changes, commit them and merge local branches in your own worktrees. Preserve other people’s work. Get the maintainer’s direction before pushing or changing anything on GitHub. A human maintainer decides what merges on GitHub. Apply these instructions to every worktree and pass the relevant constraints to anyone working on part of the change.
 
 ## Find the code that owns the behavior
 
@@ -63,4 +63,4 @@ For performance claims, report the codec, resolution, frame rate, camera count, 
 - Describe the behavior, how to reproduce it, the checks run and any storage or compatibility implications. Keep user documentation about the product. No special contributor declaration is needed.
 - Follow the [review policy](.github/QUALITY.md). Verify the exact head with a trusted copy of the independent checker outside the PR. Repeat verification if the head or base changes.
 - Check CI, CodeQL and CodeRabbit on the latest commit. Read the findings even when the status is green. Reproduce each material report, fix confirmed defects, and provide evidence when a finding does not apply. Recheck after changes. Leave pending or rate-limited reviews pending.
-- Stop at review. Never approve your own work, post owner authorization, enable automatic merging, bypass protection, merge or publish a release. Give the human maintainer the PR link, exact revision, remaining risks and any unresolved decisions.
+- Stop at review. Never approve your own work, post owner authorization, enable automatic merging, bypass protection, merge a GitHub pull request or publish a release. Give the human maintainer the PR link, exact revision, remaining risks and any unresolved decisions.
