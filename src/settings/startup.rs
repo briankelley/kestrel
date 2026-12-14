@@ -153,7 +153,7 @@ impl Login {
             ensure!(!enable, "Missing login folder");
             return Ok(());
         };
-        fs2::FileExt::try_lock_exclusive(&dir)?;
+        let _guard = crate::desktop_io::DirectoryLock::try_acquire(&dir)?;
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let target = pinned.join(self.target.file_name().context("Missing login filename")?);
         let check_folder = || Self::check_folder(folder, &dir);

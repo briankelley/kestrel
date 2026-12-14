@@ -159,7 +159,8 @@ impl Folder {
         // Take the lock on a separate open file description so every return
         // releases it, even while the editor retains its original folder.
         let lock = File::open(self.file.parent().unwrap())?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("Someone else is saving. Try again.")?;
+        let _guard = crate::desktop_io::DirectoryLock::try_acquire(&lock)
+            .context("Someone else is saving. Try again.")?;
         verify()?;
         self.check(path, original)?;
         let published = if original.is_none() {

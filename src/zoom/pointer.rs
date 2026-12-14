@@ -6,13 +6,14 @@ use std::{cell::Cell, rc::Rc};
 
 struct Press {
     picture: glib::WeakRef<gtk::Widget>,
+    revision: u64,
     last: (f64, f64),
     dragging: bool,
 }
 
 pub fn connect(
     surface: &gtk::EventBox,
-    pan_target: impl Fn() -> Option<gtk::Widget> + 'static,
+    pan_target: impl Fn() -> Option<(gtk::Widget, u64)> + 'static,
     click: impl Fn(u32) + 'static,
     adjust: impl Fn(Adjustment) -> bool + 'static,
 ) {
@@ -36,9 +37,10 @@ pub fn connect(
         // GDK also emits a double or triple event after a regular press.
         if event.event_type() == gdk::EventType::ButtonPress {
             let picture = if event.button() == 1 { target() } else { None };
-            if let Some(picture) = picture {
+            if let Some((picture, revision)) = picture {
                 press.set(Some(Press {
                     picture: picture.downgrade(),
+                    revision,
                     last: event.position(),
                     dragging: false,
                 }));
@@ -59,9 +61,12 @@ pub fn connect(
     let update = Rc::new(
         move |tile: &gtk::EventBox, (x, y): (f64, f64), released: bool| {
             let Some(p) = press.take() else { return };
-            // The event surface survives camera changes and reconnects.
-            // A release belongs only to the picture that received the press.
-            if !p.picture.upgrade().is_some_and(|w| current() == Some(w)) {
+            // The same widget can show a new keyboard viewport. Never
+            // interpret a release from the old one as a click or a pan.
+            let Some(picture) = p.picture.upgrade() else {
+                return;
+            };
+            if current() != Some((picture, p.revision)) {
                 return;
             }
             let (a, b) = p.last;
@@ -73,7 +78,16 @@ pub fn connect(
                         ..p
                     }));
                 }
-                pan(Adjustment::Pan(x - a, y - b));
+                if pan(Adjustment::Pan(x - a, y - b)) && !released {
+                    // Continue only the gesture's own successful movement.
+                    // A resize or unmap during the callback may cancel it.
+                    if let (Some(mut drag), Some((widget, revision))) = (press.take(), current()) {
+                        if drag.picture.upgrade() == Some(widget) {
+                            drag.revision = revision;
+                            press.set(Some(drag));
+                        }
+                    }
+                }
             } else if released {
                 click(1);
             } else {

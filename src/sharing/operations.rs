@@ -214,7 +214,9 @@ fn run(config: &Path, cfg: &Config, action: Action) -> std::result::Result<Outco
 }
 
 fn publication_error(error: &anyhow::Error, path: &Path, fallback: &str) -> String {
-    if error.is::<accounts::UnconfirmedKey>() {
+    if error.is::<accounts::UnconfirmedGrant>() {
+        format!("Could not confirm account permissions. Keep the previous key and {}. Refresh accounts before retrying.",path.display())
+    } else if error.is::<accounts::UnconfirmedKey>() {
         format!(
             "Account unchanged. Check the unused key at {} before retrying.",
             path.display()

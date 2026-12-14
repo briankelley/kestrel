@@ -81,9 +81,10 @@ pub struct Feed {
     pub widget: gtk::Widget,
     sink: gst::Element,
     transform: Option<gst::Element>,
-    gl_reset: Option<GlReset>,
+    gl_update: Option<GlUpdate>,
     picture: Option<Arc<std::sync::Mutex<Picture>>>,
     zoom: Rc<Cell<ZoomState>>,
+    viewport_revision: u64,
     square_pixels: bool,
     // filesrc can open or reopen its location after the initial state change.
     clip: Option<File>,
@@ -98,17 +99,32 @@ pub struct Feed {
     state: Health,
 }
 
-// gtkglsink can retain the previous crop indefinitely on a stalled feed.
-// The transform and sink are adjacent, with no intervening queue. Capture
-// the sink count at the *input* of the first buffer after the reset. This
-// excludes an already cropped buffer still on its way to the sink.
-struct GlReset {
+// Queue a complete GL viewport at the serialized input of the next buffer.
+// The transform and sink are adjacent. For a full-frame reset also wait
+// for delivery beyond that input's sink count before enabling edits. This
+// excludes an already cropped picture on its way to a stalled gtkglsink.
+struct GlUpdate {
     probe: Option<(gst::Pad, gst::PadProbeId)>,
     before: Arc<AtomicU64>,
     armed: Arc<std::sync::Mutex<bool>>,
 }
 
-impl GlReset {
+impl GlUpdate {
+    fn queue(
+        pending: &mut Option<Self>,
+        filter: &gst::Element,
+        sink: &gst::Element,
+        state: ZoomState,
+    ) {
+        // Cancel an older pending viewport before installing the newest.
+        // GL rebuilds its matrix after each property. All four writes must
+        // happen on the streaming thread, including a paused seek's preroll.
+        *pending = None;
+        *pending = Some(Self::arm(filter, sink, move |filter| {
+            state.apply_gl(filter)
+        }));
+    }
+
     fn arm(
         filter: &gst::Element,
         sink: &gst::Element,
@@ -164,7 +180,7 @@ impl GlReset {
     }
 }
 
-impl Drop for GlReset {
+impl Drop for GlUpdate {
     fn drop(&mut self) {
         // Finish or cancel this property update before applying a new zoom.
         if let Ok(mut armed) = self.armed.lock() {
@@ -207,6 +223,14 @@ impl ZoomState {
 fn dimensions(sink: &gst::Element, square_pixels: bool) -> Option<(i32, i32, f64)> {
     let caps = sink.static_pad("sink")?.current_caps()?;
     caps_dimensions(&caps, square_pixels)
+}
+
+// CAPS can describe the next frame while gtksink still paints the
+// previous one. last-sample keeps the caps paired with the rendered or
+// prerolled buffer and does not copy its pixels.
+fn retained_dimensions(sink: &gst::Element, square_pixels: bool) -> Option<(i32, i32, f64)> {
+    let sample = sink.property::<Option<gst::Sample>>("last-sample")?;
+    caps_dimensions(sample.caps()?, square_pixels)
 }
 
 fn caps_dimensions(caps: &gst::CapsRef, square_pixels: bool) -> Option<(i32, i32, f64)> {
@@ -344,7 +368,7 @@ fn software_view(
         }
         let Some(video) = sink
             .upgrade()
-            .and_then(|sink| dimensions(&sink, square_pixels))
+            .and_then(|sink| retained_dimensions(&sink, square_pixels))
         else {
             return glib::Propagation::Proceed;
         };
@@ -435,8 +459,8 @@ impl Feed {
         slot: PlaybackSlot,
     ) -> Result<Self> {
         let feed = Self::file_feed(config, cam, input, zoom, slot)?;
-        // Keep a single sample for the review player only. A paused sink may
-        // be showing a preroll frame ahead of the pipeline's clock.
+        // A paused sink may show a preroll frame ahead of the pipeline
+        // clock. Review needs its PTS on both software and hardware sinks.
         feed.sink.set_property("enable-last-sample", true);
         Ok(feed)
     }
@@ -575,13 +599,15 @@ impl Feed {
             }
             widget
         } else {
+            sink.set_property("enable-last-sample", true);
             software_view(&sink, widget, cam.force_square_pixels, zoom.clone())
         };
         Ok(Self {
             transform,
-            gl_reset: None,
+            gl_update: None,
             picture: None,
             zoom,
+            viewport_revision: 0,
             square_pixels: cam.force_square_pixels,
             clip: None,
             playback_slot: None,
@@ -604,7 +630,12 @@ impl Feed {
     }
 
     pub fn aspect(&self) -> Option<f64> {
-        self.dimensions().map(|(_, _, aspect)| aspect)
+        let video = if self.hw {
+            self.dimensions()
+        } else {
+            retained_dimensions(&self.sink, self.square_pixels)
+        };
+        video.map(|(_, _, aspect)| aspect)
     }
 
     pub fn observation(&self) -> Option<Observation> {
@@ -645,7 +676,7 @@ impl Feed {
     }
 
     pub fn editing_aspect(&self) -> Option<f64> {
-        if self.state != Health::Running || self.gl_reset.is_some() {
+        if self.state != Health::Running || self.gl_update.is_some() {
             return None;
         }
         self.picture.as_ref()?.lock().ok()?.visible()
@@ -653,18 +684,12 @@ impl Feed {
 
     fn set_zoom(&mut self, state: ZoomState) {
         let previous = self.zoom.replace(state);
+        if previous.visible() == state.visible() {
+            return;
+        }
+        self.viewport_revision = self.viewport_revision.wrapping_add(1);
         if let Some(filter) = &self.transform {
-            if state.visible().scale() > 1. {
-                self.gl_reset = None;
-                state.apply_gl(filter);
-            } else if previous.visible().scale() > 1. {
-                // Also cover a manual zoom reset immediately before editing.
-                self.gl_reset = Some(GlReset::arm(filter, &self.sink, move |filter| {
-                    state.apply_gl(filter)
-                }));
-            } else if self.gl_reset.is_none() {
-                state.apply_gl(filter);
-            }
+            GlUpdate::queue(&mut self.gl_update, filter, &self.sink, state);
         } else {
             // The next full-frame paint uses the existing software buffer.
             // Until then the old cropped coordinates cannot accept edits.
@@ -683,6 +708,10 @@ impl Feed {
         if state.editing != editing {
             self.set_zoom(ZoomState { editing, ..state });
         }
+    }
+
+    pub fn pan_target(&self) -> (gtk::Widget, u64) {
+        (self.widget.clone(), self.viewport_revision)
     }
 
     pub fn current_zoom(&self) -> Zoom {
@@ -813,9 +842,9 @@ impl Feed {
 
     fn check_delivery(&mut self) -> u64 {
         let frames = rendered(&self.sink);
-        let reset = self.gl_reset.as_ref().is_some_and(|r| r.delivered(frames));
+        let reset = self.gl_update.as_ref().is_some_and(|r| r.delivered(frames));
         if reset {
-            self.gl_reset = None;
+            self.gl_update = None;
         }
         if self
             .picture
@@ -1067,7 +1096,7 @@ mod tests {
                     .context("No preroll")
             };
             let original = frame()?;
-            let video = dimensions(&sink, false).context("No dimensions")?;
+            let video = retained_dimensions(&sink, false).context("No dimensions")?;
             let visible = |state| viewport(state, video, (640, 480));
             anyhow::ensure!(visible(state)? == (240., 60., 560., 300.));
             state.zoom.scroll(4., (0.25, 0.75));
@@ -1135,10 +1164,21 @@ mod tests {
             );
             blocked.recv_timeout(Duration::from_secs(3))?;
             assert_eq!(dimensions(&sink, false).unwrap().2, 16. / 9.);
+            let draw = retained_dimensions(&sink, false).unwrap();
+            assert_eq!(draw, (320, 240, 4. / 3.));
+            let mut state = ZoomState::default();
+            state.zoom.scroll(4., (0.5, 0.5));
+            assert_eq!(viewport(state, draw, (800, 600))?, (200., 150., 600., 450.));
             assert_eq!(picture.lock().unwrap().visible(), None);
             assert_eq!(picture.lock().unwrap().draw(), None);
             release.send(())?;
             delivery()?;
+            let draw = retained_dimensions(&sink, false).unwrap();
+            assert_eq!(draw, (320, 180, 16. / 9.));
+            assert_eq!(
+                viewport(state, draw, (800, 600))?,
+                (200., 187.5, 600., 412.5)
+            );
             let mut state = picture.lock().unwrap();
             assert_eq!(state.visible(), None);
             assert_eq!(state.draw(), Some(16. / 9.));
@@ -1151,9 +1191,7 @@ mod tests {
         result
     }
 
-    #[test]
-    #[ignore = "requires an isolated GTK display and software sample plugins"]
-    fn looping_sample_accounts_for_reset_on_final_buffer_before_seeking() -> Result<()> {
+    fn finished_sample() -> Result<(Feed, gst::Message)> {
         gtk::init()?;
         gst::init()?;
         let cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -1179,17 +1217,83 @@ mod tests {
         feed.watch_picture(|| {});
         feed.start();
         let end = eos(feed.pipeline.upcast_ref())?;
+        Ok((feed, end))
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display and software sample plugins"]
+    fn only_a_keyboard_zoom_that_moves_the_viewport_cancels_a_held_click() -> Result<()> {
+        use gtk::gdk::{self, EventType::*};
+        use std::cell::RefCell;
+        let (mut feed, _) = finished_sample()?;
+        let key = crate::zoom::focused_key(gdk::keys::constants::plus, false, (160, 120), 4. / 3.)
+            .unwrap();
+        let change = |steps| Adjustment::Scroll(steps, (80., 60.));
+        assert_eq!(feed.zoom(change(4.)), Some(2.));
+        let surface = gtk::EventBox::new();
+        let feed = Rc::new(RefCell::new(feed));
+        let target = feed.clone();
+        let pan = feed.clone();
+        let clicks = Rc::new(Cell::new(0));
+        let observed = clicks.clone();
+        crate::zoom::connect(
+            &surface,
+            move || Some(target.borrow().pan_target()),
+            move |_| observed.set(observed.get() + 1),
+            move |change| pan.borrow_mut().zoom(change).is_some(),
+        );
+        let send = |event| {
+            let mut button = gdk::Event::new(event)
+                .downcast::<gdk::EventButton>()
+                .unwrap();
+            button.as_mut().button = 1;
+            let name = if event == ButtonPress {
+                "button-press-event"
+            } else {
+                "button-release-event"
+            };
+            surface.emit_by_name::<bool>(name, &[&*button]);
+        };
+        send(ButtonPress);
+        assert!(feed.borrow_mut().zoom(key).is_some());
+        send(ButtonRelease);
+        assert_eq!(clicks.get(), 0);
+        assert_eq!(feed.borrow_mut().zoom(change(12.)), Some(8.));
+        send(ButtonPress);
+        assert!(feed.borrow_mut().zoom(key).is_none());
+        send(ButtonRelease);
+        assert_eq!(clicks.get(), 1);
+        // A pan changes the viewport too. Its own motion must not
+        // invalidate the gesture before the final distance on release.
+        send(ButtonPress);
+        let start = feed.borrow().current_zoom();
+        let mut motion = gdk::Event::new(MotionNotify)
+            .downcast::<gdk::EventMotion>()
+            .unwrap();
+        motion.as_mut().x = 32.;
+        surface.emit_by_name::<bool>("motion-notify-event", &[&*motion]);
+        assert_ne!(feed.borrow().current_zoom(), start);
+        send(ButtonRelease);
+        assert_eq!(feed.borrow().current_zoom(), start);
+        assert_eq!(clicks.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display and software sample plugins"]
+    fn looping_sample_accounts_for_reset_on_final_buffer_before_seeking() -> Result<()> {
+        let (mut feed, end) = finished_sample()?;
         let frames = rendered(&feed.sink);
         assert!(frames > 0);
         // Isolate the delivery check from the GL implementation. Its
         // transform probe observed the counter just before the last frame.
-        feed.gl_reset = Some(GlReset {
+        feed.gl_update = Some(GlUpdate {
             probe: None,
             before: Arc::new(AtomicU64::new(frames - 1)),
             armed: Arc::new(std::sync::Mutex::new(true)),
         });
         assert_eq!(feed.check_message(Some(&end)), Health::Ended);
-        assert!(feed.gl_reset.is_none());
+        assert!(feed.gl_update.is_none());
         assert!(feed.seek(0.));
         assert!(feed.editing_aspect().is_none());
         feed.picture.as_ref().unwrap().lock().unwrap().draw();
@@ -1223,7 +1327,7 @@ mod tests {
         let filter = pipeline.by_name("filter").unwrap();
         let applied = Arc::new(AtomicU64::new(0));
         let count = applied.clone();
-        let reset = GlReset::arm(&filter, &sink, move |_| {
+        let reset = GlUpdate::arm(&filter, &sink, move |_| {
             count.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(applied.load(Ordering::Relaxed), 0);
@@ -1245,6 +1349,60 @@ mod tests {
             anyhow::ensure!(reset.delivered(rendered));
             anyhow::ensure!(applied.load(Ordering::Relaxed) == 1);
             Ok::<_, anyhow::Error>(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display with software GL"]
+    fn gl_zoom_changes_apply_to_the_next_preroll_as_a_unit() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch(
+            "videotestsrc num-buffers=100 ! video/x-raw,width=160,height=120,framerate=20/1 ! \
+             glupload ! glcolorconvert ! gltransformation name=zoom ! fakesink name=sink sync=false",
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let filter = pipeline.by_name("zoom").unwrap();
+        let sink = pipeline.by_name("sink").unwrap();
+        let mut pending = None;
+        let mut state = ZoomState::default();
+        state.apply_gl(&filter);
+        let check = |x, y, u, v| {
+            anyhow::ensure!(
+                (
+                    filter.property::<f32>("scale-x"),
+                    filter.property::<f32>("scale-y"),
+                    filter.property::<f32>("translation-x"),
+                    filter.property::<f32>("translation-y")
+                ) == (x, y, u, v),
+                "Unexpected viewport"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = (|| -> Result<()> {
+            pipeline.set_state(gst::State::Paused)?;
+            pipeline.state(gst::ClockTime::from_seconds(3)).0?;
+            state.zoom.scroll(2., (0.75, 0.25));
+            GlUpdate::queue(&mut pending, &filter, &sink, state);
+            state.zoom.scroll(2., (0.75, 0.25));
+            GlUpdate::queue(&mut pending, &filter, &sink, state);
+            check(1., 1., 0., 0.)?;
+            pipeline.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::from_seconds(1),
+            )?;
+            pipeline.state(gst::ClockTime::from_seconds(3)).0?;
+            check(2., 2., -0.25, 0.25)?;
+            state.editing = true;
+            GlUpdate::queue(&mut pending, &filter, &sink, state);
+            check(2., 2., -0.25, 0.25)?;
+            pipeline.set_state(gst::State::Playing)?;
+            let bus = pipeline.bus().unwrap();
+            bus.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos])
+                .context("Missing EOS")?;
+            check(1., 1., 0., 0.)?;
+            anyhow::ensure!(pending.as_ref().unwrap().delivered(rendered(&sink)));
+            Ok(())
         })();
         pipeline.set_state(gst::State::Null)?;
         result

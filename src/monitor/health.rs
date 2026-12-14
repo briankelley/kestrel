@@ -1,15 +1,16 @@
 //! Keep observations in the viewer only. Never infer ten separate camera
 //! failures from a missing recorder report, or infer gaps in the archive.
-use super::{field, storage_warning};
+use super::field;
 use crate::widgets::*;
 use gtk::{prelude::*, Align};
 use kestrel_wall::{
-    activity::{CameraStatus, Snapshot, State, Storage},
+    activity::{CameraStatus, Snapshot, State},
     model::Config,
 };
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Instant};
 
 const LIMIT: usize = 60;
+const SERVICES: [&str; 4] = ["Recorder", "Storage", "Storage", "Storage"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Problem {
@@ -67,7 +68,7 @@ impl Log {
     fn new(cameras: usize) -> Self {
         // Track delayed checks separately from confirmed disk faults.
         Self {
-            active: vec![None; cameras + 3],
+            active: vec![None; cameras + SERVICES.len()],
             cleared: VecDeque::new(),
         }
     }
@@ -97,7 +98,7 @@ impl Log {
     }
 
     fn observe(&mut self, snapshot: Option<&Snapshot>, now: u64, clock: Instant) {
-        let recorder = self.active.len() - 3;
+        let recorder = self.active.len() - SERVICES.len();
         self.update(
             recorder,
             snapshot.is_none().then_some(Problem::Unavailable),
@@ -130,27 +131,19 @@ impl Log {
             }
             self.update(
                 recorder + 1,
-                disk_warning(disk).map(Problem::Report),
+                (disk.used_bytes >= disk.budget_bytes).then_some(Problem::Report("Budget reached")),
+                now,
+                clock,
+            );
+            self.update(
+                recorder + 3,
+                (disk.available_bytes < kestrel_wall::RECORDING_RESERVE_BYTES)
+                    .then_some(Problem::Report("Low disk space")),
                 now,
                 clock,
             );
         }
     }
-}
-
-fn disk_warning(disk: Storage) -> Option<&'static str> {
-    storage_warning(Some(disk))?;
-    Some(if disk.stale {
-        "Check delayed"
-    } else if disk.available_bytes < kestrel_wall::RECORDING_RESERVE_BYTES {
-        if disk.used_bytes >= disk.budget_bytes {
-            "Budget reached and disk space low"
-        } else {
-            "Low disk space"
-        }
-    } else {
-        "Budget reached"
-    })
 }
 
 fn clock(when: u64, format: &str) -> String {
@@ -223,7 +216,7 @@ impl Health {
             });
         }
         let mut names: Vec<_> = cfg.camera.iter().map(|c| c.name.clone()).collect();
-        names.extend(["Recorder".into(), "Storage".into(), "Storage".into()]);
+        names.extend(SERVICES.map(String::from));
         let history = Rc::new(Self {
             view,
             title,
@@ -303,6 +296,7 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kestrel_wall::activity::Storage;
     use std::time::Duration;
 
     fn report(state: State) -> Snapshot {
@@ -378,20 +372,33 @@ mod tests {
         });
         let start = Instant::now();
         log.observe(Some(&health), 0, start);
-        health.storage.as_mut().unwrap().stale = true;
+        let disk = health.storage.as_mut().unwrap();
+        disk.stale = true;
+        disk.available_bytes = u64::MAX;
+        disk.used_bytes = 0;
         log.observe(Some(&health), 1, start + Duration::from_secs(1));
-        assert_eq!(
-            log.active[2].unwrap().reason.label(),
-            "Budget reached and disk space low"
-        );
+        assert_eq!(log.active[2].unwrap().reason.label(), "Budget reached");
         assert_eq!(log.active[3].unwrap().reason.label(), "Check delayed");
-        health.storage.as_mut().unwrap().stale = false;
+        assert_eq!(log.active[4].unwrap().reason.label(), "Low disk space");
+        assert!(log.cleared.is_empty());
+        let disk = health.storage.as_mut().unwrap();
+        disk.stale = false;
+        disk.used_bytes = 100;
+        log.observe(Some(&health), 2, start + Duration::from_secs(2));
+        assert_eq!(log.active[2].unwrap().when, 0);
+        assert!(log.active[3].is_none() && log.active[4].is_none());
         health.storage.as_mut().unwrap().used_bytes = 0;
-        health.storage.as_mut().unwrap().available_bytes = u64::MAX;
-        log.observe(Some(&health), 1, start + Duration::from_secs(1));
+        log.observe(Some(&health), 5, start + Duration::from_secs(5));
         assert_eq!(
-            log.cleared[0].0.reason.label(),
-            "Budget reached and disk space low"
+            log.cleared
+                .iter()
+                .map(|(issue, end)| (issue.reason.label(), issue.when, *end))
+                .collect::<Vec<_>>(),
+            [
+                ("Budget reached", 0, 5),
+                ("Low disk space", 0, 2),
+                ("Check delayed", 1, 2)
+            ]
         );
     }
 
