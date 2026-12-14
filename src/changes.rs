@@ -76,6 +76,7 @@ struct Region {
     bits: [u8; BYTES],
     threshold: usize,
     zone: Option<usize>,
+    size_group: usize,
 }
 
 impl Region {
@@ -84,6 +85,7 @@ impl Region {
             threshold: Settings::threshold_for(sensitivity, count(&bits)),
             bits,
             zone,
+            size_group: 0,
         }
     }
 
@@ -173,6 +175,7 @@ pub struct Decision {
 #[derive(Default)]
 pub struct Tracker {
     since: Vec<Option<Duration>>,
+    sizes: Vec<Option<bool>>,
     last: Option<Duration>,
 }
 
@@ -194,6 +197,11 @@ impl Tracker {
                 .any(|bits| count(bits) >= FLASH_AREA);
         let minimum = usize::from(mask.filters.minimum_area);
         let duration = Duration::from_millis(u64::from(mask.filters.minimum_ms));
+        if minimum > 1 {
+            self.sizes.clear();
+            self.sizes.resize(mask.regions.len(), None);
+        }
+        let mut best_rank = (false, false);
         let mut decision = Decision {
             score: Score {
                 changed: 0,
@@ -206,14 +214,18 @@ impl Tracker {
         for (i, region) in mask.regions.iter().enumerate() {
             let changed = region.changed(&sample.current);
             let mut reason = None;
-            let mut pair = changed >= region.threshold && region.passes(&sample.previous);
+            let qualified = changed >= region.threshold && region.passes(&sample.previous);
+            let mut pair = qualified;
             if flash {
                 reason = Some(Suppressed::Flash);
                 pair = false;
             } else if pair
-                && (changed < minimum
-                    || !region.large_enough(&sample.current, minimum)
-                    || !region.large_enough(&sample.previous, minimum))
+                && minimum > 1
+                && !*self.sizes[region.size_group].get_or_insert_with(|| {
+                    changed >= minimum
+                        && region.large_enough(&sample.current, minimum)
+                        && region.large_enough(&sample.previous, minimum)
+                })
             {
                 reason = Some(Suppressed::Small);
                 pair = false;
@@ -230,14 +242,15 @@ impl Tracker {
                 self.since[i] = None;
                 false
             };
-            // Report the best complete candidate, or the closest threshold
-            // when none qualifies. A suppressed area must never hide a hit.
+            // Hits come first, then pairs blocked by a filter, then single
+            // comparisons. The threshold ratio only breaks ties in each class.
+            let rank = (triggered, qualified);
             let best = decision.score;
             if i == 0
-                || triggered && !best.triggered
-                || triggered == best.triggered
-                    && changed * best.threshold > best.changed * region.threshold
+                || rank > best_rank
+                || rank == best_rank && changed * best.threshold > best.changed * region.threshold
             {
+                best_rank = rank;
                 decision.score = Score {
                     changed,
                     ignored: 0,
@@ -283,6 +296,16 @@ impl CompiledMask {
         }
         if regions.is_empty() || inherited.iter().any(|&b| b != 0) {
             regions.push(Region::new(inherited, settings.sensitivity, None));
+        }
+        // Equal watch bits share one connectivity test per sample. Their
+        // thresholds and duration clocks still belong to individual zones.
+        if settings.filters.minimum_area > 1 {
+            for i in 0..regions.len() {
+                regions[i].size_group = regions[..i]
+                    .iter()
+                    .position(|other| other.bits == regions[i].bits)
+                    .unwrap_or(i);
+            }
         }
         Self {
             watched,
@@ -391,6 +414,79 @@ mod tests {
         assert!(hits(&settings, left, left));
         settings.zones[1].sensitivity = None;
         assert!(hits(&settings, left, right));
+    }
+
+    #[test]
+    fn hits_outrank_filtered_pairs_which_outrank_a_single_comparison() {
+        let mut settings = Settings {
+            zones: vec![half(0., Some(100)), half(0.5, Some(100))],
+            ..Default::default()
+        };
+        let mut sample = Sample {
+            previous: patch(&[130]),
+            current: patch(&[10, 11, 130]),
+        };
+        settings.filters.minimum_ms = 650;
+        let mask = CompiledMask::new(&settings);
+        let mut tracker = Tracker::default();
+        let first = tracker.observe(&mask, &sample, Duration::ZERO);
+        assert_eq!(first.suppressed, Some(Suppressed::Brief));
+        assert_eq!(first.score.changed, 1);
+
+        // The first Watch catches up but its own Hold is still pending.
+        sample.previous = sample.current;
+        let hit = tracker.observe(&mask, &sample, Duration::from_millis(650));
+        assert_eq!(hit.suppressed, None);
+        assert!(hit.score.triggered);
+        assert_eq!(hit.score.changed, 1);
+
+        settings.filters.minimum_area = 2;
+        sample.previous = patch(&[130]);
+        let small = tracker.observe(&CompiledMask::new(&settings), &sample, Duration::ZERO);
+        assert_eq!(small.suppressed, Some(Suppressed::Small));
+        assert_eq!(small.score.changed, 1);
+    }
+
+    #[test]
+    fn identical_watch_bits_share_size_results_only_within_one_check() {
+        let mut settings = Settings {
+            zones: vec![half(0., Some(100)); crate::zones::MAX_CUSTOM],
+            ..Default::default()
+        };
+        settings.zones[0].sensitivity = Some(50);
+        settings.filters.minimum_area = 2;
+        settings.filters.minimum_ms = 500;
+        let mask = CompiledMask::new(&settings);
+        let mut tracker = Tracker::default();
+        let check = |tracker: &mut Tracker, indices: &[usize], ms| {
+            let bits = patch(indices);
+            let decision = tracker.observe(
+                &mask,
+                &Sample {
+                    previous: bits,
+                    current: bits,
+                },
+                Duration::from_millis(ms),
+            );
+            assert_eq!(tracker.sizes.iter().flatten().count(), 1);
+            decision
+        };
+        let scattered: Vec<_> = (0..70).step_by(2).collect();
+        assert_eq!(
+            check(&mut tracker, &scattered, 0).suppressed,
+            Some(Suppressed::Small)
+        );
+        assert_eq!(
+            check(&mut tracker, &[0, 1], 500).suppressed,
+            Some(Suppressed::Brief)
+        );
+        assert!(tracker.since[0].is_none());
+        assert_eq!(tracker.since[1], Some(Duration::from_millis(500)));
+        assert!(check(&mut tracker, &[0, 1], 1000).score.triggered);
+        assert_eq!(
+            check(&mut tracker, &scattered, 1500).suppressed,
+            Some(Suppressed::Small)
+        );
     }
 
     #[test]

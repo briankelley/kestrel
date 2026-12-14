@@ -36,8 +36,10 @@ const PREFERRED_BUDGET: Duration = Duration::from_millis(400);
 const MAX_PACKET: usize = 4096;
 const SAMPLE_BYTES: usize = 2 * BYTES;
 const NUMBERED_BYTES: usize = SAMPLE_BYTES + 8;
+const TIMED_BYTES: usize = NUMBERED_BYTES + 8;
+const TIMED_BUDGET: Duration = Duration::from_millis(250);
 const BINDING_BYTES: usize = 16 + 32;
-const _: () = assert!(NUMBERED_BYTES + BINDING_BYTES <= MAX_PACKET);
+const _: () = assert!(TIMED_BYTES + BINDING_BYTES <= MAX_PACKET);
 const READERS_PER_TICK: usize = 8;
 const FLAGS: SockFlag = SockFlag::SOCK_CLOEXEC.union(SockFlag::SOCK_NONBLOCK);
 
@@ -139,12 +141,14 @@ pub struct Probe {
     login: Login,
     addr: UnixAddr,
     numbered: UnixAddr,
+    timed: UnixAddr,
 }
 
 pub struct ProbeServer {
     login: Login,
     listener: OwnedFd,
     numbered: Option<OwnedFd>,
+    timed: Option<OwnedFd>,
 }
 
 fn endpoint() -> Result<OwnedFd> {
@@ -380,6 +384,7 @@ impl Address {
             login: self.login,
             addr: UnixAddr::new_abstract(format!("kestrel-probe-v1-{key}").as_bytes())?,
             numbered: UnixAddr::new_abstract(format!("kestrel-probe-v2-{key}").as_bytes())?,
+            timed: UnixAddr::new_abstract(format!("kestrel-probe-v3-{key}").as_bytes())?,
         })
     }
 
@@ -463,7 +468,15 @@ impl Probe {
             login: self.login,
             listener: bound(&self.addr)?,
             numbered: bound(&self.numbered).ok(),
+            timed: None,
         })
+    }
+
+    /// Preserve both older endpoints for readers with fixed packet sizes.
+    pub fn listen_timed(&self) -> Result<ProbeServer> {
+        let mut server = self.listen()?;
+        server.timed = bound(&self.timed).ok();
+        Ok(server)
     }
 
     /// Call off the UI thread. The only payload is two packed change masks.
@@ -474,7 +487,25 @@ impl Probe {
     /// A detector can report the same comparison across several polls.
     /// Older recorders have masks but no identity for de-duplicating them.
     pub fn read_numbered(&self) -> Result<(Option<u64>, Sample)> {
+        self.read_numbered_since(Instant::now())
+    }
+
+    /// Stream running time accompanies the exact comparison scored by the
+    /// recorder. All three protocol versions share one read deadline.
+    pub fn read_timed(&self) -> Result<(Option<u64>, Option<Duration>, Sample)> {
         let start = Instant::now();
+        match connected(&self.timed)
+            .and_then(|client| self.receive_timed(client, start + TIMED_BUDGET))
+        {
+            Ok(Some((id, running, sample))) => Ok((Some(id), Some(running), sample)),
+            Ok(None) => anyhow::bail!("Recorder data unavailable"),
+            Err(_) => self
+                .read_numbered_since(start)
+                .map(|(id, sample)| (id, None, sample)),
+        }
+    }
+
+    fn read_numbered_since(&self, start: Instant) -> Result<(Option<u64>, Sample)> {
         // The recorder can keep serving v1 if v2 is occupied. Reserve
         // part of a single read budget for that independent endpoint.
         match connected(&self.numbered)
@@ -490,6 +521,30 @@ impl Probe {
                 Ok((None, Self::decode(self.login.payload(packet)?)?))
             }
         }
+    }
+
+    fn receive_timed(
+        &self,
+        client: OwnedFd,
+        deadline: Instant,
+    ) -> Result<Option<(u64, Duration, Sample)>> {
+        let mut data = [0u8; TIMED_BYTES + BINDING_BYTES + 1];
+        let packet = packet_until(&client, &mut data, deadline)?;
+        if packet.is_empty() {
+            return Ok(None);
+        }
+        let packet = self.login.payload(packet)?;
+        ensure!(
+            packet.len() == TIMED_BYTES,
+            "Invalid timed comparison length"
+        );
+        let (id, rest) = packet.split_at(8);
+        let (nanos, sample) = rest.split_at(8);
+        Ok(Some((
+            u64::from_be_bytes(id.try_into()?),
+            Duration::from_nanos(u64::from_be_bytes(nanos.try_into()?)),
+            Self::decode(sample)?,
+        )))
     }
 
     fn receive_numbered(
@@ -527,6 +582,29 @@ impl Probe {
 }
 
 impl ProbeServer {
+    /// Read one detector snapshot for all active clients of this tick.
+    pub fn publish_timed(
+        &self,
+        current: impl FnOnce() -> Option<(u64, Duration, Sample)>,
+    ) -> Result<()> {
+        let value = std::cell::LazyCell::new(current);
+        self.publish_numbered(|| value.as_ref().map(|(id, _, sample)| (*id, *sample)))?;
+        if let Some(listener) = &self.timed {
+            self.login.send(listener, |packet| {
+                if let Some((id, running, sample)) = value.as_ref() {
+                    let nanos = u64::try_from(running.as_nanos())?;
+                    packet.reserve_exact(TIMED_BYTES);
+                    packet.extend_from_slice(&id.to_be_bytes());
+                    packet.extend_from_slice(&nanos.to_be_bytes());
+                    packet.extend_from_slice(&sample.previous);
+                    packet.extend_from_slice(&sample.current);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// The browser and older viewers require the exact v1 packet length.
     /// Read the detector once, lazily, even if both channels have readers.
     pub fn publish_numbered(&self, current: impl FnOnce() -> Option<(u64, Sample)>) -> Result<()> {
@@ -651,15 +729,29 @@ camera = [
     }
 
     #[test]
-    fn numbered_comparisons_share_the_sample_with_legacy_readers() -> Result<()> {
+    fn timed_comparisons_share_the_sample_with_legacy_readers() -> Result<()> {
         let probe = address(&config()?)?.probe(0)?;
-        let server = probe.listen()?;
-        server.publish_numbered(|| panic!("No active readers"))?;
+        let server = probe.listen_timed()?;
+        server.publish_timed(|| panic!("No active readers"))?;
         let v1 = connected(&probe.addr)?;
         let v2 = connected(&probe.numbered)?;
+        let v3 = connected(&probe.timed)?;
         let mut sample = Sample::default();
         sample.current[2] = 17;
-        server.publish_numbered(|| Some((0x102030405060708, sample)))?;
+        let running = Duration::from_nanos(66_333_222_111);
+        server.publish_timed(|| Some((0x102030405060708, running, sample)))?;
+        assert_eq!(
+            probe.receive_timed(v3, Instant::now() + TIMED_BUDGET)?,
+            Some((0x102030405060708, running, sample))
+        );
+        for len in [NUMBERED_BYTES, TIMED_BYTES - 1, TIMED_BYTES + 1] {
+            let (sender, client) =
+                socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
+            send(sender.as_raw_fd(), &vec![0u8; len], MsgFlags::MSG_NOSIGNAL)?;
+            assert!(probe
+                .receive_timed(client, Instant::now() + TIMED_BUDGET)
+                .is_err());
+        }
         assert_eq!(probe.receive(v1)?, sample);
         assert_eq!(
             probe.receive_numbered(v2, Instant::now() + PREFERRED_BUDGET)?,
@@ -672,6 +764,33 @@ camera = [
             assert!(probe
                 .receive_numbered(client, Instant::now() + PREFERRED_BUDGET)
                 .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timed_reads_keep_older_comparison_numbers_and_respect_no_sample() -> Result<()> {
+        for timed in [false, true] {
+            let probe = address(&config()?)?.probe(0)?;
+            let server = if timed {
+                probe.listen_timed()?
+            } else {
+                probe.listen()?
+            };
+            let reader = thread::spawn(move || probe.read_timed());
+            while !reader.is_finished() {
+                if let Some(listener) = &server.timed {
+                    send_updates(listener, |_| Ok(()))?;
+                }
+                server.publish_numbered(|| Some((17, Sample::default())))?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            let result = reader.join().unwrap();
+            if timed {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?, (Some(17), None, Sample::default()));
+            }
         }
         Ok(())
     }
@@ -721,9 +840,9 @@ camera = [
     #[test]
     fn stalled_probe_endpoints_share_one_read_budget() -> Result<()> {
         let probe = address(&config()?)?.probe(0)?;
-        let _server = probe.listen()?;
+        let _server = probe.listen_timed()?;
         let start = Instant::now();
-        assert!(probe.read_numbered().is_err());
+        assert!(probe.read_timed().is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
         Ok(())
     }
@@ -805,7 +924,7 @@ camera = [
     }
 
     #[test]
-    fn status_and_both_probes_reject_stale_logins_privately() -> Result<()> {
+    fn status_and_all_probes_reject_stale_logins_privately() -> Result<()> {
         let path = tempfile::NamedTempFile::new()?;
         let mut cfg = config()?;
         let anonymous = Address::new(path.path(), &cfg)?;
@@ -814,7 +933,7 @@ camera = [
         let running = Address::new(path.path(), &cfg)?;
         assert_ne!(anonymous.addr, running.addr);
         let status = running.listen()?;
-        let detector = running.probe(0)?.listen()?;
+        let detector = running.probe(0)?.listen_timed()?;
         cfg.camera[0].name.push_str(" renamed");
         for expected in [true, false, false] {
             let client = Address::new(path.path(), &cfg)?;
@@ -825,8 +944,15 @@ camera = [
             let capture = connected(&client.capture)?;
             let v1 = connected(&probe.addr)?;
             let v2 = connected(&probe.numbered)?;
+            let v3 = connected(&probe.timed)?;
             status.publish(&snapshot(2))?;
-            detector.publish_numbered(|| Some((7, Sample::default())))?;
+            detector.publish_timed(|| Some((7, Duration::ZERO, Sample::default())))?;
+            assert_eq!(
+                probe
+                    .receive_timed(v3, Instant::now() + TIMED_BUDGET)
+                    .is_ok(),
+                expected
+            );
             assert_eq!(client.receive(web).is_ok(), expected);
             assert_eq!(client.receive(desktop).is_ok(), expected);
             assert_eq!(client.receive(capture).is_ok(), expected);

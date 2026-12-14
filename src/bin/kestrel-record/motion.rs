@@ -533,15 +533,18 @@ impl Motion {
 
     #[cfg(test)]
     fn sample(&self) -> Option<Sample> {
-        self.numbered_sample().map(|(_, sample)| sample)
+        self.timed_sample().map(|(_, _, sample)| sample)
     }
 
-    pub fn numbered_sample(&self) -> Option<(u64, Sample)> {
+    pub fn timed_sample(&self) -> Option<(u64, Duration, Sample)> {
         let d = self.detector.lock().ok()?;
         // Expire the editor's view only. Slow cameras must still trigger
         // on consecutive changes even when frames arrive seconds apart.
-        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME)
-            .then_some((d.comparison_id, d.changes))
+        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some((
+            d.comparison_id,
+            d.analyzed_through?,
+            d.changes,
+        ))
     }
 
     fn take_closed(&self, path: &Path) -> Result<(File, PathBuf)> {
@@ -1265,9 +1268,9 @@ mod tests {
         refresh(12 * 60);
         observe(2., 0);
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
-        let sample = motion.numbered_sample().unwrap();
+        let sample = motion.timed_sample().unwrap();
         refresh(12 * 60);
-        assert_eq!(motion.numbered_sample(), Some(sample));
+        assert_eq!(motion.timed_sample(), Some(sample));
 
         // Move the start time across the current minute while running.
         let mut moved = edited.clone();
@@ -1295,6 +1298,34 @@ mod tests {
     }
 
     #[test]
+    fn timed_comparisons_match_the_running_time_of_a_sustained_hit() {
+        let m = synthetic();
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 650;
+        m.configure(&settings, false);
+        let mut previous = None;
+        for i in 0..=4 {
+            let at = Duration::from_millis(i * 333);
+            let frame = if i % 2 == 0 { 0 } else { 255 };
+            m.detector.lock().unwrap().observe(&[frame; PIXELS], at);
+            if i < 2 {
+                assert!(m.timed_sample().is_none());
+                continue;
+            }
+            let (id, running, _) = m.timed_sample().unwrap();
+            assert_eq!(running, at);
+            if let Some(last) = previous {
+                assert!(kestrel_wall::activity::consecutive(last, id));
+            }
+            previous = Some(id);
+        }
+        assert_eq!(
+            m.detector.lock().unwrap().hits,
+            [Duration::from_millis(1332)]
+        );
+    }
+
+    #[test]
     fn same_picture_only_advances_the_number_on_a_new_comparison() {
         let sample = |m: &Motion, start: usize| {
             for frame in start..3 {
@@ -1303,12 +1334,13 @@ mod tests {
                     .unwrap()
                     .observe(&[0; PIXELS], secs(frame as f64));
             }
-            m.numbered_sample().unwrap()
+            m.timed_sample().unwrap()
         };
         let first = synthetic();
-        let (id, mask) = sample(&first, 0);
-        assert_eq!(first.numbered_sample(), Some((id, mask)));
-        let (next, unchanged) = sample(&first, 2);
+        let (id, at, mask) = sample(&first, 0);
+        assert_eq!(at, secs(2.));
+        assert_eq!(first.timed_sample(), Some((id, at, mask)));
+        let (next, _, unchanged) = sample(&first, 2);
         assert_eq!(mask, unchanged);
         assert_ne!(id, next);
         assert_ne!(next, sample(&synthetic(), 0).0);

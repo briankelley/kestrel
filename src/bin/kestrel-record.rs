@@ -860,7 +860,7 @@ fn main() -> Result<()> {
                 }
                 address
                     .as_ref()
-                    .and_then(|a| a.probe(i).and_then(|p| p.listen()).ok())
+                    .and_then(|a| a.probe(i).and_then(|p| p.listen_timed()).ok())
             })
             .collect::<Vec<_>>()
     } else {
@@ -1011,12 +1011,12 @@ fn main() -> Result<()> {
         }
         for (s, probe) in sources.iter().zip(&probes) {
             if let Some(probe) = probe {
-                let _ = probe.publish_numbered(|| {
+                let _ = probe.publish_timed(|| {
                     let feed = s.feed.as_ref()?;
                     if feed.drain_until.is_some() {
                         return None;
                     }
-                    feed.motion.as_ref()?.numbered_sample()
+                    feed.motion.as_ref()?.timed_sample()
                 });
             }
         }

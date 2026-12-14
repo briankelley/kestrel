@@ -16,6 +16,7 @@ const LIMIT: usize = 101; // One poll every 300 ms, plus one boundary sample.
 
 struct Check {
     at: Instant,
+    running: Option<Duration>,
     sample: Sample,
     index: usize,
     restart: bool,
@@ -60,6 +61,7 @@ impl Trail {
                 self.accumulate(sample, true);
                 self.recent.push_back(Check {
                     at: origin + offset,
+                    running: Some(offset),
                     sample: *sample,
                     index,
                     restart,
@@ -100,16 +102,34 @@ impl Trail {
         self.last_id.is_none()
     }
 
-    pub fn update_live(&mut self, at: Instant, id: Option<u64>, sample: Option<Sample>) {
+    #[cfg(test)]
+    fn update(&mut self, at: Instant, sample: Option<Sample>) {
+        self.update_live(at, None, sample);
+    }
+
+    #[cfg(test)]
+    fn update_live(&mut self, at: Instant, id: Option<u64>, sample: Option<Sample>) {
+        self.update_timed(at, id, None, sample);
+    }
+
+    pub fn update_timed(
+        &mut self,
+        at: Instant,
+        id: Option<u64>,
+        running: Option<Duration>,
+        sample: Option<Sample>,
+    ) {
         if self.held {
             return;
         }
         // Once numbered checks arrive a v1 fallback updates Latest only.
         // It cannot distinguish a new check from a repeated poll.
-        if sample.is_none() || (self.last_id.is_some() && (id.is_none() || self.last_id == id)) {
+        let Some(sample) =
+            sample.filter(|_| self.last_id.is_none() || (id.is_some() && self.last_id != id))
+        else {
             self.evict(at, false);
             return;
-        }
+        };
         if self.legacy_polls() != id.is_none() {
             self.reset();
         }
@@ -117,39 +137,34 @@ impl Trail {
             kestrel_wall::activity::consecutive(previous, current)
         });
         self.last_id = id;
-        self.update(at, sample);
-        if !consecutive {
-            if let Some(latest) = self.recent.back_mut() {
-                latest.restart = true;
-            }
-        }
-    }
-
-    pub fn update(&mut self, at: Instant, sample: Option<Sample>) {
-        if self.held {
-            return;
-        }
-        let Some(sample) = sample else {
-            self.evict(at, false);
-            return;
-        };
         self.evict(at, true);
         self.invalidate();
         self.accumulate(&sample, true);
         self.recent.push_back(Check {
             at,
+            running,
             index: 0,
-            restart: self.recent.back().is_some_and(|previous| {
-                // A single long interval breaks the streak. Consistent
-                // slower pairs establish a cadence just as in the recorder.
-                let gap = at.saturating_duration_since(previous.at);
-                let steady = self.recent.iter().rev().nth(1).is_some_and(|prior| {
-                    gap.abs_diff(previous.at.saturating_duration_since(prior.at))
-                        <= Duration::from_secs(1)
-                });
-                previous.sample.current != sample.previous
-                    || (gap > Duration::from_secs(3) && !steady)
-            }),
+            restart: !consecutive
+                || self.recent.back().is_some_and(|previous| {
+                    if previous.sample.current != sample.previous {
+                        return true;
+                    }
+                    // The recorder already breaks the sequence on stream gaps.
+                    // Never subtract readings from different clocks.
+                    match (previous.running, running) {
+                        (Some(last), Some(now)) => return now < last,
+                        (None, None) => {}
+                        _ => return true,
+                    }
+                    // A numbered legacy recorder can only estimate cadence.
+                    let gap = at.saturating_duration_since(previous.at);
+                    let steady = self.recent.iter().rev().nth(1).is_some_and(|prior| {
+                        prior.running.is_none()
+                            && gap.abs_diff(previous.at.saturating_duration_since(prior.at))
+                                <= Duration::from_secs(1)
+                    });
+                    gap > Duration::from_secs(3) && !steady
+                }),
             sample,
         });
     }
@@ -211,7 +226,9 @@ impl Trail {
                 tracker.observe(
                     mask,
                     &check.sample,
-                    check.at.saturating_duration_since(first.at),
+                    check
+                        .running
+                        .unwrap_or_else(|| check.at.saturating_duration_since(first.at)),
                 )
             })
             .collect()
@@ -295,6 +312,62 @@ mod tests {
         }
         data.previous = data.current;
         data
+    }
+
+    #[test]
+    fn live_hold_uses_comparison_time_even_when_polling_runs_fast_or_slow() {
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 650;
+        let mask = Rc::new(CompiledMask::new(&settings));
+        let now = Instant::now();
+        for (poll, stream, expected) in [(300, 333, true), (333, 300, false)] {
+            let mut trail = Trail::new(&settings);
+            for i in 0..3 {
+                let at = now + Duration::from_millis(i * poll);
+                let id = Some((1 << 63) + i);
+                let running = Some(Duration::from_millis(i * stream));
+                trail.update_timed(at, id, running, Some(sample()));
+            }
+            assert_eq!(
+                trail.decision(&mask, None).unwrap().score.triggered,
+                expected
+            );
+            assert_eq!(
+                trail.summary_for(&mask),
+                Some((expected as usize, expected as usize, 3))
+            );
+        }
+    }
+
+    #[test]
+    fn timed_hold_breaks_on_missing_pairs_or_clock_changes_and_ignores_repeats() {
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 650;
+        let mask = Rc::new(CompiledMask::new(&settings));
+        let mut trail = Trail::new(&settings);
+        let now = Instant::now();
+        let first = 1_u64 << 63;
+        let mut check = |poll, id, stream: Option<u64>, hit| {
+            trail.update_timed(
+                now + Duration::from_secs(poll),
+                Some(first + id),
+                stream.map(Duration::from_millis),
+                Some(sample()),
+            );
+            assert_eq!(trail.decision(&mask, None).unwrap().score.triggered, hit);
+        };
+        check(0, 0, Some(100), false);
+        check(1, 0, Some(100), false);
+        check(2, 2, Some(900), false);
+        check(3, 3, Some(1549), false);
+        check(4, 4, Some(1550), true);
+        check(5, 5, Some(100), false);
+        check(6, 6, None, false);
+        check(7, 7, Some(3000), false);
+        check(12, 8, Some(3700), true);
+        assert_eq!(trail.summary_for(&mask), Some((2, 2, 8)));
+        assert!(trail.expire(now + SPAN + Duration::from_secs(12)));
+        assert!(trail.summary_for(&mask).is_none());
     }
 
     #[test]
