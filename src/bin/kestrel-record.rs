@@ -221,6 +221,15 @@ struct PendingClose {
     before_drain: bool,
 }
 
+// splitmuxsink 1.24 can post two closes with different message sequence
+// numbers when a single frame reaches EOS. Retain only the previous close,
+// without keeping a finalized filesink or its descriptor alive.
+struct Completion {
+    path: PathBuf,
+    stamp: Duration,
+    sink: glib::WeakRef<gst::Element>,
+}
+
 struct Capture {
     session: Arc<Session>,
     pipeline: gst::Pipeline,
@@ -229,6 +238,7 @@ struct Capture {
     motion: Option<motion::Motion>,
     start: Option<f64>,
     fragments: HashMap<PathBuf, Fragment>,
+    completion: Option<Completion>,
     mux: MuxWatch,
     writer: gst::Element,
     ingress: gst::Element,
@@ -412,6 +422,7 @@ impl Capture {
             motion,
             start: None,
             fragments: HashMap::new(),
+            completion: None,
             mux: MuxWatch::default(),
             writer,
             ingress,
@@ -529,6 +540,7 @@ impl Capture {
                         .filter(|&ns| ns != u64::MAX)
                         .map(Duration::from_nanos);
                     if opened {
+                        self.completion = None;
                         let timing = stamp.map(|start| {
                             let seconds = start.as_secs_f64();
                             let base = *self.start.get_or_insert_with(|| {
@@ -548,10 +560,28 @@ impl Capture {
                             },
                         );
                     } else {
-                        let fragment = self
-                            .fragments
-                            .remove(&path)
-                            .context("Unexpected fragment closure")?;
+                        let sink = if m.src() == Some(self.writer.upcast_ref::<gst::Object>()) {
+                            s.get::<gst::Element>("sink").ok()
+                        } else {
+                            None
+                        };
+                        let Some(fragment) = self.fragments.remove(&path) else {
+                            if self.completion.as_ref().is_some_and(|last| {
+                                path.as_os_str() == last.path.as_os_str()
+                                    && stamp == Some(last.stamp)
+                                    && sink
+                                        .as_ref()
+                                        .is_some_and(|s| last.sink.upgrade().as_ref() == Some(s))
+                            }) {
+                                continue;
+                            }
+                            bail!("Unexpected fragment closure");
+                        };
+                        self.completion = sink.zip(stamp).map(|(sink, stamp)| Completion {
+                            path: path.clone(),
+                            stamp,
+                            sink: sink.downgrade(),
+                        });
                         let frame_ns = self.frame_duration_ns.load(Ordering::Relaxed);
                         if let Some(motion) = &mut self.motion {
                             // Only anonymous tmpfs files may be inspected here.
@@ -1310,6 +1340,85 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(slot.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_completion_requires_the_same_muxer_sink_path_and_running_time() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[0];
+        let lease = session(&cfg, temp.path())?;
+        let (output, reader) = continuous(&lease)?;
+        let pipe = gst::parse_launch(
+            "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
+        let file = capture
+            .session
+            .store
+            .media
+            .join(format!("continuous-{}-1-00000000.part", cam.id));
+        fs::write(&file, b"clip")?;
+        capture
+            .frame_duration_ns
+            .store(100_000_000, Ordering::Relaxed);
+        let location = file.to_str().unwrap();
+        let bus = capture.pipeline.bus().unwrap();
+        let writer = capture.writer.clone();
+        let sink = gst::ElementFactory::make("filesink").build()?;
+        let other = gst::ElementFactory::make("filesink").build()?;
+        let post = |name: &str,
+                    source: &gst::Element,
+                    file_sink: &gst::Element,
+                    path: &str,
+                    stamp: u64| {
+            bus.post(
+                gst::message::Element::builder(
+                    gst::Structure::builder(name)
+                        .field("location", path)
+                        .field("running-time", stamp)
+                        .field("sink", file_sink)
+                        .build(),
+                )
+                .src(source)
+                .build(),
+            )
+        };
+        let close = "splitmuxsink-fragment-closed";
+        post(close, &writer, &sink, location, 0)?;
+        assert_eq!(
+            capture.poll(&output, cam).unwrap_err().to_string(),
+            "Unexpected fragment closure"
+        );
+        post("splitmuxsink-fragment-opened", &writer, &sink, location, 0)?;
+        post(close, &writer, &sink, location, 0)?;
+        capture.poll(&output, cam)?;
+        // The very same sink can post a second close on a different poll,
+        // with a new message sequence number, as one-frame input reaches EOS.
+        post(close, &writer, &sink, location, 0)?;
+        capture.poll(&output, cam)?;
+        for (source, sink, path, time) in [
+            (&writer, &sink, location, 1),
+            (&writer, &other, location, 0),
+            (&other, &sink, location, 0),
+            (&writer, &sink, "other.part", 0),
+        ] {
+            post(close, source, sink, path, time)?;
+            assert_eq!(
+                capture.poll(&output, cam).unwrap_err().to_string(),
+                "Unexpected fragment closure"
+            );
+        }
+        drop(capture);
+        output.finish()?;
+        assert_eq!(
+            reader.query_one("SELECT count(*) FROM recordings", [], |r| r
+                .get::<_, usize>(0))?,
+            1
+        );
+        assert_eq!(fs::read(file.with_extension("mp4"))?, b"clip");
         Ok(())
     }
 
