@@ -1,8 +1,8 @@
 //! Journal motion clips separately. Retention can only touch files this writer
-//! published and whose names, sizes and filesystem identities still match.
-use super::{motion::Segment, Camera, Config, Store};
+//! published and whose names, sizes, filesystem identities and contents still match.
+use super::{motion::Segment, seal, Camera, Config, Store};
 use anyhow::{ensure, Context, Result};
-use kestrel_wall::model::stream_identity;
+use kestrel_wall::model::{stream_identity, MAX_MARKS};
 use nix::{
     errno::Errno,
     fcntl::{renameat2, OFlag, RenameFlags, AT_FDCWD},
@@ -136,10 +136,6 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn modified(m: &fs::Metadata) -> String {
-    format!("{}-{}", m.mtime(), m.mtime_nsec())
-}
-
 #[cfg(test)]
 pub(super) fn save(db: &Connection, store: &Store, cam: &Camera, seg: &Segment) -> Result<()> {
     save_from(db, store, cam, seg, &mut fs::File::open(&seg.path)?).map(|_| ())
@@ -151,17 +147,17 @@ fn copy_source(
     output: &Path,
     src: &mut (impl io::Read + Seek),
     size: u64,
-) -> Result<tempfile::NamedTempFile> {
+) -> Result<(tempfile::NamedTempFile, String)> {
     ensure!(size > 0, "Empty motion clip");
     let mut attempt = || -> Result<_> {
         src.rewind()?;
-        let mut out = tempfile::Builder::new()
+        let out = tempfile::Builder::new()
             .prefix("motion-")
             .suffix(".part")
             .tempfile_in(output)?;
-        ensure!(io::copy(src, &mut out)? == size, "Incomplete motion clip");
+        let stamp = seal::copy(src, out.as_file(), size)?;
         out.as_file().sync_all()?;
-        Ok(out)
+        Ok((out, stamp))
     };
     for delay in [20, 40] {
         if let Ok(out) = attempt() {
@@ -170,6 +166,12 @@ fn copy_source(
         std::thread::sleep(std::time::Duration::from_millis(delay));
     }
     attempt().context("Motion copy failed after three attempts")
+}
+
+// Use the same bounded filesystem label as continuous capture. Camera
+// identity and stream binding always use the original, full ID.
+pub(super) fn motion_stem(camera: &Camera, stamp: u128) -> String {
+    format!("{}-{stamp}", super::continuous::file_id(&camera.id))
 }
 
 /// The source may already be unlinked when the writer handles it.
@@ -194,10 +196,11 @@ pub(super) fn save_from(
     // A failed copy drops its private temporary file. A crash can still
     // leave a .part file, which recover() counts against the next budget.
     let size = src.metadata()?.len();
-    let out = copy_source(output, src, size)?;
+    let (out, stamp) = copy_source(output, src, size)?;
+    let m = out.as_file().metadata()?;
     store.check_catalog(db)?;
     ensure!(size == src.metadata()?.len(), "Motion source size changed");
-    let m = out.persist_noclobber(stage)?.metadata()?;
+    out.persist_noclobber(stage)?;
     // The journal must never promise a staged file before its directory
     // entry is durable. Syncing the contents alone is not sufficient.
     fs::File::open(output)?.sync_all()?;
@@ -209,26 +212,19 @@ pub(super) fn save_from(
     let inserted = tx.execute(
         "INSERT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
          VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
-        (
-            path,
-            &camera.id,
-            seg.start,
-            seg.end,
-            size,
-            m.ino(),
-            modified(&m),
-        ),
+        (path, &camera.id, seg.start, seg.end, size, m.ino(), &stamp),
     )?;
     ensure!(inserted == 1, "Motion journal insert suppressed");
     // Recheck under the journal write lock. An unrelated table can use
     // the same column name with different semantics. Keep the old binding
     // insert on such stores, and never retry a rejected insert.
     let source = stream_identity(camera);
+    let mut marks = None;
     let bound = if origins_schema(&tx)?.as_deref() == Some(ORIGINS) {
-        let marks = seg.triggers.as_ref().and_then(|window| window.packed());
+        marks = seg.triggers.as_ref().and_then(|window| window.packed());
         tx.execute(
             "INSERT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
-            (path, &source, marks),
+            (path, &source, &marks),
         )?
     } else {
         tx.execute(
@@ -242,9 +238,13 @@ pub(super) fn save_from(
         start: seg.start,
         end: seg.end,
         source: Some(source),
+        marks,
+        bytes: size,
+        inode: m.ino(),
+        stamp,
     };
     ensure!(
-        Intent::read(&tx, path)? == intent,
+        Intent::read(&tx, path, 0)? == intent,
         "Motion intent changed during staging"
     );
     tx.commit()?;
@@ -386,7 +386,17 @@ fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
          AND NOT EXISTS(SELECT 1 FROM motion_origins WHERE path=?1)",
         [path],
     )?;
-    ensure!(cleared == 1, "Motion journal deletion suppressed");
+    // The affected-row count excludes any rows recreated by AFTER triggers.
+    let gone: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM motion_clips WHERE path=?1)
+            AND NOT EXISTS(SELECT 1 FROM motion_origins WHERE path=?1)",
+        [path],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        cleared == 1 && gone,
+        "Motion journal deletion suppressed or reversed"
+    );
     Ok(())
 }
 
@@ -437,21 +447,37 @@ struct Intent {
     end: f64,
     // Legacy clips legitimately have no binding. Never assign one on replay.
     source: Option<String>,
+    // NULL (unmarked) differs from an empty BLOB (known post-roll).
+    marks: Option<Vec<u8>>,
+    bytes: u64,
+    inode: u64,
+    stamp: String,
 }
 
 impl Intent {
-    fn read(tx: &Transaction<'_>, path: &str) -> rusqlite::Result<Self> {
+    fn read(tx: &Transaction<'_>, path: &str, state: u8) -> rusqlite::Result<Self> {
+        let marks = if origins_schema(tx)?.as_deref() == Some(ORIGINS) {
+            "o.kestrel_trigger_ms"
+        } else {
+            "NULL"
+        };
         tx.query_one(
-            "SELECT m.camera,m.start_time,m.end_time,o.source
+            &format!(
+                "SELECT m.camera,m.start_time,m.end_time,o.source,{marks},m.bytes,m.inode,m.modified
              FROM motion_clips m LEFT JOIN main.motion_origins o ON m.path=o.path
-             WHERE m.path=?1",
-            [path],
+             WHERE m.path=?1 AND m.state=?2 AND ({marks} IS NULL OR length({marks})<=?3)"
+            ),
+            (path, state, 4 * MAX_MARKS),
             |r| {
                 Ok(Self {
                     camera: r.get(0)?,
                     start: r.get(1)?,
                     end: r.get(2)?,
                     source: r.get(3)?,
+                    marks: r.get(4)?,
+                    bytes: r.get(5)?,
+                    inode: r.get(6)?,
+                    stamp: r.get(7)?,
                 })
             },
         )
@@ -477,18 +503,29 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
             [path],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
+    ensure!(seal::present(&stamp), "Unverified motion journal entry");
+    ensure!(
+        live.is_none() || state == 0,
+        "Unexpected motion publication state"
+    );
     let target = output.join(name);
-    let identify = |p: &Path| -> Result<Identity> {
+    let inspect = |p: &Path, check_bytes: bool| -> Result<Identity> {
         let m = match fs::symlink_metadata(p) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
             result => result?,
         };
-        if m.is_file() && m.len() == bytes && m.ino() == inode && modified(&m) == stamp {
+        if m.is_file()
+            && m.len() == bytes
+            && m.ino() == inode
+            && seal::same_time(&m, &stamp)
+            && (!check_bytes || seal::verify(p, &m, &stamp)?)
+        {
             Ok(Identity::Owned)
         } else {
             Ok(Identity::Changed)
         }
     };
+    let identify = |p: &Path| inspect(p, true);
     let identity = identify(&target)?;
     // Publication atomically inserts the index row and sets state 1. Any
     // existing row in state 0 belongs to a different operation. To expire a
@@ -505,7 +542,9 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
     if state == 0 {
         let stage = target.with_extension("part");
         if identity == Identity::Missing {
-            if identify(&stage)? != Identity::Owned
+            // The live worker just hashed the private copy. On replay
+            // also check the stage before moving it. Always check the target.
+            if inspect(&stage, live.is_none())? != Identity::Owned
                 || !move_exclusive(&stage, &target)?
                 || identify(&target)? != Identity::Owned
             {
@@ -523,10 +562,11 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
         return dispute(tx, path);
     }
     fs::File::open(output)?.sync_all()?;
+    verify()?;
     let outcome = if state == 0 {
         // A trigger can rewrite both rows to agree on the wrong time range,
         // or remove the stream binding. Compare to the original intent.
-        let intent = Intent::read(&tx, path)?;
+        let intent = Intent::read(&tx, path, 0)?;
         ensure!(
             live.is_none_or(|expected| expected == &intent),
             "Motion intent changed before publication"
@@ -547,18 +587,24 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
         let intact: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM motion_clips m
              JOIN recordings USING(path,camera,start_time,end_time,bytes)
-             WHERE m.path=?1 AND m.state=1 AND m.bytes=?2 AND m.inode=?3 AND m.modified=?4)",
-            (path, bytes, inode, stamp),
+             WHERE m.path=?1 AND m.state=1)",
+            [path],
             |row| row.get(0),
         )?;
         ensure!(
-            intact && Intent::read(&tx, path)? == intent,
+            intact && Intent::read(&tx, path, 1)? == intent,
             "Motion recording changed during publication"
         );
         Outcome::Published(bytes)
     } else {
         let removed = remove_indexed(&tx, path)?;
         clear_journal(&tx, path)?;
+        let gone: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM recordings WHERE path=?1)",
+            [path],
+            |r| r.get(0),
+        )?;
+        ensure!(gone, "Motion recording recreated during expiry");
         Outcome::Expired(removed)
     };
     tx.commit()?;
@@ -570,13 +616,16 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     // leaves the recording, journal and original stream binding intact.
     let mut paths = Vec::new();
     let mut held = 0usize;
+    let mut unverified = 0usize;
     {
-        let mut query = db.prepare("SELECT path,state FROM motion_clips")?;
+        let mut query = db.prepare("SELECT path,state,modified FROM motion_clips")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let path = row.get_ref(0)?.as_str()?;
             if local_name(&store.root, path)?.is_none() {
                 held += 1;
+            } else if !row.get_ref(2)?.as_str().is_ok_and(seal::present) {
+                unverified += 1;
             } else if matches!(row.get::<_, i32>(1)?, 0 | 2) {
                 paths.push(path.to_owned());
             }
@@ -584,6 +633,9 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     }
     if held != 0 {
         eprintln!("Holding {held} motion entries from another recording directory. Their files and index entries are unchanged. Restore the original store path to resume recovery and retention for them.");
+    }
+    if unverified != 0 {
+        eprintln!("Holding {unverified} motion entries without a content digest. Automatic recovery and expiry skip them. Indexed clips still count toward the recording budget.");
     }
     if !paths.is_empty() {
         eprintln!(
@@ -657,30 +709,43 @@ impl Retention {
         let mut held = false;
         {
             let mut query = db.prepare_cached(
-                "SELECT path,end_time FROM motion_clips WHERE state=1 AND end_time>=?1
+                "SELECT path,end_time,modified FROM motion_clips WHERE state=1 AND end_time>=?1
                  AND end_time<?2 ORDER BY end_time",
             )?;
             let mut rows = query.query((from, cutoff))?;
             while batch.len() < BATCH {
                 let Some(row) = rows.next()? else { break };
                 let path = row.get_ref(0)?.as_str()?;
-                if local_name(&store.root, path)?.is_none() {
+                let stamp = row.get_ref(2)?.as_str().unwrap_or_default();
+                if local_name(&store.root, path)?.is_none() || !seal::present(stamp) {
                     held = true;
                     continue;
                 }
-                batch.push((path.to_owned(), row.get::<_, f64>(1)?));
+                batch.push((path.to_owned(), row.get::<_, f64>(1)?, stamp.to_owned()));
             }
         }
         let mut removed_bytes = 0_u64;
-        for (path, end) in &batch {
-            store.check_catalog(db)?;
+        for (path, end, stamp) in &batch {
+            // The claim must be durable for crash recovery, but a trigger
+            // can make both rows agree on a newer, ineligible clip. Check
+            // eligibility after the update, before committing any authority.
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+            store.check_catalog(&tx)?;
+            let changed = tx.execute(
+                "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
+                (path, end, stamp),
+            )?;
+            let eligible: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM motion_clips
+                    WHERE path=?1 AND state=2 AND end_time=?2 AND end_time<?3 AND modified=?4)",
+                (path, end, cutoff, stamp),
+                |row| row.get(0),
+            )?;
             ensure!(
-                db.execute(
-                    "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2",
-                    (path, end)
-                )? == 1,
+                changed == 1 && eligible,
                 "Motion journal changed during expiry"
             );
+            tx.commit()?;
             let removed = match finish(db, store, path, None)? {
                 Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
                 Outcome::Published(_) => anyhow::bail!("Unexpected publication during retention"),
@@ -815,6 +880,30 @@ mod tests {
             end: f64::from(i + 1),
             triggers: Some(TriggerWindow::fixture()),
         })
+    }
+
+    #[test]
+    fn long_ids_keep_their_full_motion_binding_without_exceeding_name_max() -> Result<()> {
+        let (temp, mut cfg, store, db) = setup()?;
+        let camera = &mut cfg.camera[0];
+        camera.id = "x".repeat(215);
+        let stem = motion_stem(camera, u128::MAX);
+        let name = format!("{stem}-{}.part", u32::MAX);
+        assert!("motion-".len() + name.len() <= 255);
+        let mut segment = source(temp.path(), 0)?;
+        let path = temp.path().join(name);
+        fs::rename(&segment.path, &path)?;
+        segment.path = path;
+        save(&db, &store, camera, &segment)?;
+        let (id, source, path): (String, String, String) = db.query_one(
+            "SELECT camera,source,path FROM recordings JOIN motion_origins USING(path)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(id, camera.id);
+        assert_eq!(source, stream_identity(camera));
+        assert_eq!(fs::read(path)?, b"motion");
+        Ok(())
     }
 
     #[test]
@@ -1063,7 +1152,7 @@ mod tests {
         let (temp, cfg, store, db) = setup()?;
         let add = |db: &Connection, path: &Path, end: i32| -> Result<()> {
             db.execute(
-                "INSERT INTO motion_clips VALUES(?1,'sim',0,?2,1,1,'missing',1)",
+                "INSERT INTO motion_clips VALUES(?1,'sim',0,?2,1,1,'0-0:sha256:'||lower(hex(zeroblob(32))),1)",
                 (path.to_str().unwrap(), end),
             )?;
             Ok(())
@@ -1147,8 +1236,13 @@ mod tests {
             data: io::Cursor::new(b"motion".to_vec()),
             failures: 2,
         };
-        let copy = copy_source(dir.path(), &mut source, 6)?;
+        let (copy, stamp) = copy_source(dir.path(), &mut source, 6)?;
         assert_eq!(fs::read(copy.path())?, b"motion");
+        assert!(seal::verify(
+            copy.path(),
+            &copy.as_file().metadata()?,
+            &stamp
+        )?);
         drop(copy);
         source.failures = 20;
         assert!(copy_source(dir.path(), &mut source, 6).is_err());
@@ -1405,6 +1499,8 @@ mod tests {
                 UPDATE recordings SET camera='other';
                 UPDATE motion_clips SET camera='other'; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN DELETE FROM motion_origins; END",
+            "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_origins SET kestrel_trigger_ms=NULL; END",
+            "AFTER INSERT ON recordings BEGIN UPDATE motion_origins SET kestrel_trigger_ms=X'00000000'; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_origins SET source='other'; END",
         ] {
             let (temp, cfg, store, db) = setup()?;
@@ -1423,7 +1519,31 @@ mod tests {
             db.execute_batch("DROP TRIGGER temp.change")?;
             assert_eq!(recover(&db, &store)?, 0);
             assert_eq!(counts()?, (1, 1));
+            let marks: Vec<u8> = db.query_one(
+                "SELECT kestrel_trigger_ms FROM motion_origins", [], |r| r.get(0),
+            )?;
+            assert_eq!(marks, 500u32.to_le_bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_requires_the_original_mark_bytes() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER erase AFTER INSERT ON motion_origins
+             BEGIN UPDATE motion_origins SET kestrel_trigger_ms=NULL; END;",
+        )?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        assert_eq!(recover(&db, &store)?, 6);
+        assert_eq!(fs::read(store.media.join("motion-clip-0.part"))?, b"motion");
+        let entries: i64 = db.query_one(
+            "SELECT (SELECT COUNT(*) FROM recordings) + (SELECT COUNT(*) FROM motion_clips)
+              + (SELECT COUNT(*) FROM motion_origins)",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(entries, 0);
         Ok(())
     }
 
@@ -1456,6 +1576,68 @@ mod tests {
             },
         )?;
         assert_eq!(counts, (1, 1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_cannot_commit_a_changed_claim() -> Result<()> {
+        for edit in [
+            "UPDATE motion_clips SET end_time=20; UPDATE recordings SET end_time=20;",
+            "UPDATE motion_clips SET state=1;",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER change AFTER UPDATE OF state ON motion_clips
+                 WHEN NEW.state=2 BEGIN {edit} END;"
+            ))?;
+            assert!(expire(&db, &store, 10.).is_err());
+            assert_eq!(recover(&db, &store)?, 0);
+            assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+            let row: (i64, f64) = db.query_one(
+                "SELECT state,end_time FROM motion_clips JOIN recordings USING(path,end_time)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row, (1, 1.));
+            db.execute_batch("DROP TRIGGER temp.change")?;
+            assert_eq!(expire(&db, &store, 10.)?, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recreated_journal_rows_roll_back_to_a_replayable_expiry() -> Result<()> {
+        for restore in [
+            "INSERT INTO motion_clips VALUES(OLD.path,OLD.camera,OLD.start_time,OLD.end_time,
+                OLD.bytes,OLD.inode,OLD.modified,1);",
+            "INSERT INTO motion_origins(path,source) VALUES(OLD.path,'replacement');",
+            "INSERT INTO recordings VALUES(OLD.camera,OLD.path,OLD.start_time,OLD.end_time,OLD.bytes);",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER restore AFTER DELETE ON motion_clips BEGIN {restore} END;"
+            ))?;
+            assert!(expire(&db, &store, 10.).is_err());
+            assert!(!store.media.join("motion-clip-0.mp4").exists());
+            let row: (i64, String) = db.query_one(
+                "SELECT state,source FROM motion_clips JOIN recordings USING(path)
+                    JOIN motion_origins USING(path)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row, (2, stream_identity(&cfg.camera[0])));
+            db.execute_batch("DROP TRIGGER temp.restore")?;
+            assert_eq!(recover(&db, &store)?, 0);
+            let entries: i64 = db.query_one(
+                "SELECT (SELECT COUNT(*) FROM recordings) + (SELECT COUNT(*) FROM motion_clips)
+                  + (SELECT COUNT(*) FROM motion_origins)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(entries, 0);
+        }
         Ok(())
     }
 
@@ -1578,7 +1760,7 @@ mod tests {
             let path = store.root.join(format!("motion-{end}.mp4"));
             db.execute(
                 "INSERT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
-                 VALUES(?1,'sample',0,?2,1,1,'missing',1)",
+                 VALUES(?1,'sample',0,?2,1,1,'0-0:sha256:'||lower(hex(zeroblob(32))),1)",
                 (path.to_str().unwrap(), end),
             )?;
         }
@@ -1724,6 +1906,81 @@ mod tests {
         assert!(prepare(&db, &cfg, &store, 1024).is_err());
         assert_eq!(other.path().read_dir()?.count(), 0);
         assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_preserves_same_metadata_edits_before_and_after_a_private_move() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        let public = store.media.join("motion-clip-0.mp4");
+        let private = store.media.join(RETIRING);
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let moved = private.join("motion-clip-1.mp4");
+        db.execute("UPDATE motion_clips SET state=2 WHERE start_time=1", [])?;
+        fs::rename(store.media.join("motion-clip-1.mp4"), &moved)?;
+        for path in [&public, &moved] {
+            let time = path.metadata()?.modified()?;
+            fs::write(path, b"edited")?;
+            fs::File::open(path)?.set_modified(time)?;
+        }
+        recover(&db, &store)?;
+        assert_eq!(expire(&db, &store, 10.)?, 2);
+        recover(&db, &store)?;
+        assert_eq!(fs::read(public)?, b"edited");
+        assert_eq!(fs::read(moved)?, b"edited");
+        assert!(!store.media.join("motion-clip-2.mp4").exists());
+        let counts: (i64, i64) = db.query_one(
+            "SELECT COUNT(*), (SELECT COUNT(*) FROM recordings) FROM motion_disputes",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(counts, (2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_journal_rows_stay_in_place_and_do_not_block_new_retention() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        let clip = |i| store.media.join(format!("motion-clip-{i}.mp4"));
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        // Simulate the pre-digest writer at each possible interruption point.
+        fs::rename(clip(0), clip(0).with_extension("part"))?;
+        db.execute_batch(
+            "DELETE FROM recordings WHERE start_time=0;
+             UPDATE motion_clips SET state=CAST(start_time AS INTEGER),
+                modified=substr(modified,1,instr(modified,':')-1);",
+        )?;
+        // More than a full batch of legacy rows must not hide a verified clip.
+        for i in 3..40 {
+            let path = clip(i);
+            db.execute(
+                "INSERT INTO motion_clips VALUES(?1,'legacy',0,5,1,1,'0-0',1)",
+                [path.to_str().unwrap()],
+            )?;
+        }
+        save(&db, &store, &cfg.camera[0], &source(temp.path(), 40)?)?;
+        let mut sweep = Retention::default();
+        for expected in [1, 0] {
+            assert_eq!(prepare(&db, &cfg, &store, 100)?, 94);
+            let batch = sweep.expire(&db, &store, 100.)?;
+            assert_eq!(batch.processed, expected);
+            assert_eq!(fs::read(clip(0).with_extension("part"))?, b"motion");
+            assert_eq!(fs::read(clip(1))?, b"motion");
+            assert_eq!(fs::read(clip(2))?, b"motion");
+            assert!(!clip(40).exists());
+            let counts: (i64, i64, i64) = db.query_one(
+                "SELECT COUNT(*), (SELECT COUNT(*) FROM recordings),
+                    (SELECT count(*) FROM motion_origins) FROM motion_clips",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(counts, (40, 2, 3));
+        }
         Ok(())
     }
 

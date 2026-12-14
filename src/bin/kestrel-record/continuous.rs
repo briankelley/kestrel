@@ -1,7 +1,7 @@
 //! Close a continuous fragment on the storage worker. Only an explicit,
 //! synced intent allows restart to finish a rename or publish a recording.
 //! Unknown .part and .mp4 files are never discovered by scanning filenames.
-use super::{events, Store};
+use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::mp4;
 use nix::{fcntl::OFlag, unistd::Uid};
@@ -78,6 +78,7 @@ fn target(store: &Store, path: &str, camera: &str) -> Option<PathBuf> {
     .then(|| store.media.join(name))
 }
 
+#[derive(PartialEq)]
 struct Identity {
     bytes: u64,
     inode: u64,
@@ -95,7 +96,7 @@ impl Identity {
             && file.ino() == self.inode
             && file.len() == self.bytes
             && self.bytes != 0
-            && events::modified(file) == self.modified
+            && seal::same_time(file, &self.modified)
     }
 }
 
@@ -124,10 +125,17 @@ impl Stage {
             .open(part)?;
         let info = file.metadata()?;
         let parent = store.media.metadata()?;
+        ensure!(
+            info.is_file()
+                && info.uid() == Uid::effective().as_raw()
+                && info.nlink() == 1
+                && info.dev() == parent.dev(),
+            "Invalid continuous fragment"
+        );
         let identity = Identity {
             bytes: info.len(),
             inode: info.ino(),
-            modified: events::modified(&info),
+            modified: seal::create(&file, &info)?,
             directory: parent.ino(),
         };
         ensure!(
@@ -204,7 +212,7 @@ impl Stage {
     pub fn publish(self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<u64> {
         self.journal(db, store, start, end)?;
         ensure!(
-            finish(db, store, &self.path)?,
+            finish(db, store, &self.path, Some(&self.identity))?,
             "Continuous publication conflict. Preserving files and journal"
         );
         Ok(self.identity.bytes)
@@ -220,7 +228,7 @@ fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
 
 // A conflict is held in the pending table for inspection. Do not silently
 // promote a replacement, remove its predecessor, or block other replays.
-fn finish(db: &Connection, store: &Store, path: &str) -> Result<bool> {
+fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -> Result<bool> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
     let pending = tx
@@ -263,11 +271,19 @@ fn finish(db: &Connection, store: &Store, path: &str) -> Result<bool> {
     let Some(target) = target(store, path, &camera) else {
         return Ok(false);
     };
+    if !seal::present(&identity.modified) || live.is_some_and(|expected| expected != &identity) {
+        return Ok(false);
+    }
     let stage = target.with_extension("part");
     let directory = File::open(&store.media)?;
     let parent = directory.metadata()?;
     match (inspect(&stage)?, inspect(&target)?) {
         (Some(file), None) if identity.matches(&file, &parent) => {
+            // The live worker just hashed the open stage. On restart,
+            // check it before moving it out of the staging namespace.
+            if live.is_none() && !seal::verify(&stage, &file, &identity.modified)? {
+                return Ok(false);
+            }
             store.check_catalog(&tx)?;
             if !events::move_exclusive(&stage, &target)? {
                 return Ok(false);
@@ -278,11 +294,16 @@ fn finish(db: &Connection, store: &Store, path: &str) -> Result<bool> {
     }
     directory.sync_all()?;
     store.check_catalog(&tx)?;
+    let Some(file) = inspect(&target)? else {
+        return Ok(false);
+    };
     if inspect(&stage)?.is_some()
-        || !inspect(&target)?.is_some_and(|m| identity.matches(&m, &parent))
+        || !identity.matches(&file, &parent)
+        || !seal::verify(&target, &file, &identity.modified)?
     {
         return Ok(false);
     }
+    store.check_catalog(&tx)?;
     let inserted = tx.execute(
         "INSERT INTO main.recordings(camera,path,start_time,end_time,bytes)
          SELECT camera,path,start_time,end_time,bytes FROM main.kestrel_continuous_pending
@@ -329,7 +350,7 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<()> {
             held += 1;
             continue;
         };
-        if !finish(db, store, &path)? {
+        if !finish(db, store, &path, None)? {
             held += 1;
         }
     }
@@ -490,6 +511,36 @@ mod tests {
         assert_eq!(fs::read(ready)?, b"clip");
         for i in 0..bad.len() {
             assert_eq!(fs::read(part(&store, i as u32))?, b"clip");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_holds_same_metadata_edits_and_unsigned_continuous_intents() -> Result<()> {
+        let (_tmp, _cfg, store, db) = setup()?;
+        let (stage, missing) = claim(&db, &store, 0)?;
+        let (part, target) = claim(&db, &store, 1)?;
+        fs::rename(part, &target)?;
+        for path in [&stage, &target] {
+            let timestamp = path.metadata()?.modified()?;
+            fs::write(path, b"edit")?;
+            File::open(path)?.set_modified(timestamp)?;
+        }
+        let (old, _) = claim(&db, &store, 2)?;
+        db.execute(
+            "UPDATE kestrel_continuous_pending
+                    SET modified=substr(modified,1,instr(modified,':')-1) WHERE start_time=30.25",
+            [],
+        )?;
+        let (_, good) = claim(&db, &store, 3)?;
+        for _ in 0..2 {
+            recover(&db, &store)?;
+            assert_eq!(counts(&db)?, (1, 3));
+            assert_eq!(fs::read(&stage)?, b"edit");
+            assert!(!missing.exists());
+            assert_eq!(fs::read(&target)?, b"edit");
+            assert_eq!(fs::read(&old)?, b"clip");
+            assert_eq!(fs::read(&good)?, b"clip");
         }
         Ok(())
     }

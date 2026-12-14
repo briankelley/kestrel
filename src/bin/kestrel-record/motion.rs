@@ -195,6 +195,15 @@ impl Detector {
             self.reset_comparisons();
             return;
         }
+        // A loss-free pause need not carry DISCONT or GAP. Allow one
+        // second of sampling jitter beyond the negotiated frame period.
+        // Use running time so a decoder burst cannot hide a stream break.
+        let period = self.interval.unwrap_or(Duration::from_secs(2));
+        if self.analyzed_through.is_some_and(|last| {
+            time < last || time.saturating_sub(last) > period + Duration::from_secs(1)
+        }) {
+            self.reset_comparisons();
+        }
         self.last_frame = Some(Instant::now());
         self.analyzed_through = Some(time);
         if self.previous.is_empty() {
@@ -671,6 +680,7 @@ mod tests {
     #[test]
     fn expiring_the_preview_does_not_interrupt_slow_camera_detection() {
         let motion = synthetic();
+        motion.detector.lock().unwrap().interval = Some(secs(3.));
         for (i, value) in [0, 255, 0, 255].into_iter().enumerate() {
             let mut detector = motion.detector.lock().unwrap();
             detector.observe(&[value; PIXELS], secs(i as f64 * 3.));
@@ -1267,16 +1277,23 @@ mod tests {
         assert!(motion.sample().is_none());
         frame(9, 0, clean);
         assert!(motion.sample().is_some());
-        frame(10, 255, gst::BufferFlags::GAP);
+        // Four seconds of silence, with no discontinuity or gap marker.
+        frame(13, 255, clean);
+        assert_eq!(motion.detector.lock().unwrap().comparisons, 0);
+        frame(14, 0, clean);
+        assert!(motion.sample().is_none());
+        frame(15, 255, clean);
+        assert!(motion.sample().is_some());
+        frame(16, 0, gst::BufferFlags::GAP);
         assert!(motion.sample().is_none());
         pipe.set_state(gst::State::Null).unwrap();
         assert_eq!(
             motion.detector.lock().unwrap().analyzed_through,
-            Some(secs(9.))
+            Some(secs(15.))
         );
         assert_eq!(
             motion.detector.lock().unwrap().hits,
-            [secs(2.), secs(5.), secs(9.)]
+            [secs(2.), secs(5.), secs(9.), secs(15.)]
         );
     }
 
@@ -1323,6 +1340,7 @@ mod tests {
         d.observe(&frame, secs(2.));
         d.observe(&frame, secs(3.));
         assert!(d.hits.is_empty());
+        d.observe(&frame, secs(18.));
         frame[100..170].fill(230);
         d.observe(&frame, secs(19.));
         frame[100..170].fill(110);
