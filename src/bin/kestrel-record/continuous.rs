@@ -222,6 +222,45 @@ impl Stage {
     }
 }
 
+// State 3 is a terminal dispute, not an in-flight retirement. A user may
+// protect a restored original without granting permission to expire it.
+pub(super) fn restored(tx: &Transaction<'_>, store: &Store, id: i64) -> Result<bool> {
+    let mut stmt = tx.prepare(
+        "SELECT c.path,c.camera,c.bytes,c.inode,c.modified,c.directory_inode,
+       c.camera=r.camera AND c.start_time=r.start_time AND c.end_time=r.end_time AND c.bytes=r.bytes
+       FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
+       JOIN main.kestrel_continuous_clips c ON c.path=r.path
+       WHERE b.id=?1 AND c.state=3 AND r.end_time>b.start_time AND r.start_time<b.end_time",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(6)? {
+            return Ok(false);
+        }
+        let Some(file) = target(store, &row.get::<_, String>(0)?, &row.get::<_, String>(1)?) else {
+            return Ok(false);
+        };
+        let identity = Identity {
+            bytes: row.get(2)?,
+            inode: row.get(3)?,
+            modified: row.get(4)?,
+            directory: row.get(5)?,
+        };
+        store.check_catalog(tx)?;
+        let Some(info) = inspect(&file)? else {
+            return Ok(false);
+        };
+        if !identity.matches(&info, &store.media.metadata()?)
+            || !seal::present(&identity.modified)
+            || !seal::verify(&file, &info, &identity.modified)?
+        {
+            return Ok(false);
+        }
+        store.check_catalog(tx)?;
+    }
+    Ok(true)
+}
+
 fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -319,14 +358,25 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -
         [path],
     )?;
     ensure!(deleted == 1, "Continuous journal deletion suppressed");
-    super::desk::protect(&tx, Some(path))?;
     expiry::register(&tx, path, &camera, start, end, &identity)?;
+    super::desk::protect(&tx, Some(path))?;
     // A trigger can silently change the row after a successful INSERT.
     let published: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1 AND camera=?2
-            AND start_time=?3 AND end_time=?4 AND bytes=?5)
+        "SELECT EXISTS(SELECT 1 FROM main.recordings r JOIN main.kestrel_continuous_clips c
+            USING(path,camera,start_time,end_time,bytes)
+            WHERE r.path=?1 AND r.camera=?2 AND r.start_time=?3 AND r.end_time=?4 AND r.bytes=?5
+            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=1)
          AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)",
-        (path, camera, start, end, identity.bytes),
+        (
+            path,
+            camera,
+            start,
+            end,
+            identity.bytes,
+            identity.inode,
+            &identity.modified,
+            identity.directory,
+        ),
         |row| row.get(0),
     )?;
     ensure!(published, "Continuous index changed during publication");
@@ -408,6 +458,57 @@ mod tests {
     }
 
     #[test]
+    fn registration_cannot_leave_a_protected_clip_without_a_pin() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        crate::desk::tables(&db)?;
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
+            [CAMERA],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER unpin AFTER INSERT ON kestrel_continuous_clips
+            BEGIN DELETE FROM kestrel_protected WHERE path=NEW.path; END",
+        )?;
+        let (_, file) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
+                .get::<_, usize>(0))?,
+            1
+        );
+        assert_eq!(expire(&db, &store, CAMERA, 100.)?.processed, 0);
+        assert_eq!(fs::read(file)?, b"clip");
+        Ok(())
+    }
+
+    #[test]
+    fn pin_trigger_cannot_damage_the_retention_claim() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        crate::desk::tables(&db)?;
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
+            [CAMERA],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER damage AFTER INSERT ON kestrel_protected
+             BEGIN UPDATE kestrel_continuous_clips SET inode=0 WHERE path=NEW.path; END",
+        )?;
+        let (_, file) = claim(&db, &store, 0)?;
+        assert!(recover(&db, &store).is_err());
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(&file)?, b"clip");
+        db.execute_batch("DROP TRIGGER damage")?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(expire(&db, &store, CAMERA, 100.)?.processed, 0);
+        assert_eq!(fs::read(file)?, b"clip");
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_continuous_publication_replays_in_either_mode_without_claiming_legacy_files(
     ) -> Result<()> {
         for motion_only in [false, true] {
@@ -466,6 +567,154 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_expiry_claims_do_not_hide_independent_clips() -> Result<()> {
+        for state in [1, 2] {
+            let (_temp, cfg, store, db) = setup()?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            let (_, blob) = claim(&db, &store, 0)?;
+            let (_, invalid_text) = claim(&db, &store, 1)?;
+            let (_, invalid_inode) = claim(&db, &store, 2)?;
+            let (_, valid) = claim(&db, &store, 3)?;
+            recover(&db, &store)?;
+            db.execute("UPDATE kestrel_continuous_clips SET state=?1", [state])?;
+            db.execute_batch(
+                "UPDATE kestrel_continuous_clips SET modified=x'00' WHERE start_time<20;
+                 UPDATE kestrel_continuous_clips SET modified=CAST(x'ff' AS TEXT) WHERE start_time BETWEEN 20 AND 30;
+                 UPDATE kestrel_continuous_clips SET inode=-1 WHERE start_time BETWEEN 30 AND 40;")?;
+            if state == 1 {
+                let batch = expire(&db, &store, CAMERA, 100.)?;
+                assert_eq!((batch.processed, batch.removed_bytes), (1, 4));
+            } else {
+                events::prepare(&db, &cfg, &store, 100)?;
+            }
+            assert!(!valid.exists());
+            for file in [blob, invalid_text, invalid_inode] {
+                assert_eq!(fs::read(file)?, b"clip");
+            }
+            assert_eq!(counts(&db)?, (3, 0));
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM kestrel_continuous_clips WHERE state=?1",
+                    [state],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                3
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_expiry_claim_is_held_before_and_after_the_move() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // A process with DAC override can still read mode 000 files.
+        if Uid::effective().is_root() {
+            return Ok(());
+        }
+        for moved in [false, true] {
+            let (_temp, cfg, store, db) = setup()?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            let (_, first) = claim(&db, &store, 0)?;
+            let (_, second) = claim(&db, &store, 1)?;
+            recover(&db, &store)?;
+            db.execute("UPDATE kestrel_continuous_clips SET state=2", [])?;
+            let unreadable = if moved {
+                let retired = store.media.join(".kestrel-expiring");
+                fs::DirBuilder::new().mode(0o700).create(&retired)?;
+                let held = retired.join(first.file_name().unwrap());
+                fs::rename(&first, &held)?;
+                held
+            } else {
+                first
+            };
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+            assert_eq!(
+                File::open(&unreadable).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            events::prepare(&db, &cfg, &store, 100)?;
+            assert!(!second.exists());
+            assert_eq!(counts(&db)?, (1, 0));
+            assert_eq!(
+                db.query_row("SELECT state FROM kestrel_continuous_clips", [], |r| r
+                    .get::<_, u8>(0))?,
+                2
+            );
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))?;
+            assert_eq!(fs::read(&unreadable)?, b"clip");
+            events::prepare(&db, &cfg, &store, 100)?;
+            assert!(!unreadable.exists());
+            assert_eq!(counts(&db)?, (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_does_not_hide_database_or_directory_failures() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, file) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER block BEFORE UPDATE OF state ON kestrel_continuous_clips
+             BEGIN SELECT RAISE(ABORT, 'blocked claim'); END;",
+        )?;
+        assert!(expire(&db, &store, CAMERA, 60.).is_err());
+        db.execute_batch("DROP TRIGGER temp.block; UPDATE kestrel_continuous_clips SET state=2;")?;
+        fs::write(store.media.join(".kestrel-expiring"), b"not a directory")?;
+        assert!(events::prepare(&db, &cfg, &store, 100).is_err());
+        assert_eq!(fs::read(file)?, b"clip");
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_skips_a_former_store_without_scanning_its_backlog() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let (_temp, cfg, store, mut db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, current) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        // Include moved directories with the original inode, as well as a
+        // rebuilt directory at the current path with another inode.
+        db.execute(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<8192)
+             INSERT INTO kestrel_continuous_clips
+             SELECT printf('%s/continuous-%s-0-%08d.mp4',CASE n%2 WHEN 0 THEN '/former' ELSE ?1 END,camera,n),
+                camera,1.,2.,bytes,inode,modified,directory_inode+n%2,1
+             FROM ids CROSS JOIN kestrel_continuous_clips WHERE start_time>10",
+            [store.root.to_str().unwrap()])?;
+        db.execute("INSERT INTO recordings SELECT camera,path,start_time,end_time,bytes FROM kestrel_continuous_clips WHERE start_time=1",[])?;
+        // Existing stores can retain the older, unscoped expiry index.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS kestrel_continuous_by_camera
+             ON kestrel_continuous_clips(camera,state,end_time);
+             ANALYZE;",
+        )?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let work = count.clone();
+        db.progress_handler(
+            1,
+            Some(move || {
+                work.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )?;
+        let batch = expire(&db, &store, CAMERA, 100.)?;
+        assert_eq!((batch.processed, batch.removed_bytes), (1, 4));
+        assert_eq!(expire(&db, &store, CAMERA, 100.)?.processed, 0);
+        db.progress_handler(0, None::<fn() -> bool>)?;
+        let calls = count.load(Ordering::Relaxed);
+        assert!(calls < 10_000, "two sweeps took {calls} SQLite steps");
+        assert!(!current.exists());
+        assert_eq!(counts(&db)?, (8192, 0));
         Ok(())
     }
 

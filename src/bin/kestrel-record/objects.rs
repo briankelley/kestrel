@@ -13,7 +13,10 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Weak,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -103,6 +106,13 @@ fn frame(clip: &File, ms: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Only the current camera policy owns a strong reference. Revoking it
+// cancels pending samples without blocking the writer on FFmpeg or CUDA.
+struct Policy {
+    source: String,
+    threshold: u8,
+}
+
 struct Job {
     path: String,
     camera: String,
@@ -110,17 +120,23 @@ struct Job {
     frames: Vec<u32>,
     clip: File,
     threshold: u8,
-    generation: u64,
+    policy: Weak<Policy>,
 }
 impl Job {
+    fn active(&self) -> bool {
+        self.policy.strong_count() != 0
+    }
+
     fn analyze(&self, worker: &mut Worker) -> Result<[u8; 3]> {
         let mut best = [0; 3];
         let mut sampled = false;
         for &ms in &self.frames {
+            ensure!(self.active(), "Analysis cancelled");
             // A container may end just before its reported final mark.
             let Ok(rgb) = frame(&self.clip, ms) else {
                 continue;
             };
+            ensure!(self.active(), "Analysis cancelled");
             worker.pipe.write_all(&rgb)?;
             let mut score = [0; 3];
             worker.pipe.read_exact(&mut score)?;
@@ -176,10 +192,18 @@ impl Queue {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    if !job.active() {
+                        continue;
+                    }
                     if worker.is_none() && Instant::now() >= retry {
                         worker = service.start().ok();
                     }
                     let scores = worker.as_mut().and_then(|w| job.analyze(w).ok());
+                    if !job.active() {
+                        // Finishing an in-flight frame for a revoked job is
+                        // neither a label nor a reason to pause other cameras.
+                        continue;
+                    }
                     if scores.is_none() && Instant::now() >= retry {
                         worker = None;
                         retry = Instant::now() + Duration::from_secs(20);
@@ -194,8 +218,7 @@ impl Queue {
 }
 
 pub(super) struct Objects {
-    enabled: HashMap<String, u8>,
-    generation: u64,
+    enabled: HashMap<String, Arc<Policy>>,
     queue: Option<Queue>,
 }
 
@@ -204,7 +227,6 @@ impl Objects {
         let mut s = Self {
             enabled: HashMap::new(),
             queue: None,
-            generation: 0,
         };
         s.reload(db, cfg);
         s
@@ -215,15 +237,23 @@ impl Objects {
     }
 
     pub fn reload(&mut self, db: &Connection, cfg: &Config) {
-        self.enabled.clear();
-        self.generation = self.generation.wrapping_add(1);
-        for cam in &cfg.camera {
-            let threshold=db.query_row("SELECT threshold FROM kestrel_classifiers WHERE camera=?1 AND source=?2 AND threshold BETWEEN 10 AND 99",
-                (&cam.id,stream_identity(cam)),|r|r.get::<_,u8>(0));
-            if let Ok(threshold) = threshold {
-                self.enabled.insert(cam.id.clone(), threshold);
+        let mut previous = std::mem::take(&mut self.enabled);
+        for cam in cfg.camera.iter().filter(|cam| cfg.is_motion(&cam.id)) {
+            let source = stream_identity(cam);
+            if let Ok(threshold) = db.query_row(
+                "SELECT threshold FROM kestrel_classifiers
+                 WHERE camera=?1 AND source=?2 AND threshold BETWEEN 10 AND 99",
+                (&cam.id, &source),
+                |r| r.get::<_, u8>(0),
+            ) {
+                let policy = previous
+                    .remove(&cam.id)
+                    .filter(|p| p.threshold == threshold && p.source == source)
+                    .unwrap_or_else(|| Arc::new(Policy { source, threshold }));
+                self.enabled.insert(cam.id.clone(), policy);
             }
         }
+        drop(previous);
         if self.enabled.is_empty() {
             self.queue = None;
         }
@@ -237,7 +267,7 @@ impl Objects {
         segment: &Segment,
         file: File,
     ) {
-        let Some(&threshold) = self.enabled.get(&camera.id) else {
+        let Some(policy) = self.enabled.get(&camera.id) else {
             return;
         };
         let send = || -> Result<()> {
@@ -276,8 +306,8 @@ impl Objects {
                     frames: samples(&packed),
                     clip: file,
                     camera: camera.id.clone(),
-                    threshold,
-                    generation: self.generation,
+                    threshold: policy.threshold,
+                    policy: Arc::downgrade(policy),
                 })
                 .map_err(|_| anyhow::anyhow!("GPU queue full"))?;
             Ok(())
@@ -290,7 +320,7 @@ impl Objects {
     pub fn receive(&mut self, db: &Connection, store: &Store, cfg: &Config) {
         let Some(queue) = &self.queue else { return };
         while let Ok((job, score)) = queue.rx.try_recv() {
-            if job.generation != self.generation || store.verify_catalog(cfg, db).is_err() {
+            if !job.active() || store.verify_catalog(cfg, db).is_err() {
                 continue;
             }
             let status = if let Some([person, vehicle, animal]) = score {
@@ -317,6 +347,67 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn revocation_stops_queued_work_only_for_the_edited_stream() -> Result<()> {
+        let mut cfg = Config::parse(
+            "motion_only=true
+            [[camera]]
+            id='a'
+            name='One'
+            url='rtsp://127.0.0.1/a'
+            codec='h264'
+            [[camera]]
+            id='b'
+            name='Two'
+            url='rtsp://127.0.0.1/b'
+            codec='h265'",
+        )?;
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time);",
+        )?;
+        super::super::desk::tables(&db)?;
+        for c in &cfg.camera {
+            db.execute(
+                "INSERT INTO kestrel_classifiers(camera,source,threshold) VALUES(?1,?2,50)",
+                (&c.id, stream_identity(c)),
+            )?;
+        }
+        let mut objects = Objects::new(&db, &cfg);
+        let queued = |id: &str| -> Result<Job> {
+            let policy = &objects.enabled[id];
+            Ok(Job {
+                camera: id.to_owned(),
+                path: String::new(),
+                stamp: String::new(),
+                clip: tempfile::tempfile()?,
+                frames: vec![0],
+                policy: Arc::downgrade(policy),
+                threshold: policy.threshold,
+            })
+        };
+        let first = queued("a")?;
+        let second = queued("b")?;
+        db.execute("DELETE FROM kestrel_classifiers WHERE camera='a'", [])?;
+        objects.reload(&db, &cfg);
+        assert!(!first.active() && second.active());
+        db.execute(
+            "INSERT INTO kestrel_classifiers(camera,source,threshold) VALUES('a',?1,50)",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        objects.reload(&db, &cfg);
+        assert!(!first.active() && second.active());
+        db.execute(
+            "UPDATE kestrel_classifiers SET threshold=65 WHERE camera='b'",
+            [],
+        )?;
+        objects.reload(&db, &cfg);
+        assert!(!second.active());
+        cfg.camera[0].url.push('2');
+        objects.reload(&db, &cfg);
+        assert!(!objects.enabled.contains_key("a"));
+        Ok(())
+    }
     #[test]
     fn choose_up_to_three_distinct_trigger_frames() {
         let bytes = |a: &[u32]| a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();

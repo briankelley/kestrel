@@ -3,15 +3,22 @@
 use super::{
     events, inspect, seal, target, Connection, Identity, Store, Transaction, TransactionBehavior,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::OptionalExtension;
-use std::{os::unix::fs::MetadataExt, path::Path};
+use std::{cell::Cell, io, os::unix::fs::MetadataExt, path::Path};
 
 const TABLE: &str = "CREATE TABLE kestrel_continuous_clips(
     path TEXT NOT NULL PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
     end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
     modified TEXT NOT NULL, directory_inode INTEGER NOT NULL,
     state INTEGER NOT NULL CHECK(state IN (1,2,3)))";
+
+// Strip the continuous filename alphabet, stopping at the last slash.
+// Index both parent path and inode. A directory can move without changing
+// its inode or be rebuilt under the same absolute name.
+// This is a scan optimization only. target() still validates the full path.
+const PARENT: &str =
+    "rtrim(path,'._-~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')";
 
 fn init(db: &Connection) -> Result<()> {
     let table = db
@@ -29,10 +36,10 @@ fn init(db: &Connection) -> Result<()> {
             "Unexpected continuous retention journal. Preserving recordings."
         ),
     }
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS kestrel_continuous_by_camera
-        ON kestrel_continuous_clips(camera,state,end_time);",
-    )?;
+    db.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS kestrel_continuous_store_expiry
+        ON kestrel_continuous_clips(camera,state,directory_inode,{PARENT},end_time);"
+    ))?;
     Ok(())
 }
 
@@ -86,7 +93,23 @@ struct Claim {
 }
 
 impl Claim {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Self>> {
+        use rusqlite::Error;
+        // This non-STRICT journal may contain malformed values. Hold only
+        // row-local conversion failures. Never swallow SQLite or I/O errors.
+        match Self::decode(row) {
+            Ok(claim) => Ok(Some(claim)),
+            Err(
+                Error::InvalidColumnType(..)
+                | Error::IntegralValueOutOfRange(..)
+                | Error::Utf8Error(..)
+                | Error::FromSqlConversionFailure(..),
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             path: row.get(0)?,
             camera: row.get(1)?,
@@ -168,21 +191,34 @@ impl Claim {
             return Ok(false);
         }
         let parent = store.media.metadata()?;
+        let inaccessible = Cell::new(false);
         let identify = |p: &Path| {
             let Some(info) = inspect(p)? else {
                 return Ok(Missing);
             };
-            Ok(
-                if self.identity.matches(&info, &parent)
-                    && seal::verify(p, &info, &self.identity.modified)?
+            if !self.identity.matches(&info, &parent) {
+                return Ok(Changed);
+            }
+            match seal::verify(p, &info, &self.identity.modified) {
+                Ok(true) => Ok(Owned),
+                Ok(false) => Ok(Changed),
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
                 {
-                    Owned
-                } else {
-                    Changed
-                },
-            )
+                    // Let retire restore a file it just moved, but leave the
+                    // intent replayable. Never mask directory or sync errors.
+                    inaccessible.set(true);
+                    Ok(Changed)
+                }
+                Err(error) => Err(error),
+            }
         };
         if !events::retire(&file, identify(&file)?, true, identify, verify)? {
+            if inaccessible.get() {
+                return Ok(false);
+            }
             // Preserve both the disputed file and its ownership record.
             tx.execute(
                 "UPDATE main.kestrel_continuous_clips SET state=3 WHERE path=?1 AND state=2",
@@ -225,10 +261,17 @@ pub(crate) fn recover_expiry(db: &Connection, store: &Store) -> Result<()> {
         ))?
         .query_map([], Claim::read)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut held = 0;
     for claim in claims {
-        if !claim.finish(db, store)? {
-            eprintln!("Holding a continuous expiry conflict for inspection.");
+        if let Some(claim) = claim {
+            if claim.finish(db, store)? {
+                continue;
+            }
         }
+        held += 1;
+    }
+    if held != 0 {
+        eprintln!("Holding {held} continuous expiry claim(s) for inspection.");
     }
     Ok(())
 }
@@ -241,17 +284,25 @@ pub(crate) fn expire(
 ) -> Result<events::Batch> {
     let mut batch = Vec::new();
     {
+        // A legacy camera/time index can still exist after an upgrade.
+        // Seek directly to this store even if the planner has stale statistics.
         let mut q = db.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM main.kestrel_continuous_clips c
+             INDEXED BY kestrel_continuous_store_expiry
              JOIN main.recordings USING(path,camera,start_time,end_time,bytes)
              WHERE c.camera=?1 AND c.state=1 AND c.end_time<?2
+             AND c.directory_inode=?3 AND {PARENT}=?4
              AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=c.path)
              ORDER BY c.end_time"
         ))?;
-        let mut rows = q.query((camera, cutoff))?;
+        let parent = store.root.join(""); // Include the final slash, as in PARENT.
+        let parent = parent.to_str().context("Invalid continuous path")?;
+        let mut rows = q.query((camera, cutoff, store.media.metadata()?.ino(), parent))?;
         while batch.len() < 32 {
             let Some(row) = rows.next()? else { break };
-            let claim = Claim::read(row)?;
+            let Some(claim) = Claim::read(row)? else {
+                continue;
+            };
             if claim.eligible(store)? {
                 batch.push(claim);
             }

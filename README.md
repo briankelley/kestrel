@@ -98,7 +98,7 @@ Choose **Settings → Recording → Storage and defaults** to check the recordin
 1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
 2. Choose **Motion only** or **Continuous**. For motion, you can opt into automatic deletion after 1 to 8,760 hours. The editor defaults to motion with deletion off for a new store.
 3. Choose **Check folder** to review the policy. A new location uses the detected filesystem UUID when available. An existing disk check stays in place. Without a UUID, a missing drive can send recordings to the system disk.
-4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording leaves retention off.
+4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording has no default deletion period. A per-camera override can enable one.
 
 For manual setup, set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
@@ -239,7 +239,7 @@ Motion mode requires a private runtime directory on tmpfs with enough space for 
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
-Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. The folder default expires only motion clips. A per-camera override with **Delete** enabled can expire eligible continuous recordings too. Kestrel verifies file identity and protection before deleting. Imported media, unverified continuous files and protected clips are excluded.
 
 New recordings carry a SHA-256 checksum in the recorder journal. Kestrel checks the file contents before recovery or automatic deletion, even when the filename, size and modification time all match. If a checksum is missing or differs, Kestrel holds the file for inspection. Older indexed motion clips without checksums remain playable and count toward the storage limit. Automatic retention cannot free that space. Check the recorder log for held entries and verify available storage before upgrading. Interrupted writes from an earlier version should finish on that version before upgrading.
 
@@ -259,7 +259,7 @@ Follow these steps to roll back.
 
 Use a local Linux filesystem with atomic no-overwrite renames. Leave the recorder’s private `.kestrel-expiring` directory in place. It holds files while the recorder verifies them before deletion. If a file or index entry conflicts with the journal, the recorder preserves the disputed files and reports the conflict in the `motion_disputes` table. Persistent I/O failures can still lose clips waiting in memory.
 
-This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. There is no audio recording or object classification. A viewer and recorder running together each open a connection per camera.
+This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. Audio recording is unavailable. Optional object labels require local GPU setup and start disabled. A viewer and recorder running together each open a connection per camera.
 
 ## Review a Frigate archive
 

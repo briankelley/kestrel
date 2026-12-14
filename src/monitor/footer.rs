@@ -78,6 +78,14 @@ impl Footer {
         });
         let latest = button("events", "Last motion", "Review last movement");
         for button in [&recorder, &latest] {
+            // The header action is disabled during both wall arrangement
+            // and motion-zone editing. A status refresh must not bypass it.
+            monitor
+                .borrow()
+                .button
+                .bind_property("sensitive", button, "sensitive")
+                .sync_create()
+                .build();
             class(button, "strip-action");
             button.set_can_focus(true);
             if let Some(label) = button.child().and_then(|c| c.downcast::<Label>().ok()) {
@@ -94,7 +102,11 @@ impl Footer {
         spacer(bar);
         bar.add(&fill);
         bar.add(&space);
-        let cameras = cfg.camera.iter().map(|c| c.name.clone()).collect();
+        let cameras = cfg
+            .camera
+            .iter()
+            .map(|c| crate::widgets::camera_title(cfg, c))
+            .collect();
         Self {
             recorder,
             latest,
@@ -156,9 +168,10 @@ impl Footer {
                 let detail = format!("{name} · {}", age(now - time));
                 if self.latest.label().as_deref() != Some(detail.as_str()) {
                     self.latest.set_label(&detail);
-                    self.latest.set_tooltip_text(Some(&format!(
-                        "Last motion · {camera}\nOpen this moment in Events"
-                    )));
+                }
+                let tip = format!("Last motion · {camera}\nOpen this moment in Events");
+                if self.latest.tooltip_text().as_deref() != Some(tip.as_str()) {
+                    self.latest.set_tooltip_text(Some(&tip));
                 }
             }
         }
@@ -179,8 +192,12 @@ impl Footer {
             }
             if self.fill.fraction() != ratio {
                 self.fill.set_fraction(ratio);
-                let tip = storage_text(Some(s));
+            }
+            let tip = storage_text(Some(s));
+            if self.fill.tooltip_text().as_deref() != Some(tip.as_str()) {
                 self.fill.set_tooltip_text(Some(&tip));
+            }
+            if self.space.tooltip_text().as_deref() != Some(tip.as_str()) {
                 self.space.set_tooltip_text(Some(&tip));
             }
         }

@@ -8,6 +8,9 @@ use kestrel_wall::{
     model::stream_identity,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::time::{Duration, Instant};
+
+const RETRY: Duration = Duration::from_secs(4);
 
 pub(super) fn tables(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -69,42 +72,95 @@ pub(super) fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn clips(tx: &Transaction<'_>, id: i64, protect: bool) -> Result<bool> {
-    let range = " FROM recordings r JOIN kestrel_bookmarks b ON b.camera=r.camera
+fn clips(
+    tx: &Transaction<'_>,
+    store: &Store,
+    id: i64,
+    protect: bool,
+) -> Result<Option<Vec<String>>> {
+    let range = " FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
                WHERE b.id=?1 AND r.end_time>b.start_time AND r.start_time<b.end_time";
-    let count: usize = tx.query_row(&format!("SELECT COUNT(*){range}"), [id], |r| r.get(0))?;
-    if count == 0 || count > 10000 {
-        return Ok(false);
+    let paths = tx
+        .prepare(&format!(
+            "SELECT r.path {range} ORDER BY r.path LIMIT 10001"
+        ))?
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if paths.is_empty() || paths.len() > 10000 {
+        return Ok(None);
     }
-    if protect {
-        for table in ["motion_clips", "kestrel_continuous_clips"] {
-            if tx.table_exists(Some("main"), table)? {
-                let busy: bool = tx.query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 {range} AND EXISTS(
-                        SELECT 1 FROM {table} m WHERE m.path=r.path AND m.state!=1))"
-                    ),
-                    [id],
-                    |r| r.get(0),
-                )?;
-                if busy {
-                    return Ok(false);
-                }
-            }
+    if !protect {
+        return Ok(Some(Vec::new()));
+    }
+    for (table, allowed) in [("motion_clips", "1"), ("kestrel_continuous_clips", "1,3")] {
+        if !tx.table_exists(Some("main"), table)? {
+            continue;
         }
-        let inserted = tx.execute(
+        let busy: bool = tx.query_row(
             &format!(
-                "INSERT INTO kestrel_protected(path,bookmark_id)
-                           SELECT r.path,b.id {range}"
+                "SELECT EXISTS(SELECT 1 {range} AND EXISTS(
+                    SELECT 1 FROM main.{table} m WHERE m.path=r.path
+                    AND (m.state IS NULL OR m.state NOT IN ({allowed}))))"
             ),
             [id],
+            |r| r.get(0),
         )?;
-        ensure!(inserted == count, "Could not protect all files");
+        if busy
+            || (table == "kestrel_continuous_clips" && !super::continuous::restored(tx, store, id)?)
+        {
+            return Ok(None);
+        }
     }
-    Ok(true)
+    tx.execute(
+        &format!(
+            "INSERT INTO main.kestrel_protected(path,bookmark_id)
+                  SELECT r.path,b.id {range} ON CONFLICT(path,bookmark_id) DO NOTHING"
+        ),
+        [id],
+    )?;
+    Ok(Some(paths))
 }
 
-fn edit(db: &Connection, cfg: &Config, action: Action, available: bool) -> Result<Answer> {
+// Check exact coverage after the last write. A row count cannot detect a
+// trigger replacing a pin with an unrelated path or reverting the flag.
+fn verify_pins(
+    tx: &Transaction<'_>,
+    id: i64,
+    protect: bool,
+    scope: (&str, f64, f64),
+    paths: &[String],
+) -> Result<()> {
+    let matches: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE id=?1 AND protected=?2
+               AND camera=?3 AND start_time=?4 AND end_time=?5)",
+        (id, protect, scope.0, scope.1, scope.2),
+        |r| r.get(0),
+    )?;
+    ensure!(matches, "Bookmark protection changed during edit");
+    let mut stmt =
+        tx.prepare("SELECT path FROM main.kestrel_protected WHERE bookmark_id=?1 ORDER BY path")?;
+    let mut rows = stmt.query([id])?;
+    for path in paths {
+        ensure!(
+            rows.next()?
+                .map(|row| row.get::<_, String>(0))
+                .transpose()?
+                .as_ref()
+                == Some(path),
+            "Incomplete bookmark protection"
+        );
+    }
+    ensure!(rows.next()?.is_none(), "Unexpected bookmark protection");
+    Ok(())
+}
+
+fn edit(
+    db: &Connection,
+    cfg: &Config,
+    store: &Store,
+    action: Action,
+    available: bool,
+) -> Result<Answer> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     match action {
         Action::Bookmark {
@@ -129,36 +185,51 @@ fn edit(db: &Connection, cfg: &Config, action: Action, available: bool) -> Resul
             {
                 return Ok(Answer::Invalid);
             }
-            let id:i64=tx.query_row("INSERT INTO kestrel_bookmarks(camera,title,start_time,end_time,protected) VALUES(?1,?2,?3,?4,?5) RETURNING id",
-                (&cam.id,title,start,end,protect),|r|r.get(0))?;
-            if !clips(&tx, id, protect)? {
-                return Ok(Answer::Missing);
-            }
-        }
-        Action::Protect { id, protect } => {
-            let current: Option<bool> = tx
-                .query_row(
-                    "SELECT protected FROM kestrel_bookmarks WHERE id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(old) = current else {
+            let id: i64 = tx.query_row(
+                "INSERT INTO main.kestrel_bookmarks(camera,title,start_time,end_time,protected)
+                 VALUES(?1,?2,?3,?4,?5) RETURNING id",
+                (&cam.id, title, start, end, protect),
+                |r| r.get(0),
+            )?;
+            let Some(paths) = clips(&tx, store, id, protect)? else {
                 return Ok(Answer::Missing);
             };
-            if old != protect {
-                if protect {
-                    if !clips(&tx, id, true)? {
-                        return Ok(Answer::Missing);
-                    }
-                } else {
-                    tx.execute("DELETE FROM kestrel_protected WHERE bookmark_id=?1", [id])?;
-                }
+            verify_pins(&tx, id, protect, (&cam.id, start, end), &paths)?;
+        }
+        Action::Protect { id, protect } => {
+            let current: Option<(bool, String, f64, f64)> = tx
+                .query_row(
+                    "SELECT protected,camera,start_time,end_time FROM main.kestrel_bookmarks
+                     WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((old, camera, start, end)) = current else {
+                return Ok(Answer::Missing);
+            };
+            let paths = if protect {
+                let Some(paths) = clips(&tx, store, id, true)? else {
+                    return Ok(Answer::Missing);
+                };
+                paths
+            } else {
                 tx.execute(
-                    "UPDATE kestrel_bookmarks SET protected=?1 WHERE id=?2",
-                    (protect, id),
+                    "DELETE FROM main.kestrel_protected WHERE bookmark_id=?1",
+                    [id],
                 )?;
+                Vec::new()
+            };
+            if old != protect {
+                ensure!(
+                    tx.execute(
+                        "UPDATE main.kestrel_bookmarks SET protected=?1 WHERE id=?2",
+                        (protect, id),
+                    )? == 1,
+                    "Bookmark protection update suppressed"
+                );
             }
+            verify_pins(&tx, id, protect, (&camera, start, end), &paths)?;
         }
         Action::Remove { id } => {
             // Protected footage must be explicitly released before deletion.
@@ -193,6 +264,7 @@ fn edit(db: &Connection, cfg: &Config, action: Action, available: bool) -> Resul
 pub(super) struct Control {
     pub objects: Objects,
     desk: Option<Desk>,
+    retry_at: Instant,
 }
 impl Control {
     pub fn new(db: &Connection, cfg: &Config) -> Self {
@@ -203,18 +275,31 @@ impl Control {
         Self {
             objects: Objects::new(db, cfg),
             desk,
+            retry_at: Instant::now() + RETRY,
         }
     }
 
     pub fn tick(&mut self, db: &Connection, store: &Store, cfg: &Config) -> bool {
         self.objects.receive(db, store, cfg);
+        if self.desk.is_none() && Instant::now() >= self.retry_at {
+            self.retry_at = Instant::now() + RETRY;
+            self.desk = Desk::listen(cfg).ok();
+        }
         let mut changed = false;
         if let Some(desk) = &mut self.desk {
             desk.next_edit(|action| {
                 let classifier = matches!(action, Action::Classify { .. });
                 let reply = store
                     .verify_catalog(cfg, db)
-                    .and_then(|()| edit(db, cfg, action, !classifier || self.objects.available()))
+                    .and_then(|()| {
+                        edit(
+                            db,
+                            cfg,
+                            store,
+                            action,
+                            !classifier || self.objects.available(),
+                        )
+                    })
                     .unwrap_or(Answer::Failed);
                 if reply == Answer::Saved {
                     if classifier {
@@ -232,15 +317,18 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> Result<(Connection, Config)> {
-        let cfg =
+    fn fixture() -> Result<(tempfile::TempDir, Store, Connection, Config)> {
+        let mut cfg =
             Config::parse("[[camera]]\nid='a'\nname='a'\nurl='rtsp://127.0.0.1/1'\ncodec='h264'")?;
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time);
-          INSERT INTO recordings VALUES('a1','a',1,10),('a2','a',10,20),('a3','a',20,30),('other','b',1,9);
+        let temp = tempfile::tempdir()?;
+        cfg.store = Some(temp.path().join("recordings"));
+        let store = Store::open(&cfg, false)?;
+        let db = store.open_index()?;
+        db.execute_batch("CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time,bytes);
+          INSERT INTO recordings VALUES('a1','a',1,10,4),('a2','a',10,20,4),('a3','a',20,30,4),('other','b',1,9,4);
           CREATE TABLE motion_clips(path,state);")?;
         tables(&db)?;
-        Ok((db, cfg))
+        Ok((temp, store, db, cfg))
     }
     fn pin() -> Action {
         Action::Bookmark {
@@ -253,9 +341,9 @@ mod tests {
     }
     #[test]
     fn ranges_are_half_open_and_each_bookmark_holds_its_own_files() -> Result<()> {
-        let (db, cfg) = fixture()?;
+        let (_temp, store, db, cfg) = fixture()?;
         for _ in 0..2 {
-            assert_eq!(edit(&db, &cfg, pin(), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
         }
         let count = || {
             db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| {
@@ -264,13 +352,14 @@ mod tests {
         };
         assert_eq!(count()?, 4);
         assert_eq!(
-            edit(&db, &cfg, Action::Remove { id: 1 }, false)?,
+            edit(&db, &cfg, &store, Action::Remove { id: 1 }, false)?,
             Answer::Missing
         );
         assert_eq!(
             edit(
                 &db,
                 &cfg,
+                &store,
                 Action::Protect {
                     id: 1,
                     protect: false
@@ -280,17 +369,161 @@ mod tests {
             Answer::Saved
         );
         assert_eq!(
-            edit(&db, &cfg, Action::Remove { id: 1 }, false)?,
+            edit(&db, &cfg, &store, Action::Remove { id: 1 }, false)?,
             Answer::Saved
         );
         assert_eq!(count()?, 2);
         Ok(())
     }
     #[test]
+    fn a_trigger_cannot_erase_or_replace_a_new_pin() -> Result<()> {
+        for effect in [
+            "DELETE FROM kestrel_protected WHERE path='a1'",
+            "UPDATE kestrel_protected SET path='a3' WHERE path='a1'",
+            "UPDATE kestrel_bookmarks SET protected=0",
+            "UPDATE kestrel_bookmarks SET end_time=99",
+        ] {
+            let (_temp, store, db, cfg) = fixture()?;
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER disrupt AFTER INSERT ON kestrel_protected BEGIN {effect}; END"
+            ))?;
+            assert!(edit(&db, &cfg, &store, pin(), false).is_err());
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM kestrel_bookmarks", [], |r| r
+                    .get::<_, usize>(0))?,
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suppressed_protection_changes_roll_back_the_entire_edit() -> Result<()> {
+        let cases = [
+            (
+                false,
+                "BEFORE DELETE ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END",
+            ),
+            (
+                false,
+                "BEFORE UPDATE ON kestrel_bookmarks BEGIN SELECT RAISE(IGNORE); END",
+            ),
+            (
+                true,
+                "BEFORE UPDATE ON kestrel_bookmarks BEGIN SELECT RAISE(IGNORE); END",
+            ),
+            (
+                true,
+                "AFTER INSERT ON kestrel_protected BEGIN
+                 DELETE FROM kestrel_protected WHERE path='a1' AND bookmark_id=1; END",
+            ),
+            (
+                true,
+                "AFTER UPDATE ON kestrel_bookmarks BEGIN
+                 DELETE FROM kestrel_protected WHERE path='a1' AND bookmark_id=1; END",
+            ),
+        ];
+        for (enable, trigger) in cases {
+            let (_temp, store, db, cfg) = fixture()?;
+            let toggle =
+                |protect| edit(&db, &cfg, &store, Action::Protect { id: 1, protect }, false);
+            let state = || {
+                db.query_row(
+                    "SELECT protected,
+                (SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=1),
+                (SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=2)
+                FROM kestrel_bookmarks WHERE id=1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, bool>(0)?,
+                            r.get::<_, usize>(1)?,
+                            r.get::<_, usize>(2)?,
+                        ))
+                    },
+                )
+            };
+            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+            if enable {
+                assert_eq!(toggle(false)?, Answer::Saved);
+            }
+            let initial = state()?;
+            db.execute_batch(&format!("CREATE TEMP TRIGGER disrupt {trigger}"))?;
+            assert!(toggle(enable).is_err());
+            assert_eq!(state()?, initial);
+            db.execute_batch("DROP TRIGGER disrupt")?;
+            assert_eq!(toggle(enable)?, Answer::Saved);
+            assert_eq!(state()?, (enable, if enable { 2 } else { 0 }, 2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_action_repairs_missing_or_lingering_pins() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        let toggle = |protect| edit(&db, &cfg, &store, Action::Protect { id: 1, protect }, false);
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        db.execute("DELETE FROM kestrel_protected WHERE path='a1'", [])?;
+        assert_eq!(toggle(true)?, Answer::Saved);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
+                .get::<_, usize>(0))?,
+            2
+        );
+        db.execute("UPDATE kestrel_bookmarks SET protected=0", [])?;
+        assert_eq!(toggle(false)?, Answer::Saved);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_recovers_after_a_listener_collision() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        let occupied = Desk::listen(&cfg)?;
+        let mut control = Control::new(&db, &cfg);
+        assert!(control.desk.is_none());
+        drop(occupied);
+        control.tick(&db, &store, &cfg);
+        assert!(control.desk.is_none());
+        control.retry_at = Instant::now();
+        control.tick(&db, &store, &cfg);
+        assert!(control.desk.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn only_restored_originals_can_be_protected_after_a_dispute() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        let path = store.media.join("continuous-a-1-00000001.part");
+        std::fs::write(&path, b"clip")?;
+        crate::continuous::Stage::open(&store, "a", &path)?.publish(&db, &store, 8., 9.)?;
+        let file = path.with_extension("mp4");
+        let time = file.metadata()?.modified()?;
+        db.execute("UPDATE kestrel_continuous_clips SET state=2", [])?;
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Missing);
+        db.execute("UPDATE kestrel_continuous_clips SET state=3", [])?;
+        for (bytes, answer) in [(b"swap", Answer::Missing), (b"clip", Answer::Saved)] {
+            std::fs::write(&file, bytes)?;
+            std::fs::File::open(&file)?.set_modified(time)?;
+            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, answer);
+        }
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
+                .get::<_, usize>(0))?,
+            3
+        );
+        Ok(())
+    }
+    #[test]
     fn no_partial_hold_of_retiring_clips() -> Result<()> {
-        let (db, cfg) = fixture()?;
+        let (_temp, store, db, cfg) = fixture()?;
         db.execute("INSERT INTO motion_clips VALUES('a1',2)", [])?;
-        assert_eq!(edit(&db, &cfg, pin(), false)?, Answer::Missing);
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Missing);
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM kestrel_bookmarks", [], |r| r
                 .get::<_, i32>(0))?,

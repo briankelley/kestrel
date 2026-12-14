@@ -1,6 +1,6 @@
 # Object labels on the recording computer
 
-Choose **Settings → Object labels**, select a camera that records motion, check **Classify motion on this camera** and choose **Apply**. The change takes effect on the recorder immediately. Reopen the page to check its last result. To turn it off, clear the checkbox and apply again.
+Choose **Settings → Object labels**, select a camera that records motion, check **Classify motion on this camera** and choose **Apply**. The change takes effect on the recorder immediately. Reopen the page to check its last result. To turn it off, clear the checkbox and apply again. Pending samples for that camera are discarded. A frame already being processed can finish, but its result is discarded.
 
 After the next trigger, wait for the clip to finish. In **Events**, press **F5** to refresh. The type menu offers **Person**, **Vehicle** and **Animal** when those labels are present. An event may match several types. Choose **All types** to see unlabeled motion too.
 

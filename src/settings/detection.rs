@@ -5,18 +5,43 @@ use kestrel_wall::{
     model::{Archive, Config},
 };
 
-#[derive(Clone)]
+use std::{cell::RefCell, rc::Weak};
+
+// The write belongs to the viewer, not a particular mapping of the page.
+// Reopening Settings while the recorder replies must keep Apply locked.
+#[derive(Default)]
+pub(super) struct Session {
+    applying: Cell<bool>,
+    generation: Cell<u64>,
+    current: RefCell<Weak<Panel>>,
+}
+
+impl Session {
+    fn begin_read(&self) -> Option<u64> {
+        if self.applying.get() {
+            return None;
+        }
+        let next = self.generation.get().wrapping_add(1);
+        self.generation.set(next);
+        Some(next)
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        !self.applying.get() && self.generation.get() == generation
+    }
+}
+
 pub(super) struct Panel {
     camera: ComboBoxText,
     enabled: CheckButton,
     threshold: SpinButton,
     save: Button,
     message: Label,
-    generation: Rc<Cell<u64>>,
+    session: Rc<Session>,
     config: Rc<Config>,
 }
 impl Panel {
-    pub fn new(body: &gtk::Box, cfg: Rc<Config>, selected: usize) -> Self {
+    pub fn new(body: &gtk::Box, cfg: Rc<Config>, selected: usize, session: Rc<Session>) -> Self {
         body.add(&line("Label people, vehicles and animals on the local NVIDIA GPU. Labels appear in Events after the clip is saved. Recording continues even if analysis misses an object.", "dim"));
         let camera = picker(body, &cfg, selected);
         let enabled = CheckButton::with_label("Classify motion on this camera");
@@ -45,7 +70,7 @@ impl Panel {
             threshold,
             save,
             message,
-            generation: Rc::new(Cell::new(0)),
+            session,
             config: cfg,
         }
     }
@@ -55,63 +80,77 @@ impl Panel {
             .set_sensitive(allow && self.enabled.is_active());
         self.save.set_sensitive(allow);
     }
-    fn load(&self) {
+    fn load(self: &Rc<Self>, warning: Option<&'static str>) {
+        self.editable(false);
+        let Some(generation) = self.session.begin_read() else {
+            self.camera.set_sensitive(false);
+            self.message.set_text("Applying…");
+            return;
+        };
+        self.camera.set_sensitive(true);
         let Some(i) = self.camera.active().map(|i| i as usize) else {
             return;
         };
-        let generation = self.generation.get().wrapping_add(1);
-        self.generation.set(generation);
         self.enabled.set_active(false);
         self.threshold.set_value(45.);
-        self.editable(false);
         if !self.config.is_motion(&self.config.camera[i].id) {
             self.message
                 .set_text("Choose motion recording for this camera first.");
             return;
         }
-        self.message.set_text("Checking recorder…");
+        self.message
+            .set_text(warning.unwrap_or("Checking recorder…"));
         let cfg = (*self.config).clone();
-        let ui = self.clone();
+        let ui = Rc::downgrade(self);
         desktop_io::read(
             move || Archive::motion_reader(&cfg)?.classifier(&cfg.camera[i]),
             move |result| {
-                if generation != ui.generation.get() {
+                let Some(ui) = ui.upgrade() else {
+                    return;
+                };
+                if !ui.session.accepts(generation) {
                     return;
                 }
-                match result {
+                let message = match result {
                     Ok(settings) => {
-                        if let Some(s) = settings {
+                        let status = if let Some(s) = settings {
                             ui.enabled.set_active(true);
                             ui.threshold.set_value(s.threshold.into());
                             let time = s
                                 .last_seen
                                 .and_then(|t| glib::DateTime::from_unix_local(t).ok())
                                 .and_then(|t| t.format("%b %-d, %H:%M").ok());
-                            let status = if let Some(t) = time {
+                            if let Some(t) = time {
                                 format!("{} · {t}", s.status)
                             } else {
                                 s.status
-                            };
-                            ui.message.set_text(&status);
+                            }
                         } else {
-                            ui.message
-                                .set_text("Off · No frames are sent outside this computer.");
-                        }
+                            "Off · No frames are sent outside this computer.".to_owned()
+                        };
                         ui.editable(true);
+                        status
                     }
-                    Err(_) => ui
-                        .message
-                        .set_text("Start a compatible recorder to configure analysis."),
-                }
+                    Err(_) => {
+                        "Cannot verify settings. Check the recorder and reopen Object labels."
+                            .to_owned()
+                    }
+                };
+                let message = match warning {
+                    Some(note) => format!("{note}  {message}"),
+                    None => message,
+                };
+                ui.message.set_text(&message);
             },
         );
     }
     pub fn connect(self, page: &gtk::Box) {
         let ui = Rc::new(self);
+        ui.session.current.replace(Rc::downgrade(&ui));
         let weak = Rc::downgrade(&ui);
         ui.camera.connect_changed(move |_| {
             if let Some(p) = weak.upgrade() {
-                p.load();
+                p.load(None);
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -126,9 +165,15 @@ impl Panel {
             let Some(active) = p.camera.active() else {
                 return;
             };
-            p.camera.set_sensitive(false);
-            p.editable(false);
-            p.message.set_text("Applying…");
+            if !p.save.is_sensitive() || p.session.applying.get() {
+                return;
+            }
+            if desktop_io::saving() {
+                p.message
+                    .set_text("Another change is being saved. Try again shortly.");
+                return;
+            }
+            p.threshold.update();
             let cfg = (*p.config).clone();
             let cmd = Action::Classify {
                 camera: active as usize,
@@ -137,29 +182,52 @@ impl Panel {
                     .is_active()
                     .then(|| p.threshold.value_as_int() as u8),
             };
+            let session = p.session.clone();
+            session.applying.set(true);
+            p.load(None);
             desktop_io::save(
                 move || desk::change(&cfg, &cmd),
                 move |reply| {
-                    p.camera.set_sensitive(true);
-                    p.editable(true);
-                    if matches!(reply, Ok(Answer::Saved)) {
-                        p.load();
+                    session.applying.set(false);
+                    let warning = match reply {
+                        Ok(Answer::Saved) => None,
+                        Ok(answer) => Some(answer.message()),
+                        Err(_) => Some("Recorder did not confirm the change."),
+                    };
+                    let panel = session.current.borrow().upgrade();
+                    if let Some(panel) = &panel {
+                        // A lost reply can follow a successful commit. Only
+                        // the fresh archive read may re-enable editing.
+                        panel.load(warning.filter(|_| panel.camera.active() == Some(active)));
+                    }
+                    if warning.is_none() {
                         Outcome::Saved
+                    } else if panel
+                        .is_some_and(|p| p.message.is_mapped() && p.camera.active() == Some(active))
+                    {
+                        Outcome::WarningShown
                     } else {
-                        p.message.set_text(
-                            reply
-                                .map(|r| r.message())
-                                .unwrap_or("Recorder did not confirm. Reopen settings to check."),
-                        );
-                        if p.message.is_mapped() {
-                            Outcome::WarningShown
-                        } else {
-                            Outcome::WarningUnseen
-                        }
+                        Outcome::WarningUnseen
                     }
                 },
             );
         });
-        page.connect_map(move |_| ui.load());
+        page.connect_map(move |_| ui.load(None));
     }
+}
+
+#[test]
+fn remapping_cannot_race_the_apply_or_its_followup_read() {
+    let session = Session::default();
+    let old = session.begin_read().unwrap();
+    session.applying.set(true);
+    assert!(session.begin_read().is_none());
+    assert!(!session.accepts(old));
+    session.applying.set(false);
+    let current = session.begin_read().unwrap();
+    assert!(!session.accepts(old));
+    assert!(session.accepts(current));
+    let switched = session.begin_read().unwrap();
+    assert!(!session.accepts(current));
+    assert!(session.accepts(switched));
 }

@@ -337,6 +337,11 @@ fn main() -> anyhow::Result<()> {
         Rc::new(
             move |page: &str, from_recorder: Option<(usize, Option<review::Target>)>| {
                 let show_events = page != "live";
+                // A delayed recorder action can outlive the button that
+                // opened it. Never hide an active wall edit behind review.
+                if show_events && (wall.arranging() || wall.editing()) {
+                    return;
+                }
                 test.set_visible(show_events);
                 marks.set_visible(show_events && !samples);
                 test.set_sensitive(false);
