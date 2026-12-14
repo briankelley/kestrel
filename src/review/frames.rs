@@ -389,7 +389,7 @@ impl Review {
                             Table::load(&open, clip, active)
                         })?
                     {
-                        let file = Some(open(&clips[index])?);
+                        let file = Some(crate::video::PlaybackFile::inspect(open(&clips[index])?)?);
                         return Ok(Found::Window(
                             next,
                             super::Selection {
