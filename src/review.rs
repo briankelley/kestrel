@@ -1,6 +1,6 @@
 use crate::{
     model::*,
-    video::*,
+    video::{PlaybackFile, *},
     widgets::*,
     zoom::{self, Zoom},
 };
