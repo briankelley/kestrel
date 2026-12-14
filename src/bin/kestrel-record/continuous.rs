@@ -470,6 +470,154 @@ mod tests {
     }
 
     #[test]
+    fn malformed_expiry_claims_do_not_hide_independent_clips() -> Result<()> {
+        for state in [1, 2] {
+            let (_temp, cfg, store, db) = setup()?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            let (_, blob) = claim(&db, &store, 0)?;
+            let (_, invalid_text) = claim(&db, &store, 1)?;
+            let (_, invalid_inode) = claim(&db, &store, 2)?;
+            let (_, valid) = claim(&db, &store, 3)?;
+            recover(&db, &store)?;
+            db.execute("UPDATE kestrel_continuous_clips SET state=?1", [state])?;
+            db.execute_batch(
+                "UPDATE kestrel_continuous_clips SET modified=x'00' WHERE start_time<20;
+                 UPDATE kestrel_continuous_clips SET modified=CAST(x'ff' AS TEXT) WHERE start_time BETWEEN 20 AND 30;
+                 UPDATE kestrel_continuous_clips SET inode=-1 WHERE start_time BETWEEN 30 AND 40;")?;
+            if state == 1 {
+                let batch = expire(&db, &store, CAMERA, 100.)?;
+                assert_eq!((batch.processed, batch.removed_bytes), (1, 4));
+            } else {
+                events::prepare(&db, &cfg, &store, 100)?;
+            }
+            assert!(!valid.exists());
+            for file in [blob, invalid_text, invalid_inode] {
+                assert_eq!(fs::read(file)?, b"clip");
+            }
+            assert_eq!(counts(&db)?, (3, 0));
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM kestrel_continuous_clips WHERE state=?1",
+                    [state],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                3
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_expiry_claim_is_held_before_and_after_the_move() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // A process with DAC override can still read mode 000 files.
+        if Uid::effective().is_root() {
+            return Ok(());
+        }
+        for moved in [false, true] {
+            let (_temp, cfg, store, db) = setup()?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            let (_, first) = claim(&db, &store, 0)?;
+            let (_, second) = claim(&db, &store, 1)?;
+            recover(&db, &store)?;
+            db.execute("UPDATE kestrel_continuous_clips SET state=2", [])?;
+            let unreadable = if moved {
+                let retired = store.media.join(".kestrel-expiring");
+                fs::DirBuilder::new().mode(0o700).create(&retired)?;
+                let held = retired.join(first.file_name().unwrap());
+                fs::rename(&first, &held)?;
+                held
+            } else {
+                first
+            };
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+            assert_eq!(
+                File::open(&unreadable).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            events::prepare(&db, &cfg, &store, 100)?;
+            assert!(!second.exists());
+            assert_eq!(counts(&db)?, (1, 0));
+            assert_eq!(
+                db.query_row("SELECT state FROM kestrel_continuous_clips", [], |r| r
+                    .get::<_, u8>(0))?,
+                2
+            );
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))?;
+            assert_eq!(fs::read(&unreadable)?, b"clip");
+            events::prepare(&db, &cfg, &store, 100)?;
+            assert!(!unreadable.exists());
+            assert_eq!(counts(&db)?, (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_does_not_hide_database_or_directory_failures() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, file) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER block BEFORE UPDATE OF state ON kestrel_continuous_clips
+             BEGIN SELECT RAISE(ABORT, 'blocked claim'); END;",
+        )?;
+        assert!(expire(&db, &store, CAMERA, 60.).is_err());
+        db.execute_batch("DROP TRIGGER temp.block; UPDATE kestrel_continuous_clips SET state=2;")?;
+        fs::write(store.media.join(".kestrel-expiring"), b"not a directory")?;
+        assert!(events::prepare(&db, &cfg, &store, 100).is_err());
+        assert_eq!(fs::read(file)?, b"clip");
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_skips_a_former_store_without_scanning_its_backlog() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let (_temp, cfg, store, mut db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, current) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        // Include moved directories with the original inode, as well as a
+        // rebuilt directory at the current path with another inode.
+        db.execute(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<8192)
+             INSERT INTO kestrel_continuous_clips
+             SELECT printf('%s/continuous-%s-0-%08d.mp4',CASE n%2 WHEN 0 THEN '/former' ELSE ?1 END,camera,n),
+                camera,1.,2.,bytes,inode,modified,directory_inode+n%2,1
+             FROM ids CROSS JOIN kestrel_continuous_clips WHERE start_time>10",
+            [store.root.to_str().unwrap()])?;
+        db.execute("INSERT INTO recordings SELECT camera,path,start_time,end_time,bytes FROM kestrel_continuous_clips WHERE start_time=1",[])?;
+        // Existing stores can retain the older, unscoped expiry index.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS kestrel_continuous_by_camera
+             ON kestrel_continuous_clips(camera,state,end_time);
+             ANALYZE;",
+        )?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let work = count.clone();
+        db.progress_handler(
+            1,
+            Some(move || {
+                work.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )?;
+        let batch = expire(&db, &store, CAMERA, 100.)?;
+        assert_eq!((batch.processed, batch.removed_bytes), (1, 4));
+        assert_eq!(expire(&db, &store, CAMERA, 100.)?.processed, 0);
+        db.progress_handler(0, None::<fn() -> bool>)?;
+        let calls = count.load(Ordering::Relaxed);
+        assert!(calls < 10_000, "two sweeps took {calls} SQLite steps");
+        assert!(!current.exists());
+        assert_eq!(counts(&db)?, (8192, 0));
+        Ok(())
+    }
+
+    #[test]
     fn continuous_retention_replays_only_claimed_files_even_after_a_mode_change() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let (_temp, mut cfg, store, db) = setup()?;

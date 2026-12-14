@@ -37,6 +37,7 @@ An override replaces the entire default policy for that camera. Omitting `retent
 - Age is measured from the clip's end time. The recorder processes expired clips in batches. A clip can remain longer than its configured period.
 - An override expires only media from the selected mode and camera ID. Switching capture modes leaves recordings of the other kind in place. Switching back with a deadline can make those older clips eligible immediately.
 - Continuous expiry applies only to clips published with a verified identity by this version or newer. Legacy continuous files, imported media, protected clips and disputed files are preserved. A deletion that was already committed to the recovery journal can finish at the next start.
+- A malformed continuous expiry entry or an unreadable clip is held for inspection. Other eligible clips can still expire. Restoring read permission can let a pending deletion finish on the next recorder start.
 - With any camera override present, removed camera IDs have no automatic expiry. Removing the final override restores the original global motion policy, including its handling of older motion recordings for removed cameras.
 - The storage budget still applies to the entire recorder. Protected and retained files use space. If protected recordings fill the budget, capture pauses. Bookmarks remain available so you can release protection. Capture resumes when enough eligible clips have expired and free space is verified. Allow room for the bitrate and duration of each continuous feed.
 
