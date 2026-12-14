@@ -91,37 +91,66 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct WallEdits {
+    pub labels: bool,
+    pub layout: bool,
+    pub order: bool,
+}
+
+#[derive(Default, PartialEq)]
+struct Edits {
+    wall: WallEdits,
+    alerts: Vec<String>,
+    hours: bool,
+}
+
+impl Edits {
+    fn take(wall: &Wall, monitor: Option<&Monitor>) -> Self {
+        let (alerts, hours) = monitor.map(Monitor::take_edits).unwrap_or_default();
+        Self {
+            wall: wall.edited.take(),
+            alerts,
+            hours,
+        }
+    }
+}
+
 impl ViewSettings {
     // A click made during the read wins over the corresponding saved
     // value. Other settings can still be restored independently.
-    fn preserve_changes(&mut self, before: &Self, now: &Self) {
-        if before.labels != now.labels {
+    fn preserve_changes(&mut self, before: &Self, now: &Self, edits: &Edits) {
+        if edits.wall.labels || before.labels != now.labels {
             self.labels = now.labels;
         }
-        if before.balanced != now.balanced {
+        if edits.wall.layout || before.balanced != now.balanced {
             self.balanced = now.balanced;
         }
-        if before.alerts != now.alerts {
-            self.alerts
-                .retain(|key| !before.alerts.contains(key) || now.alerts.contains(key));
+        if !edits.alerts.is_empty() || before.alerts != now.alerts {
+            self.alerts.retain(|key| {
+                now.alerts.contains(key)
+                    || (!before.alerts.contains(key) && !edits.alerts.contains(key))
+            });
             for key in &now.alerts {
-                if !before.alerts.contains(key) && !self.alerts.contains(key) {
+                if (!before.alerts.contains(key) || edits.alerts.contains(key))
+                    && !self.alerts.contains(key)
+                {
                     self.alerts.push(key.clone());
                 }
             }
         }
-        if before.alert_hours != now.alert_hours {
+        if edits.hours || before.alert_hours != now.alert_hours {
             self.alert_hours = now.alert_hours;
         }
-        if before.order != now.order {
+        if edits.wall.order || before.order != now.order {
             self.order.clone_from(&now.order);
         }
     }
 
-    fn apply(&self, wall: &Wall, monitor: Option<&Monitor>) {
+    fn apply(&self, wall: &Wall, monitor: Option<&Monitor>, edits: &Edits) {
         wall.restore_order(&self.order);
         if let Some(m) = monitor {
-            m.restore(&self.alerts, self.alert_hours);
+            m.restore(&self.alerts, (!edits.hours).then_some(self.alert_hours));
         }
         wall.restore_layout(self.balanced);
         if wall.labels.get() != self.labels {
@@ -218,6 +247,7 @@ impl Preferences {
         samples: bool,
         done: impl FnOnce(Result<Option<Self>>) + 'static,
     ) {
+        Edits::take(&wall, monitor.as_ref().map(|m| m.borrow()).as_deref());
         let before =
             ViewSettings::capture(&wall, monitor.as_ref().map(|m| m.borrow()).as_deref(), None);
         glib::MainContext::ref_thread_default().spawn_local(async move {
@@ -229,14 +259,15 @@ impl Preferences {
                     .map_err(|_| anyhow::anyhow!("Cannot open view settings"))??;
                 let status = monitor.as_ref().map(|m| m.borrow());
                 let now = ViewSettings::capture(&wall, status.as_deref(), None);
+                let edits = Edits::take(&wall, status.as_deref());
                 if let Some(mut view) = previous.clone() {
-                    view.preserve_changes(&before, &now);
-                    view.apply(&wall, status.as_deref());
+                    view.preserve_changes(&before, &now, &edits);
+                    view.apply(&wall, status.as_deref(), &edits);
                 }
                 if samples {
                     return Ok(None);
                 }
-                let last = if before == now {
+                let last = if before == now && edits == Edits::default() {
                     ViewSettings::capture(&wall, status.as_deref(), previous.as_ref())
                 } else {
                     previous.unwrap_or(before)
@@ -352,10 +383,36 @@ mod tests {
         now.order.reverse();
         let mut saved = before.clone();
         saved.balanced = !before.balanced;
-        saved.preserve_changes(&before, &now);
+        saved.preserve_changes(&before, &now, &Edits::default());
         assert_eq!(saved.labels, now.labels);
         assert_eq!(saved.order, now.order);
         assert_ne!(saved.balanced, before.balanced);
+    }
+
+    #[test]
+    fn explicit_choices_can_return_to_their_starting_value_during_restore() {
+        let before = settings();
+        let mut saved = before.clone();
+        saved.labels = !before.labels;
+        saved.balanced = !before.balanced;
+        saved.order.reverse();
+        saved.alerts = vec!["barn".into(), "porch".into()];
+        saved.alert_hours = AlertHours::from(toml::Value::String("22:00-07:00".into()));
+        let edits = Edits {
+            wall: WallEdits {
+                layout: true,
+                labels: true,
+                order: true,
+            },
+            alerts: vec!["barn".into()],
+            hours: true,
+        };
+        saved.preserve_changes(&before, &before, &edits);
+        assert_eq!(saved.alerts, ["porch"]);
+        assert_eq!(saved.labels, before.labels);
+        assert_eq!(saved.balanced, before.balanced);
+        assert_eq!(saved.order, before.order);
+        assert!(saved.alert_hours.always());
     }
 
     #[test]
@@ -366,9 +423,9 @@ mod tests {
         now.alerts = vec!["gate".into()];
         let mut saved = before.clone();
         saved.alerts.push("barn".into());
-        saved.preserve_changes(&before, &now);
+        saved.preserve_changes(&before, &now, &Edits::default());
         assert_eq!(saved.alerts, ["barn", "gate"]);
-        saved.preserve_changes(&before, &now);
+        saved.preserve_changes(&before, &now, &Edits::default());
         assert_eq!(saved.alerts, ["barn", "gate"]);
     }
 

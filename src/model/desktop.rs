@@ -1,6 +1,6 @@
 //! Desktop archive queries use the workstation's local civil clock.
 mod day;
-use super::{Archive, Camera, Clip, Event};
+use super::{page::VALID_BOUNDS, Archive, Camera, Clip, Event};
 use anyhow::{ensure, Result};
 pub use day::{Coverage, RecordingDay};
 use glib::{DateTime, TimeType, TimeZone};
@@ -159,7 +159,7 @@ impl Archive {
             "start_time>?2 ORDER BY start_time,end_time DESC,path"
         };
         let mut query = self.search.prepare_cached(&format!(
-            "SELECT path,start_time,end_time FROM recordings WHERE camera=?1 AND {side}"
+            "SELECT path,start_time,end_time FROM recordings r WHERE camera=?1 AND {VALID_BOUNDS} AND {side}"
         ))?;
         let mut rows = query.query((&camera.id, at))?;
         while let Some(row) = rows.next()? {

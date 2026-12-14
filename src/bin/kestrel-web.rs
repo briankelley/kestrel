@@ -904,7 +904,10 @@ async fn main() -> Result<()> {
     if let Some(name) = args.revoke {
         let change = accounts::revoke_config(&launch, &name)?;
         println!("Web access revoked. Delete any saved copy of the old key.");
-        if change == accounts::Change::VisibleNotSynced {
+        if change.cleanup_pending() {
+            eprintln!("The change is visible. An old account file still needs cleanup.");
+        }
+        if change.sync_failed() {
             eprintln!("The profile folder failed to sync. Verify revocation after a restart.");
         }
         return Ok(());
@@ -919,7 +922,10 @@ async fn main() -> Result<()> {
     if let (Some(name), Some(output)) = (args.issue, args.output) {
         let change = accounts::issue(&cfg, &dir, &name, &output, &args.rights)?;
         println!("Web account created. The new private key file is needed to sign in.");
-        if change == accounts::Change::VisibleNotSynced {
+        if change.cleanup_pending() {
+            eprintln!("The change is visible. An old account file still needs cleanup.");
+        }
+        if change.sync_failed() {
             eprintln!("The profile folder failed to sync. Keep the key and verify the account after a restart.");
         }
         return Ok(());

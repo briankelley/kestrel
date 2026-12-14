@@ -861,11 +861,9 @@ impl Archive {
                 // SQLite casts truncate toward zero. Floor the bucket for
                 // negative timestamps so it cannot span the Unix epoch.
                 format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
-                 FROM recordings WHERE typeof(start_time) IN ('integer','real')
-                   AND typeof(end_time) IN ('integer','real') AND end_time>start_time
-                   AND start_time>=-62135596800 AND end_time<=253402300800 {scope}
+                 FROM recordings r WHERE {} {scope}
                  GROUP BY camera, CAST(start_time/300 AS INTEGER)-(start_time<300*CAST(start_time/300 AS INTEGER))
-                 ORDER BY MIN(start_time) DESC {cap}")
+                 ORDER BY MIN(start_time) DESC {cap}", page::VALID_BOUNDS)
             }
             // Even a view or WITHOUT ROWID source has a stable content
             // key. Only indistinguishable duplicates need a position.
@@ -1498,8 +1496,9 @@ impl Archive {
         let filter = self.clip_filter(journal && motion);
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 {filter}
-             ORDER BY r.start_time,r.end_time DESC,r.path"
+             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} {filter}
+             ORDER BY r.start_time,r.end_time DESC,r.path",
+            page::VALID_BOUNDS
         ))?;
         let mut rows = match &self.stream {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
@@ -1623,8 +1622,11 @@ impl Archive {
     }
     fn sample_clip(&self, cam: &Camera) -> Result<Clip> {
         let t: i64 = self.db.query_row(
-            "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings
-             WHERE camera=? AND end_time-start_time>8",
+            &format!(
+                "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
+             WHERE camera=? AND end_time-start_time>8 AND {}",
+                page::VALID_BOUNDS
+            ),
             [&cam.id],
             |r| r.get(0),
         )?;
@@ -1888,6 +1890,50 @@ mod tests {
             assert_eq!((event.exact_start, event.exact_end), (10.125, 20.375));
             assert_eq!(reader.events[1].start, -1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_and_comparison_skip_impossible_times_before_the_scan_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','good.mp4',100,110),
+                 ('gate','bad.mp4',105,253402300801),
+                 ('gate','bad.mp4',-62135596801,100),
+                 ('gate','early.mp4',-2,-1);",
+        )?;
+        for name in ["good.mp4", "bad.mp4", "early.mp4"] {
+            fs::write(temp.path().join(name), name)?;
+        }
+        let cam = &cfg.camera[0];
+        let reader = Archive::desktop(&cfg, false, true, None)?;
+        assert_eq!(reader.events.len(), 2);
+        assert_eq!(reader.group(cam, &reader.events[0])?.len(), 1);
+        assert_eq!(reader.group(cam, &reader.events[1])?[0].start, -2.);
+        assert_eq!(
+            reader
+                .first_in_hour(cam, 0., 3600., || true)?
+                .unwrap()
+                .start,
+            100.
+        );
+        assert!(reader.adjacent_clip(cam, 101., false, || true)?.is_none());
+        assert_eq!(
+            std::io::read_to_string(reader.sample_file(cam)?)?,
+            "good.mp4"
+        );
+        db.execute_batch(
+            "WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<513)
+             INSERT INTO recordings SELECT 'gate','bad.mp4',95,253402300801 FROM many;",
+        )?;
+        let compared = reader.comparison_clips(cam, 105., || true)?;
+        assert_eq!(compared.len(), 1);
+        assert_eq!(compared[0].start, 100.);
         Ok(())
     }
 

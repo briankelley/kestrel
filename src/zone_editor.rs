@@ -113,7 +113,7 @@ pub(crate) struct Draft {
     exclude: bool,
     invalid_file: bool,
     outcome: Option<SaveOutcome>,
-    sync_pending: bool,
+    sync_retry: Option<Arc<zones::UnconfirmedSave>>,
     confirmation: Option<Arc<zones::UnconfirmedSave>>,
 }
 
@@ -168,18 +168,22 @@ impl Draft {
         Ok(Publication {
             path: self.path.clone(),
             original: self.original.clone(),
-            settings,
             confirmation: self.confirmation.clone(),
+            sync_retry: self
+                .sync_retry
+                .clone()
+                .filter(|_| settings == self.original),
+            settings,
         })
     }
 
-    fn published(&mut self, outcome: SaveOutcome) {
+    fn published(&mut self, outcome: SaveOutcome, receipt: Option<Arc<zones::UnconfirmedSave>>) {
         self.confirmation = None;
         self.outcome = Some(outcome);
         // A retry may stop at the directory lock before syncing anything.
         // Only confirmed durability clears a previous publication warning.
         if outcome != SaveOutcome::Conflict {
-            self.sync_pending = outcome == SaveOutcome::VisibleNotSynced;
+            self.sync_retry = receipt.filter(|_| outcome == SaveOutcome::VisibleNotSynced);
         }
         if outcome == SaveOutcome::VisibleNotSynced {
             // The rename already succeeded. A retry must compare against the
@@ -192,7 +196,7 @@ impl Draft {
 
     fn needs_image(&self) -> bool {
         self.confirmation.is_none()
-            && (!self.sync_pending || self.profile().ok().as_ref() != Some(&self.original))
+            && (self.sync_retry.is_none() || self.profile().ok().as_ref() != Some(&self.original))
     }
 }
 
@@ -206,6 +210,7 @@ struct Publication {
     original: zones::Profile,
     settings: zones::Profile,
     confirmation: Option<Arc<zones::UnconfirmedSave>>,
+    sync_retry: Option<Arc<zones::UnconfirmedSave>>,
 }
 
 impl Drop for Publication {
@@ -219,11 +224,23 @@ impl Drop for Publication {
 }
 
 impl Publication {
-    fn save(self) -> anyhow::Result<SaveOutcome> {
-        if let Some(previous) = &self.confirmation {
-            return previous.recheck(&self.path, &self.settings);
+    fn save_tracked(self) -> anyhow::Result<(SaveOutcome, Option<Arc<zones::UnconfirmedSave>>)> {
+        if let Some(previous) = self.confirmation.as_ref().or(self.sync_retry.as_ref()) {
+            let outcome = match previous.recheck(&self.path, &self.settings) {
+                Err(error) if self.confirmation.is_none() && zones::busy(&error) => {
+                    SaveOutcome::Conflict
+                }
+                result => result?,
+            };
+            return Ok((outcome, Some(previous.clone())));
         }
-        zones::save_profile_checked(&self.path, &self.original, &self.settings)
+        let (outcome, receipt) = zones::save_tracked(&self.path, &self.original, &self.settings)?;
+        Ok((outcome, receipt.map(Arc::new)))
+    }
+
+    #[cfg(test)]
+    fn save(self) -> anyhow::Result<SaveOutcome> {
+        self.save_tracked().map(|(outcome, _)| outcome)
     }
 }
 
@@ -794,19 +811,21 @@ impl Editor {
         self.cancel.set_label("Close");
         self.cancel
             .set_tooltip_text(Some("Close and finish saving in the background  (Esc)"));
-        self.feedback.set_text(if snapshot.confirmation.is_some() {
-            "Checking the last save…"
-        } else {
-            "Saving… Closing won’t cancel this save."
-        });
+        self.feedback.set_text(
+            if snapshot.confirmation.is_some() || snapshot.sync_retry.is_some() {
+                "Checking the last save…"
+            } else {
+                "Saving… Closing won’t cancel this save."
+            },
+        );
         self.feedback.show();
         let weak = Rc::downgrade(self);
         desktop_io::save_for(
             desktop_io::Setting::Zones(snapshot.path.clone()),
-            move || snapshot.save(),
+            move || snapshot.save_tracked(),
             move |result| {
                 let Some(editor) = weak.upgrade().filter(|_| current.upgrade().is_some()) else {
-                    return if matches!(result, Ok(SaveOutcome::Saved)) {
+                    return if matches!(result, Ok((SaveOutcome::Saved, _))) {
                         Outcome::Saved
                     } else {
                         Outcome::WarningUnseen
@@ -819,16 +838,16 @@ impl Editor {
                     .cancel
                     .set_tooltip_text(Some("Close without saving  (Esc)"));
                 match result {
-                    Ok(SaveOutcome::Saved) => {
+                    Ok((SaveOutcome::Saved, _)) => {
                         saved();
                         return Outcome::Saved;
                     }
-                    Ok(outcome) => {
-                        editor.draft.borrow_mut().published(outcome);
+                    Ok((outcome, receipt)) => {
+                        editor.draft.borrow_mut().published(outcome, receipt);
                         if outcome == SaveOutcome::VisibleNotSynced {
                             editor.test.published(editor.draft.borrow().baseline());
                         }
-                        if editor.draft.borrow().sync_pending {
+                        if editor.draft.borrow().sync_retry.is_some() {
                             editor.cancel.set_label("Close");
                             editor
                                 .cancel
@@ -855,7 +874,7 @@ impl Editor {
                         editor.feedback.set_text(&save_feedback(
                             "Could not save zones. Check the settings directory.",
                             d.outcome,
-                            d.sync_pending,
+                            d.sync_retry.is_some(),
                         ));
                         editor.feedback.show();
                     }
@@ -1048,7 +1067,7 @@ impl Editor {
             ""
         };
         self.feedback
-            .set_text(&save_feedback(warning, d.outcome, d.sync_pending));
+            .set_text(&save_feedback(warning, d.outcome, d.sync_retry.is_some()));
         self.feedback.set_visible(!self.feedback.text().is_empty());
         self.save
             .set_sensitive(!self.sample && d.drag.is_none() && warning.is_empty());
@@ -1168,8 +1187,9 @@ mod tests {
         let path = dir.path().join("gate.toml");
         let mut draft = Draft::load(path.clone())?;
         draft.settings.sensitivity = 77;
-        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
-        draft.published(SaveOutcome::VisibleNotSynced);
+        let (saved, receipt) = draft.snapshot()?.save_tracked()?;
+        assert_eq!(saved, SaveOutcome::Saved);
+        draft.published(SaveOutcome::VisibleNotSynced, receipt);
         let editor = Editor::new(false, true);
         editor.begin("Gate", draft, Some(16. / 9.));
         editor.set_aspect(None);
@@ -1263,20 +1283,52 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_sync_retry_never_republishes_or_confirms_a_replacement() -> anyhow::Result<()> {
+        use std::{
+            fs,
+            os::unix::fs::{MetadataExt, PermissionsExt},
+        };
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("zones/test.toml");
+        let parent = path.parent().unwrap();
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 87;
+        let (saved, receipt) = draft.snapshot()?.save_tracked()?;
+        assert_eq!(saved, SaveOutcome::Saved);
+        draft.published(SaveOutcome::VisibleNotSynced, receipt);
+        let original = fs::File::open(&path)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
+        let retry = draft.snapshot()?.save();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(retry?, SaveOutcome::Saved);
+        assert_eq!(path.metadata()?.ino(), original.metadata()?.ino());
+        let replacement = parent.join("replacement");
+        fs::copy(&path, &replacement)?;
+        fs::rename(replacement, &path)?;
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
+        draft.settings.sensitivity = 51;
+        assert!(draft.needs_image());
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        assert_eq!(zones::load(&path)?.sensitivity, 51);
+        Ok(())
+    }
+
+    #[test]
     fn visible_unsynced_publication_rebases_only_its_retry() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("zones/test.toml");
         let mut draft = Draft::load(path.clone())?;
         draft.settings.sensitivity = 87;
-        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
-        draft.published(SaveOutcome::VisibleNotSynced);
+        let (saved, receipt) = draft.snapshot()?.save_tracked()?;
+        assert_eq!(saved, SaveOutcome::Saved);
+        draft.published(SaveOutcome::VisibleNotSynced, receipt);
         assert!(!draft.needs_image());
         let lock = std::fs::File::open(path.parent().unwrap())?;
         lock.lock()?;
         let conflict = draft.snapshot()?.save()?;
         assert_eq!(conflict, SaveOutcome::Conflict);
-        draft.published(conflict);
-        assert!(save_feedback("", draft.outcome, draft.sync_pending).contains("Disk sync"));
+        draft.published(conflict, None);
+        assert!(save_feedback("", draft.outcome, draft.sync_retry.is_some()).contains("Disk sync"));
         assert!(!draft.needs_image());
         drop(lock);
         draft.settings.sensitivity -= 1;

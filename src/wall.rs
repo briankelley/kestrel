@@ -19,6 +19,28 @@ mod arrange;
 mod preferences;
 pub use preferences::Preferences;
 
+#[derive(Clone, Copy)]
+struct TileClick {
+    time: u32,
+    root: (f64, f64),
+}
+
+impl TileClick {
+    fn follows(self, first: Self, time: u32, distance: f64) -> bool {
+        self.time.wrapping_sub(first.time) <= time
+            && (self.root.0 - first.root.0).abs() <= distance
+            && (self.root.1 - first.root.1).abs() <= distance
+    }
+
+    fn current() -> Option<Self> {
+        let event = gtk::current_event()?;
+        Some(Self {
+            time: event.time(),
+            root: event.root_coords()?,
+        })
+    }
+}
+
 fn start_failure(error: &anyhow::Error) -> (&'static str, Duration) {
     if error.is::<tokio::sync::TryAcquireError>() {
         ("Sample decoders busy. Retrying…", Duration::from_secs(1))
@@ -75,6 +97,7 @@ pub struct Wall {
     cfg: Rc<Config>,
     grid: gtk::Grid,
     tiles: RefCell<Vec<Tile>>,
+    edited: Cell<preferences::WallEdits>,
     balanced: Cell<bool>,
     sample: bool,
     labels: Cell<bool>,
@@ -241,6 +264,7 @@ impl Wall {
             tiles: RefCell::new(tiles),
             focus: Cell::new(None),
             screen,
+            edited: Cell::default(),
             balanced: Cell::new(false),
             cfg,
             status,
@@ -256,6 +280,7 @@ impl Wall {
         for (i, t) in app.tiles.borrow().iter().enumerate() {
             let state = Rc::downgrade(&app);
             let click = state.clone();
+            let opened = Cell::new(None::<TileClick>);
             let adjust = state.clone();
             zoom::connect(
                 &t.shell,
@@ -268,6 +293,28 @@ impl Wall {
                 },
                 move |button| {
                     let Some(app) = click.upgrade() else { return };
+                    // GDK sends the second ordinary press before its double
+                    // event. Keep the first press immediate, even on the grid.
+                    let first = opened.take();
+                    if button == 1 && !app.arranging() && !app.editing() {
+                        let current = TileClick::current();
+                        if app.focus.get() == Some(i) && app.screen.mode.get() != ScreenMode::Window
+                        {
+                            if let (Some(first), Some(next), Some(settings)) =
+                                (first, current, gtk::Settings::default())
+                            {
+                                if next.follows(
+                                    first,
+                                    settings.gtk_double_click_time().max(0) as u32,
+                                    f64::from(settings.gtk_double_click_distance()),
+                                ) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            opened.set(current);
+                        }
+                    }
                     match button {
                         1 if app.arranging() => app.pick_tile(i),
                         _ if app.arranging() || app.editing() => (),
@@ -434,6 +481,8 @@ impl Wall {
         self.labels.get()
     }
     pub fn toggle_labels(&self) {
+        self.edited
+            .update(|e| preferences::WallEdits { labels: true, ..e });
         self.labels.set(!self.labels.get());
         for t in self.tiles.borrow().iter() {
             t.badge
@@ -462,6 +511,8 @@ impl Wall {
     }
     pub fn set_layout(&self, balanced: bool) {
         if !self.arranging() {
+            self.edited
+                .update(|e| preferences::WallEdits { layout: true, ..e });
             self.restore_layout(balanced);
         }
     }
@@ -671,6 +722,25 @@ impl Wall {
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn only_the_nearby_second_press_counts_as_a_double_click() {
+        let first = TileClick {
+            time: u32::MAX - 19,
+            root: (42., 37.),
+        };
+        let second = TileClick {
+            time: 150,
+            root: (43., 37.),
+        };
+        assert!(second.follows(first, 250, 5.));
+        assert!(!second.follows(first, 100, 5.));
+        assert!(!TileClick {
+            root: (50., 37.),
+            ..second
+        }
+        .follows(first, 250, 5.));
+    }
 
     #[test]
     fn shifted_arrows_navigate_at_full_size_and_stay_on_magnified_edges() {
