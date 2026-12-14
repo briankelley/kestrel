@@ -1039,6 +1039,7 @@ camera = [
         let (ready, blocked) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         access
+            .saved()
             .sweep
             .send(watch::Work::Pause(ready, resume))
             .unwrap();
