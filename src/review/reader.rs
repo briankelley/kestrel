@@ -82,6 +82,7 @@ impl Reader {
 
     /// Only the latest selection or seek may update playback. Closing its
     /// reply also lets the worker skip obsolete jobs queued behind slow I/O.
+    #[cfg(test)]
     pub fn request<T: Send + 'static>(
         &self,
         index: &Index,

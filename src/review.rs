@@ -524,7 +524,7 @@ impl Review {
             deferred_decoder: Cell::new(false),
             retry: RefCell::default(),
             scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
-            preview_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            preview_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             grid_filters: RefCell::new(None),
             context: Cell::new(None),
             bookmarks: RefCell::default(),
@@ -1209,9 +1209,11 @@ impl Review {
         let footage = self.footage;
         let native = self.source.active_id().as_deref() == Some("native");
         let weak = self.weak.clone();
-        self.reader.request(
+        self.reader.request_private(
             a,
-            move |archive| {
+            &self.cfg,
+            std::time::Duration::from_secs(10),
+            move |archive, _| {
                 Selection::read(
                     archive,
                     &cam,
@@ -1331,6 +1333,14 @@ impl Review {
         } else {
             position - clips[i].start
         };
+        if same.is_some() && p.feed.is_some() {
+            let origin = current.start - p.clips[0].start;
+            let marker = self
+                .frames
+                .settled_marker(origin + offset, p.paused)
+                .and_then(|mark| self.timeline.retained_marker(i, mark - origin));
+            self.frames.restore(self.frames.cursor(), marker);
+        }
         p.active = i;
         let elapsed = ((clips[i].start - clips[0].start) + offset).max(0.);
         self.scale.set_value(elapsed);
@@ -1385,9 +1395,11 @@ impl Review {
             p.clips[i].clone()
         };
         let weak = self.weak.clone();
-        self.reader.request(
+        self.reader.request_private(
             a,
-            move |archive| archive.open_clip(&clip),
+            &self.cfg,
+            std::time::Duration::from_secs(10),
+            move |archive, active| archive.open_clip_active(&clip, active),
             move |file| {
                 if let Some(review) = weak.upgrade() {
                     let offset = review.player.borrow().seek.unwrap_or(offset);

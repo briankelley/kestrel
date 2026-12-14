@@ -106,12 +106,22 @@ impl Pointer {
 // Releasing the button commits the last position without waiting for a tick.
 #[derive(Default)]
 struct DragSeek {
+    // Preserve the actual position while a speculative drag moves the thumb.
+    before_preview: Cell<Option<f64>>,
     pending: Cell<Option<(f64, glib::SourceId)>>,
     interrupted: Cell<bool>,
 }
 
 impl DragSeek {
+    fn discard(&self, scale: &Scale) {
+        if let Some(position) = self.before_preview.take() {
+            scale.set_value(position);
+        }
+        self.take();
+    }
+
     fn take(&self) -> Option<f64> {
+        self.before_preview.take();
         let (target, timer) = self.pending.take()?;
         timer.remove();
         Some(target)
@@ -124,8 +134,11 @@ impl DragSeek {
             let weak = Rc::downgrade(self);
             let apply = apply.clone();
             glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                if let Some((value, _)) = weak.upgrade().and_then(|seek| seek.pending.take()) {
-                    apply(value);
+                if let Some(seek) = weak.upgrade() {
+                    if let Some((value, _)) = seek.pending.take() {
+                        seek.before_preview.take();
+                        apply(value);
+                    }
                 }
             })
         };
@@ -252,7 +265,7 @@ impl Timeline {
         let apply: Rc<dyn Fn(f64)> = Rc::new(apply);
         let seek = self.seek.clone();
         let commit = apply.clone();
-        self.scale.connect_event(move |_, event| {
+        self.scale.connect_event(move |scale, event| {
             use gdk::EventType::*;
             match event.event_type() {
                 ButtonPress if event.button() == Some(1) => seek.interrupted.set(false),
@@ -262,15 +275,15 @@ impl Timeline {
                     }
                 }
                 GrabBroken => {
-                    seek.take();
+                    seek.discard(scale);
                 }
                 _ => {}
             }
             glib::Propagation::Proceed
         });
         let seek = self.seek.clone();
-        self.scale.connect_unmap(move |_| {
-            seek.take();
+        self.scale.connect_unmap(move |scale| {
+            seek.discard(scale);
         });
         let seek = self.seek.clone();
         let pointer = self.pointer.clone();
@@ -278,6 +291,9 @@ impl Timeline {
             if !pointer.get().dragging {
                 apply(value);
             } else if !seek.interrupted.get() {
+                if seek.before_preview.get().is_none() {
+                    seek.before_preview.set(Some(scale.value()));
+                }
                 scale.set_value(value);
                 seek.preview(scale.value(), &apply);
             }
@@ -291,7 +307,7 @@ impl Timeline {
     }
 
     pub fn cancel_seek(&self) {
-        self.seek.take();
+        self.seek.discard(&self.scale);
         let mut pointer = self.pointer.get();
         if pointer.dragging {
             // A different keyboard command or a new set of clips superseded
@@ -337,6 +353,16 @@ impl Timeline {
         self.scale.set_range(0., 1.);
         self.scale.set_value(0.);
         self.annotations.queue_draw();
+    }
+
+    pub fn retained_marker(&self, clip: usize, offset: f64) -> Option<f64> {
+        self.track
+            .borrow()
+            .as_ref()?
+            .motion
+            .iter()
+            .find(|run| run.clip == clip && (run.offset - offset).abs() < 0.000_001)
+            .map(|run| run.start)
     }
 
     pub fn motion_target(&self, back: bool, marker: Option<f64>) -> Option<(usize, f64)> {

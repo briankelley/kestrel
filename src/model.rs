@@ -168,10 +168,19 @@ impl Config {
         let Some(path) = self.store.as_deref() else {
             return Ok(false);
         };
-        let directory = File::options()
+        let directory = match File::options()
             .read(true)
             .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NONBLOCK).bits())
-            .open(path)?;
+            .open(path)
+        {
+            Ok(directory) => directory,
+            // An unguarded legacy profile may name a store the recorder
+            // has never created. A configured UUID must always be present.
+            Err(e) if self.store_uuid.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false)
+            }
+            Err(e) => return Err(e.into()),
+        };
         self.probe_index(&directory, path)
     }
 
