@@ -433,6 +433,7 @@ fn save(
 #[cfg(test)]
 pub(super) fn check_stalled_exit() {
     use std::time::{Duration, Instant};
+    recording::check_recovery().unwrap();
     let dialog = Dialog::new();
     dialog.show_all();
     let request = dialog.clone();
@@ -740,10 +741,14 @@ fn opening<T: Send + 'static>(
     result
 }
 
-fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+fn inspect(
+    path: &Path,
+    parent: Option<&Window>,
+    loaded: Option<&Path>,
+) -> Option<anyhow::Result<Profile>> {
     let path = path.to_owned();
     let loaded = loaded.map(Path::to_owned);
-    let result = opening(parent, move || {
+    opening(parent, move || {
         let profile = Profile::read(&path)?;
         if let Some(loaded) = loaded {
             anyhow::ensure!(
@@ -752,8 +757,11 @@ fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<P
             );
         }
         Ok(profile)
-    });
-    match result? {
+    })
+}
+
+fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+    match inspect(path, parent, loaded)? {
         Ok(profile) => Some(profile),
         Err(error) => {
             note(parent, &format!("Couldn’t edit this camera file. {error}"));
@@ -769,6 +777,14 @@ pub enum Section {
 }
 
 pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
+    if let Some(revision) =
+        desktop_io::recording_warning().filter(|_| matches!(section, Section::Recording))
+    {
+        if let Some(result) = inspect(path, Some(parent), Some(loaded)) {
+            recording::review_warning(parent, result.as_ref().ok(), revision);
+        }
+        return;
+    }
     let Some(profile) = read(path, Some(parent), Some(loaded)) else {
         return;
     };
