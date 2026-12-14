@@ -159,10 +159,62 @@ fn notebook_generation(db: &Connection) -> Result<[u8; 16]> {
     )?)
 }
 
+// Pin repair observes the current catalog. Publication also has to defend
+// the holds that existed before the very first write to recordings. Keep the
+// snapshot in SQLite so a long list of overlapping holds stays off the heap.
+pub(super) struct PublicationHolds(bool);
+
+impl PublicationHolds {
+    pub(super) fn capture(
+        tx: &Transaction<'_>,
+        camera: &str,
+        start: f64,
+        end: f64,
+    ) -> Result<Self> {
+        const SCOPE: &str = "FROM main.kestrel_bookmarks
+            WHERE protected=1 AND camera=?1 AND start_time<?3 AND end_time>?2";
+        let range = (camera, start, end);
+        if !tx.table_exists(Some("main"), "kestrel_bookmarks")?
+            || !tx
+                .prepare_cached(&format!("SELECT 1 {SCOPE} LIMIT 1"))?
+                .exists(range)?
+        {
+            return Ok(Self(false));
+        }
+        tx.execute(
+            &format!(
+                "CREATE TEMP TABLE kestrel_publication_holds AS
+             SELECT id,camera,start_time,end_time {SCOPE}"
+            ),
+            range,
+        )?;
+        Ok(Self(true))
+    }
+
+    pub(super) fn pin(self, tx: &Transaction<'_>, path: &str) -> Result<()> {
+        protect(tx, Some(path))?;
+        if self.0 {
+            let missing = tx
+                .prepare(
+                    "SELECT 1 FROM temp.kestrel_publication_holds h
+                 WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks b
+                     JOIN main.kestrel_protected p ON p.bookmark_id=b.id
+                     WHERE p.path=?1 AND b.id=h.id AND b.protected=1
+                       AND b.camera=h.camera AND b.start_time=h.start_time
+                       AND b.end_time=h.end_time) LIMIT 1",
+                )?
+                .exists([path])?;
+            ensure!(!missing, "Recording hold changed during publication");
+            tx.execute_batch("DROP TABLE temp.kestrel_publication_holds")?;
+        }
+        Ok(())
+    }
+}
+
 // Include every overlapping hold in the same transaction as publication.
 // A failed pin must leave the fragment pending for recovery. A clip published
 // after the operator released a hold has no matching active bookmark.
-pub(super) fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
+fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
     // Journal recovery can precede creation of the desktop tables.
     if !tx.table_exists(Some("main"), "kestrel_bookmarks")? {
         return Ok(());

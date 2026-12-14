@@ -44,6 +44,8 @@ struct StorageCache {
     buffer_low: AtomicUsize,
     #[cfg(test)]
     available: Option<u64>,
+    #[cfg(test)]
+    buffer_available: Option<u64>,
 }
 
 impl StorageCache {
@@ -669,6 +671,10 @@ fn maintain_batch(
     let queued = budget.clips.load(Ordering::Relaxed) > 0;
     let Some(reason) = storage_limit(sample) else {
         if storage.resume(cfg.any_motion(), || {
+            #[cfg(test)]
+            if let Some(bytes) = storage.buffer_available {
+                return Ok(bytes);
+            }
             fs2::available_space(glib::user_runtime_dir())
         }) {
             eprintln!("Recording space available again. Resuming capture.");
@@ -1794,12 +1800,13 @@ mod tests {
     }
 
     #[test]
-    fn an_upgrade_can_reclaim_a_legacy_motion_claim_before_desk_ddl() -> Result<()> {
+    fn an_upgrade_can_reclaim_a_legacy_motion_claim_before_new_ddl() -> Result<()> {
         for partial in [
             "none",
             "pins",
             "bookmarks",
             "prior_desk",
+            "desk",
             "legacy_hold",
             "orphan",
         ] {
@@ -1820,6 +1827,9 @@ mod tests {
                 // Creating only the new generation table can exhaust SQLite.
                 super::super::desk::tables(&db)?;
                 db.execute_batch("DROP TABLE kestrel_notebook; DROP TABLE kestrel_hold_tokens")?;
+            } else if partial == "desk" {
+                crate::desk::tables(&db)?;
+                assert!(!db.table_exists(Some("main"), "kestrel_continuous_clips")?);
             } else if partial != "pins" {
                 db.execute_batch("DROP TABLE kestrel_protected")?;
             }
@@ -1847,9 +1857,12 @@ mod tests {
             db.execute_batch(&format!("PRAGMA max_page_count={pages}"))?;
             let result = events::prepare_index(&db, &cfg, &store);
             assert!(db.is_autocommit());
-            if matches!(partial, "none" | "prior_desk") {
+            if matches!(partial, "none" | "prior_desk" | "desk") {
                 result?;
                 assert!(db.prepare("SELECT generation FROM kestrel_notebook WHERE id=1 AND length(generation)=16")?.exists([])?);
+                if partial == "desk" {
+                    events::replay(&db, &store, || false, || Ok(()))?;
+                }
                 assert!(!path.exists());
                 assert!(db.table_exists(Some("main"), "kestrel_bookmarks")?);
                 assert!(!events::Interrupted::unfinished(&db)?);
@@ -2556,13 +2569,15 @@ mod tests {
             )?;
         }
         let stop = AtomicBool::new(false);
-        let storage = StorageCache::default();
+        let storage = StorageCache {
+            available: Some(super::super::RESERVE + 1),
+            buffer_available: Some(super::super::buffer::READY),
+            ..StorageCache::default()
+        };
         let mut budget = Budget::default();
-        // tmpfs on small runners can be smaller than the free-space reserve.
-        if fs2::available_space(&store.media)? >= super::super::RESERVE {
-            maintain(&db, &cfg, &store, 2, &stop, &storage, &mut budget)?;
-            assert!(storage.snapshot().unwrap().used_bytes < 2);
-        }
+        maintain(&db, &cfg, &store, 2, &stop, &storage, &mut budget)?;
+        assert!(storage.snapshot().unwrap().used_bytes < 2);
+        assert!(storage.pause().is_none());
         let failure = maintain(&db, &cfg, &store, 1, &stop, &storage, &mut budget).unwrap_err();
         assert!(failure.to_string().contains("Recording budget"));
         assert_eq!(storage.snapshot().unwrap().used_bytes, 1);

@@ -9,7 +9,7 @@ use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
 #[cfg(test)]
 pub(super) use expiry::expire;
-pub(super) use expiry::{recover_expiry, Sweep};
+pub(super) use expiry::{init as init_expiry, recover_expiry, Sweep};
 use kestrel_wall::mp4;
 use nix::{fcntl::OFlag, unistd::Uid};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -466,6 +466,7 @@ fn finish(
         return Ok(false);
     }
     store.check_catalog(&tx)?;
+    let holds = super::desk::PublicationHolds::capture(&tx, &camera, start, end)?;
     let inserted = tx.execute(
         "INSERT INTO main.recordings(camera,path,start_time,end_time,bytes)
          SELECT camera,path,start_time,end_time,bytes FROM main.kestrel_continuous_pending
@@ -479,7 +480,7 @@ fn finish(
     )?;
     ensure!(deleted == 1, "Continuous journal deletion suppressed");
     expiry::register(&tx, path, &camera, start, end, &identity)?;
-    super::desk::protect(&tx, Some(path))?;
+    holds.pin(&tx, path)?;
     // A trigger can silently change the row after a successful INSERT.
     let published: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.recordings r JOIN main.kestrel_continuous_clips c
@@ -657,6 +658,34 @@ mod tests {
             assert_eq!(db.query_one("SELECT state FROM kestrel_continuous_clips",[],|r| r.get::<_,u8>(0))?,3);
             assert_eq!(fs::read(file)?,b"bad");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_insert_cannot_release_an_existing_hold() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        crate::desk::tables(&db)?;
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
+            [CAMERA],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER release AFTER INSERT ON recordings
+                          BEGIN UPDATE kestrel_bookmarks SET protected=0; END",
+        )?;
+        let (_, file) = claim(&db, &store, 0)?;
+        assert!(recover(&db, &store).is_err());
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(&file)?, b"clip");
+        db.execute_batch("DROP TRIGGER release")?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(
+            db.query_one("SELECT bookmark_id FROM kestrel_protected", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
         Ok(())
     }
 
