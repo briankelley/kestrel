@@ -773,6 +773,22 @@ fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
     }
     assert!(!file.exists());
 
+    // A valid JSON draft can expand past the profile limit in TOML.
+    // Nothing should be written and the editor can retry with the same tag.
+    let zone = json!({"x":0.375,"y":0.375,"w":0.25,"h":0.25,"exclude":false});
+    let large = json!({"sensitivity":50,"zones":vec![zone; 1000]});
+    assert!(large.to_string().len() < 64 * 1024);
+    server
+        .request(
+            &format!("PUT {path}"),
+            &cookie,
+            Some(&large),
+            &[("If-Match", &first)],
+        )?
+        .expect(413);
+    assert!(!file.exists());
+    assert_eq!(first, get_tag(path)?);
+
     // A different tab saves first, then a native editor changes the same file.
     put(60, &first)?.expect(204);
     put(20, &first)?.expect(412);

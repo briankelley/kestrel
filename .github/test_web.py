@@ -18,14 +18,14 @@ PAIRED = """if (location.origin === 'http://kestrel.invalid' && !sessionStorage.
     sessionStorage.setItem('kestrel-tab-proof', 'a'.repeat(64))"""
 
 
-def synthetic_clip():
+def synthetic_clip(duration=8):
     if not shutil.which("ffmpeg"):
         raise RuntimeError("requires FFmpeg for the synthetic clip")
     # Give the muxer a seekable output so the duration and index are present.
     with tempfile.TemporaryFile() as video:
         subprocess.run([
             "ffmpeg", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
-            "color=blue:size=320x180:rate=8:duration=8,drawbox=0:0:80:180:red:fill,"
+            f"color=blue:size=320x180:rate=8:duration={duration},drawbox=0:0:80:180:red:fill,"
             "drawbox=140:80:40:20:lime:fill:enable='gte(t,4)'",
             "-threads", "1", "-c:v", "libvpx", "-f", "webm", "-y", "/dev/stdout",
         ], stdout=video, check=True, timeout=10)
@@ -319,6 +319,45 @@ class WebInteractions(unittest.TestCase):
             sibling.click("#events-tab")
         self.assertEqual(sibling.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "c"*64)
 
+    def test_old_retirement_acknowledgment_cannot_clear_a_new_sign_out(self):
+        page = self.page
+        page.evaluate("""() => {
+            window.signals = [];
+            window.observer = new BroadcastChannel("kestrel-session");
+            observer.onmessage = e => signals.push(e.data);
+        }""")
+        page.route("**/api/logout", lambda r: r.fulfill(status=204))
+        page.click("#logout")
+        page.wait_for_function("signals.length === 2")
+        old = page.evaluate("signals[1]")
+        proof = "c" * 64
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.fill("#account", "second")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        pending = []
+        page.route("**/api/logout", pending.append, times=1)
+        with page.expect_request("**/api/logout"):
+            page.click("#logout")
+        # Replay the old acknowledgment, then fail the actual request.
+        page.evaluate("""old => {
+            const sender = new BroadcastChannel("kestrel-session");
+            sender.postMessage(old);
+            sender.postMessage("retired");
+            sender.postMessage("delivered");
+            sender.close();
+        }""", old)
+        page.wait_for_function("signals.includes('delivered')")
+        self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "logout:" + proof)
+        pending.pop().abort("connectionfailed")
+        page.wait_for_selector("#retry-logout")
+        page.reload()
+        with page.expect_request("**/api/logout") as retry:
+            page.click("#retry-logout")
+        self.assertEqual(retry.value.headers["x-kestrel-session"], proof)
+        page.wait_for_selector("#account:enabled")
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+
     def test_retry_sign_out_after_failure_and_reload(self):
         page = self.page
         page.click("#logout")
@@ -389,7 +428,10 @@ class WebInteractions(unittest.TestCase):
             sibling.fill("#key", "new")
             sibling.click("#login button.primary")
             page.wait_for_function("signals.length >= 3 && !document.querySelector('#account').value")
-            self.assertEqual(page.evaluate("signals"), ["lock", "retired", "reset"])
+            lock, retired, reset = page.evaluate("signals")
+            self.assertRegex(lock, r"^lock:[0-9a-f]{32}$")
+            self.assertEqual(retired, "retired:" + lock.split(":")[1])
+            self.assertEqual(reset, "reset")
             self.assertEqual(page.input_value("#account"), "")
             self.assertEqual(page.input_value("#key"), "")
             self.assertFalse(page.is_visible("#app"))
@@ -1548,6 +1590,22 @@ class WebInteractions(unittest.TestCase):
             page.wait_for_selector("#editor", state="hidden")
         self.assertFalse(self.saved_zones)
 
+    def test_oversized_zone_draft_can_be_reduced_and_retried(self):
+        page = self.open_zone_editor()
+        for status, message in [(413, "Remove some"), (503, "Reopen the editor")]:
+            page.route("**/0/zones", lambda r: r.fulfill(status=status), times=1)
+            page.click("#save")
+            page.wait_for_selector(f"#editor-message:has-text('{message}')")
+            self.assertTrue(page.is_enabled("#save"))
+            self.assertTrue(page.is_enabled("#zone-edit"))
+        page.click("#clear-zones")
+        page.route("**/0/zones", lambda r: r.fulfill(status=204))
+        with page.expect_request("**/0/zones") as request:
+            page.click("#save")
+        self.assertEqual(request.value.headers["if-match"], '"original"')
+        self.assertEqual(request.value.post_data_json["zones"], [])
+        page.wait_for_selector("#editor", state="hidden")
+
     def test_zone_conflict_keeps_the_draft_until_a_versioned_reload_succeeds(self):
         page = self.open_zone_editor()
         page.click("#zone-edit")
@@ -2064,6 +2122,33 @@ class WebInteractions(unittest.TestCase):
                     !v.seeking && Math.abs(v.currentTime - time) < .05;
             }""", arg=[clip, time])
             self.assertEqual(page.inner_text("#inspect-level"), "1.25×")
+
+    def test_playback_continues_from_nested_clip_into_earlier_tail_then_skips_gap(self):
+        page = self.page
+        clips = [dict(id="long", start=100, end=108),
+                 dict(id="short", start=101, end=106),
+                 dict(id="after", start=112, end=120)]
+        self.events = [dict(id="a", start=100, end=120, duration=16, clips=clips)]
+        long, short = synthetic_clip(), synthetic_clip(5)
+
+        def video(route):
+            self.video = short if route.request.url.endswith("/short") else long
+            self.serve_video(route)
+
+        page.route("**/clips/*", video)
+        page.click("#events-tab")
+        page.click("#next-clip:enabled")
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/short") && !v.paused && v.currentTime > 0;
+        }""")
+        for target, offset in [("long", 6), ("after", 0)]:
+            page.locator("video").evaluate("v => v.currentTime = v.duration - .1")
+            page.wait_for_function("""([id, offset]) => {
+                const v = document.querySelector("video");
+                return v.currentSrc.endsWith("/" + id) && !v.paused && !v.seeking &&
+                    v.currentTime >= offset && v.currentTime < offset + 1;
+            }""", arg=[target, offset])
 
     def test_review_speed_preserves_pause_and_zoom_until_sign_out(self):
         self.video = synthetic_clip()

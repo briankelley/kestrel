@@ -515,9 +515,13 @@ async fn set_zones(
             return Err(StatusCode::PRECONDITION_FAILED);
         }
         // A native or browser editor may have saved after the read above.
-        match zones::save_checked(&app.zone_paths[index], &original, &input)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        {
+        match zones::save_checked(&app.zone_paths[index], &original, &input).map_err(|e| {
+            if e.is::<zones::ProfileTooLarge>() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        })? {
             zones::SaveOutcome::Saved => Ok(StatusCode::NO_CONTENT.into_response()),
             zones::SaveOutcome::Conflict => Err(StatusCode::CONFLICT),
             zones::SaveOutcome::VisibleNotSynced => {
