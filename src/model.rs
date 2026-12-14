@@ -1286,7 +1286,9 @@ impl Archive {
                             |r| r.get::<_, bool>(0)
                         )?)
                     && self.db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
+                        "SELECT EXISTS(SELECT 1 FROM recordings
+                     WHERE camera COLLATE BINARY=?1 AND typeof(camera)='text'
+                     AND path COLLATE BINARY=?2 AND typeof(path)='text'
                      AND start_time=?3 AND end_time=?4)",
                         (camera, path, clip.start, clip.end),
                         |row| row.get::<_, bool>(0),
@@ -1829,6 +1831,13 @@ mod tests {
         }
         db.execute(
             "UPDATE recordings SET end_time=30 WHERE path='missing.mp4'",
+            [],
+        )?;
+        // The same missing key only consumes one slot, even when repeated
+        // by an import. Distinct intervals must still exhaust the budget.
+        assert_eq!(read(None)?[0].1.start, 10.);
+        db.execute(
+            "UPDATE recordings SET start_time=11+rowid/1000.0 WHERE path='missing.mp4'",
             [],
         )?;
         assert!(matches!(read(None), Err(e) if e.to_string().contains("Too many unavailable")));
