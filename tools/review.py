@@ -30,9 +30,35 @@ def revisions(pr):
     return pair
 
 
+def fetch_comparison(endpoint, api):
+    # Squashing each parent in a stack preserves its commits on the child
+    # branch. GitHub returns files only on page one of a paged comparison.
+    def page(number):
+        return api(f"{endpoint}?per_page=100&page={number}")
+
+    def identity(data):
+        return (data["base_commit"]["sha"], data["merge_base_commit"]["sha"],
+                data["status"], data["total_commits"])
+
+    first = page(1)
+    total = first["total_commits"]
+    require(type(total) is int and 0 < total <= 1000, "Invalid or oversized comparison")
+    commits = []
+    for start in range(0, total, 100):
+        current = first if not start else page(start // 100 + 1)
+        require(identity(current) == identity(first)
+                and len(current["commits"]) == min(100, total - start), "Incomplete or stale comparison page")
+        commits.extend(current["commits"])
+    ids = {commit["sha"] for commit in commits}
+    require(len(ids) == total and all(re.fullmatch("[0-9a-f]{40}", sha) for sha in ids),
+            "Duplicate or invalid comparison commits")
+    return dict(first, commits=commits)
+
+
 def comparison_files(pr, diff):
     base, head = revisions(pr)
     commits = diff["commits"]
+    require(not outside(pr) or len(commits) <= 250, "Outside change requires separate scope review")
     require(diff["base_commit"]["sha"] == diff["merge_base_commit"]["sha"] == base
             and diff["status"] == "ahead", "Update the branch to include the latest main")
     require(0 < len(commits) == diff["total_commits"] and commits[-1]["sha"] == head,
@@ -130,7 +156,7 @@ def check_reviews(pr, reviews):
     owner = pr["base"]["repo"]["owner"]["id"]
     sha = pr["head"]["sha"]
     decisions = {}
-    inline = architecture = False
+    inline = architecture = additional = False
     for r in reviews:
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             decisions[r["user"]["id"]] = (r["state"], r["commit_id"])
@@ -146,11 +172,15 @@ def check_reviews(pr, reviews):
                 inline = True
             elif re.match(r"(?:0 actionable comments? inline\b|actionable comments posted:\s*0\b)", header, re.I):
                 inline = False
-            if "actionable-architecture-row:start" in body:
+            if "actionable-architecture-row:start" in body or re.search(r"### Architecture review \([1-9]", body):
                 architecture = True
             elif re.match(r"### Architecture review \(0\)", header, re.I):
                 architecture = False
-    require(not inline and not architecture,
+            if re.search(r"### Additional findings \([1-9]|Additional comments:\s*[1-9]", body, re.I):
+                additional = True
+            elif re.match(r"### Additional findings \(0\)", header, re.I):
+                additional = False
+    require(not inline and not architecture and not additional,
             "CodeRabbit reported findings on this revision. Review or fix before merging")
     require(all(state != "CHANGES_REQUESTED" for state, _ in decisions.values()), "Changes requested")
     if outside(pr):
@@ -188,7 +218,7 @@ def main():
     print(f"Checking #{opt.number} at {sha}")
     require(pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "main"
             and pr["mergeable"] is True, "Need an open, mergeable PR to main")
-    check_comparison(pr, api(f"{root}/compare/{base}...{sha}"))
+    check_comparison(pr, fetch_comparison(f"{root}/compare/{base}...{sha}", api))
     if outside(pr):
         try:
             check_protection(api(root + "/rules/branches/main"))
