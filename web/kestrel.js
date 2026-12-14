@@ -184,7 +184,7 @@ async function openSession() {
 $("login").onsubmit = async event => {
   event.preventDefault();
   if ($("credentials").disabled) return;
-  markLogout(false);
+  markLogout(null);
   $("retry-logout").hidden = true;
   setProof(null);
   const start = epoch;
@@ -211,25 +211,31 @@ $("reveal").onclick = () => {
 // A pending sign-out retains the proof for a retry, including after reload.
 // Never reopen the wall while waiting for confirmation.
 const logoutFlag = "kestrel-logout-pending";
-function logoutPending() {
-  if (retiringProof || history.state?.[logoutFlag]) return true;
-  try { return sessionStorage.getItem(logoutFlag) === "1"; }
-  catch { return false; }
+let logoutId = history.state?.[logoutFlag];
+try { logoutId = sessionStorage.getItem(logoutFlag) || logoutId; }
+catch { /* Tab storage can be disabled. */ }
+const logoutPending = () => Boolean(retiringProof || logoutId);
+
+// One random correlation ID per sign-out, independent of the credentials.
+// Keep it on retry so tabs that saw the original lock can match the reply.
+function newLogoutId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
 }
 
-function markLogout(pending) {
+function markLogout(id) {
+  logoutId = id;
   try {
-    if (pending) sessionStorage.setItem(logoutFlag, "1");
+    if (id) sessionStorage.setItem(logoutFlag, id);
     else sessionStorage.removeItem(logoutFlag);
     if (!history.state?.[logoutFlag]) return;
   } catch { /* Private browsing can block tab storage. */ }
-  try { history.replaceState({[logoutFlag]: pending}, ""); }
+  try { history.replaceState({[logoutFlag]: id}, ""); }
   catch { /* This page can still retry without either persistence mechanism. */ }
 }
 
 function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry.", canSignIn = false) {
   if (!retiringProof) {
-    markLogout(false);
+    markLogout(null);
     return signIn("Retry sign-out in the original tab. This tab has no session to retire.");
   }
   $("login-message").textContent = message;
@@ -239,17 +245,20 @@ function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry
 }
 
 // Visible windows share the cookie but can play buffered footage without
-// contacting the server. Send only constant invalidation signals. Each tab
-// clears its own page and waits for an explicit sign-in.
+// contacting the server. Never send a cookie or proof. Each tab clears its
+// own page and waits for an explicit sign-in.
 const channelName = "kestrel-session";
 let peers;
-function invalidateTab(signal) {
+function invalidateTab(message) {
+  if (typeof message !== "string") return;
+  const match = /^(lock|retired):([0-9a-f]{32})$/.exec(message);
+  const signal = match?.[1] ?? message, id = match?.[2];
   if (signal !== "lock" && signal !== "reset" && signal !== "retired") return;
-  if (signal === "retired" && !logoutPending()) return;
+  if (signal === "retired" && (!id || id !== logoutId)) return;
   // Overlapping sign-outs must not invalidate both in-flight confirmations.
   if (signal === "lock" && !session && logoutPending()) return;
   const unconfirmed = signal === "reset" && logoutPending();
-  markLogout(signal === "lock");
+  markLogout(signal === "lock" ? id || newLogoutId() : null);
   signIn(unconfirmed ? "Session changed in another tab. Previous sign-out was not confirmed."
     : "Session changed in another tab. Sign in again.", signal === "lock");
   if (signal === "lock") retryLogout("Sign-out started in another tab. Retry if needed.");
@@ -273,10 +282,11 @@ function notifyTabs(signal) {
 $("logout").onclick = $("access-logout").onclick = $("retry-logout").onclick = async () => {
   if (!proof && !retiringProof) return retryLogout();
   const initial = Boolean(proof);
-  markLogout(true);
+  const id = !initial && /^[0-9a-f]{32}$/.test(logoutId) ? logoutId : newLogoutId();
+  markLogout(id);
   signIn("Signing out…", true);
   const start = epoch;
-  if (initial) notifyTabs("lock");
+  if (initial) notifyTabs("lock:" + id);
   $("credentials").hidden = $("credentials").disabled = true;
   try {
     await api("/logout", {method: "POST", body: {}});
@@ -288,9 +298,9 @@ $("logout").onclick = $("access-logout").onclick = $("retry-logout").onclick = a
     return;
   }
   if (start !== epoch) return;
-  notifyTabs("retired");
+  notifyTabs("retired:" + id);
   setProof(null);
-  markLogout(false);
+  markLogout(null);
   $("login-message").textContent = "";
   $("credentials").hidden = $("credentials").disabled = false;
   $("account").focus();
@@ -1764,6 +1774,13 @@ function eventRows(data) {
   return data.events.filter(e => e.clips.length).sort((a, b) => b.start - a.start);
 }
 
+function matchesSelection(row) {
+  // Imported IDs now include the precise timestamp and tie position. Keep
+  // the start check for native rows and older companions that reuse IDs.
+  return selectedEvent && row.start === selectedEvent.start &&
+    (row.id ?? null) === (selectedEvent.id ?? null);
+}
+
 function displayEvents(rows, nearest, refresh, move = null) {
   const list = $("event-list");
   const scroll = $("event-scroll");
@@ -1776,9 +1793,8 @@ function displayEvents(rows, nearest, refresh, move = null) {
   // Resolve the current selection after the request. Playback may have
   // advanced, and two imported events may include the same clip.
   const sameClip = clip => clip.id === activeClip?.id;
-  const sameEvent = selectedEvent && rows.find(row => selectedEvent.id != null
-    ? row.id === selectedEvent.id
-    : row.id == null && row.start === selectedEvent.start);
+  const matches = rows.filter(matchesSelection);
+  const sameEvent = matches.find(row => row.clips.some(sameClip)) || matches[0];
   $("event-gap").textContent = nearest?.gap ?? "";
   const row = sameEvent || rows.find(row => row.clips.some(sameClip)) || nearest?.row ||
     (move === "newer" ? rows.at(-1) : rows[0]);
@@ -1859,13 +1875,13 @@ async function loadEvents({jump = false, turn = null} = {}) {
     // A busy camera can push a playing clip off Latest between refreshes.
     // Make at most one bounded lookup and require the same recording.
     const hasClip = result => result.events.some(row =>
-      (selectedEvent?.id == null || row.id === selectedEvent.id) &&
-      row.clips.some(clip => clip.id === activeClip?.id));
+      matchesSelection(row) && row.clips.some(clip => clip.id === activeClip?.id));
     if (refresh && activeClip && at === null && (data.older || data.newer) && !hasClip(data)) {
       const when = Math.floor(playbackPosition());
-      const nearby = await read({at: when});
+      // Older imports can be paged even outside the Jump picker's range.
+      const nearby = when >= 0 && when < 253402300800 ? await read({at: when}) : null;
       if (controller !== eventRequest) return;
-      if (hasClip(nearby)) {
+      if (nearby && hasClip(nearby)) {
         data = nearby;
         page = null;
         at = when;
@@ -1929,7 +1945,9 @@ player.onended = () => {
   if (!selectedEvent || viewBlocked() || scrub || !player.ended || $("compare-dialog").open) return;
   const {clips} = selectedEvent, index = $("clips").selectedIndex;
   const end = clips[index].end;
-  const next = clips.findIndex((c, i) => i > index && !c.expired && c.end > end);
+  // Start-ordered clips can contain one another. The first clip extending
+  // past this instant covers the tail, or starts after the next gap.
+  const next = clips.findIndex(c => !c.expired && c.end > end);
   if (next >= 0) playClip(next, true, Math.max(0, end - clips[next].start));
 };
 

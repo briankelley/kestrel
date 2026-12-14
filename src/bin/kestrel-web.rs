@@ -583,9 +583,13 @@ async fn set_zones(
             return Err(StatusCode::PRECONDITION_FAILED);
         }
         // A native or browser editor may have saved after the read above.
-        match zones::save_checked(&app.zone_paths[index], &original, &input)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        {
+        match zones::save_checked(&app.zone_paths[index], &original, &input).map_err(|e| {
+            if e.is::<zones::ProfileTooLarge>() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        })? {
             zones::SaveOutcome::Saved => Ok(StatusCode::NO_CONTENT.into_response()),
             zones::SaveOutcome::Conflict => Err(StatusCode::CONFLICT),
             zones::SaveOutcome::VisibleNotSynced => {
@@ -676,7 +680,10 @@ async fn list_events(
     };
     if let Query::Direct(page) = &query {
         if let Some(key) = page.boundary() {
-            if !(0.0..253_402_300_800.0).contains(&key.start)
+            // Older clients can echo a short imported key inline. Archive
+            // ordering accepts finite dates outside the Jump picker range.
+            if !key.start.is_finite()
+                || (!app.sample && Moment::precise(key.start).is_none())
                 || key.row.is_some_and(|row| !app.sample || row < 2)
                 || key
                     .id
@@ -687,6 +694,10 @@ async fn list_events(
             }
         }
     }
+    let priority = target
+        .as_ref()
+        .map(|(id, at)| catalog.follow_target(index, id, *at))
+        .transpose()?;
     let permit = app.access.reader(&user)?;
     catalog
         .list_before(
@@ -697,7 +708,14 @@ async fn list_events(
                     Query::Direct(page) => (page, None),
                     Query::Saved(key, direction) => (direction(key.read()?), Some(key)),
                 };
-                let mut result = media::Page::build(&app.config, index, app.sample, &page, active)?;
+                let mut result = media::Page::ranked(
+                    &app.config,
+                    index,
+                    app.sample,
+                    &page,
+                    priority.as_ref(),
+                    active,
+                )?;
                 // Refresh resubmits the query for the displayed page.
                 result.cursors.extend(refresh);
                 Ok(result)

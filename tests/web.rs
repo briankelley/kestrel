@@ -773,6 +773,22 @@ fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
     }
     assert!(!file.exists());
 
+    // A valid JSON draft can expand past the profile limit in TOML.
+    // Nothing should be written and the editor can retry with the same tag.
+    let zone = json!({"x":0.375,"y":0.375,"w":0.25,"h":0.25,"exclude":false});
+    let large = json!({"sensitivity":50,"zones":vec![zone; 1000]});
+    assert!(large.to_string().len() < 64 * 1024);
+    server
+        .request(
+            &format!("PUT {path}"),
+            &cookie,
+            Some(&large),
+            &[("If-Match", &first)],
+        )?
+        .expect(413);
+    assert!(!file.exists());
+    assert_eq!(first, get_tag(path)?);
+
     // A different tab saves first, then a native editor changes the same file.
     put(60, &first)?.expect(204);
     put(20, &first)?.expect(412);
@@ -1209,9 +1225,118 @@ fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> R
     .expect(409);
     for at in [110.4, 110.5] {
         let page = follow(at)?.json()?;
-        assert_eq!(page["events"][0]["id"], "late");
+        assert_eq!(page["events"][0]["id"].as_str().unwrap().len(), 64);
+        assert_eq!(page["events"][0]["clips"][0]["start"], 110.4);
         assert_eq!(page["events"][0]["clips"][0]["id"], id);
     }
+    Ok(())
+}
+
+#[test]
+fn follow_keeps_the_verified_clip_when_new_overlaps_fill_a_page() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event AS SELECT *,camera AS id,'test' AS label FROM motion_events;",
+    )?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let compare = server
+        .request(
+            "POST /api/cameras/b/compare",
+            &cookie,
+            Some(&json!({"from":"a","at":105.5})),
+            &[],
+        )?
+        .json()?;
+    let id = compare["clip"]["id"]
+        .as_str()
+        .context("Missing comparison")?;
+    let follow = || {
+        server.request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"target":id,"at":105.5})),
+            &[],
+        )
+    };
+    // Another import adds enough higher-ranked overlaps to displace the
+    // original recording without withdrawing it or changing its timestamps.
+    db.execute_batch("BEGIN")?;
+    for i in 0..512 {
+        let name = format!("new-{i}.mp4");
+        fs::write(f.store.join(&name), b"more")?;
+        db.execute("INSERT INTO recordings VALUES ('b',?1,105,108,4)", [name])?;
+    }
+    db.execute_batch("COMMIT")?;
+    let page = follow()?.json()?;
+    let clips = page["events"][0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 512);
+    assert_eq!(clips[0]["id"], id);
+    // Reaching the work budget while filling the rest of the page cannot
+    // make the verified target disappear or introduce a false gap.
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+         INSERT INTO recordings SELECT 'b',printf('none%d.mp4',i),105.25,106,4 FROM n;",
+    )?;
+    assert_eq!(follow()?.json()?["events"][0]["clips"][0]["id"], id);
+    db.execute("DELETE FROM event WHERE camera='b'", [])?;
+    follow()?.expect(409);
+    Ok(())
+}
+
+#[test]
+fn native_comparison_skips_bad_seals_without_widening_the_grant() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    let path = f.store.join("new.mp4");
+    fs::write(&path, b"good")?;
+    let info = path.metadata()?;
+    let file = fs::File::open(&path)?;
+    let stamp = kestrel_wall::seal::create(&file, &info)?;
+    db.execute_batch(
+        "INSERT INTO recordings VALUES ('b','new.mp4',101,109,4);
+         INSERT INTO motion_origins SELECT 'new.mp4',source FROM motion_origins
+           JOIN motion_clips USING (path) WHERE camera='b';",
+    )?;
+    db.execute(
+        "INSERT INTO motion_clips VALUES ('new.mp4','b',101,109,4,?1,?2,1)",
+        (info.ino(), stamp),
+    )?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let compare = || {
+        server
+            .request(
+                "POST /api/cameras/b/compare",
+                &cookie,
+                Some(&json!({"from":"a","at":105.5})),
+                &[],
+            )?
+            .json()
+    };
+    let good = compare()?;
+    assert_eq!(good["clip"]["start"], 101.);
+    let id = good["clip"]["id"].as_str().context("Missing comparison")?;
+    fs::write(&path, b"evil")?;
+    file.set_modified(info.modified()?)?;
+    assert_eq!(compare()?["clip"]["start"], 100.);
+    server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"target":id,"at":105.5})),
+            &[],
+        )?
+        .expect(409);
+    db.execute(
+        "UPDATE motion_origins SET source='other' WHERE path!='new.mp4'",
+        [],
+    )?;
+    assert!(compare()?["clip"].is_null());
     Ok(())
 }
 
@@ -1282,7 +1407,8 @@ fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session
         )
     };
     let first = server.get(path, &session)?.json()?;
-    assert_eq!(first["events"][49]["id"], newer);
+    assert!(!first.to_string().contains(&prefix));
+    assert_eq!(first["events"][49]["id"].as_str().unwrap().len(), 64);
     let page = json!({"older":first["older"]});
     assert!(page.to_string().len() < 120);
     request(&server.login("reader", &key)?, "a", &page)?.expect(410);
@@ -1294,7 +1420,9 @@ fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session
     )?
     .expect(422);
     let second = request(&session, "a", &page)?.json()?;
-    assert_eq!(second["events"][0]["id"], older);
+    assert!(!second.to_string().contains(&prefix));
+    assert_eq!(second["events"][0]["id"].as_str().unwrap().len(), 64);
+    assert_ne!(first["events"][49]["id"], second["events"][0]["id"]);
     let previous = json!({"newer":second["newer"]});
     assert!(previous.to_string().len() < 120);
     let back = request(&session, "a", &previous)?.json()?;
