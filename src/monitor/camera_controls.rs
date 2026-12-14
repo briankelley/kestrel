@@ -54,6 +54,7 @@ struct Panel {
     form: gtk::Box,
     edit: RefCell<Option<Edits>>,
     preview: gtk::Overlay,
+    notice: gtk::Box,
     feed: RefCell<Option<Feed>>,
     health: Label,
     mask: mask::Mask,
@@ -127,6 +128,9 @@ impl Panel {
             Section::Motion => "The camera uses this grid for its motion events. Kestrel’s recording zones stay separate.",
         });
         self.busy(true);
+        if self.feed.borrow().is_none() {
+            self.preview_status("Waiting for camera settings…", false);
+        }
         self.message("Reading camera settings…", false);
         let target = self.target.clone();
         let weak = Rc::downgrade(self);
@@ -140,10 +144,36 @@ impl Panel {
                         panel.start_preview();
                         panel.display(page);
                     }
-                    Err(message) => panel.message(message, true),
+                    Err(message) => {
+                        if panel.feed.borrow().is_none() {
+                            panel.preview_status("No preview available on this page.", false);
+                        }
+                        panel.hint.set_text("Controls unavailable");
+                        panel.form.add(&copy(message, "signal"));
+                        panel.form.show_all();
+                        panel.message(
+                            "Choose another page or reload after checking camera access.",
+                            false,
+                        );
+                    }
                 }
             },
         );
+    }
+
+    fn preview_status(&self, text: &str, live: bool) {
+        self.health.set_text(text);
+        self.notice.set_visible(!live);
+        super::style(&self.health, "healthy", live);
+    }
+
+    fn stop_preview(&self) {
+        // A disconnected preview can leave an old aspect ratio and a final
+        // frame behind. Neither is a valid reference for a new grid.
+        self.mask.preview(None);
+        if let Some(feed) = self.feed.take() {
+            self.preview.remove(&feed.widget);
+        }
     }
 
     fn start_preview(&self) {
@@ -155,10 +185,8 @@ impl Panel {
         {
             return;
         }
-        if let Some(feed) = self.feed.take() {
-            self.preview.remove(&feed.widget);
-        }
-        self.health.set_text("Connecting to camera…");
+        self.stop_preview();
+        self.preview_status("Connecting to camera…", false);
         match Feed::preview(&self.config, &self.config.camera[self.index]) {
             Ok(mut feed) => {
                 self.preview.add(&feed.widget);
@@ -166,9 +194,7 @@ impl Panel {
                 feed.start();
                 self.feed.replace(Some(feed));
             }
-            Err(_) => self
-                .health
-                .set_text("Preview unavailable. Reload to reconnect."),
+            Err(_) => self.preview_status("Preview unavailable. Reload to reconnect.", false),
         }
     }
 
@@ -184,8 +210,7 @@ impl Panel {
             _ => "Preview unavailable. Reload to reconnect.",
         };
         if self.health.text().as_str() != text {
-            self.health.set_text(text);
-            super::style(&self.health, "healthy", state == Health::Running);
+            self.preview_status(text, state == Health::Running);
         }
     }
 
@@ -407,6 +432,9 @@ impl Panel {
                     old.count(),
                     new.count()
                 ));
+                if new.count() == 0 {
+                    changes.push("An empty grid may stop camera motion events.".into());
+                }
             }
         }
         if self.section.get() == Section::Video {
@@ -453,6 +481,14 @@ impl Panel {
                 panel.busy(false);
                 match answer {
                     Ok(page) => {
+                        if panel.section.get() == Section::Video {
+                            panel.stop_preview();
+                            if codec {
+                                panel.preview_status("New encoding requires a restart.", false);
+                            } else {
+                                panel.start_preview();
+                            }
+                        }
                         panel.display(page);
                         let text = if codec {
                             "Encoding verified. Update Camera setup and restart the viewer and recorder."
@@ -541,6 +577,10 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
     class(&preview, "tile");
     let mask = mask::Mask::new();
     preview.add_overlay(&mask.surface);
+    let notice = placeholder("Camera preview", "Grid editing needs a live picture");
+    class(&notice, "pill");
+    preview.add_overlay(&notice);
+    preview.set_overlay_pass_through(&notice, true);
     left.pack_start(&preview, true, true, 0);
     let health = copy("Waiting for camera settings…", "dim");
     left.add(&health);
@@ -595,6 +635,7 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
         scroll,
         edit: RefCell::default(),
         preview,
+        notice,
         feed: RefCell::default(),
         health,
         mask,
@@ -637,15 +678,23 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
         }
     });
     let parent = parent.downgrade();
+    let weak = Rc::downgrade(&panel);
     window.connect_key_press_event(move |window, e| {
         use gdk::keys::constants as key;
         if e.keyval() == key::Escape {
-            window.close();
+            if !weak.upgrade().is_some_and(|panel| panel.mask.cancel_drag()) {
+                window.close();
+            }
         } else if e.state().contains(gdk::ModifierType::CONTROL_MASK)
             && matches!(e.keyval(), key::q | key::Q)
         {
-            if let Some(parent) = parent.upgrade() {
-                parent.close();
+            if let Some(panel) = weak.upgrade() {
+                let parent = parent.clone();
+                panel.discard(move |_| {
+                    if let Some(parent) = parent.upgrade() {
+                        parent.close();
+                    }
+                });
             }
         } else {
             return glib::Propagation::Proceed;

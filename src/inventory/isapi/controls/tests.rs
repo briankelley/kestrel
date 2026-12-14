@@ -146,6 +146,28 @@ fn motion_grid_starts_at_upper_left_and_preserves_padding_at_right() {
     }
 }
 
+#[test]
+fn each_row_of_a_22_column_grid_keeps_its_two_padding_bits() {
+    for rows in [15, 18] {
+        let original = "000003".repeat(rows);
+        let document = GRID
+            .replace(">10</columnGranularity>", ">22</columnGranularity>")
+            .replace(">2</rowGranularity>", &format!(">{rows}</rowGranularity>"))
+            .replace("807F4000", &original);
+        let page = parse(Section::Motion, &document, GRID_CAP).unwrap();
+        let mut draft = page.draft();
+        let grid = draft.grid.as_mut().unwrap();
+        assert_eq!(grid.count(), 0);
+        grid.set(0, 0, true);
+        grid.set(21, rows - 1, true);
+        let expected = format!("800003{}000007", "000003".repeat(rows - 2));
+        assert_eq!(
+            page.edit(&draft).unwrap(),
+            document.replace(&original, &expected)
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Behavior {
     Accept,
