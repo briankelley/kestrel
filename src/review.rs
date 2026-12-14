@@ -3,7 +3,10 @@ use gst::prelude::*;
 use gtk::{prelude::*, Box as BoxUi, Button, ComboBoxText, Label, ListBox, Orientation, Scale};
 use std::{
     cell::{Cell, RefCell},
+    fs::File,
     rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 const PAGE: usize = 50;
@@ -31,6 +34,77 @@ fn stamp(t: f64) -> String {
     format!("{:02}:{:02}", sec / 60, sec % 60)
 }
 
+// Never hold up GTK while hashing an uncached clip. Each selection owns
+// its reply channel. Canceling a pending task drops even an already queued
+// reply, and signals the worker to stop between checksum blocks.
+struct ClipReader {
+    slots: Arc<tokio::sync::Semaphore>,
+    task: RefCell<Option<glib::JoinHandle<()>>>,
+}
+
+impl ClipReader {
+    fn new() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            task: RefCell::new(None),
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
+    fn request(
+        &self,
+        read: impl FnOnce(Arc<dyn Fn() -> bool + Send + Sync>) -> anyhow::Result<File> + Send + 'static,
+        done: impl FnOnce(Option<File>) + 'static,
+    ) {
+        self.cancel();
+        let slots = self.slots.clone();
+        let timeout = Duration::from_secs(10);
+        let deadline = Instant::now() + timeout;
+        let task = glib::MainContext::ref_thread_default().spawn_local(async move {
+            let wait = async move {
+                // At most two outstanding reads, even during rapid scrubbing.
+                let slot = slots.acquire_owned().await.ok()?;
+                let (reply, result) = tokio::sync::oneshot::channel();
+                let interest = Arc::new(());
+                let pending = Arc::downgrade(&interest);
+                std::thread::Builder::new()
+                    .name("recording-check".into())
+                    .spawn(move || {
+                        let active =
+                            move || pending.strong_count() > 0 && Instant::now() < deadline;
+                        if active() {
+                            let file = read(Arc::new(active)).ok();
+                            drop(slot);
+                            let _ = reply.send(file);
+                        }
+                    })
+                    .ok()?;
+                let file = result.await.ok().flatten();
+                drop(interest);
+                file
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let file = glib::future_with_timeout(remaining, wait)
+                .await
+                .ok()
+                .flatten();
+            done(file.filter(|_| Instant::now() < deadline));
+        });
+        self.task.replace(Some(task));
+    }
+}
+
+impl Drop for ClipReader {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 struct Playback {
     clips: Vec<Clip>,
     camera: usize,
@@ -41,6 +115,8 @@ struct Playback {
     finished: bool,
 }
 pub struct Review {
+    weak: std::rc::Weak<Self>,
+    reader: ClipReader,
     pub view: BoxUi,
     archive: RefCell<Option<Archive>>,
     footage: bool,
@@ -173,7 +249,9 @@ impl Review {
         scale.set_can_focus(false);
         bar.add(&scale);
         bar.add(&line);
-        let r = Rc::new(Self {
+        let r = Rc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
+            reader: ClipReader::new(),
             view,
             archive: RefCell::new(archive),
             footage,
@@ -450,6 +528,7 @@ impl Review {
         self.clear();
     }
     fn clear(&self) {
+        self.reader.cancel();
         self.player.borrow_mut().feed = None;
         for w in self.holder.children() {
             self.holder.remove(&w);
@@ -513,12 +592,38 @@ impl Review {
     }
     fn show_clip(&self, i: usize, offset: f64) {
         self.clear();
+        let Some(identity) = self.archive.borrow().as_ref().map(Archive::identity) else {
+            self.blank("Cannot open video");
+            return;
+        };
+        let clip = {
+            let mut p = self.player.borrow_mut();
+            p.active = i;
+            p.finished = false;
+            p.seek = Some(offset);
+            p.clips[i].clone()
+        };
+        let mut cfg = (*self.cfg).clone();
+        cfg.username.clear();
+        cfg.password.clear();
+        cfg.camera.clear();
+        self.time.set_text("Checking recording…");
+        let weak = self.weak.clone();
+        self.reader.request(
+            move |active| {
+                let mut archive = identity.reopen_desktop(&cfg)?;
+                archive.desktop_read(move || !active(), |db| db.open_clip(&clip))
+            },
+            move |file| {
+                if let Some(review) = weak.upgrade() {
+                    review.start_clip(file);
+                }
+            },
+        );
+    }
+
+    fn start_clip(&self, file: Option<File>) {
         let mut p = self.player.borrow_mut();
-        let file = self
-            .archive
-            .borrow()
-            .as_ref()
-            .and_then(|archive| archive.open_clip(&p.clips[i]).ok());
         let Some(mut f) = file.and_then(|file| {
             Feed::new(&self.cfg, &self.cfg.camera[p.camera], Some(Rc::new(file))).ok()
         }) else {
@@ -529,11 +634,11 @@ impl Review {
         self.holder.pack_start(&f.widget, true, true, 0);
         f.widget.show();
         f.start();
-        p.active = i;
-        p.finished = false;
-        // A fresh stream already starts at zero. An explicit scrub to zero
-        // later must be distinguishable from this initial no-op.
-        p.seek = (offset > 0. || p.paused).then_some(offset);
+        // Keep the latest seek and pause requested during verification.
+        if p.seek == Some(0.) && !p.paused {
+            p.seek = None;
+        }
+        self.time.set_text("");
         p.feed = Some(f);
         self.play
             .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
@@ -641,5 +746,53 @@ impl Review {
                 self.blank("Playback failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn a_slow_check_cannot_block_or_replace_the_new_selection() -> anyhow::Result<()> {
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| {
+            context.block_on(async {
+                glib::future_with_timeout(Duration::from_secs(5), async {
+                    let reader = ClipReader::new();
+                    let ui = std::thread::current().id();
+                    let (started, ready) = oneshot::channel();
+                    let (release, held) = std::sync::mpsc::channel();
+                    let (stopped, finished) = oneshot::channel();
+                    let stale = Rc::new(Cell::new(false));
+                    let late = stale.clone();
+                    reader.request(
+                        move |active| {
+                            let _ = started.send(std::thread::current().id());
+                            held.recv_timeout(Duration::from_secs(4))?;
+                            let _ = stopped.send(!active());
+                            Ok(tempfile::tempfile()?)
+                        },
+                        move |_| late.set(true),
+                    );
+                    assert_ne!(ready.await?, ui);
+                    let (complete, new) = oneshot::channel();
+                    reader.request(
+                        |_| Ok(tempfile::tempfile()?),
+                        move |file| {
+                            let _ = complete.send((std::thread::current().id(), file.is_some()));
+                        },
+                    );
+                    assert_eq!(new.await?, (ui, true));
+                    release.send(())?;
+                    assert!(finished.await?);
+                    glib::timeout_future(Duration::ZERO).await;
+                    assert!(!stale.get());
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?
+            })
+        })?
     }
 }

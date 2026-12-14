@@ -8,6 +8,14 @@ An outside contribution needs the owner's approval on the current revision and a
 
 This tool is read-only. It requires the trusted policy result on the exact base and head for every author. Follow the [independent verification steps](QUALITY.md) from a trusted installation, review the security assessment and check the revision again before using GitHub to squash and merge. A human maintainer makes that decision for all outside contributions. For work produced directly for the owner, follow the explicit delegation limits in the [review guide](QUALITY.md).
 
+## First installation of the policy
+
+Only PR #8 against main revision `30332d1f4cbe914ac528745c9591fc2fa9946fda` installs this workflow. GitHub uses the workflow already on main for `pull_request_target`, so the new status cannot exist for that comparison. The ordinary review helper must still reject a missing status.
+
+For this one decision, the owner or the explicitly delegated workstation maintainer must use the independent bootstrap check. It requires registered owner work, both exact revisions, a complete diff review, locked tests, independent file and dependency checks, current successful hosted checks from the expected providers, and review of all findings. Verify the proposed workflow, policy tests and public key against the trusted installation. Stop on an unexpected policy status or any failed check. Recheck the comparison immediately before the protected squash merge. Never create a substitute status or bypass a rule.
+
+Once that revision of main changes, the first-installation path no longer applies. Require a verified policy result for every subsequent comparison, including changes to the policy itself.
+
 ## Sensitive changes
 
 The server checks both sides of renames. Sensitive paths require a personal owner decision or a signed report for work produced directly for the owner. A matching login or branch alone grants nothing. The local review tool always rejects outside changes to sensitive paths.
