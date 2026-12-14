@@ -150,6 +150,9 @@ impl Folder {
         verify: impl FnOnce() -> Result<()>,
     ) -> Result<Saved> {
         let mut temp = tempfile::NamedTempFile::new_in(self.file.parent().unwrap())?;
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
         temp.write_all(data.as_bytes())?;
         temp.as_file().sync_all()?;
         // A profile can remain open after an error or successful save.
@@ -159,18 +162,42 @@ impl Folder {
         fs2::FileExt::try_lock_exclusive(&lock).context("Someone else is saving. Try again.")?;
         verify()?;
         self.check(path, original)?;
-        if original.is_none() {
+        let published = if original.is_none() {
             temp.persist_noclobber(&self.file)
-                .map_err(|_| anyhow::anyhow!("Could not create a new camera file."))?;
+                .map_err(|_| anyhow::anyhow!("Could not create a new camera file."))?
         } else {
             temp.persist(&self.file)
-                .map_err(|_| anyhow::anyhow!("Could not replace the camera file."))?;
-        }
-        Ok(if self.dir.sync_all().is_ok() {
+                .map_err(|_| anyhow::anyhow!("Could not replace the camera file."))?
+        };
+        Ok(self.confirm(path, &published, data, File::sync_all))
+    }
+
+    fn confirm(
+        &self,
+        path: &Path,
+        published: &File,
+        data: &str,
+        sync: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Saved {
+        // Verify the configured name after flushing the pinned directory. A
+        // successful sync can refer to a folder moved away during a restore.
+        let confirmed = || -> Result<()> {
+            sync(&self.dir)?;
+            let info = published.metadata()?;
+            self.check(
+                path,
+                &Some(Original {
+                    data: data.into(),
+                    device: info.dev(),
+                    inode: info.ino(),
+                }),
+            )
+        };
+        if confirmed().is_ok() {
             Saved::Done
         } else {
             Saved::NotSynced
-        })
+        }
     }
 }
 

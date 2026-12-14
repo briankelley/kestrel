@@ -35,6 +35,8 @@ pub struct Config {
     pub store: Option<PathBuf>,
     /// Linux filesystem UUID. When set, the recorder requires a pre-existing store.
     pub store_uuid: Option<String>,
+    /// Directory selected by recording setup, including its creation time.
+    pub store_identity: Option<String>,
     #[serde(default)]
     pub motion_only: bool,
     pub retention_hours: Option<u32>,
@@ -97,6 +99,14 @@ impl Config {
                 "Set motion_only and choose 1 to 8760 hours for event retention"
             );
         }
+        if let Some(identity) = &self.store_identity {
+            ensure!(
+                self.store.as_ref().is_some_and(|p| p.is_absolute())
+                    && identity.len() == 64
+                    && identity.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Choose the recording folder again to verify its identity"
+            );
+        }
         if let Some(uuid) = &self.store_uuid {
             ensure!(
                 self.store.as_ref().is_some_and(|p| p.is_absolute())
@@ -153,7 +163,7 @@ impl Config {
 
     pub fn native_store(&self) -> Result<&Path> {
         let root = self.store.as_deref().context("No store")?;
-        if self.store_uuid.is_some() {
+        if self.store_uuid.is_some() || self.store_identity.is_some() {
             let directory = File::options()
                 .read(true)
                 .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NONBLOCK).bits())
@@ -176,7 +186,11 @@ impl Config {
             Ok(directory) => directory,
             // An unguarded legacy profile may name a store the recorder
             // has never created. A configured UUID must always be present.
-            Err(e) if self.store_uuid.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e)
+                if self.store_uuid.is_none()
+                    && self.store_identity.is_none()
+                    && e.kind() == std::io::ErrorKind::NotFound =>
+            {
                 return Ok(false)
             }
             Err(e) => return Err(e.into()),
@@ -253,6 +267,8 @@ pub fn layout(n: usize, balanced: bool) -> Vec<(i32, i32, i32, i32)> {
 pub struct Event {
     /// Imported detections can share the same camera, label and second.
     pub id: Option<String>,
+    /// Position within tied imported page results. The first row is implicit.
+    pub row: Option<i64>,
     pub camera: usize,
     pub label: String,
     pub thumbnail: Option<PathBuf>,
@@ -430,6 +446,9 @@ fn grouped_motion_sql(filter: &str) -> String {
                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
                 + 1.0 THEN 0 ELSE 1 END AS new_event
             FROM motion_clips m WHERE state=1 {filter}
+              AND typeof(start_time) IN ('integer','real')
+              AND typeof(end_time) IN ('integer','real')
+              AND start_time>=0 AND end_time BETWEEN start_time AND 253402300800
          ), numbered AS (
             SELECT *, SUM(new_event) OVER
                 (PARTITION BY camera ORDER BY start_time RANGE UNBOUNDED PRECEDING) AS batch FROM cuts
@@ -705,7 +724,7 @@ impl Archive {
         let filter = match (camera, limit) {
             (None, _) => "",
             (Some(_), None) => "WHERE camera=:camera",
-            (Some(_), Some(_)) if imported_page => "WHERE camera=:camera AND typeof(label)='text' AND typeof(id) IN ('text','null') AND typeof(start_time) IN ('integer','real') AND (end_time IS NULL OR (typeof(end_time) IN ('integer','real') AND end_time>=start_time))",
+            (Some(_), Some(_)) if imported_page => "WHERE camera COLLATE BINARY=:camera",
             (Some(_), Some(_)) => "WHERE camera=?2",
         };
         let imported = matches!(listing, Listing::Imported);
@@ -736,8 +755,24 @@ impl Archive {
             format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
              FROM recordings {filter} GROUP BY camera, CAST(start_time/300 AS INTEGER)
              ORDER BY MIN(start_time) DESC {cap}"),
+            // Imported views and WITHOUT ROWID tables need not have a physical
+            // key. Number peers before applying the page boundary. Only fully
+            // indistinguishable copies may swap positions in this ordering.
+            Listing::Imported if imported_page => format!(
+                "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
+                 FROM (SELECT camera,label,CAST(start_time AS REAL) AS start_time,
+                    COALESCE(end_time,start_time+10) AS end_time,id,
+                    ROW_NUMBER() OVER (PARTITION BY CAST(start_time AS REAL),id COLLATE BINARY
+                        ORDER BY end_time,label COLLATE BINARY) AS position
+                    FROM event {filter}
+                    AND typeof(start_time) IN ('integer','real')
+                    AND typeof(end_time) IN ('integer','real','null')
+                    AND (end_time IS NULL OR end_time>=start_time)
+                    AND typeof(id) IN ('text','null') AND typeof(label)='text')
+                 WHERE 1 {window} ORDER BY {priority} start_time {direction},
+                    id COLLATE BINARY {direction},position {direction}"),
             Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10)
-             FROM event {filter} {window} ORDER BY {priority} start_time {direction}, id {direction} {cap}")
+             FROM event {filter} ORDER BY start_time DESC,id DESC")
         };
         let mut scan = desktop_filter
             .map(|filter| desktop::Scan::new(filter, glib::TimeZone::local()))
@@ -762,6 +797,7 @@ impl Archive {
                 args.push(&key.start);
                 if imported {
                     args.push(&key.id);
+                    args.push(&key.row);
                 }
             }
             let mut rows = stmt.query(args.as_slice())?;
@@ -807,6 +843,7 @@ impl Archive {
                     });
                     archive.events.push(Event {
                         id,
+                        row: if imported_page { r.get(6)? } else { None },
                         camera,
                         label: label.to_owned(),
                         exact_start: start,
@@ -1181,14 +1218,10 @@ impl Archive {
         active: impl Fn() -> bool,
         visit: impl FnMut(Clip),
     ) -> Result<()> {
-        let mut window = event.window(at);
-        if window.start > window.end {
+        let Some(mut window) = event.window(at) else {
             return Ok(());
-        }
+        };
         if window.start == window.end {
-            if event.exact_start != event.exact_end {
-                return Ok(());
-            }
             // Widen an instantaneous detection by one representable value
             // to include a segment beginning precisely at that timestamp.
             window.end = window.end.next_up();
@@ -1248,7 +1281,7 @@ impl Archive {
         } else {
             "r.end_time>?2"
         };
-        let filter = self.clip_filter();
+        let filter = self.clip_filter(journal && motion);
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera=?1 AND {lower} AND r.start_time<?3 {filter}
@@ -1280,10 +1313,15 @@ impl Archive {
         Ok(Some(journal))
     }
 
-    fn clip_filter(&self) -> &'static str {
+    fn clip_filter(&self, published_motion: bool) -> &'static str {
         if self.stream.is_some() {
             "AND EXISTS (SELECT 1 FROM motion_clips m JOIN motion_origins o ON o.path=m.path
                 WHERE m.path=r.path AND m.camera=r.camera AND m.state=1 AND o.source=:source
+                AND m.start_time=r.start_time AND m.end_time=r.end_time)"
+        } else if published_motion {
+            // Unrelated continuous clips must not consume the candidate budget.
+            "AND EXISTS (SELECT 1 FROM motion_clips m
+                WHERE m.path=r.path AND m.camera=r.camera AND m.state=1
                 AND m.start_time=r.start_time AND m.end_time=r.end_time)"
         } else {
             ""
@@ -1377,7 +1415,8 @@ impl Archive {
             |r| r.get(0),
         )?;
         self.clips(cam, t, t.saturating_add(2))?
-            .pop()
+            .into_iter()
+            .rfind(|clip| clip.end - clip.start > 8.)
             .context("Sample missing")
     }
 }
@@ -1429,6 +1468,104 @@ mod tests {
         fs::rename(&store, temp.path().join("old"))?;
         fs::create_dir(&store)?;
         assert!(cfg.probe_index(&directory, &store).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn imported_samples_require_a_long_enough_clip_even_at_tied_starts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','short.mp4',100,101),('gate','long.mp4',100,110);",
+        )?;
+        fs::write(temp.path().join("short.mp4"), b"short")?;
+        fs::write(temp.path().join("long.mp4"), b"long")?;
+        let reader = Archive::imported_reader(&cfg)?;
+        let sample = || reader.sample_file(&cfg.camera[0]);
+        assert_eq!(io::read_to_string(sample()?)?, "long");
+        fs::remove_file(temp.path().join("long.mp4"))?;
+        assert!(sample().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn imported_ties_page_in_both_directions_one_detection_at_a_time() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE detections(id TEXT COLLATE NOCASE,camera TEXT COLLATE NOCASE,label,start_time,end_time);
+             CREATE VIEW event AS SELECT * FROM detections;
+             INSERT INTO detections VALUES
+              (NULL,'gate','first',10.5,12),(NULL,'gate','second',10.5,12),
+              ('A','gate','third',10.5,12),('a','gate','fourth',10.5,12),
+              ('a','gate','fifth',10.5,13),('a','gate','fifth',10.5,13),
+              ('a','GATE','unrelated',10.5,14);",
+        )?;
+        let mut page = EventPage::Latest;
+        let expected = ["first", "second", "third", "fourth", "fifth", "fifth"];
+        for newer in [false, true] {
+            let mut labels = Vec::new();
+            loop {
+                let reader = Archive::camera_event_page(&cfg, false, 0, 1, &page)?;
+                let Some(event) = reader.events.first() else {
+                    break;
+                };
+                assert!(labels.len() < expected.len());
+                labels.push(event.label.clone());
+                let key = serde_json::from_slice(&serde_json::to_vec(&EventKey::from(event))?)?;
+                page = if newer {
+                    EventPage::Newer(key)
+                } else {
+                    EventPage::Older(key)
+                };
+            }
+            if !newer {
+                labels.reverse();
+                page = EventPage::Newer(EventKey::from(Moment::new(1).unwrap()));
+            }
+            assert_eq!(labels, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_points_respect_both_limits_of_the_search_hour() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES (NULL,'gate','before',99,100),(NULL,'gate','start',100,100),
+                (NULL,'gate','after',3700,3700);
+             CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','clip.mp4',99,3701);",
+        )?;
+        fs::write(temp.path().join("clip.mp4"), b"clip")?;
+        let cam = &cfg.camera[0];
+        let at = Moment::new(1900).unwrap();
+        let near = Archive::camera_event_page(&cfg, false, 0, 5, &EventPage::Near(at))?;
+        assert_eq!(near.events.len(), 1);
+        assert_eq!(near.events[0].label, "start");
+        let latest = Archive::camera_events(&cfg, false, 0, 5)?;
+        assert_eq!(latest.page_clips(cam, 0, None, 10, || true)?.len(), 3);
+        let selected = latest.page_clips(cam, 0, Some(at), 10, || true)?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(latest.events[selected[0].0].label, "start");
+        for event in &latest.events {
+            assert_eq!(
+                !latest.event_near(cam, event, at)?.is_empty(),
+                event.label == "start"
+            );
+        }
         Ok(())
     }
 
@@ -1650,6 +1787,38 @@ mod tests {
             [(0, 0, 40)]
         );
         assert_eq!(web()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_motion_rows_do_not_join_or_hide_valid_intervals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path,camera,start_time REAL,end_time REAL,state);
+             INSERT INTO motion_clips VALUES
+              ('a','gate',10,11,1),('b','gate',30,31,1),('bad','gate',12,1e999,1),
+              ('text','gate',13,'invalid',1),('backward','gate',33,32,1),('negative','gate',-1,10,1);
+             CREATE TABLE recordings AS SELECT * FROM motion_clips;
+             CREATE TABLE motion_origins(path,source);",
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,? FROM motion_clips",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        for reader in [
+            Archive::motion(&cfg)?,
+            Archive::camera_events(&cfg, true, 0, 5)?,
+        ] {
+            let bounds = reader
+                .events
+                .iter()
+                .map(|e| (e.start, e.end))
+                .collect::<Vec<_>>();
+            assert_eq!(bounds, [(30, 31), (10, 11)]);
+        }
         Ok(())
     }
 
@@ -1889,6 +2058,12 @@ mod tests {
         assert_eq!(footage.group(cam, &footage.events[0])?.len(), 2);
         assert_eq!(io::read_to_string(web.open_clip(&clips[0])?)?, "first");
         assert_eq!(io::read_to_string(web.preview(cam, event)?)?, "first");
+        db.execute_batch(
+            "WITH RECURSIVE extras(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM extras WHERE n<512)
+             INSERT INTO recordings SELECT 'gate','other-'||n||'.mp4',100.25,111,4 FROM extras;",
+        )?;
+        assert_eq!(motion.motion_window(cam, event, 105.)?.len(), 1);
+        db.execute_batch("DELETE FROM recordings WHERE path LIKE 'other-%'")?;
         for change in [
             "state=0",
             "state=2",

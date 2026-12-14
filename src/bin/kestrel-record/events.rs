@@ -24,7 +24,7 @@ use std::{
 /// Only the motion writer can select new rows for expiry.
 pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
     store.verify_catalog(cfg, db)?;
-    super::continuous::recover(db, store)?;
+    super::continuous::recover_for(db, store, !cfg.motion_only)?;
     let has_journal: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='motion_clips')",
         [],
@@ -295,6 +295,32 @@ pub(super) fn move_exclusive(from: &Path, to: &Path) -> Result<bool> {
     }
 }
 
+// Keep the private directory pinned while scanning or retiring a receipt.
+// Never follow a replacement symlink or look inside a foreign directory.
+pub(super) fn retiring_directory(parent: &Path) -> Result<Option<fs::File>> {
+    let dir = match fs::File::options()
+        .read(true)
+        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
+        .open(parent.join(RETIRING))
+    {
+        Ok(dir) => dir,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) || e.raw_os_error() == Some(nix::libc::ELOOP) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let m = dir.metadata()?;
+    Ok((m.uid() == Uid::effective().as_raw()
+        && m.mode() & 0o777 == 0o700
+        && m.dev() == parent.metadata()?.dev())
+    .then_some(dir))
+}
+
 /// Move a candidate out of the public store namespace before the decisive
 /// identity check. On restart the journal and basename identify either side
 /// of the move. Never unlink a path in the public directory.
@@ -313,17 +339,7 @@ pub(super) fn retire(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e.into()),
     }
-    let dir = fs::File::options()
-        .read(true)
-        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
-        .open(&private)?;
-    let m = dir.metadata()?;
-    ensure!(
-        m.uid() == Uid::effective().as_raw()
-            && m.mode() & 0o777 == 0o700
-            && m.dev() == root.metadata()?.dev(),
-        "Invalid private motion expiry directory"
-    );
+    let dir = retiring_directory(parent)?.context("Invalid private motion expiry directory")?;
     let held = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd()))
         .join(path.file_name().context("Missing motion filename")?);
     let moved = match (observed, identify(&held)?) {
@@ -858,7 +874,7 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
     let mut reserved = 0u64;
     let mut count = 0;
     let mut linked = std::collections::HashSet::new();
-    let mut reserve = |path: &Path, expected: Option<u64>| -> Result<()> {
+    let mut reserve = |path: &Path, expected: Option<u64>, indexed: u64| -> Result<()> {
         let m = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             result => result?,
@@ -867,23 +883,28 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
             && expected.is_none_or(|ino| m.ino() == ino)
             && (m.nlink() == 1 || linked.insert((m.dev(), m.ino())))
         {
-            count += 1;
-            reserved = reserved.saturating_add(m.len());
+            // A conflicting row can already charge part of this file.
+            // Mark the inode seen even when the index covers all its bytes.
+            let extra = m.len().saturating_sub(indexed);
+            count += usize::from(extra > 0);
+            reserved = reserved.saturating_add(extra);
         }
         Ok(())
     };
     if let Some(db) = db {
         let mut query = db.prepare(
-            "SELECT held.path,held.inode FROM (
+            "SELECT held.path,held.inode,
+                    CASE WHEN typeof(r.bytes)='integer' AND r.bytes>0 THEN r.bytes ELSE 0 END
+             FROM (
                 SELECT path,inode FROM motion_clips WHERE state=0
                 UNION SELECT path,inode FROM motion_disputes WHERE state=0
-             ) held WHERE NOT EXISTS (SELECT 1 FROM recordings r WHERE r.path=held.path)",
+             ) held LEFT JOIN recordings r ON r.path=held.path",
         )?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             if let (Ok(path), Ok(ino)) = (row.get_ref(0)?.as_str(), row.get::<_, u64>(1)) {
                 if let Ok(Some(name)) = local_name(&store.root, path) {
-                    reserve(&store.media.join(name), Some(ino))?;
+                    reserve(&store.media.join(name), Some(ino), row.get(2)?)?;
                 }
             }
         }
@@ -893,7 +914,7 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
         if name.starts_with(b"motion-") && name.ends_with(b".part") {
-            reserve(&entry.path(), None)?;
+            reserve(&entry.path(), None, 0)?;
         }
     }
     if count != 0 {
@@ -2031,11 +2052,49 @@ mod tests {
     }
 
     #[test]
+    fn a_conflicting_row_reserves_only_the_unaccounted_motion_bytes() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        db.execute_batch("CREATE TEMP TRIGGER stop BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT,'stop'); END")?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        db.execute_batch(
+            "DROP TRIGGER stop;
+            INSERT INTO recordings SELECT 'other',path,1,2,1 FROM motion_clips",
+        )?;
+        let file = store.media.join("motion-clip-0.mp4");
+        assert_eq!(recover(&db, &store)?, 5);
+        fs::hard_link(&file, file.with_extension("part"))?;
+        for (indexed, reserved) in [(1, 5), (4, 2), (6, 0), (9, 0)] {
+            db.execute("UPDATE recordings SET bytes=?1", [indexed])?;
+            assert_eq!(recover(&db, &store)?, reserved);
+            assert_eq!(fs::read(&file)?, b"motion");
+            assert_eq!(
+                db.query_one("SELECT camera FROM recordings", [], |r| r
+                    .get::<_, String>(0))?,
+                "other"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn oversized_optional_marks_do_not_block_replay() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
-        save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
-        db.execute_batch("DELETE FROM recordings;UPDATE motion_clips SET state=0;UPDATE motion_origins SET kestrel_trigger_ms=zeroblob(8193);")?;
+        db.execute_batch("CREATE TEMP TRIGGER stop BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT,'stop'); END")?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        let pending: String =
+            db.query_one("SELECT modified FROM motion_clips WHERE state=0", [], |r| {
+                r.get(0)
+            })?;
+        assert!(seal::pending_content(&pending).is_some());
+        db.execute_batch(
+            "DROP TRIGGER stop;UPDATE motion_origins SET kestrel_trigger_ms=zeroblob(8193);",
+        )?;
         assert_eq!(recover(&db, &store)?, 0);
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Deferred)?;
+        let path: String = tx.query_one("SELECT path FROM recordings", [], |r| r.get(0))?;
+        let intent = Intent::read(&tx, &path, 1)?;
+        assert!(intent.damaged_marks && intent.marks.is_none());
+        drop(tx);
         assert_eq!(
             db.query_one("SELECT state FROM motion_clips", [], |r| r.get::<_, u8>(0))?,
             1

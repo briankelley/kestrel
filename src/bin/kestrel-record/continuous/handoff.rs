@@ -13,7 +13,10 @@ use std::{
     collections::HashMap,
     fs::{self, File, Metadata},
     io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -116,8 +119,10 @@ impl Receipt {
 
     // Only the single SQLite writer or startup recovery can consume a receipt.
     // A crash during retirement leaves a committed, independently replayable row.
-    fn transfer(&self, db: &Connection, store: &Store) -> Result<()> {
-        self.stage.journal(db, store, self.start, self.end)?;
+    fn transfer(&self, db: &Connection, store: &Store, create: bool) -> Result<bool> {
+        if !self.stage.claim(db, store, self.start, self.end, create)? {
+            return Ok(false);
+        }
         let record = Record::new(&self.stage, self.start, self.end);
         let name = marker(store, &record.path);
         let identify = |path: &Path| -> Result<events::Identity> {
@@ -136,12 +141,9 @@ impl Receipt {
                 events::Identity::Changed
             })
         };
-        ensure!(
-            events::retire(&name, identify(&name)?, true, identify, || store
-                .check_catalog(db))?,
-            "Continuous receipt replaced during publication"
-        );
-        Ok(())
+        events::retire(&name, identify(&name)?, true, identify, || {
+            store.check_catalog(db)
+        })
     }
 
     pub(crate) fn publish(self, camera: &str, db: &Connection, store: &Store) -> Result<u64> {
@@ -149,7 +151,10 @@ impl Receipt {
             self.stage.camera == camera,
             "Continuous receipt camera changed"
         );
-        self.transfer(db, store)?;
+        ensure!(
+            self.transfer(db, store, true)?,
+            "Continuous receipt or claim changed during publication"
+        );
         self.stage.complete(db, store, self.start, self.end)
     }
 
@@ -157,7 +162,8 @@ impl Receipt {
         let written = fs::symlink_metadata(path)?;
         let record = Record::read(path, &written)?;
         ensure!(
-            written.dev() == store.media.metadata()?.dev() && marker(store, &record.path) == path,
+            written.dev() == store.media.metadata()?.dev()
+                && marker(store, &record.path).file_name() == path.file_name(),
             "Nonlocal receipt"
         );
         let start = f64::from_bits(record.start);
@@ -190,9 +196,21 @@ impl Receipt {
 }
 
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<()> {
+    let mut held = replay_directory(db, store, &store.media, true)?;
+    if let Some(private) = events::retiring_directory(&store.media)? {
+        let path = PathBuf::from(format!("/proc/self/fd/{}", private.as_raw_fd()));
+        held += replay_directory(db, store, &path, false)?;
+    }
+    if held != 0 {
+        eprintln!("Holding {held} unconfirmed continuous close receipt(s). Files preserved.");
+    }
+    Ok(())
+}
+
+fn replay_directory(db: &Connection, store: &Store, root: &Path, create: bool) -> Result<usize> {
     // Finish enumerating before retiring entries from this directory.
     let mut names = Vec::new();
-    for entry in store.media.read_dir()? {
+    for entry in root.read_dir()? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(PREFIX)) else {
@@ -206,17 +224,75 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<()> {
     let mut held = 0;
     for path in names {
         store.check_catalog(db)?;
-        if Receipt::replay(&path, store)
-            .and_then(|receipt| receipt.transfer(db, store))
-            .is_err()
+        let Ok(receipt) = Receipt::replay(&path, store) else {
+            held += 1;
+            continue;
+        };
+        // A verified receipt must reach a durable journal. A busy, full or
+        // damaged catalog is an operational failure, not an identity conflict.
+        if !receipt
+            .transfer(db, store, create)
+            .context("Cannot recover continuous close receipt")?
         {
             held += 1;
         }
     }
-    if held != 0 {
-        eprintln!("Holding {held} unconfirmed continuous close receipt(s). Files preserved.");
+    Ok(held)
+}
+
+// A drain deadline ends the pipeline, not the writer's responsibility
+// for timed closes. Retain the refused close and any later mux callbacks
+// for this input. Retry one at a time, never walking the live store.
+pub(crate) struct Deferred {
+    closes: Arc<Handoffs>,
+    waiting: Option<crate::Closed>,
+    reply: Option<std::sync::mpsc::Receiver<crate::Finalized>>,
+}
+
+impl Deferred {
+    pub(crate) fn new(closes: Arc<Handoffs>, waiting: Option<crate::Closed>) -> Self {
+        Self {
+            closes,
+            waiting,
+            reply: None,
+        }
     }
-    Ok(())
+
+    // Empty is definitive only once the old session has also been reaped.
+    pub(crate) fn flush(&mut self, output: &crate::Output, camera: &str) -> Result<bool> {
+        if let Some(reply) = &self.reply {
+            match reply.try_recv() {
+                Ok(_) => self.reply = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    anyhow::bail!("Continuous finalization failed")
+                }
+            }
+        }
+        if self.waiting.is_none() {
+            let mut pending = self
+                .closes
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Continuous handoff unavailable"))?;
+            let Some(path) = pending.keys().next().cloned() else {
+                return Ok(true);
+            };
+            self.waiting = Some(
+                pending
+                    .remove(&path)
+                    .context("Missing continuous close")??,
+            );
+        }
+        let closed = self.waiting.take().context("Missing deferred close")?;
+        if closed.receipt.is_some() {
+            match output.close(camera, closed)? {
+                crate::Admission::Queued(reply) => self.reply = Some(reply),
+                crate::Admission::Busy(closed) => self.waiting = Some(closed),
+            }
+        }
+        Ok(false)
+    }
 }
 
 // The muxer's own posting thread, never the poller, syncs the receipt before
@@ -309,6 +385,56 @@ mod tests {
         let stage = Stage::open(store, "sample", &part)?;
         let start = 16777216.1234567 + f64::from(n);
         Ok((part, Receipt::persist(stage, store, start, start + 1.)?))
+    }
+
+    #[test]
+    fn replay_surfaces_a_busy_catalog_without_losing_the_receipt() -> Result<()> {
+        let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+        let (part, pending) = receipt(&store, 0)?;
+        let path = marker(&store, &pending.stage.path);
+        let blocker = store.open_index()?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        assert!(super::super::recover(&db, &store).is_err());
+        assert!(path.exists() && part.exists());
+        blocker.execute_batch("ROLLBACK")?;
+        super::super::recover(&db, &store)?;
+        assert!(!path.exists() && part.with_extension("mp4").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_retires_only_the_moved_receipt_bound_to_the_committed_claim() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+        let private = store.media.join(".kestrel-expiring");
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let (part, pending) = receipt(&store, 0)?;
+        pending
+            .stage
+            .journal(&db, &store, pending.start, pending.end)?;
+        let moved = |r: &Receipt| -> Result<PathBuf> {
+            let path = marker(&store, &r.stage.path);
+            let held = private.join(path.file_name().unwrap());
+            fs::rename(path, &held)?;
+            Ok(held)
+        };
+        let held = moved(&pending)?;
+        let (orphan, unknown) = receipt(&store, 1)?;
+        let unclaimed = moved(&unknown)?;
+        let (_, altered) = receipt(&store, 2)?;
+        altered
+            .stage
+            .journal(&db, &store, altered.start, altered.end)?;
+        let changed = moved(&altered)?;
+        fs::write(&changed, b"changed")?;
+        for _ in 0..2 {
+            super::super::recover(&db, &store)?;
+            assert!(part.with_extension("mp4").exists() && !held.exists());
+            assert!(unclaimed.exists() && orphan.exists());
+            assert_eq!(fs::read(&changed)?, b"changed");
+        }
+        Ok(())
     }
 
     #[test]

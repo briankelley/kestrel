@@ -205,6 +205,8 @@ impl Drop for Job {
 
 #[derive(Clone)]
 struct Request {
+    // Derived endpoint and login binding only. No plaintext credentials.
+    recorder: Option<kestrel_wall::activity::Address>,
     still: Option<Still>,
     config: Config,
     config_path: PathBuf,
@@ -213,6 +215,14 @@ struct Request {
     clips: Vec<Clip>,
     destination: PathBuf,
     total: u64,
+}
+
+fn camera_slug(id: &str) -> String {
+    if id.len() <= 64 {
+        return id.to_owned();
+    }
+    // Valid IDs cannot contain a dot. A shortened name cannot collide with a literal ID.
+    format!("{}.{:x}", &id[..32], Sha256::digest(id.as_bytes()))
 }
 
 impl Request {
@@ -257,12 +267,14 @@ impl Request {
             archive_db: cfg.archive_db.clone(),
             store: cfg.store.clone(),
             store_uuid: cfg.store_uuid.clone(),
+            store_identity: cfg.store_identity.clone(),
             motion_only: cfg.motion_only,
             retention_hours: None,
             thumbnails: cfg.thumbnails.clone(),
             recordings: cfg.recordings.clone(),
         };
         Ok(Self {
+            recorder: kestrel_wall::activity::Address::from_resolved(config_path, cfg).ok(),
             still: None,
             config,
             config_path: config_path.to_owned(),
@@ -337,10 +349,23 @@ impl Request {
         {
             return Err(PRIVATE);
         }
-        for suffix in [".motion-zones", ".web-access", ".web-keys"] {
+        let zone = kestrel_wall::zones::settings_path(&config, "camera");
+        if protected(zone.parent().ok_or(PRIVATE)?, true)? {
+            return Err(PRIVATE);
+        }
+        for suffix in [".web-access", ".web-keys"] {
             let mut sidecar = config.as_os_str().to_owned();
             sidecar.push(suffix);
-            if protected(Path::new(&sidecar), true)? {
+            let sidecar = Path::new(&sidecar);
+            // The web tools use literal suffixes. An overlong component
+            // cannot be an existing directory on this filesystem.
+            if sidecar
+                .symlink_metadata()
+                .is_err_and(|e| e.raw_os_error() == Some(nix::libc::ENAMETOOLONG))
+            {
+                continue;
+            }
+            if protected(sidecar, true)? {
                 return Err(PRIVATE);
             }
         }
@@ -365,14 +390,24 @@ impl Request {
         if self.config.store.is_none() {
             return Ok(0);
         }
-        // Only waive the reserve for a positively identified separate
-        // filesystem. An unmounted store can expose a different device.
-        match kestrel_wall::storage::Location::for_recorder(&self.config)
-            .and_then(|store| store.shares_volume(parent))
-        {
-            Ok(false) => Ok(0),
-            _ => Ok(RECORDING_RESERVE_BYTES),
-        }
+        // A viewer reopened after Save for next launch can point at a
+        // different disk from the running recorder. Waive the reserve only
+        // for a separate, checked directory confirmed by that recorder.
+        let separate = || -> Option<bool> {
+            self.config.store_identity.as_ref()?;
+            let store = kestrel_wall::storage::Location::for_recorder(&self.config).ok()?;
+            if store.shares_volume(parent).ok()? {
+                return Some(false);
+            }
+            let storage = self.recorder.as_ref()?.desktop_snapshot().ok()?.storage?;
+            store.check_mount(&self.config).ok()?;
+            Some(!storage.stale)
+        };
+        Ok(if separate() == Some(true) {
+            0
+        } else {
+            RECORDING_RESERVE_BYTES
+        })
     }
 
     fn save(&self, control: &Control) -> Result<Status> {
@@ -384,7 +419,7 @@ impl Request {
             Some(frame) => (still::timestamp(start + frame.offset)?, "-frame"),
             None => (utc(start)?, ""),
         };
-        let slug = &self.id[..self.id.len().min(64)];
+        let slug = camera_slug(&self.id);
         let folder = format!("Kestrel-{slug}-{}{suffix}", first.replace(':', "-"));
         // Avoid recopying a long selection when the name is taken. Atomic
         // no-replace rename below is authoritative if another writer races us.
@@ -473,6 +508,7 @@ impl Request {
                 control,
                 reserve,
             )?;
+            stage.seal(&name, &output)?;
             if reserve != 0 {
                 control.space(
                     &index,
@@ -508,7 +544,8 @@ impl Request {
             )
             .map_err(|_| WRITE)?;
         }
-        index.sync_all().map_err(|_| WRITE)
+        index.sync_all().map_err(|_| WRITE)?;
+        stage.seal("index.txt", &index)
     }
 
     fn publish(
@@ -752,6 +789,7 @@ struct Stage {
     name: String,
     dir: Arc<File>,
     created: Vec<(String, u64, u64)>,
+    sealed: std::collections::HashMap<String, std::fs::Metadata>,
     finished: bool,
 }
 
@@ -811,6 +849,7 @@ impl Stage {
             name,
             dir: Arc::new(dir),
             created: Vec::new(),
+            sealed: Default::default(),
             finished: false,
         })
     }
@@ -840,6 +879,23 @@ impl Stage {
         Ok(file)
     }
 
+    fn seal(&mut self, name: &str, file: &File) -> Result<()> {
+        let info = file.metadata().map_err(|_| WRITE)?;
+        if info.len() == 0 || !info.is_file() || info.nlink() != 1 {
+            return Err(WRITE);
+        }
+        self.sealed.insert(name.to_owned(), info);
+        Ok(())
+    }
+
+    fn intact(&self, name: &str) -> bool {
+        let path = PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd())).join(name);
+        self.sealed.get(name).is_some_and(|original| {
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|info| info.is_file() && kestrel_wall::seal::unchanged(original, &info))
+        })
+    }
+
     fn in_place(&self) -> bool {
         Self::open(&self.parent, &self.name).is_ok_and(|d| same(&d, &self.dir))
     }
@@ -847,6 +903,12 @@ impl Stage {
     fn publish(&mut self, folder: &str, control: &Control) -> Result<()> {
         if !self.in_place() {
             return Err(DESTINATION);
+        }
+        for (name, _, _) in &self.created {
+            control.check()?;
+            if !self.intact(name) {
+                return Err(WRITE);
+            }
         }
         // A slow final space or identity check can outlive a cancellation.
         control.check()?;
@@ -888,7 +950,10 @@ impl Stage {
                 name.as_str(),
                 AtFlags::AT_SYMLINK_NOFOLLOW,
             ) {
-                Ok(stat) if (stat.st_dev, stat.st_ino) == (*dev, *ino) => {
+                Ok(stat)
+                    if (stat.st_dev, stat.st_ino) == (*dev, *ino)
+                        && (!self.sealed.contains_key(name) || self.intact(name)) =>
+                {
                     clean &= unlinkat(self.dir.as_ref(), name.as_str(), UnlinkatFlags::NoRemoveDir)
                         .is_ok();
                 }
@@ -1369,6 +1434,56 @@ mod tests {
             Err(SPACE)
         );
         assert_eq!(output.metadata().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn checked_profile_on_another_volume_does_not_prove_the_writer_moved() {
+        let fixture = Fixture::new();
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        let mut request = fixture.request(false);
+        request.config.store = Some(other.path().to_owned());
+        let dir = request.parent().unwrap();
+        let store = kestrel_wall::storage::Location::for_recorder(&request.config).unwrap();
+        request.config.store_identity = Some(store.identity().unwrap());
+        assert_eq!(request.reserve(&dir), Ok(RECORDING_RESERVE_BYTES));
+    }
+
+    #[test]
+    fn long_camera_names_keep_the_complete_id_in_their_digest() {
+        let prefix = "a".repeat(64);
+        assert_eq!(camera_slug(&prefix), prefix);
+        assert_ne!(
+            camera_slug(&format!("{prefix}1")),
+            camera_slug(&format!("{prefix}2"))
+        );
+    }
+
+    #[test]
+    fn long_profile_names_protect_the_real_zone_folder() {
+        let fixture = Fixture::new();
+        let mut request = fixture.request(false);
+        request.config_path = fixture.path.with_file_name("a".repeat(251));
+        fs::copy(&fixture.path, &request.config_path).unwrap();
+        request.parent().unwrap();
+        let sidecar = kestrel_wall::zones::settings_path(&request.config_path, "cam");
+        request.destination = sidecar.parent().unwrap().join("other");
+        fs::create_dir_all(&request.destination).unwrap();
+        assert_eq!(request.parent().unwrap_err(), PRIVATE);
+    }
+
+    #[test]
+    fn a_lost_output_during_the_final_space_probe_cannot_be_published() {
+        let fixture = Fixture::new();
+        let mut control = ample();
+        control.available = Some(|_, dir, files| {
+            if files == 0 {
+                let path = PathBuf::from(format!("/proc/self/fd/{}/000001.mp4", dir.as_raw_fd()));
+                fs::remove_file(path).unwrap();
+            }
+            64 << 30
+        });
+        assert_eq!(fixture.request(false).save(&control), Err(WRITE));
+        assert!(fixture.empty());
     }
 
     #[test]
