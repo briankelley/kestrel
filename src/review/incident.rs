@@ -462,7 +462,8 @@ impl Spec {
                     reserve.current(&stage.dir)?,
                 )?;
                 let mut original = source(&archive, &part.clip, control)?;
-                let mut output = stage.create(&filename(i))?;
+                let name = filename(i);
+                let mut output = stage.create(&name)?;
                 part.digest = copy_clip(
                     &mut original,
                     &mut output,
@@ -471,6 +472,7 @@ impl Spec {
                     control,
                     |target| reserve.current(target),
                 )?;
+                stage.seal(&name, &output)?;
             }
             let chapters = selection.chapters();
             state.clips.store(chapters.len(), Ordering::Relaxed);

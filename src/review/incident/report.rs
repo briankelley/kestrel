@@ -149,7 +149,8 @@ fn write_parts(
             left -= block.len() as u64;
         }
     }
-    target.sync_all().map_err(write_error)
+    target.sync_all().map_err(write_error)?;
+    stage.seal(name, &target)
 }
 
 pub(super) fn write(

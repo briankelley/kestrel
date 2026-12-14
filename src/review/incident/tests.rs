@@ -776,6 +776,92 @@ fn preflight_reserves_entries_only_for_originals_and_required_reports() -> anyho
 }
 
 #[test]
+fn publication_respects_late_changes_to_each_incident_file_and_its_folder() -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    let f = Fixture::new()?;
+    sample(&f.media.join("source.mp4"), "h264", "ball", 10)?;
+    f.add("gate", "source.mp4", 1., 3.)?;
+    let source = fs::read(f.media.join("source.mp4"))?;
+    for case in [
+        "000001.mp4",
+        "manifest.json",
+        "index.html",
+        "incident.mp4",
+        "folder",
+        "cancel",
+        "retry",
+    ] {
+        let mut spec = f.spec(true);
+        spec.destination = f.output.join(case);
+        fs::create_dir(&spec.destination)?;
+        fs::set_permissions(&spec.destination, fs::Permissions::from_mode(0o700))?;
+        let mut state = ample();
+        Arc::get_mut(&mut state.control).unwrap().available = Some(|control, dir, files| {
+            if files != 0 {
+                return u64::MAX;
+            }
+            let stage = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+            assert!(stage.join("index.html").is_file());
+            let parent = stage.parent().unwrap();
+            match parent.file_name().unwrap().to_str().unwrap() {
+                "cancel" => control.cancelled.store(true, Ordering::Relaxed),
+                "folder" => {
+                    fs::rename(&stage, parent.join("moved")).unwrap();
+                    fs::create_dir(&stage).unwrap();
+                    fs::write(stage.join("other"), b"untouched").unwrap();
+                }
+                "retry" => {
+                    if stage.join("incident.mp4").is_file() {
+                        return 0;
+                    }
+                }
+                file => {
+                    assert!(stage.join(file).is_file());
+                    fs::write(stage.join(file), b"edited").unwrap();
+                }
+            }
+            u64::MAX
+        });
+        let outcome = spec.save(&state);
+        assert_eq!(fs::read(f.media.join("source.mp4"))?, source);
+        if case == "cancel" {
+            assert_eq!(outcome, Err(CANCELLED));
+            assert_eq!(fs::read_dir(&spec.destination)?.count(), 0);
+        } else if case == "retry" {
+            let Ok(Status::Complete(path)) = outcome else {
+                anyhow::bail!("Retry failed")
+            };
+            assert_eq!(fs::read(path.join("000001.mp4"))?, source);
+            assert!(path.join("index.html").is_file() && path.join("manifest.json").is_file());
+            assert!(!path.join("incident.mp4").exists());
+        } else {
+            let Ok(Status::CleanupFailed(Some(path))) = outcome else {
+                anyhow::bail!("Unexpected publication for {case}")
+            };
+            if case == "folder" {
+                assert_eq!(path, spec.destination.join("moved"));
+                assert_eq!(fs::read_dir(&path)?.count(), 0);
+                let substitute = fs::read_dir(&spec.destination)?
+                    .flatten()
+                    .find(|e| e.path() != path)
+                    .unwrap();
+                assert_eq!(fs::read(substitute.path().join("other"))?, b"untouched");
+            } else {
+                assert!(path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .ends_with(".partial"));
+                assert_eq!(fs::read_dir(&path)?.count(), 1);
+                assert_eq!(fs::read(path.join(case))?, b"edited");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn report_creation_retries_only_capacity_errors_without_the_movie() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     sample(&f.media.join("source.mp4"), "h264", "ball", 10)?;

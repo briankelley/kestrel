@@ -71,7 +71,13 @@ fn staged(stage: &Stage, index: usize) -> Result<File> {
         openat(stage.dir.as_ref(), name.as_str(), flags, Mode::empty()).map_err(|_| WRITE)?,
     );
     let meta = file.metadata().map_err(|_| WRITE)?;
-    if !meta.is_file() || (meta.dev(), meta.ino()) != (*dev, *ino) {
+    if !meta.is_file()
+        || (meta.dev(), meta.ino()) != (*dev, *ino)
+        || !stage
+            .sealed
+            .get(name)
+            .is_some_and(|original| kestrel_wall::seal::unchanged(original, &meta))
+    {
         return Err(WRITE);
     }
     Ok(file)
@@ -113,6 +119,9 @@ pub(super) fn compile(
     state.control.check()?;
     match result {
         Ok((frames, duration_seconds, cuts)) => {
+            // Seal the descriptor supplied to the encoder before opening
+            // the private name for hashing. Both must be the same version.
+            stage.seal(FILE, &file)?;
             file = staged(stage, index)?;
             let bytes = file.metadata().map_err(|_| WRITE)?.len();
             if bytes == 0 {
@@ -127,6 +136,9 @@ pub(super) fn compile(
                     break;
                 }
                 hash.update(&block[..n]);
+            }
+            if !stage.intact(FILE) {
+                return Err(WRITE);
             }
             Ok(Presentation {
                 video: Some(Video {
@@ -174,7 +186,10 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
             AtFlags::AT_SYMLINK_NOFOLLOW,
         )
         .map_err(|_| WRITE)?;
-        if (stat.st_dev, stat.st_ino) != (*dev, *ino) {
+        if (stat.st_dev, stat.st_ino) != (*dev, *ino)
+            || stat.st_nlink != 1
+            || (stage.sealed.contains_key(name) && !stage.intact(name))
+        {
             return Err(WRITE);
         }
         unlinkat(
@@ -183,6 +198,9 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
             UnlinkatFlags::NoRemoveDir,
         )
         .map_err(|_| WRITE)?;
+        // A retry may recreate these names. A partial replacement must
+        // never inherit the identity from a previously completed report.
+        stage.sealed.remove(name);
         stage.created.pop();
     }
     Ok(Presentation::unavailable(reason))
@@ -613,6 +631,36 @@ mod tests {
         assert_eq!(original.metadata()?.len(), 7);
         assert!(!stage.location().unwrap().join(FILE).exists());
         assert!(stage.cleanup());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_rechecks_seals_and_forgets_only_removed_files() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        for edited in [false, true] {
+            let mut stage = Stage::new(File::open(root.path())?).unwrap();
+            for name in ["000001.mp4", FILE, "manifest.json", "index.html"] {
+                let file = stage.create(name).unwrap();
+                file.set_len(10)?;
+                stage.seal(name, &file).unwrap();
+            }
+            let path = stage.location().unwrap().join(FILE);
+            if edited {
+                fs::write(&path, b"changed")?;
+                assert!(matches!(staged(&stage, 1), Err(WRITE)));
+                assert!(matches!(omit(&mut stage, 1, SPACE), Err(WRITE)));
+                assert!(!stage.cleanup());
+                assert_eq!(fs::read(&path)?, b"changed");
+            } else {
+                omit(&mut stage, 1, SPACE).unwrap();
+                assert_eq!(stage.sealed.len(), 1);
+                assert!(stage.intact("000001.mp4"));
+                // Cancellation halfway through a retry leaves a fresh,
+                // unsealed report. The old report cannot own this name.
+                stage.create("manifest.json").unwrap();
+                assert!(stage.cleanup());
+            }
+        }
         Ok(())
     }
 
