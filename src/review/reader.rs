@@ -1,6 +1,7 @@
 //! Keep clip queries, filesystem access and publication checks off GTK and
 //! independent of the thumbnail decoder. A slow archive must not block Leave.
 use crate::model::{Archive, ArchiveIdentity, Camera, Clip, Event, Overview};
+use crate::video::PlaybackFile;
 use anyhow::Result;
 use std::{
     cell::RefCell,
@@ -173,7 +174,7 @@ pub(super) struct Selection {
     pub clips: Vec<Clip>,
     pub index: usize,
     pub offset: f64,
-    pub file: Option<File>,
+    pub file: Option<PlaybackFile>,
 }
 
 impl Selection {
@@ -223,7 +224,7 @@ impl Selection {
         // A refresh reconciles against the playhead when the reply arrives.
         let file = first
             .filter(|_| !refresh)
-            .and_then(|clip| archive.open_clip(clip).ok());
+            .and_then(|clip| archive.open_clip(clip).and_then(PlaybackFile::inspect).ok());
         Ok(Self {
             event,
             clips,
@@ -287,7 +288,7 @@ mod tests {
         let selected = read(false)?;
         assert_eq!(selected.clips.len(), 2);
         assert_eq!((selected.index, selected.offset), (1, 1.));
-        assert_eq!(selected.file.unwrap().metadata()?.len(), 6);
+        assert_eq!(selected.file.unwrap().file().metadata()?.len(), 6);
         let filtered = Selection::read(
             &archive,
             &cfg.camera[0],
