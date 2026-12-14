@@ -1,11 +1,10 @@
 //! Desktop archive queries use the workstation's local civil clock.
 mod day;
-use super::{page::VALID_BOUNDS, Archive, Camera, Clip, Event};
+use super::{page::VALID_BOUNDS, Archive, Camera, Clip, ClipScan, Event};
 use anyhow::{ensure, Result};
 pub use day::{Coverage, RecordingDay};
 use glib::{DateTime, TimeType, TimeZone};
 use std::{
-    cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -218,26 +217,29 @@ impl Archive {
         ensure!(at.is_finite() && active(), "Invalid comparison request");
         let mut clips = Vec::new();
         // Bound even a malformed import containing many coincident rows.
-        const MAX_ROWS: usize = 512;
-        let rows = Cell::new(0);
-        let scan = self.visit_clips(
-            cam,
-            at - 30.0..at + 30.0,
-            false,
-            false,
-            || {
-                rows.set(rows.get() + 1);
-                rows.get() <= MAX_ROWS && active()
-            },
-            |clip| clips.push(clip),
-        );
+        let scan = ClipScan {
+            range: at - 30.0..at + 30.0,
+            grouped: false,
+            motion: false,
+            max_rows: Some(512),
+        };
+        let truncated = self.visit_clips(cam, scan, &active, |clip| clips.push(clip))?;
         // Only reaching the row budget permits this fallback. I/O errors,
         // cancellation and changes since discovery must still abort.
-        if let Some(target) = wanted.filter(|_| rows.get() > MAX_ROWS) {
+        if truncated {
+            let target = wanted.ok_or_else(|| anyhow::anyhow!("Too many comparison recordings"))?;
             self.open_clip_active(target, active)?;
             return Ok(vec![target.clone()]);
         }
-        scan?;
+        if let Some(target) = wanted {
+            ensure!(
+                clips
+                    .iter()
+                    .any(|clip| clip.end == target.end && clip.same_recording(target)),
+                "Comparison target is no longer available"
+            );
+            self.open_clip_active(target, active)?;
+        }
         Ok(clips)
     }
 }
@@ -496,6 +498,7 @@ impl<'a> Scan<'a> {
 mod tests {
     use super::super::Config;
     use super::*;
+    use std::cell::Cell;
     use std::path::Path;
 
     fn unix(text: &str) -> i64 {
@@ -675,6 +678,29 @@ mod tests {
         assert!(Archive::stream_reader(&cfg, 0)?
             .desktop_read(|| false, |_| Ok(()))
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_rechecks_the_exact_selected_interval_on_short_scans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time REAL,end_time REAL);
+             INSERT INTO recordings VALUES ('gate','ok.mp4',99,105),('gate','ok.mp4',105,110);",
+        )?;
+        std::fs::write(dir.path().join("ok.mp4"), b"fixture")?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let target = &archive.comparison_clips(cam, 100., || true)?[0];
+        let read = || archive.comparison_clips_for(cam, 100., target, || true);
+        assert_eq!(read()?.len(), 2);
+        db.execute("UPDATE recordings SET end_time=104 WHERE start_time=99", [])?;
+        assert!(read().is_err());
+        db.execute("DELETE FROM recordings WHERE start_time=99", [])?;
+        assert!(read().is_err());
         Ok(())
     }
 

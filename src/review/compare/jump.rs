@@ -142,6 +142,8 @@ impl Search {
         let heading = row(8);
         heading.add(&icon("events", 18));
         heading.add(&label("Jump to time", "heading"));
+        spacer(&heading);
+        review.compare.add_fullscreen(&window, &heading);
         root.add(&heading);
 
         let body = row(20);
@@ -317,6 +319,11 @@ impl Search {
             review.toggle();
         }
         self.changed();
+        // Restore only the known occurrence of a repeated wall-clock hour.
+        // Subsequent manual edits still call changed() without a selection.
+        if let Some(at) = at {
+            self.offset.set_active_id(Some(&at.to_string()));
+        }
         self.window.present();
         self.clock.grab_focus();
         self.clock.select_region(0, -1);
@@ -581,6 +588,41 @@ impl Review {
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    #[ignore = "requires a private GTK display with TZ=America/New_York"]
+    fn opening_jump_preserves_a_known_occurrence_but_manual_edits_do_not() -> Result<()> {
+        gtk::init()?;
+        let dir = tempfile::tempdir()?;
+        let cfg = fixture(dir.path())?;
+        let times = local_times((2025, 10, 2), "01:30:00", &TimeZone::local()).unwrap();
+        assert_eq!(times.len(), 2);
+        let archive = Archive::imported_reader(&cfg)?;
+        let mut clip = archive.clips(&cfg.camera[0], 101, 102)?.remove(0);
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&parent, dir.path().join("test.toml"));
+        let review = Review::new(Rc::new(cfg), Some(archive), false, copies);
+        parent.add(&review.view);
+        parent.show_all();
+        let dialog = Search::new(&review, &parent);
+        for at in times {
+            clip.start = at as f64;
+            clip.end = clip.start + 5.;
+            {
+                let mut player = review.player.borrow_mut();
+                player.clips = Arc::new(vec![clip.clone()]);
+                player.seek = Some(0.);
+            }
+            dialog.open(&review);
+            assert_eq!(dialog.target(), Some(at));
+            assert!(dialog.go.is_sensitive());
+            dialog.clock.set_text("01:31:00");
+            assert_eq!(dialog.target(), None);
+            assert!(!dialog.go.is_sensitive());
+            dialog.hide();
+        }
+        Ok(())
+    }
 
     #[test]
     fn civil_times_reject_holes_and_offer_both_sides_of_a_repeat() {
