@@ -2437,6 +2437,30 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#zone-edit:enabled")
         self.assertEqual(len(self.saved_zones), 1)
 
+    def test_escape_keeps_the_selected_zone_draft_when_detail_disappears(self):
+        page = self.open_zone_editor()
+        page.click("#zone-edit")
+        page.keyboard.press("ArrowRight")
+        self.assertEqual(page.inner_text("#zone-number"), "1/1")
+        page.route("**/0/preview.jpg", lambda r: r.fulfill(status=204))
+        page.wait_for_selector(".tile:visible:not(.ready)")
+        page.focus(".tile:visible")
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("Delete")
+        page.keyboard.press("Control+z")
+        self.assertTrue(page.is_disabled("#save"))
+        page.keyboard.press("Escape")
+        self.assertTrue(page.is_visible("#editor"))
+        self.assertEqual(page.inner_text("#zone-number"), "")
+        with page.expect_request("**/zone-test") as probe:
+            page.unroute("**/0/preview.jpg")
+        zone, = probe.value.post_data_json["zones"]
+        self.assertAlmostEqual(zone["x"], .125 + 1 / 160)
+        self.assertTrue(page.is_enabled("#save"))
+        page.keyboard.press("Escape")
+        self.assertFalse(page.is_visible("#editor"))
+        self.assertFalse(self.saved_zones)
+
     def test_missing_preview_discards_delayed_motion_result_until_recovery(self):
         self.zones = []
         self.cameras[0]["zones"] = True

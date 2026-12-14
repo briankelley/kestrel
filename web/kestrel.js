@@ -1094,7 +1094,7 @@ document.addEventListener("keydown", event => {
   if (!accessStatus.hidden && event.key === "Escape") return leaveFullscreen();
   if (!session || viewBlocked() || event.defaultPrevented || event.isComposing ||
       event.altKey || $("activity-dialog").open || $("jump-dialog").open || $("compare-dialog").open) return;
-  if (canEditZones() && zoneKey(event)) return;
+  if (editor?.ready && !editor.saving && zoneKey(event)) return;
   if (event.ctrlKey || event.metaKey) return;
   const reviewing = !$("history").hidden;
   if (event.key === "Escape") {
@@ -2461,6 +2461,8 @@ function addZone() {
 
 function zoneKey(event) {
   const key = event.key;
+  // A lost preview leaves the draft and selection intact. Escape can
+  // finish that selection even while frame-dependent edits are paused.
   if (key === "Escape" && !event.ctrlKey && !event.metaKey) {
     if (event.repeat) return true;
     if (editor.drag) cancelZoneDrag();
@@ -2468,6 +2470,7 @@ function zoneKey(event) {
     else return false;
     return true;
   }
+  if (!canEditZones()) return false;
   const modifier = event.ctrlKey || event.metaKey;
   if (!(event.target instanceof Element) || (!event.target.matches("body, #tools button, .tile") &&
       !(modifier && event.target === $("sensitivity")))) return false;
