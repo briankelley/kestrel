@@ -21,4 +21,12 @@ The desktop receives a generic motion message without camera names, addresses, i
 
 The desktop notification service controls display, sound, and Do Not Disturb. **Test sent** means the service accepted the message. If the desktop service is unavailable, highlights and the in-app list keep working.
 
-Older viewers may reject `view.toml` after you change desktop notification preferences. Before returning to an older viewer, set **Per camera** to **1 min**, uncheck **Sound** and turn off **Desktop notifications**. Close Kestrel normally to save the original format.
+## Returning to an older viewer
+
+Older viewers may reject the entire `view.toml` file if it contains a `[notifications]` section. They then start without your saved alert cameras and hours, and changes last only for that session. Keep a private backup of the default profile’s `view.toml` beside your other backups. The file is normally at `~/.config/kestrel/view.toml`, or `$XDG_CONFIG_HOME/kestrel/view.toml` if you set that variable.
+
+If the newer viewer shows the motion controls, set **Per camera** to **1 min**, uncheck **Sound** and turn off **Desktop notifications**. Close the viewer normally and check that `[notifications]` is gone.
+
+Without motion controls, closing the newer viewer preserves the notification settings. Close all viewers, back up the current file, then restore a compatible copy or remove only the `[notifications]` heading and its `enabled`, `sound` and `repeat_seconds` entries. Keep the other settings, including `alerts` and `alert_hours`. Leave the camera configuration and recorder alone.
+
+Open the older viewer and verify the selected cameras and alert hours before relying on alerts. Restoring preferences cannot recover missed alerts.
