@@ -72,6 +72,10 @@ fn candidates(text: &str, zone: &TimeZone) -> Result<Vec<f64>, &'static str> {
     Ok(times)
 }
 
+fn same_endpoint(input: &str, selected: f64, exact: f64, zone: &TimeZone) -> bool {
+    input.trim() == local(exact, zone) && selected.floor() == exact.floor()
+}
+
 struct Endpoint {
     entry: Entry,
     occurrence: ComboBoxText,
@@ -129,7 +133,7 @@ impl Endpoint {
                 let number = if i == 0 { "First" } else { "Second" };
                 self.occurrence
                     .append_text(&format!("{number} · UTC{offset}"));
-                if input.as_str() == local(exact, &self.zone) && at.floor() == exact.floor() {
+                if same_endpoint(&input, *at, exact, &self.zone) {
                     selected = i as u32 + 1;
                 }
             }
@@ -153,13 +157,11 @@ impl Endpoint {
         // Preserve sub-microsecond endpoints supplied by the recording.
         // Rounding one outward could pull in an adjacent full clip.
         let exact = self.exact.get();
-        Ok(
-            if input.as_str() == local(exact, &self.zone) && at.floor() == exact.floor() {
-                exact
-            } else {
-                at
-            },
-        )
+        Ok(if same_endpoint(&input, at, exact, &self.zone) {
+            exact
+        } else {
+            at
+        })
     }
 }
 
@@ -701,6 +703,23 @@ mod tests {
         assert!(window(1., 1.).is_err());
         assert!(window(1., 0.).is_err());
         assert!(window(f64::NAN, 1.).is_err());
+    }
+
+    #[test]
+    fn whitespace_preserves_exact_endpoints_but_changing_the_hour_does_not() {
+        let zone = TimeZone::new(Some("America/New_York"));
+        let input = " 2025-11-02 01:30:00.125  ";
+        let options = candidates(input, &zone).unwrap();
+        let exact = options[0] + 0.000_000_24;
+        assert_ne!(options[0], exact);
+        assert!(same_endpoint(input, options[0], exact, &zone));
+        assert!(!same_endpoint(input, options[1], exact, &zone));
+        assert!(!same_endpoint(
+            "2025-11-02 01:30:00.126",
+            options[0] + 0.001,
+            exact,
+            &zone
+        ));
     }
 
     #[test]

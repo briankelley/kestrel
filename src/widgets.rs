@@ -141,7 +141,7 @@ pub fn icon(name: &str, size: i32) -> Image {
         "right" => "go-next",
         "undo" => "edit-undo",
         "clear" => "edit-delete",
-        "bookmark" => "M6 3h12v18l-6-4-6 4z",
+        "bookmark" => "bookmark-new",
         "save" => "document-save",
         "minus" => "list-remove",
         "plus" => "list-add",
