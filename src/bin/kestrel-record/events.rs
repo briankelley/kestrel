@@ -441,11 +441,29 @@ pub(super) fn retire(
     identify: impl Fn(&Path) -> Result<Identity>,
     verify: impl Fn() -> Result<()>,
 ) -> Result<bool> {
+    retire_with_sync(
+        path,
+        observed,
+        authorized,
+        identify,
+        verify,
+        fs::File::sync_all,
+    )
+}
+
+fn retire_with_sync(
+    path: &Path,
+    observed: Identity,
+    authorized: bool,
+    identify: impl Fn(&Path) -> Result<Identity>,
+    verify: impl Fn() -> Result<()>,
+    sync: impl Fn(&fs::File) -> io::Result<()>,
+) -> Result<bool> {
     let parent = path.parent().context("Missing motion directory")?;
     let root = fs::File::open(parent)?;
     let private = parent.join(RETIRING);
     match fs::DirBuilder::new().mode(0o700).create(&private) {
-        Ok(()) => root.sync_all()?,
+        Ok(()) => sync(&root)?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e.into()),
     }
@@ -456,7 +474,8 @@ pub(super) fn retire(
         (Identity::Missing, Identity::Missing) => {
             // The previous writer may have unlinked the retired entry but
             // stopped before persisting that change. Keep the journal on error.
-            dir.sync_all()?;
+            sync(&dir)?;
+            sync(&root)?;
             return Ok(true);
         }
         (Identity::Missing, Identity::Owned) if authorized => false, // interrupted move
@@ -477,8 +496,8 @@ pub(super) fn retire(
         if let Err(error) = verify() {
             if moved {
                 move_exclusive(&held, path)?;
-                dir.sync_all()?;
-                root.sync_all()?;
+                sync(&dir)?;
+                sync(&root)?;
             }
             return Err(error.context("Catalog changed during motion expiry. Preserving file"));
         }
@@ -488,8 +507,8 @@ pub(super) fn retire(
         // the original name remains free. Otherwise preserve both for review.
         move_exclusive(&held, path)?;
     }
-    dir.sync_all()?;
-    root.sync_all()?;
+    sync(&dir)?;
+    sync(&root)?;
     Ok(remove)
 }
 
@@ -774,6 +793,7 @@ impl Intent {
 enum Completion<'a> {
     Publish(&'a Intent),
     Recovery,
+    Retry,
     Expiry,
 }
 
@@ -794,7 +814,8 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
         Completion::Expiry if version.state != 2 || protected(&tx, path)? => {
             return Ok(Outcome::Held)
         }
-        Completion::Recovery | Completion::Expiry => None,
+        Completion::Retry if version.state != 2 => return Ok(Outcome::Held),
+        Completion::Recovery | Completion::Retry | Completion::Expiry => None,
     };
     if version.state == 1
         || (version.state == 2 && !version.claimed(&tx, path)?)
@@ -1169,9 +1190,14 @@ pub(super) struct Batch {
 #[derive(Default)]
 pub(super) struct Interrupted {
     next: Option<i64>,
+    restored: bool,
 }
 
 impl Interrupted {
+    pub fn take_restored(&mut self) -> bool {
+        std::mem::take(&mut self.restored)
+    }
+
     pub fn unfinished(db: &Connection) -> Result<bool> {
         Ok(db.table_exists(Some("main"), "kestrel_motion_expiry")?
             && db.query_row(
@@ -1223,10 +1249,15 @@ impl Interrupted {
             }
             // Re-read the full claim, publication and all pins under the
             // writer lock before attempting any filesystem operation.
-            let removed = match finish(db, store, &path, Completion::Expiry)? {
+            let removed = match finish(db, store, &path, Completion::Retry)? {
                 Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
                 Outcome::Held => continue,
-                Outcome::Published(_) => anyhow::bail!("Unexpected publication during retry"),
+                // Retry only accepts state 2. A verified active hold was
+                // restored to state 1, with its bytes still fully indexed.
+                Outcome::Published(_) => {
+                    self.restored = true;
+                    0
+                }
             };
             batch.processed += 1;
             batch.removed_bytes = batch
@@ -2086,6 +2117,40 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!(counts, (0, 0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_an_unlinked_clip_requires_both_directory_syncs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clip.mp4");
+        let private = dir.path().join(RETIRING);
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        for failed in [dir.path(), private.as_path()] {
+            let inode = failed.metadata()?.ino();
+            let result = retire_with_sync(
+                &path,
+                Identity::Missing,
+                true,
+                |_| Ok(Identity::Missing),
+                || Ok(()),
+                |directory| {
+                    if directory.metadata()?.ino() == inode {
+                        Err(io::Error::from_raw_os_error(nix::libc::EIO))
+                    } else {
+                        directory.sync_all()
+                    }
+                },
+            );
+            assert!(result.is_err());
+        }
+        assert!(retire(
+            &path,
+            Identity::Missing,
+            true,
+            |_| Ok(Identity::Missing),
+            || Ok(())
+        )?);
         Ok(())
     }
 

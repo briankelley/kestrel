@@ -277,6 +277,9 @@ impl Budget {
             .interrupted
             .retry(db, store, |n| yield_expiry(stop, &self.clips, n))?;
         let resumed = self.removed(db, previous, retry);
+        if self.interrupted.take_restored() {
+            self.invalidate_pins();
+        }
         if resumed != 0 || stop.load(Ordering::Relaxed) {
             return Ok(resumed);
         }
@@ -1402,6 +1405,50 @@ mod tests {
             std::fs::read(store.media.join("motion-segment-6.mp4"))?,
             vec![1; 6]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn live_retry_restores_verified_held_motion_after_access_returns() -> Result<()> {
+        use std::{
+            fs,
+            os::unix::fs::{DirBuilderExt, PermissionsExt},
+        };
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.retention_hours = Some(1);
+        events::prepare(&db, &cfg, &store, 100)?;
+        let mut budget = Budget::default();
+        insert(&mut budget, &db, &cfg, &store, 5)?;
+        let file = store.media.join("motion-segment-5.mp4");
+        let dir = store.media.join(".kestrel-expiring");
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let held = dir.join(file.file_name().unwrap());
+        fs::rename(&file, &held)?;
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o000))?;
+        db.execute_batch("UPDATE motion_clips SET state=2 WHERE camera='gate';
+            INSERT INTO kestrel_motion_expiry SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+            FROM motion_clips WHERE state=2;
+            INSERT INTO kestrel_bookmarks VALUES(1,'gate','Hold',5,9,1);")?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        assert!(held.exists() && !file.exists());
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o600))?;
+        budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        assert!(file.exists() && !held.exists());
+        assert!(!events::Interrupted::unfinished(&db)?);
+        assert_eq!(budget.used(&db)?, 55);
+        budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        assert!(file.exists());
+        db.execute_batch(
+            "DELETE FROM kestrel_protected; UPDATE kestrel_bookmarks SET protected=0;",
+        )?;
+        budget.invalidate_pins();
+        budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        assert!(!file.exists());
+        assert_eq!(budget.used(&db)?, 50);
         Ok(())
     }
 
