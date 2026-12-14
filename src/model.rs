@@ -287,6 +287,16 @@ pub struct ArchiveIdentity {
     catalog: (u64, u64),
 }
 
+impl ArchiveIdentity {
+    /// A timed desktop operation needs its own connection. Reopen only
+    /// the exact store and catalog that supplied the selected recording.
+    pub fn reopen_desktop(self, cfg: &Config) -> Result<Archive> {
+        let db = Archive::reader(cfg, self.native)?;
+        ensure!(db.identity == self, "Archive changed");
+        Ok(db)
+    }
+}
+
 pub struct Archive {
     db: Connection,
     root: PathBuf,
