@@ -1190,12 +1190,17 @@ mod tests {
             ..base.clone()
         };
         let mut inherited = None;
-        let outcome = save_with_sync(&path, &base, &changed, |dir| {
-            if inherited.is_none() {
-                inherited = Some(dir.try_clone()?);
-            }
-            dir.sync_all()
-        })?;
+        let outcome = save_with_sync(
+            &path,
+            &base.clone().into(),
+            &changed.clone().into(),
+            |dir| {
+                if inherited.is_none() {
+                    inherited = Some(dir.try_clone()?);
+                }
+                dir.sync_all()
+            },
+        )?;
         assert_eq!(outcome, SaveOutcome::Saved);
         assert!(inherited.is_some());
         assert_eq!(load(&path)?, changed);
