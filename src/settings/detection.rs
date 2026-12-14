@@ -106,7 +106,7 @@ impl Panel {
             },
         );
     }
-    pub fn connect(self) {
+    pub fn connect(self, page: &gtk::Box) {
         let ui = Rc::new(self);
         let weak = Rc::downgrade(&ui);
         ui.camera.connect_changed(move |_| {
@@ -160,11 +160,6 @@ impl Panel {
                 },
             );
         });
-        ui.load();
-        // Keep controls alive for the lifetime of the page, with no signal
-        // cycle from the individual controls back to it.
-        if let Some(parent) = ui.camera.parent() {
-            parent.connect_destroy(move |_| drop(ui.clone()));
-        }
+        page.connect_map(move |_| ui.load());
     }
 }

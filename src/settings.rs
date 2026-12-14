@@ -197,6 +197,9 @@ impl Pages {
     fn page(&self, id: &'static str, symbol: &str, title: &str) -> gtk::Box {
         let button = button(symbol, title, title);
         class(&button, "side-tab");
+        if let Some(content) = button.child() {
+            content.set_halign(gtk::Align::Start);
+        }
         button.set_can_focus(true);
         let content = col(15);
         content.set_border_width(21);
@@ -406,7 +409,7 @@ fn show(
         ));
         let detection = pages.page("objects", "pulse", "Object labels");
         if cfg.store.is_some() && cfg.any_motion() {
-            detection::Panel::new(&detection, cfg.clone(), selected).connect();
+            detection::Panel::new(&detection, cfg.clone(), selected).connect(&detection);
         } else {
             detection.add(&line(
                 "Enable motion recording on a camera to classify events.",
