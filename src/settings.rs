@@ -391,7 +391,7 @@ fn show(
             || Route::Setup(Section::Recording),
         );
         capture.add(&line(
-            "Protect footage from automatic expiry by bookmarking a range in Events or Recordings.",
+            "In Events or Recordings, open Bookmarks and choose Protect clips from cleanup to keep important footage.",
             "dim",
         ));
         let motion = pages.page("motion", "zones", "Motion zones");

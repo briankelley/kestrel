@@ -4,6 +4,7 @@
 use super::{motion::Segment, Camera, Config, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::model::stream_identity;
+use nix::sys::memfd::{memfd_create, MFdFlags};
 use rusqlite::{Connection, OptionalExtension};
 use std::{
     collections::HashMap,
@@ -73,7 +74,8 @@ impl Drop for Worker {
 }
 
 fn frame(clip: &File, ms: u32) -> Result<Vec<u8>> {
-    let mut rgb = tempfile::tempfile()?;
+    // Keep the raw frame in anonymous memory even on systems with a disk-backed /tmp.
+    let mut rgb = File::from(memfd_create("kestrel-rgb", MFdFlags::MFD_CLOEXEC)?);
     let mut child=Command::new("/usr/bin/ffmpeg")
         .env_clear().args(["-nostdin","-loglevel","error","-threads","1","-filter_threads","1",
         "-protocol_whitelist","file","-ss",&format!("{:.3}",f64::from(ms)/1000.),"-f","mp4",

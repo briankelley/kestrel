@@ -38,7 +38,7 @@ impl Panel {
         bar.pack_start(&message, true, true, 0);
         bar.add(&save);
         body.add(&bar);
-        body.add(&line("Up to three frames per triggered clip. Scores describe what was visible, not which object moved.", "dim"));
+        body.add(&line("Up to three frames per triggered clip. Scores show what was visible. A parked car can appear in a motion event.", "dim"));
         Self {
             camera,
             enabled,

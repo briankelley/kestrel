@@ -4,6 +4,8 @@ Kestrel is a native Linux camera wall and recorder written in Rust. Click a tile
 
 The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording. An optional [local web companion](docs/web.md) provides browser viewing, per-camera access and motion zone editing. For temporary viewing from another computer, use [Away with PuTTY or OpenSSH](docs/away.md).
 
+Press **Ctrl+,** for Settings. The six sections cover the camera wall, cameras, recording, motion zones, object labels, and alerts and access. Press **F1** or **?** for the mouse and keyboard guide.
+
 ## Try it without cameras
 
 Use a current stable Rust toolchain. On Ubuntu 24.04 or Linux Mint 22, install the build and playback dependencies plus the local test server.
@@ -22,9 +24,11 @@ The demo connects ten tiles to two local test sources. It binds only to loopback
 
 ## Connect cameras
 
+Use **Settings → Cameras → Camera controls** to [adjust picture and stream settings or draw the camera’s own motion grid](docs/camera-controls.md) over live video. Each write needs confirmation.
+
 On first launch, enter a camera name and RTSP stream address and choose H.264 or H.265. **Add camera** lets you set up more than one. **Save and open** creates a private file at `~/.config/kestrel/cameras.toml` and connects the viewer. Setup makes no camera connections while you edit. Recording stays off until you configure storage and launch the recorder.
 
-Choose **Settings → Camera setup** to add cameras, rename them, correct their video format or adjust pixel shape. When the profile uses a shared login, only add trusted addresses. The new cameras will receive that login. Existing stream addresses, IDs and credentials stay private and unchanged. Changes apply the next time each program starts. Saving a camera profile never restarts the recorder or changes settings on a camera.
+Choose **Settings → Cameras → Camera setup** to add cameras, rename them, correct their video format or adjust pixel shape. When the profile uses a shared login, only add trusted addresses. The new cameras will receive that login. Existing stream addresses, IDs and credentials stay private and unchanged. Changes apply the next time each program starts. Saving a camera profile never restarts the recorder or changes settings on a camera.
 
 You can also run `kestrel --setup [CONFIG]`, or copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` and edit it directly. Use a private directory and file mode 600. The graphical editor requires a separate `[[camera]]` table per camera. Open the file directly to edit it if the default path is a symbolic link. The default viewer and setup accept files up to 1 MiB.
 
@@ -86,7 +90,9 @@ Choose **Settings** in the footer or press **Ctrl+,** to change the grid and cam
 
 ## Record
 
-Choose **Settings → Recording setup** to check the recording disk or prepare a change for the next launch. Start the recorder separately. Saving a profile leaves the running wall, recorder, web companion and existing files alone. Reopen the viewer after saving. Each program uses the new profile when it next starts.
+Use **Settings → Recording → Per-camera recording** to [mix continuous and motion recording](docs/recording-settings.md), set each camera’s retention and choose pre- and post-trigger buffers.
+
+Choose **Settings → Recording → Storage and defaults** to check the recording disk or prepare a change for the next launch. Start the recorder separately. Saving a profile leaves the running wall, recorder, web companion and existing files alone. Reopen the viewer after saving. Each program uses the new profile when it next starts.
 
 1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
 2. Choose **Motion only** or **Continuous**. For motion, you can opt into automatic deletion after 1 to 8,760 hours. The editor defaults to motion with deletion off for a new store.
@@ -109,6 +115,8 @@ By default the recorder continuously copies compressed H.264 or H.265 video into
 If video arrives but no segment closes for a minute, Kestrel drains and reconnects that camera. If the recorder cannot establish a start time or length for a segment, it also reconnects that camera. It drops the untimed motion segment or leaves an unfinished continuous file for inspection. Other cameras continue independently. Check the camera's keyframe interval and the recording disk if this happens repeatedly. A camera that intentionally sends keyframes more than a minute apart can hit this limit.
 
 ### Motion events
+
+[Advanced motion controls](docs/advanced-motion.md) include weekly schedules, independent sensitivity for each Watch area, minimum movement duration, minimum patch size and lighting suppression. [Optional GPU object labels](docs/object-labels.md) add person, vehicle and animal filters to **Events**.
 
 To keep only motion clips, put these settings before the first camera.
 
@@ -200,6 +208,8 @@ The test uses one software decoder and accepts H.264 or H.265 segments up to 30 
 
 ### Check recorder health
 
+The bottom bar separates live video from recorder health. Select the recorder count to inspect a warning or pending work. Select the latest camera and time to review that motion. The storage meter shows budget use alongside free space on wider windows.
+
 Click the bell or press **A** to check each camera independently of the live viewer. **Watching** means the motion detector is receiving frames. **Recording** means continuous capture is receiving video. The panel reports reconnects, rejected credentials, missing frames and unreadable zones. It also shows the last movement seen during the recorder session. A motion indication can precede the appearance of a playable clip.
 
 Choose **Health history** to see up to 60 problems observed since you opened this viewer. Unresolved problems appear first. **Cleared** shows the next healthy report for that camera, the recorder or the disk. Choose **Refresh** to update the list. A missing status report alone cannot tell you whether any video was lost. Check **Recordings** for that time.
@@ -229,6 +239,8 @@ For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous
 ### Upgrades and rollback
 
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
+
+An older recorder may ignore protected bookmarks or lack recovery for newer recording journals. Keep independent copies of important footage and use a recorder that understands your existing data. Avoid downgrading while holds, newer profiles or pending operations are present.
 
 Follow these steps to roll back.
 
