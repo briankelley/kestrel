@@ -11,7 +11,7 @@ You can take a change from investigation through implementation, tests and a pul
 | Where does a camera become a pipeline? | [Stream construction](src/stream.rs), [video lifecycle](src/video.rs) |
 | Where do tiles, controls and playback live? | [Wall](src/wall.rs), [review](src/review.rs), [styles](src/style.css) |
 | How are settings, recordings and camera identities interpreted? | [Shared model](src/model.rs), [example profile](cameras.example.toml), [archive tests](tests/archive.rs) |
-| What does CI run for this revision? | [Workflow](.github/workflows/ci.yml) |
+| What does CI run for this revision? | [Rust and video](.github/workflows/ci.yml), [dependency and file checks](.github/workflows/quality.yml), [review policy](.github/QUALITY.md) |
 
 Read the code at the revision you are changing. An open PR may describe features absent from the default branch. Check the branch, working tree and diff before editing. Preserve unrelated work.
 
@@ -45,7 +45,8 @@ Install the development dependencies listed in the README. Use a normal unprivil
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 cargo test --locked
 cargo build --locked --target-dir target
 /usr/bin/python3 tools/demo.py --test-recorder
@@ -60,5 +61,6 @@ For performance claims, report the codec, resolution, frame rate, camera count, 
 
 - Review the complete diff against the current base, including file names, lockfile, permissions and generated files. Keep dependency, workflow and trust changes explicit. Do not weaken checks to get a green result.
 - Describe the behavior, how to reproduce it, the checks run and any storage or compatibility implications. Keep user documentation about the product. No special contributor declaration is needed.
-- Check CI and CodeRabbit on the latest commit. Read the findings even when the status is green. Reproduce each material report, fix confirmed defects, and provide evidence when a finding does not apply. Recheck after changes. Leave pending or rate-limited reviews pending.
+- Follow the [review policy](.github/QUALITY.md). Verify the exact head with a trusted copy of the independent checker outside the PR. Repeat verification if the head or base changes.
+- Check CI, CodeQL and CodeRabbit on the latest commit. Read the findings even when the status is green. Reproduce each material report, fix confirmed defects, and provide evidence when a finding does not apply. Recheck after changes. Leave pending or rate-limited reviews pending.
 - Stop at review. Never approve your own work, post owner authorization, enable automatic merging, bypass protection, merge or publish a release. Give the human maintainer the PR link, exact revision, remaining risks and any unresolved decisions.
