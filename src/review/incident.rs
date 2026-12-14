@@ -53,6 +53,8 @@ pub(crate) enum Status {
 struct Progress {
     #[cfg(test)]
     sync_movie_error: Option<Errno>,
+    #[cfg(test)]
+    read_movie_error: Option<Errno>,
     control: Arc<Control>,
     bytes: AtomicU64,
     clips: AtomicUsize,

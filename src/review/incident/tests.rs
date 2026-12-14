@@ -666,14 +666,12 @@ fn shared_store_is_rechecked_before_the_next_write() -> anyhow::Result<()> {
     use std::os::{fd::AsRawFd, unix::fs::symlink};
     let mut f = Fixture::new()?;
     let other = tempfile::tempdir_in("/dev/shm")?;
-    if other.path().metadata()?.dev() == f.output.metadata()?.dev() {
-        return Ok(());
-    }
     fs::set_permissions(other.path(), fs::Permissions::from_mode(0o700))?;
     let root = f.output.parent().unwrap();
     let store = root.join("store");
     symlink(other.path(), &store)?;
-    f.cfg.store = Some(store);
+    f.cfg.store = Some(store.clone());
+    f.cfg.store_identity = Some(kestrel_wall::storage::Location::for_recorder(&f.cfg)?.identity()?);
     f.add("gate", "first.mp4", 1., 3.)?;
     let mut state = ample();
     Arc::get_mut(&mut state.control).unwrap().available = Some(|_, dir, files| {
@@ -683,36 +681,65 @@ fn shared_store_is_rechecked_before_the_next_write() -> anyhow::Result<()> {
             fs::remove_file(root.join("store")).unwrap();
             symlink(root.join("media"), root.join("store")).unwrap();
         }
-        kestrel_wall::RECORDING_RESERVE_BYTES
+        // Admit the preflight and directory probes. Only the check on
+        // the open output file sees the loss of free space.
+        if path.ends_with("000001.mp4") {
+            kestrel_wall::RECORDING_RESERVE_BYTES
+        } else {
+            u64::MAX
+        }
     });
     assert_eq!(f.spec(false).save(&state), Err(super::super::SPACE));
+    assert_eq!(fs::read_link(&store)?, f.media);
     assert_eq!(state.control.copied.load(Ordering::Relaxed), 0);
     assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+
+    // Without a configured recorder that amount covers an import-only copy.
+    f.cfg.store = None;
+    f.cfg.store_identity = None;
+    let mut state = ample();
+    Arc::get_mut(&mut state.control).unwrap().available =
+        Some(|_, _, _| kestrel_wall::RECORDING_RESERVE_BYTES);
+    let Status::Complete(dir) = f.spec(false).save(&state).unwrap() else {
+        anyhow::bail!("Expected the imported recording");
+    };
+    assert_eq!(fs::read(dir.join("000001.mp4"))?, b"placeholder");
     Ok(())
 }
 
 #[test]
-fn delayed_movie_write_failure_keeps_both_reports_and_originals() -> anyhow::Result<()> {
+fn movie_sync_and_read_failures_keep_both_reports_and_originals() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     sample(&f.media.join("source.mp4"), "h264", "ball", 10)?;
     f.add("gate", "source.mp4", 1., 3.)?;
-    let mut state = ample();
-    state.sync_movie_error = Some(Errno::EIO);
-    let Status::Complete(dir) = f.spec(true).save(&state).unwrap() else {
-        panic!()
-    };
-    assert_eq!(
-        fs::read(dir.join("000001.mp4"))?,
-        fs::read(f.media.join("source.mp4"))?
-    );
-    assert!(!dir.join("incident.mp4").exists());
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
-    assert!(report["compilation"].is_null());
-    assert!(report["compilation_unavailable"]
-        .as_str()
-        .unwrap()
-        .contains("could not be written"));
-    assert!(dir.join("index.html").is_file());
+    for reason in ["could not be written", "could not be read"] {
+        let mut state = ample();
+        if reason == "could not be written" {
+            state.sync_movie_error = Some(Errno::EIO);
+        } else {
+            state.read_movie_error = Some(Errno::EIO);
+        }
+        let mut spec = f.spec(true);
+        spec.destination = f.output.join(reason);
+        fs::create_dir(&spec.destination)?;
+        fs::set_permissions(&spec.destination, fs::Permissions::from_mode(0o700))?;
+        let Status::Complete(dir) = spec.save(&state).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            fs::read(dir.join("000001.mp4"))?,
+            fs::read(f.media.join("source.mp4"))?
+        );
+        assert!(!dir.join("incident.mp4").exists());
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+        assert!(report["compilation"].is_null());
+        assert!(report["compilation_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains(reason));
+        assert!(dir.join("index.html").is_file());
+    }
     Ok(())
 }
 

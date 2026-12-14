@@ -439,6 +439,7 @@ pub struct Archive {
 }
 
 enum ClipScan {
+    Bookmark,
     Overlap,
     Group,
     Incident,
@@ -1589,7 +1590,14 @@ impl Archive {
             _ => "",
         };
         let filter = self.clip_filter(journal && motion);
-        let mut query = self.db.prepare_cached(&format!(
+        // open_bookmark checks publication on db while this cursor is
+        // active. Do not let the sorted scan pin that check to an old
+        // snapshot if the recorder retires a candidate during verification.
+        let connection = match scan {
+            ClipScan::Bookmark => &self.search,
+            _ => &self.db,
+        };
+        let mut query = connection.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time{hint} FROM recordings r
              WHERE r.camera=?1 AND {lower} AND r.start_time<?3 {filter}
              ORDER BY r.start_time,r.end_time DESC,r.path"
@@ -2023,7 +2031,7 @@ mod tests {
         db.execute_batch("PRAGMA journal_mode=WAL;")?;
         let reader = Archive::motion_reader(&cfg)?;
         // Retire after the cursor has stepped, with the file still in place.
-        for kind in 0..3 {
+        for kind in 0..4 {
             db.execute_batch("UPDATE motion_clips SET state=1 WHERE path='old.mp4'")?;
             let calls = std::cell::Cell::new(0);
             let active = || {
@@ -2037,9 +2045,18 @@ mod tests {
             let found = match kind {
                 0 => reader.verified_clip_at(cam, 12., active)?,
                 1 => reader.adjacent_clip(cam, 32., true, active)?,
-                _ => reader.first_in_hour(cam, 12., 31., active)?,
+                2 => reader.first_in_hour(cam, 12., 31., active)?,
+                // A bookmark can also see the next surviving overlap.
+                _ => reader
+                    .open_bookmark(cam, 12.0..42.0, active)?
+                    .map(|(clip, _)| clip),
             };
-            assert!(calls.get() >= 2 && found.is_none(), "search {kind}");
+            assert!(calls.get() >= 2, "search {kind}");
+            assert_eq!(
+                found.map(|clip| clip.start),
+                (kind == 3).then_some(35.),
+                "search {kind}"
+            );
         }
         db.execute_batch("DELETE FROM recordings WHERE path='old.mp4'")?;
         assert_eq!(

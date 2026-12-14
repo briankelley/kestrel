@@ -638,7 +638,7 @@ impl Dialog {
         });
     }
 
-    fn poll(&self, status: Status) -> bool {
+    fn poll(self: &Rc<Self>, status: Status) -> bool {
         match status {
             Status::Scanning => self.progress.pulse(),
             Status::Copying { copied, total } => {
@@ -667,7 +667,11 @@ impl Dialog {
                     return true;
                 };
                 self.job.take();
-                ACTIVE.take();
+                // The worker releases its permit before this poll runs.
+                // Another dialog may already own the shutdown slot.
+                ACTIVE.with_borrow_mut(|slot| {
+                    slot.take_if(|active| Rc::ptr_eq(active, self));
+                });
                 self.progress.hide();
                 self.hide.hide();
                 self.close.set_sensitive(true);
@@ -944,6 +948,38 @@ mod tests {
         shutdown();
         assert!(responded.get());
         assert!(hidden.job.borrow().is_none());
+        assert!(ACTIVE.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_late_incident_poll_does_not_clear_a_new_retry() {
+        gtk::init().unwrap();
+        let cfg = Arc::new(Config::parse(include_str!("../../cameras.example.toml")).unwrap());
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        parent.show();
+        let retry = show(&parent, cfg.clone(), PathBuf::new(), false, 0, 100., 120.);
+        let old = show(&parent, cfg, PathBuf::new(), false, 0, 100., 120.);
+        let (job, release) = Job::delayed(Status::Cancelled).unwrap();
+        old.track(job);
+        old.hide.emit_clicked();
+        release.send(()).unwrap();
+        // Leave completion queued while the other dialog starts a job.
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while old.job.borrow().as_ref().is_some_and(Job::running) {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (job, release) = Job::delayed(Status::Cancelled).unwrap();
+        retry.track(job);
+        let status = old.job.borrow().as_ref().unwrap().status();
+        assert!(!old.poll(status));
+        assert!(ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(|ui| Rc::ptr_eq(ui, &retry))));
+        glib::timeout_add_local_once(Duration::from_millis(40), move || {
+            release.send(()).unwrap();
+        });
+        shutdown();
+        assert!(retry.job.borrow().is_none());
         assert!(ACTIVE.with_borrow(Option::is_none));
     }
 
