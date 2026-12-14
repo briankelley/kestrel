@@ -182,6 +182,8 @@ The recorder and viewer follow the configuration file selected at startup, even 
 3. Switch between **Day** and **Night** to edit each picture. Each has its own undo history. The pixel count under Sensitivity is the minimum number of watched pixels that must change in each of two consecutive comparisons of a 160 × 90 image. A small watched area can lower that minimum.
 4. Choose **Save zones** to save both rules together. Clearing **Separate night settings** and saving removes the night rule and uses Day at all hours.
 
+At the scheduled switch, Kestrel counts the last comparison only if it met both rules. The next comparison must meet the new rule. Movement entirely outside the previously watched area needs two comparisons under the new rule.
+
 The live editor opens on the current period. Testing a recording opens on the period for the selected frame. The editor stays on your selection until you switch. The recorder follows the workstation clock and rechecks rules every few seconds. These settings affect motion triggers. They leave the alert schedule, continuous recording and the camera itself alone.
 
 Use a matching viewer and recorder before saving a night rule. An all-day file keeps its existing format. Earlier versions cannot read the two-rule format. Before downgrading, back up the rules privately and return each scheduled camera to all-day detection or restore its earlier file.
