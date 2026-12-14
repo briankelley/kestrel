@@ -3,7 +3,7 @@
 use super::{copy, Draft, Editor};
 use crate::widgets::*;
 use gtk::{prelude::*, CheckButton, Expander, SpinButton};
-use kestrel_wall::zones::{Filters, HEIGHT, MAX_CUSTOM, WIDTH};
+use kestrel_wall::zones::{Filters, HEIGHT, MAX_CUSTOM, MAX_HOLD_MS, WIDTH};
 use std::{cell::Cell, rc::Rc};
 
 impl Draft {
@@ -65,7 +65,12 @@ impl Controls {
         body.add(&selected);
         let filters = Expander::new(Some("Motion filters"));
         let detail = col(6);
-        let duration = number("Minimum movement in seconds", 0., 10., 0.1);
+        let duration = number(
+            "Minimum movement in seconds",
+            0.,
+            f64::from(MAX_HOLD_MS) / 1000.,
+            0.1,
+        );
         let area = number("Minimum connected pixels", 0., (WIDTH * HEIGHT) as f64, 1.);
         for (title, input) in [("Hold · seconds", &duration), ("Size · pixels", &area)] {
             let line = row(4);
@@ -183,4 +188,35 @@ fn sensitivity_follows_watch_geometry_and_is_undoable() {
     d.settings.zones[0].exclude = true;
     d.set_override(Some(85));
     assert!(d.settings.zones[0].sensitivity.is_none());
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display"]
+fn picture_changes_preserve_uncommitted_filter_text() {
+    use std::time::{Duration, Instant};
+    gtk::init().unwrap();
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    let editor = Editor::new(false, true);
+    window.add(&editor.panel);
+    editor.begin("Test", Draft::default(), Some(1.));
+    let ui = &editor.filters;
+    ui.filters.set_expanded(true);
+    window.show_all();
+    window.present();
+    ui.duration.grab_focus();
+    let start = Instant::now();
+    while !ui.duration.has_focus() && start.elapsed() < Duration::from_secs(2) {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ui.duration.has_focus());
+    ui.duration.set_text("1.5");
+    editor.set_aspect(None);
+    editor.set_aspect(Some(16. / 9.));
+    ui.commit_entry();
+    assert_eq!(editor.draft.borrow().settings.filters.minimum_ms, 1500);
+    editor.draft.borrow_mut().settings.filters.minimum_ms = 200;
+    editor.refresh();
+    assert_eq!(ui.duration.value(), 0.2);
+    window.close();
 }
