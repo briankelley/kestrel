@@ -114,6 +114,19 @@ impl Reader {
         read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
         done: impl FnOnce(Option<T>) + 'static,
     ) {
+        self.request_private_timed(index, cfg, timeout, read, move |outcome| {
+            done(outcome.ok().flatten());
+        });
+    }
+
+    pub fn request_private_timed<T: Send + 'static>(
+        &self,
+        index: &Index,
+        cfg: &crate::model::Config,
+        timeout: std::time::Duration,
+        read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        done: impl FnOnce(Result<Option<T>, glib::FutureWithTimeoutError>) + 'static,
+    ) {
         self.cancel();
         let identity = index.identity;
         let mut cfg = cfg.clone();
@@ -157,12 +170,14 @@ impl Reader {
                 drop(interest);
                 value
             };
-            done(
-                glib::future_with_timeout(timeout, wait)
-                    .await
-                    .ok()
-                    .flatten(),
-            );
+            let started = std::time::Instant::now();
+            let result = glib::future_with_timeout(timeout, wait).await;
+            // A decoder with its own deadline can report failure just
+            // before GTK dispatches the timeout source.
+            done(match result {
+                Ok(None) if started.elapsed() >= timeout => Err(glib::FutureWithTimeoutError),
+                other => other,
+            });
         });
         self.pending.replace(Some(task));
     }
@@ -306,7 +321,11 @@ impl Selection {
         // Ordinary scrubbing can clamp to the last picture. An explicit
         // date/hour match cannot start before its lower bound.
         anyhow::ensure!(
-            matching_time.is_none() || first.is_some_and(|clip| clip.end > desired),
+            // During a native refresh this time centers the query, not
+            // a filter. A successful empty read means retention won.
+            (refresh && native && !footage)
+                || matching_time.is_none()
+                || first.is_some_and(|clip| clip.end > desired),
             "No recording reaches the requested time"
         );
         // A refresh reconciles against the playhead when the reply arrives.
@@ -381,6 +400,20 @@ mod tests {
            INSERT INTO recordings SELECT 'gate','first.mp4',0,10 FROM extra;",
         )?;
         assert!(archive.motion_window(cam, &event, 0.).is_err());
+        db.execute("DELETE FROM recordings", [])?;
+        let read = |refresh| {
+            Selection::read(
+                &archive,
+                cam,
+                event.clone(),
+                false,
+                true,
+                refresh,
+                Some(350),
+            )
+        };
+        assert!(read(false).is_err());
+        assert!(read(true)?.clips.is_empty());
         Ok(())
     }
 
@@ -472,6 +505,29 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_replay_is_distinct_from_a_timeout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let index = Index::new(Archive::open(&cfg)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            let (tx, rx) = oneshot::channel();
+            reader.request_private_timed(
+                &index,
+                &cfg,
+                Duration::from_secs(1),
+                |_, _| anyhow::bail!("Unsupported recording"),
+                move |result: Result<Option<i32>, _>| {
+                    let _ = tx.send(result);
+                },
+            );
+            assert_eq!(ctx.block_on(rx)?, Ok(None));
+            Ok(())
+        })?
+    }
+
+    #[test]
     fn stalled_private_reads_cannot_hold_the_shared_index_or_block_the_next_job() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cfg = fixture(temp.path())?;
@@ -482,7 +538,7 @@ mod tests {
             let (started, running) = sync_channel(1);
             let (release, wait) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
-            reader.request_private(
+            reader.request_private_timed(
                 &index,
                 &cfg,
                 Duration::from_millis(120),
@@ -499,7 +555,7 @@ mod tests {
             ctx.iteration(false);
             running.recv_timeout(Duration::from_secs(2))?;
             assert!(index.archive.try_lock().is_ok());
-            assert_eq!(ctx.block_on(rx)?, None);
+            assert_eq!(ctx.block_on(rx)?, Err(glib::FutureWithTimeoutError));
             let (tx, rx) = oneshot::channel();
             reader.request_private(
                 &index,
