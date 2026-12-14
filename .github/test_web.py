@@ -349,6 +349,30 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#account:enabled")
         self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
 
+    def test_rejected_logout_can_be_forgotten_in_this_tab_only(self):
+        page = self.login_page()
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": "d" * 64}))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        page.route("**/api/logout", lambda r: r.fulfill(status=401))
+        page.evaluate("""() => {
+            window.signals = [];
+            window.observer = new BroadcastChannel("kestrel-session");
+            observer.onmessage = e => signals.push(e.data);
+        }""")
+        page.click("#logout")
+        page.click("#dismiss-logout")
+        self.assertIn("not confirmed", page.inner_text("#login-message"))
+        self.assertFalse(page.is_visible("#retry-logout"))
+        self.assertFalse(page.is_visible("#app"))
+        for key in ("kestrel-tab-proof", "kestrel-logout-pending"):
+            self.assertIsNone(page.evaluate("k => sessionStorage.getItem(k)", key))
+        self.assertFalse(page.evaluate("signals.some(s => s.startsWith('retired:'))"))
+        page.reload()
+        page.wait_for_selector("#account:enabled")
+        self.assertFalse(page.is_visible("#app"))
+
     def test_unpaired_tab_cannot_clear_another_tabs_failed_logout(self):
         page = self.login_page()
         sibling = page.context.new_page()
@@ -1720,7 +1744,7 @@ class WebInteractions(unittest.TestCase):
             dict(id="unrelated", start=90, end=104), dict(target, motion=[[1250, 1250]])])]
         with page.expect_request("**/2/events") as search:
             page.click("#compare-open")
-        self.assertEqual(search.value.post_data_json, {"at": 103.5, "target": "other"})
+        self.assertEqual(search.value.post_data_json, {"at": 103.5, "target": "other", "keep": "test"})
         page.wait_for_function("""() => {
             const v = document.querySelector("video");
             return v.currentSrc.endsWith("/2/clips/other/compatible") && v.readyState >= 2 &&
@@ -1733,7 +1757,7 @@ class WebInteractions(unittest.TestCase):
         self.assertTrue(page.locator(".event[aria-current]:focus").count())
         with page.expect_request("**/2/events") as refresh:
             page.click("#refresh")
-        self.assertEqual(refresh.value.post_data_json, search.value.post_data_json)
+        self.assertEqual(refresh.value.post_data_json, {"at": 103.5, "target": "other"})
         page.wait_for_selector("#refresh:enabled")
         self.assertAlmostEqual(page.locator("video").evaluate("v => v.currentTime"), 7.95, delta=.01)
         page.click("#next-motion")

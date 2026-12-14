@@ -409,6 +409,34 @@ impl Profile {
     }
 }
 
+const RECOVERY: &str = ".account-recovery";
+
+// The exchange leaves the old revision where the staged file lived.
+// Keep that bounded set of private files out of the public account scan.
+fn update_stage(profiles: &File, body: &str) -> Result<(File, tempfile::NamedTempFile)> {
+    let recovery = prepare_sidecar(&pinned(profiles).join(RECOVERY))?;
+    ensure!(
+        profiles.metadata()?.dev() == recovery.metadata()?.dev(),
+        "Invalid recovery volume"
+    );
+    let guard = acquire(
+        &pinned(profiles).join(RECOVERY),
+        recovery.try_clone()?,
+        false,
+    )?;
+    for (n, entry) in pinned(&guard).read_dir()?.enumerate() {
+        entry?;
+        ensure!(
+            n + 1 < MAX_USERS,
+            "Account recovery directory full. Check preserved revisions."
+        );
+    }
+    let profile = stage_profile(&recovery, body)?;
+    // The temporary pathname must use a descriptor retained through exchange.
+    drop(guard);
+    Ok((recovery, profile))
+}
+
 fn stage_profile(profiles: &File, body: &str) -> Result<tempfile::NamedTempFile> {
     let mut profile = tempfile::NamedTempFile::new_in(pinned(profiles))?;
     profile
@@ -521,7 +549,7 @@ pub fn update_checked_if_current(
     ensure!(user.binding_sha256 == Some(user.binding(cfg)?), STALE);
     let key = token()?;
     let (body, grant) = profile_body(cfg, &user.username, KeyDigest::hash(&key).0, rights)?;
-    let profile = stage_profile(&profiles, &body)?;
+    let (recovery, profile) = update_stage(&profiles, &body)?;
 
     // A failed key write must leave the old account usable. After staging,
     // take the publication lock and recheck both the directory and revision
@@ -529,16 +557,17 @@ pub fn update_checked_if_current(
     let mut published = None;
     let change = install_key(&profiles, output, &key, current, |check_key| {
         let locked = lock_current(dir, &profiles)?;
-        scan_profiles(&locked, profile.path().file_name())?;
+        read_profiles(&locked)?;
         let (_, selected) = read_pinned(&path)?;
         ensure!(selected.revision == revision, STALE);
         check_key()?;
         verify_directory(dir, &locked)?;
+        verify_directory(&pinned(&locked).join(RECOVERY), &recovery)?;
         let (file, displaced) = selected.exchange(&path, profile, &body)?;
         let clean =
             selected.matches(&displaced).unwrap_or(false) && fs::remove_file(&displaced).is_ok();
         published = grant.published(&file, &body);
-        let change = outcome(profiles.sync_all());
+        let change = outcome(profiles.sync_all().and(recovery.sync_all()));
         drop(locked);
         Ok(if clean {
             change
@@ -574,7 +603,7 @@ fn install_key(
 pub struct UnconfirmedKey;
 impl std::fmt::Display for UnconfirmedKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Could not verify the key in time. Account unchanged. Check the unused key file before retrying.")
+        f.write_str("Could not confirm key verification or cleanup. Account unchanged. Check the unused key file before retrying.")
     }
 }
 impl std::error::Error for UnconfirmedKey {}
@@ -700,8 +729,7 @@ fn install_key_with(
             || fs::remove_file(&path).is_err()
             || key_dir.sync_all().is_err()
         {
-            return error
-                .context("Could not confirm key cleanup. Check the destination before retrying");
+            return error.context(UnconfirmedKey);
         }
         error
     })
@@ -879,22 +907,15 @@ fn profile_revision(info: &fs::Metadata, text: &str) -> [u8; 32] {
 }
 
 fn read_profiles(profiles: &File) -> Result<Vec<(Profile, [u8; 32])>> {
-    scan_profiles(profiles, None)
-}
-
-fn scan_profiles(
-    profiles: &File,
-    stage: Option<&std::ffi::OsStr>,
-) -> Result<Vec<(Profile, [u8; 32])>> {
     let mut entries = Vec::new();
     let mut count = 0;
-    let mut stage = stage;
     for entry in pinned(profiles).read_dir()? {
         let path = entry?.path();
-        // Skip our own private stage at most once. All unrelated names
-        // still count, and Issue counts its stage as the future profile.
-        if stage.is_some() && path.file_name() == stage {
-            stage = None;
+        // Issue still counts its stage as the future profile. This fixed
+        // subdirectory is reserved for displaced revisions only.
+        if path.file_name().is_some_and(|name| name == RECOVERY)
+            && path.symlink_metadata()?.is_dir()
+        {
             continue;
         }
         count += 1;
@@ -920,6 +941,32 @@ pub fn list(cfg: &Config, dir: &Path) -> Result<Vec<Account>> {
         .collect::<Vec<_>>();
     accounts.sort_unstable_by(|a, b| a.username.cmp(&b.username));
     Ok(accounts)
+}
+
+/// An advisory desktop listing must not hold the publication lock through
+/// a stalled read. The desktop rechecks revisions on every change. Never
+/// use this snapshot to admit requests or return credentials to the UI.
+pub fn desktop_list(cfg: &Config, dir: &Path) -> Result<Vec<Account>> {
+    let Some(profiles) = open_directory(dir)? else {
+        return Ok(Vec::new());
+    };
+    let before = profiles.metadata()?;
+    let mut users = Vec::new();
+    for (profile, revision) in read_profiles(&profiles)? {
+        let valid = profile.binding_sha256.as_ref().is_some_and(|binding| {
+            profile
+                .binding(cfg)
+                .is_ok_and(|current| &current == binding)
+        });
+        users.push(profile.into_account(revision, valid).0);
+    }
+    verify_directory(dir, &profiles)?;
+    ensure!(
+        crate::seal::unchanged(&before, &profiles.metadata()?),
+        "Accounts changed while reading"
+    );
+    users.sort_unstable_by(|a, b| a.username.cmp(&b.username));
+    Ok(users)
 }
 
 /// Read one complete generation under the publication lock. Each proof
@@ -1210,9 +1257,13 @@ camera = [
             KeyDigest::hash("test").0,
             &["b".into(), "".into(), "".into()],
         )?;
-        let profile = stage_profile(&folder, &body)?;
+        for i in 1..MAX_USERS * 8 {
+            fs::write(dir.join(format!("other-{i}")), "")?;
+        }
+        let (recovery, profile) = update_stage(&folder, &body)?;
         let (_, displaced) = old.exchange(&path, profile, &body)?;
         assert!(old.matches(&displaced)?);
+        drop(recovery);
         drop(folder);
         // Simulate a restart before cleanup using a fresh directory descriptor.
         let users = credentials(&cfg, &dir)?;
@@ -1254,6 +1305,24 @@ camera = [
             assert_eq!(path.metadata()?.ino(), other.metadata()?.ino());
             assert_eq!(list(&cfg, &dir)?.len(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_recovery_directory_blocks_updates_but_keeps_accounts_readable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let folder = open_directory(&dir)?.unwrap();
+        let recovery = prepare_sidecar(&dir.join(RECOVERY))?;
+        for i in 0..MAX_USERS {
+            fs::write(pinned(&recovery).join(i.to_string()), "preserved")?;
+        }
+        assert!(update_stage(&folder, "x").is_err());
+        let lock = lock_directory(&dir)?;
+        let first = desktop_list(&cfg, &dir)?.remove(0);
+        drop(lock);
+        revoke_checked(&dir, &first)?;
+        assert!(list(&cfg, &dir)?.is_empty());
         Ok(())
     }
 
@@ -1348,7 +1417,9 @@ camera = [
         drop(locked);
         assert!(!key.exists());
         assert!(current(&dir, &reader)?.is_some());
-        assert_eq!(dir.read_dir()?.count(), 1);
+        assert_eq!(dir.read_dir()?.count(), 2);
+        assert!(dir.join("reader.toml").is_file());
+        assert_eq!(dir.join(RECOVERY).read_dir()?.count(), 0);
         Ok(())
     }
 
@@ -1409,7 +1480,9 @@ camera = [
         assert!(!extra.exists());
         assert!(revoke_checked(&dir, &original).is_err());
         assert_eq!(fs::read(old)?, key);
-        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        assert_eq!(dir.read_dir()?.count(), 2);
+        assert!(dir.join("reader.toml").is_file());
+        assert_eq!(dir.join(RECOVERY).read_dir()?.count(), 0);
         Ok(())
     }
 
@@ -1595,7 +1668,7 @@ camera = [
                 p.symlink_metadata()
             },
         );
-        assert!(result.is_err());
+        assert!(result.is_err_and(|e| e.is::<UnconfirmedKey>()));
         assert_eq!(key.metadata()?.len(), 0);
         Ok(())
     }

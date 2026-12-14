@@ -1,16 +1,22 @@
 //! Sample published motion *after* the recording commit. GPU work never
 //! gates retention, alerts, or publication. A later result must still match
 //! the original sealed clip and the same camera's current classifier policy.
-use super::{motion::Segment, Camera, Config, Store};
+use super::{events::Publication, seal, Config, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::model::{stream_identity, Classifier};
 use nix::sys::memfd::{memfd_create, MFdFlags};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Seek, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
+    },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -130,6 +136,7 @@ impl Service {
             .iter()
             .all(|p| self.assets.join(p).is_file())
             && Path::new("/usr/bin/ffmpeg").is_file()
+            && Path::new("/usr/bin/prlimit").is_file()
     }
     fn start(&self, shutdown: &Shutdown) -> Result<Worker> {
         ensure!(self.installed(), "GPU worker unavailable");
@@ -196,11 +203,23 @@ time.sleep(30)",
     }
 }
 
+// One decoder at a time. Limit its entire address space before exec,
+// including codec reference pictures and any dynamically loaded libraries.
+// Never fall back to a decoder without this ceiling.
+fn decoder() -> Command {
+    let mut cmd = Command::new("/usr/bin/prlimit");
+    cmd.env_clear().env("OPENBLAS_NUM_THREADS", "1").args([
+        "--as=805306368",
+        "--",
+        "/usr/bin/ffmpeg",
+    ]);
+    cmd
+}
+
 fn frame(clip: &File, ms: u32, shutdown: &Shutdown) -> Result<Vec<u8>> {
     // Keep the raw frame in anonymous memory even on systems with a disk-backed /tmp.
     let mut rgb = File::from(memfd_create("kestrel-rgb", MFdFlags::MFD_CLOEXEC)?);
-    let child=shutdown.spawn(Command::new("/usr/bin/ffmpeg")
-        .env_clear().args(["-nostdin","-loglevel","error","-threads","1","-filter_threads","1",
+    let child=shutdown.spawn(decoder().args(["-nostdin","-loglevel","error","-threads","1","-filter_threads","1",
         "-protocol_whitelist","file","-ss",&format!("{:.3}",f64::from(ms)/1000.),"-f","mp4",
         "-i","/proc/self/fd/0","-an","-sn","-frames:v","1","-vf",
         "scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x727272",
@@ -231,37 +250,94 @@ struct Policy {
     threshold: u8,
 }
 
-#[derive(Default, PartialEq)]
-struct Binding {
-    start: f64,
-    end: f64,
-    bytes: u64,
-    inode: u64,
-}
-impl Binding {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            start: row.get(0)?,
-            end: row.get(1)?,
-            bytes: row.get(2)?,
-            inode: row.get(3)?,
-        })
-    }
-}
+const MAX_CLIP_BYTES: u64 = 32 << 20;
 
 struct Job {
-    binding: Binding,
-    path: String,
-    camera: String,
-    stamp: String,
-    frames: Vec<u32>,
-    clip: File,
+    published: Publication,
+    verified: Option<std::fs::Metadata>,
+    no_frames: bool,
     threshold: u8,
     policy: Weak<Policy>,
 }
 impl Job {
     fn active(&self) -> bool {
         self.policy.strong_count() != 0
+    }
+
+    fn current(&self, db: &Connection) -> rusqlite::Result<bool> {
+        let p = &self.published;
+        db.prepare_cached(
+            "SELECT 1 FROM main.motion_clips m
+             JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
+             JOIN main.motion_origins o ON o.path=m.path
+             JOIN main.kestrel_classifiers c ON c.camera=m.camera AND c.source=o.source
+             WHERE m.state=1 AND m.path=?1 AND m.camera=?2 AND m.modified=?3
+               AND o.source=?4 AND c.threshold=?5 AND m.start_time=?6 AND m.end_time=?7
+               AND m.bytes=?8 AND m.inode=?9 AND o.kestrel_trigger_ms=?10",
+        )?
+        .exists((
+            &p.path,
+            &p.camera,
+            &p.stamp,
+            &p.source,
+            self.threshold,
+            p.start,
+            p.end,
+            p.bytes,
+            p.inode,
+            &p.marks,
+        ))
+    }
+
+    fn media(&self, store: &Store) -> Result<PathBuf> {
+        let path = Path::new(&self.published.path);
+        ensure!(
+            path.parent() == Some(&store.root),
+            "Unexpected publication directory"
+        );
+        Ok(store
+            .media
+            .join(path.file_name().context("Missing recording name")?))
+    }
+
+    // Deferred work must not retain the tmpfs fragment, the recorded file
+    // or a SQLite snapshot while waiting. Only the worker hashes the file.
+    fn open(&mut self, store: &Store) -> Result<File> {
+        let db = Connection::open_with_flags(
+            store.root.join("index.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::from_millis(150))?;
+        store.check_catalog(&db)?;
+        ensure!(self.active() && self.current(&db)?, "Recording expired");
+        let path = self.media(store)?;
+        let file = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&path)?;
+        let info = file.metadata()?;
+        let p = &self.published;
+        ensure!(
+            info.is_file()
+                && info.nlink() == 1
+                && info.ino() == p.inode
+                && info.dev() == store.media.metadata()?.dev()
+                && info.uid() == nix::unistd::Uid::effective().as_raw()
+                && info.len() == p.bytes
+                && p.bytes <= MAX_CLIP_BYTES
+                && seal::same_time(&info, &p.stamp)
+                && seal::create(&file, &info)? == p.stamp,
+            "Unverified classifier input"
+        );
+        store.check_catalog(&db)?;
+        ensure!(
+            self.active()
+                && self.current(&db)?
+                && seal::unchanged(&info, &path.symlink_metadata()?),
+            "Recording changed"
+        );
+        self.verified = Some(info);
+        Ok(file)
     }
 
     // Publication has already committed. Save the scores and success status
@@ -277,26 +353,18 @@ impl Job {
         store.check_catalog(db)?;
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         store.check_catalog(&tx)?;
-        let current = || {
-            tx.query_row(
-                "SELECT m.start_time,m.end_time,m.bytes,m.inode FROM main.motion_clips m
-                 JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
-                 JOIN main.motion_origins o ON o.path=m.path
-                 JOIN main.kestrel_classifiers c ON c.camera=m.camera AND c.source=o.source
-                 WHERE m.state=1 AND m.path=?1 AND m.camera=?2 AND m.modified=?3
-                   AND o.source=?4 AND c.threshold=?5",
-                (
-                    &self.path,
-                    &self.camera,
-                    &self.stamp,
-                    &policy.source,
-                    self.threshold,
-                ),
-                Binding::read,
-            )
-            .optional()
+        let current = || -> Result<bool> {
+            Ok(policy.source == self.published.source
+                && self.current(&tx)?
+                && match &self.verified {
+                    Some(info) => self
+                        .media(store)?
+                        .symlink_metadata()
+                        .is_ok_and(|m| seal::unchanged(info, &m)),
+                    None => true,
+                })
         };
-        if current()?.as_ref() != Some(&self.binding) {
+        if !current()? {
             // Expiry or a policy change can legitimately win this race.
             return Ok(());
         }
@@ -306,7 +374,7 @@ impl Job {
             tx.query_row(
                 "SELECT path,camera,stamp,start_time,person,vehicle,animal
                  FROM main.kestrel_objects WHERE path=?1",
-                [&self.path],
+                [&self.published.path],
                 |r| {
                     Ok([
                         r.get::<_, rusqlite::types::Value>(0)?,
@@ -321,13 +389,14 @@ impl Job {
             )
             .optional()
         };
+        let before = tx.total_changes();
         let previous = if scores.is_err() { labels()? } else { None };
         let expected = scores.ok().map(|[person, vehicle, animal]| {
             (
-                &self.path,
-                &self.camera,
-                &self.stamp,
-                self.binding.start,
+                &self.published.path,
+                &self.published.camera,
+                &self.published.stamp,
+                self.published.start,
                 person,
                 vehicle,
                 animal,
@@ -335,8 +404,11 @@ impl Job {
         });
         if let Some(values) = expected {
             let inserted = tx.execute(
-                "INSERT OR REPLACE INTO main.kestrel_objects
-                 (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO main.kestrel_objects
+                 (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(path) DO UPDATE SET camera=excluded.camera,stamp=excluded.stamp,
+                 start_time=excluded.start_time,person=excluded.person,
+                 vehicle=excluded.vehicle,animal=excluded.animal",
                 values,
             )?;
             ensure!(inserted == 1, "Classifier insert suppressed");
@@ -345,17 +417,25 @@ impl Job {
         let seen = super::now();
         let updated = tx.execute(
             "UPDATE main.kestrel_classifiers SET status=?2,last_seen=?3 WHERE camera=?1",
-            (&self.camera, status, seen),
+            (&self.published.camera, status, seen),
         )?;
-        ensure!(updated == 1, "Classifier status update suppressed");
+        // changes() excludes trigger side effects. total_changes() includes
+        // them, without scanning labels for every other camera. Use a
+        // targeted UPSERT above because REPLACE can silently delete rows.
+        ensure!(
+            updated == 1
+                && tx.total_changes().checked_sub(before)
+                    == Some(1 + u64::from(expected.is_some())),
+            "Unexpected changes while saving classifier status"
+        );
         let verified: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.kestrel_classifiers
              WHERE camera=?1 AND status=?2 AND last_seen=?3)",
-            (&self.camera, status, seen),
+            (&self.published.camera, status, seen),
             |r| r.get(0),
         )?;
         ensure!(
-            verified && current()?.as_ref() == Some(&self.binding),
+            verified && current()?,
             "Classifier status or recording changed during save"
         );
         if let Some(values) = expected {
@@ -378,13 +458,13 @@ impl Job {
         Ok(())
     }
 
-    fn analyze(&self, worker: &mut Worker) -> Result<[u8; 3]> {
+    fn analyze(&self, worker: &mut Worker, clip: &File) -> Result<Option<[u8; 3]>> {
         let mut best = [0; 3];
         let mut sampled = false;
-        for &ms in &self.frames {
+        for ms in samples(self.published.marks.as_deref().unwrap_or_default()) {
             ensure!(self.active(), "Analysis cancelled");
             // A container may end just before its reported final mark.
-            let Ok(rgb) = frame(&self.clip, ms, &worker.child.shutdown) else {
+            let Ok(rgb) = frame(clip, ms, &worker.child.shutdown) else {
                 continue;
             };
             ensure!(self.active(), "Analysis cancelled");
@@ -399,8 +479,8 @@ impl Job {
             }
             sampled = true;
         }
-        ensure!(sampled, "No frames");
-        Ok(best)
+        // No completed frame means there was no exchange to corrupt.
+        Ok(sampled.then_some(best))
     }
 }
 
@@ -423,13 +503,15 @@ fn samples(packed: &[u8]) -> Vec<u32> {
 // before the cancellation check, even if no result will be delivered.
 fn exchange<W>(
     worker: &mut Option<W>,
-    run: impl FnOnce(&mut W) -> Result<[u8; 3]>,
+    run: impl FnOnce(&mut W) -> Result<Option<[u8; 3]>>,
 ) -> Option<[u8; 3]> {
-    let scores = run(worker.as_mut()?).ok();
-    if scores.is_none() {
-        *worker = None;
+    match run(worker.as_mut()?) {
+        Ok(scores) => scores,
+        Err(_) => {
+            *worker = None;
+            None
+        }
     }
-    scores
 }
 
 type Reply = (Job, Option<[u8; 3]>);
@@ -438,7 +520,7 @@ struct Queue {
     rx: Receiver<Reply>,
 }
 impl Queue {
-    fn start(shutdown: Shutdown) -> Result<Self> {
+    fn start(shutdown: Shutdown, store: Arc<Store>) -> Result<Self> {
         let service = Service::local()?;
         let (tx, jobs) = mpsc::sync_channel::<Job>(3);
         let (results, rx) = mpsc::sync_channel(2);
@@ -448,7 +530,7 @@ impl Queue {
                 let mut worker = None;
                 let mut retry = Instant::now();
                 loop {
-                    let job = match jobs.recv_timeout(Duration::from_secs(120)) {
+                    let mut job = match jobs.recv_timeout(Duration::from_secs(120)) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             worker = None;
@@ -462,15 +544,23 @@ impl Queue {
                     if worker.is_none() && Instant::now() >= retry {
                         worker = service.start(&shutdown).ok();
                     }
-                    let scores = exchange(&mut worker, |w| job.analyze(w));
+                    let scores = if worker.is_some() {
+                        let Ok(clip) = job.open(&store) else {
+                            continue;
+                        };
+                        exchange(&mut worker, |w| job.analyze(w, &clip))
+                    } else {
+                        None
+                    };
                     if !job.active() {
                         // Finishing an in-flight frame for a revoked job is
                         // neither a label nor a reason to pause other cameras.
                         continue;
                     }
-                    if scores.is_none() && Instant::now() >= retry {
+                    if worker.is_none() && Instant::now() >= retry {
                         retry = Instant::now() + Duration::from_secs(20);
                     }
+                    job.no_frames = worker.is_some() && scores.is_none();
                     if results.send((job, scores)).is_err() {
                         break;
                     }
@@ -526,69 +616,37 @@ impl Objects {
         }
     }
 
-    pub fn submit(
-        &mut self,
-        db: &Connection,
-        store: &Store,
-        camera: &Camera,
-        segment: &Segment,
-        file: File,
-    ) {
-        let Some(policy) = self.enabled.get(&camera.id) else {
+    pub fn submit(&mut self, db: &Connection, store: &Arc<Store>, published: Publication) {
+        let Some(policy) = self.enabled.get(&published.camera) else {
             return;
         };
-        if self.shutdown.children().stopping || !Classifier::supports_samples(db) {
+        if self.shutdown.children().stopping
+            || !Classifier::supports_samples(db)
+            || policy.source != published.source
+            || !published.marks.as_ref().is_some_and(|marks| {
+                (4..=8192).contains(&marks.len()) && marks.len().is_multiple_of(4)
+            })
+        {
             return;
         }
-        let prepare = || -> Result<Option<Job>> {
-            let stem = segment
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .context("Fragment name")?;
-            let path = store
-                .root
-                .join(format!("motion-{stem}.mp4"))
-                .to_str()
-                .context("Path")?
-                .to_owned();
-            let sample: Option<(Binding, String, Vec<u8>)> = db
-                .query_row(
-                    "SELECT m.start_time,m.end_time,m.bytes,m.inode,m.modified,o.kestrel_trigger_ms
-                     FROM main.motion_clips m JOIN main.motion_origins o USING(path)
-                     JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
-                     WHERE m.path=?1 AND m.camera=?2 AND o.source=?3
-                       AND m.state=1 AND length(o.kestrel_trigger_ms) BETWEEN 4 AND 8192",
-                    (&path, &camera.id, &policy.source),
-                    |r| Ok((Binding::read(r)?, r.get(4)?, r.get(5)?)),
-                )
-                .optional()?;
-            Ok(sample.map(|(binding, stamp, packed)| Job {
-                binding,
-                path,
-                stamp,
-                frames: samples(&packed),
-                clip: file,
-                camera: camera.id.clone(),
-                threshold: policy.threshold,
-                policy: Arc::downgrade(policy),
-            }))
+        let job = Job {
+            published,
+            verified: None,
+            no_frames: false,
+            threshold: policy.threshold,
+            policy: Arc::downgrade(policy),
         };
-        // No identity means there is no safe status update to make.
-        let Ok(Some(job)) = prepare() else { return };
+        if !job.current(db).unwrap_or(false) {
+            return;
+        }
         let skipped = |job: Job| {
             let _ = job.save_result(db, store, policy, Err("Skipped a clip · busy or too large"));
         };
-        // Bound the amount of temporary video retained after publication.
-        if !job
-            .clip
-            .metadata()
-            .is_ok_and(|m| m.len() <= 32 * 1024 * 1024)
-        {
+        if job.published.bytes > MAX_CLIP_BYTES {
             return skipped(job);
         }
         if self.queue.is_none() {
-            self.queue = Queue::start(self.shutdown.clone()).ok();
+            self.queue = Queue::start(self.shutdown.clone(), store.clone()).ok();
         }
         let Some(queue) = self.queue.as_ref() else {
             return skipped(job);
@@ -617,6 +675,8 @@ impl Objects {
                     continue;
                 }
                 "Could not save labels"
+            } else if job.no_frames {
+                "No decodable motion frames"
             } else {
                 "Check GPU, model and decoder"
             };
@@ -688,12 +748,12 @@ mod tests {
         let queued = |id: &str| -> Result<Job> {
             let policy = &objects.enabled[id];
             Ok(Job {
-                binding: Binding::default(),
-                camera: id.to_owned(),
-                path: String::new(),
-                stamp: String::new(),
-                clip: tempfile::tempfile()?,
-                frames: vec![0],
+                published: Publication {
+                    camera: id.to_owned(),
+                    ..Publication::default()
+                },
+                verified: None,
+                no_frames: false,
                 policy: Arc::downgrade(policy),
                 threshold: policy.threshold,
             })
@@ -727,7 +787,13 @@ mod tests {
         Ok(())
     }
 
-    fn fixture() -> Result<(tempfile::TempDir, Config, Store, Connection, Segment)> {
+    fn fixture() -> Result<(
+        tempfile::TempDir,
+        Config,
+        Arc<Store>,
+        Connection,
+        Publication,
+    )> {
         let mut cfg = Config::parse(
             "motion_only=true
              [[camera]]
@@ -762,24 +828,29 @@ mod tests {
              VALUES('a',?1,50,'Waiting for motion')",
             [&source],
         )?;
-        let segment = Segment {
-            path: "clip.part".into(),
+        let published = Publication {
+            path: path.into(),
+            camera: "a".into(),
+            source,
             start: 1.,
             end: 2.,
-            triggers: None,
+            bytes: 4,
+            inode: 10,
+            stamp: "stamp".into(),
+            marks: Some(vec![0; 4]),
         };
-        Ok((temp, cfg, store, db, segment))
+        Ok((temp, cfg, Arc::new(store), db, published))
     }
 
     #[test]
     fn turning_the_last_policy_off_and_back_on_reuses_one_queue() -> Result<()> {
-        let (_temp, cfg, store, db, segment) = fixture()?;
+        let (_temp, cfg, store, db, published) = fixture()?;
         let mut objects = Objects::new(&db, &cfg);
         let (results, rx) = mpsc::sync_channel(1);
         let (tx, jobs) = mpsc::sync_channel(1);
         objects.queue = Some(Queue { tx, rx });
         let camera = &cfg.camera[0];
-        objects.submit(&db, &store, camera, &segment, tempfile::tempfile()?);
+        objects.submit(&db, &store, published.clone());
         let in_flight = jobs.try_recv()?;
         db.execute("DELETE FROM kestrel_classifiers", [])?;
         objects.reload(&db, &cfg);
@@ -791,7 +862,7 @@ mod tests {
         )?;
         objects.reload(&db, &cfg);
         assert!(!in_flight.active());
-        objects.submit(&db, &store, camera, &segment, tempfile::tempfile()?);
+        objects.submit(&db, &store, published.clone());
         assert!(jobs.try_recv()?.active());
         results.send((in_flight, Some([93, 0, 0]))).unwrap();
         objects.receive(&db, &store, &cfg);
@@ -804,7 +875,7 @@ mod tests {
 
     #[test]
     fn failed_inference_cannot_insert_or_replace_object_evidence() -> Result<()> {
-        let (_temp, cfg, store, db, segment) = fixture()?;
+        let (_temp, cfg, store, db, published) = fixture()?;
         let mut objects = Objects::new(&db, &cfg);
         let (results, rx) = mpsc::sync_channel(1);
         let (tx, jobs) = mpsc::sync_channel(1);
@@ -816,7 +887,7 @@ mod tests {
             if previous.is_some() {
                 db.execute_batch("INSERT INTO kestrel_objects SELECT path,camera,modified,start_time,51,0,0 FROM motion_clips;")?;
             }
-            objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
+            objects.submit(&db, &store, published.clone());
             results.send((jobs.try_recv()?, None)).unwrap();
             objects.receive(&db, &store, &cfg);
             assert_eq!(
@@ -832,7 +903,7 @@ mod tests {
             );
         }
         db.execute_batch("DROP TRIGGER forge")?;
-        objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
+        objects.submit(&db, &store, published.clone());
         results.send((jobs.try_recv()?, None)).unwrap();
         objects.receive(&db, &store, &cfg);
         assert_eq!(
@@ -844,14 +915,221 @@ mod tests {
     }
 
     #[test]
+    fn classifier_status_cannot_erase_a_different_cameras_evidence() -> Result<()> {
+        let (_temp, cfg, store, db, published) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        let (_results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        objects.submit(&db, &store, published.clone());
+        let job = jobs.try_recv()?;
+        let policy = job.policy.upgrade().unwrap();
+        db.execute_batch(
+            "INSERT INTO recordings VALUES('other','b',1,2,4);
+             INSERT INTO kestrel_objects VALUES('other','b','other-seal',1,93,0,0);
+             CREATE TEMP TRIGGER clear_other AFTER UPDATE OF status ON kestrel_classifiers
+             BEGIN DELETE FROM kestrel_objects WHERE camera='b'; END;",
+        )?;
+        for result in [
+            Err("Check GPU, model and decoder"),
+            Err("Skipped a clip · busy or too large"),
+            Ok([80, 0, 0]),
+        ] {
+            assert!(job.save_result(&db, &store, &policy, result).is_err());
+            assert_eq!(
+                db.query_one("SELECT person FROM kestrel_objects", [], |r| r
+                    .get::<_, u8>(0))?,
+                93
+            );
+        }
+        db.execute_batch("DROP TRIGGER clear_other")?;
+        job.save_result(&db, &store, &policy, Ok([80, 0, 0]))?;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM kestrel_objects", [], |r| r
+                .get::<_, usize>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_analysis_reopens_only_a_current_sealed_publication() -> Result<()> {
+        use super::super::{
+            events,
+            motion::{Segment, TriggerWindow},
+        };
+        use std::os::fd::AsRawFd;
+        let (_temp, cfg, store, db, _) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        let (results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        let mut source = tempfile::tempfile_in("/dev/shm")?;
+        source.write_all(b"sealed")?;
+        let probe = File::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
+        fs2::FileExt::lock_exclusive(&source)?;
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        let segment = Segment {
+            path: "new.part".into(),
+            start: 4.,
+            end: 5.,
+            triggers: Some(TriggerWindow::fixture()),
+        };
+        let binding = events::save_from(&db, &store, &cfg.camera[0], &segment, source)?;
+        let path = PathBuf::from(&binding.path);
+        objects.submit(&db, &store, binding.clone());
+        // Even with the receiver stalled, nothing retains the original
+        // open file description or its tmpfs pages.
+        fs2::FileExt::try_lock_exclusive(&probe)?;
+        drop(probe);
+        let mut job = jobs.try_recv()?;
+        let mut bytes = Vec::new();
+        job.open(&store)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"sealed");
+        results.send((job, Some([91, 0, 0]))).unwrap();
+        objects.receive(&db, &store, &cfg);
+        assert_eq!(
+            db.query_one(
+                "SELECT person FROM kestrel_objects WHERE path=?1",
+                [&binding.path],
+                |r| r.get::<_, u8>(0)
+            )?,
+            91
+        );
+
+        objects.submit(&db, &store, binding.clone());
+        let mut expired = jobs.try_recv()?;
+        db.execute(
+            "UPDATE motion_clips SET state=2 WHERE path=?1",
+            [&binding.path],
+        )?;
+        assert!(expired.open(&store).is_err());
+        db.execute(
+            "UPDATE motion_clips SET state=1 WHERE path=?1",
+            [&binding.path],
+        )?;
+        objects.submit(&db, &store, binding.clone());
+        let mut changed = jobs.try_recv()?;
+        objects.submit(&db, &store, binding.clone());
+        let mut reading = jobs.try_recv()?;
+        drop(reading.open(&store)?);
+        let modified = path.metadata()?.modified()?;
+        std::fs::write(&path, b"forged")?;
+        File::open(&path)?.set_modified(modified)?;
+        assert!(changed.open(&store).is_err());
+        results.send((reading, Some([98, 0, 0]))).unwrap();
+        objects.receive(&db, &store, &cfg);
+        assert_eq!(
+            db.query_one(
+                "SELECT person FROM kestrel_objects WHERE path=?1",
+                [&binding.path],
+                |r| r.get::<_, u8>(0)
+            )?,
+            91
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_skips_a_binding_retimed_before_submission() -> Result<()> {
+        let (_temp, cfg, store, db, published) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        let (_results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        db.execute_batch("UPDATE recordings SET end_time=3; UPDATE motion_clips SET end_time=3")?;
+        objects.submit(&db, &store, published.clone());
+        assert!(jobs.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_limit_precedes_ffmpeg_and_allows_a_4k_frame() -> Result<()> {
+        let command = decoder();
+        assert_eq!(command.get_program(), "/usr/bin/prlimit");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--as=805306368", "--", "/usr/bin/ffmpeg"]
+        );
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("frame.mp4");
+        let status = Command::new("/usr/bin/ffmpeg")
+            .env_clear()
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:size=3840x2160:rate=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-threads",
+                "1",
+            ])
+            .arg(&path)
+            .status()?;
+        assert!(status.success());
+        assert_eq!(
+            frame(&File::open(path)?, 0, &Shutdown::default())?.len(),
+            FRAME
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_decodable_frame_keeps_a_healthy_worker() -> Result<()> {
+        let (_temp, cfg, store, db, published) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        let (_results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        objects.submit(&db, &store, published.clone());
+        let job = jobs.try_recv()?;
+        let mut command = Command::new("/usr/bin/python3");
+        command.env_clear().args([
+            "-I",
+            "-c",
+            "import os,sys
+os.write(1,b'KOB1')
+assert len(sys.stdin.buffer.read(320*320*3)) == 320*320*3
+os.write(1,bytes([95,0,0]))",
+        ]);
+        let mut worker = Some(Worker::start(command, &Shutdown::default())?);
+        let file = tempfile::tempfile()?;
+        assert!(exchange(&mut worker, |w| job.analyze(w, &file)).is_none());
+        assert!(worker.is_some());
+        assert_eq!(
+            exchange(&mut worker, |w| {
+                w.pipe.write_all(&vec![0; FRAME])?;
+                let mut score = [0; 3];
+                w.pipe.read_exact(&mut score)?;
+                Ok(Some(score))
+            }),
+            Some([95, 0, 0])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn skipped_clip_status_requires_the_current_policy_and_catalog() -> Result<()> {
-        let (_temp, cfg, store, db, segment) = fixture()?;
+        let (_temp, cfg, store, db, published) = fixture()?;
         db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         let mut objects = Objects::new(&db, &cfg);
+        let mut published = published;
+        published.bytes = MAX_CLIP_BYTES + 1;
+        db.execute("UPDATE motion_clips SET bytes=?1", [published.bytes])?;
+        db.execute("UPDATE recordings SET bytes=?1", [published.bytes])?;
         let mut skip = || -> Result<String> {
-            let file = tempfile::tempfile()?;
-            file.set_len((32 << 20) + 1)?;
-            objects.submit(&db, &store, &cfg.camera[0], &segment, file);
+            objects.submit(&db, &store, published.clone());
             Ok(db.query_row("SELECT status FROM kestrel_classifiers", [], |r| r.get(0))?)
         };
         assert_eq!(skip()?, "Skipped a clip · busy or too large");
@@ -876,7 +1154,7 @@ mod tests {
 
     #[test]
     fn classifier_verifies_label_scores_and_identity_after_publication() -> Result<()> {
-        let (_temp, cfg, store, db, segment) = fixture()?;
+        let (_temp, cfg, store, db, published) = fixture()?;
         let file = store.root.join("motion-clip.mp4");
         let path = file.to_str().unwrap();
         // Feed a synthetic reply through the writer without starting any GPU worker.
@@ -885,7 +1163,7 @@ mod tests {
         let (tx, jobs) = mpsc::sync_channel(1);
         objects.queue = Some(Queue { tx, rx });
         let mut classify = |change: &str| -> Result<String> {
-            objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
+            objects.submit(&db, &store, published.clone());
             let job = jobs.try_recv()?;
             db.execute_batch(change)?;
             results.send((job, Some([93, 0, 0]))).unwrap();
@@ -954,10 +1232,10 @@ mod tests {
         let (client, mut late) = UnixStream::pair()?;
         client.set_nonblocking(true)?;
         let mut worker = Some(client);
-        let read = |stream: &mut UnixStream| -> Result<[u8; 3]> {
+        let read = |stream: &mut UnixStream| -> Result<Option<[u8; 3]>> {
             let mut score = [0; 3];
             stream.read_exact(&mut score)?;
-            Ok(score)
+            Ok(Some(score))
         };
         assert!(exchange(&mut worker, read).is_none());
         assert!(worker.is_none());

@@ -23,7 +23,7 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 
 type Point = (f64, f64);
@@ -118,6 +118,7 @@ pub(crate) struct Draft {
     invalid_file: bool,
     outcome: Option<SaveOutcome>,
     sync_pending: bool,
+    confirmation: Option<Arc<zones::UnconfirmedSave>>,
 }
 
 impl Draft {
@@ -172,10 +173,12 @@ impl Draft {
             path: self.path.clone(),
             original: self.original.clone(),
             settings,
+            confirmation: self.confirmation.clone(),
         })
     }
 
     fn published(&mut self, outcome: SaveOutcome) {
+        self.confirmation = None;
         self.outcome = Some(outcome);
         // A retry may stop at the directory lock before syncing anything.
         // Only confirmed durability clears a previous publication warning.
@@ -193,7 +196,8 @@ impl Draft {
     }
 
     fn needs_image(&self) -> bool {
-        !self.sync_pending || self.profile().ok().as_ref() != Some(&self.original)
+        self.confirmation.is_none()
+            && (!self.sync_pending || self.profile().ok().as_ref() != Some(&self.original))
     }
 }
 
@@ -206,6 +210,7 @@ struct Publication {
     path: PathBuf,
     original: zones::Profile,
     settings: zones::Profile,
+    confirmation: Option<Arc<zones::UnconfirmedSave>>,
 }
 
 impl Drop for Publication {
@@ -220,6 +225,9 @@ impl Drop for Publication {
 
 impl Publication {
     fn save(self) -> anyhow::Result<SaveOutcome> {
+        if let Some(previous) = &self.confirmation {
+            return previous.recheck(&self.path, &self.settings);
+        }
         zones::save_profile_checked(&self.path, &self.original, &self.settings)
     }
 }
@@ -749,8 +757,7 @@ impl Editor {
         self.failed_load.take();
         self.retry.hide();
         self.saving.take();
-        self.controls.set_sensitive(true);
-        self.surface.set_sensitive(true);
+        self.checking_save(false);
         self.test.stop();
         self.panel.hide();
         self.surface.hide();
@@ -778,12 +785,27 @@ impl Editor {
             || self.failed_load.borrow().is_some()
     }
 
+    fn checking_save(&self, checking: bool) {
+        // Keep the submitted draft frozen until the read-only check resolves.
+        self.controls.set_sensitive(!checking);
+        self.surface.set_sensitive(!checking);
+        self.save
+            .set_label(if checking { "Check save" } else { "Save zones" });
+        self.save.set_tooltip_text(Some(if checking {
+            "Check the last save without writing  (Ctrl+S)"
+        } else {
+            "Apply to this camera  (Ctrl+S)"
+        }));
+    }
+
     pub fn commit(self: &Rc<Self>, saved: impl FnOnce() + 'static) {
         if self.sample || self.busy() {
             return;
         }
         self.filters.commit_entry();
-        if !self.save.is_sensitive() {
+        if !self.save.is_sensitive()
+            || (self.aspect.get().is_none() && self.draft.borrow().needs_image())
+        {
             return;
         }
         if desktop_io::saving() {
@@ -811,8 +833,11 @@ impl Editor {
         self.cancel.set_label("Close");
         self.cancel
             .set_tooltip_text(Some("Close and finish saving in the background  (Esc)"));
-        self.feedback
-            .set_text("Saving… Closing won’t cancel this save.");
+        self.feedback.set_text(if snapshot.confirmation.is_some() {
+            "Checking the last save…"
+        } else {
+            "Saving… Closing won’t cancel this save."
+        });
         self.feedback.show();
         let weak = Rc::downgrade(self);
         desktop_io::save_for(
@@ -827,8 +852,7 @@ impl Editor {
                     };
                 };
                 editor.saving.take();
-                editor.controls.set_sensitive(true);
-                editor.surface.set_sensitive(true);
+                editor.checking_save(false);
                 editor.cancel.set_label("Cancel");
                 editor
                     .cancel
@@ -851,11 +875,30 @@ impl Editor {
                         }
                         editor.refresh();
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        let oversized = error.is::<zones::ProfileTooLarge>();
+                        if let Ok(receipt) = error.downcast::<zones::UnconfirmedSave>() {
+                            editor.draft.borrow_mut().confirmation = Some(Arc::new(receipt));
+                        }
+                        if editor.draft.borrow().confirmation.is_some() {
+                            editor.checking_save(true);
+                            editor.cancel.set_label("Close");
+                            editor
+                                .cancel
+                                .set_tooltip_text(Some("Close this editor  (Esc)"));
+                            editor.refresh();
+                            editor.save.grab_focus();
+                            return Outcome::WarningShown;
+                        }
                         editor.refresh();
                         let d = editor.draft.borrow();
+                        let message = if oversized {
+                            "Motion profile too large. Reduce the number of zones or rules before saving."
+                        } else {
+                            "Could not save zones. Check the settings directory."
+                        };
                         editor.feedback.set_text(&save_feedback(
-                            "Could not save zones. Check the settings directory.",
+                            message,
                             d.outcome,
                             d.sync_pending,
                         ));
@@ -870,8 +913,13 @@ impl Editor {
 
     pub fn set_aspect(&self, aspect: Option<f64>) {
         if self.aspect.replace(aspect) != aspect {
-            self.draft.borrow_mut().drag = None;
-            self.refresh();
+            if self.draft.borrow_mut().drag.take().is_some() {
+                self.refresh();
+            } else if !self.busy() {
+                // A picture change does not change the selected rule or Watch.
+                // Reloading its spin buttons would discard uncommitted text.
+                self.refresh_picture(&self.draft.borrow());
+            }
         }
         if self.test.poll() {
             self.update_test();
@@ -1005,6 +1053,14 @@ impl Editor {
             return;
         }
         let d = self.draft.borrow();
+        if d.confirmation.is_some() {
+            self.feedback.set_text(
+                "The changes may already be active. Choose Check save to verify them without writing again."
+            );
+            self.feedback.show();
+            self.save.set_sensitive(!self.sample);
+            return;
+        }
         let zones = &d.settings.zones;
         let tool = d.tool();
         active(&self.watch, tool == Tool::Watch);
@@ -1030,10 +1086,14 @@ impl Editor {
         self.period.update(&d);
         self.weekly.update(&d);
         self.filters.update(&d);
-        let coverage = self.update_summary(&d.settings);
         self.update_undo();
         self.clear
             .set_sensitive(d.drag.is_none() && !zones.is_empty());
+        self.refresh_picture(&d);
+    }
+
+    fn refresh_picture(&self, d: &Draft) {
+        let coverage = self.update_summary(&d.settings);
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
         } else if self.aspect.get().is_none() && d.needs_image() {
@@ -1174,6 +1234,66 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn offline_retry_cannot_publish_a_new_sensitivity() -> anyhow::Result<()> {
+        gtk::init()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 77;
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        draft.published(SaveOutcome::VisibleNotSynced);
+        let editor = Editor::new(false, true);
+        editor.begin("Gate", draft, Some(16. / 9.));
+        editor.set_aspect(None);
+        assert!(editor.save.is_sensitive());
+        editor.sensitivity.set_value(88.);
+        assert!(!editor.save.is_sensitive());
+        // Simulate a stale accelerator or a button not refreshed on time.
+        editor.save.set_sensitive(true);
+        editor.commit(|| {});
+        assert!(!editor.busy());
+        assert_eq!(zones::load(&path)?.sensitivity, 77);
+        editor.sensitivity.set_value(77.);
+        assert!(editor.save.is_sensitive());
+        editor.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn oversized_downgrade_explains_what_to_reduce() -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+        gtk::init().unwrap();
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let mut profile = zones::Profile::default();
+        profile.day.zones = vec![rect((0., 0.), (0.5, 1.), false); 1200];
+        profile.day.filters.minimum_ms = 100;
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &profile)?,
+            SaveOutcome::Saved
+        );
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.filters.minimum_ms = 0;
+        let editor = Editor::new(false, true);
+        editor.begin("Test", draft, Some(1.));
+        editor.commit(|| ());
+        let start = Instant::now();
+        while editor.busy() && start.elapsed() < Duration::from_secs(5) {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let feedback = editor.feedback.text();
+        assert!(
+            feedback.contains("too large") && feedback.contains("zones"),
+            "{feedback}"
+        );
+        assert_eq!(zones::load_profile(&path)?, profile);
+        Ok(())
+    }
 
     #[test]
     fn losing_video_cannot_hide_an_uncertain_save() {

@@ -478,7 +478,7 @@ impl Review {
         drop(player);
         let Some(date) = point
             .map(|p| p.at.floor() as i64)
-            .or_else(|| self.selected().map(|e| e.start))
+            .or_else(|| self.selected_time())
             .and_then(|t| DateTime::from_unix_local(t).ok())
             .as_ref()
             .and_then(date_only)

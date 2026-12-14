@@ -135,7 +135,7 @@ impl Archive {
         self.scan_clips(
             camera,
             window,
-            ClipScan::Overlap,
+            ClipScan::Bookmark,
             false,
             &active,
             |journal, row| {

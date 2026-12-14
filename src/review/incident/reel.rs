@@ -23,6 +23,7 @@ const FILE: &str = "incident.mp4";
 const UNAVAILABLE: &str = "The video encoder or caption plugin is unavailable.";
 const RENDER: &str = "The video encoder or muxer could not finish the optional review video.";
 const MOVIE_WRITE: &str = "The optional review video could not be written.";
+const MOVIE_READ: &str = "The optional review video could not be read back for verification.";
 const DECODE: &str = "A clip could not be decoded within its recorded time range.";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -76,6 +77,7 @@ fn staged(stage: &Stage, index: usize) -> Result<File> {
         || !stage
             .sealed
             .get(name)
+            .and_then(Option::as_ref)
             .is_some_and(|original| kestrel_wall::seal::unchanged(original, &meta))
     {
         return Err(WRITE);
@@ -88,7 +90,7 @@ pub(super) fn compile(
     cameras: &[Camera],
     chapters: &[Chapter<'_>],
     state: &Progress,
-    reserve: super::Reserve,
+    reserve: u64,
 ) -> Result<Presentation> {
     state.control.check()?;
     let mut file = match stage.create(FILE) {
@@ -129,13 +131,30 @@ pub(super) fn compile(
             }
             let mut block = vec![0; 256 << 10];
             let mut hash = Sha256::new();
-            loop {
-                state.control.check()?;
-                let n = file.read(&mut block).map_err(|_| WRITE)?;
-                if n == 0 {
-                    break;
+            let mut read = |buffer: &mut [u8]| {
+                #[cfg(test)]
+                if let Some(error) = state.read_movie_error {
+                    return Err(error.into());
                 }
-                hash.update(&block[..n]);
+                file.read(buffer)
+            };
+            let mut remaining = bytes;
+            while remaining != 0 {
+                state.control.check()?;
+                let size = remaining.min(block.len() as u64) as usize;
+                match read(&mut block[..size]) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => {
+                        state.control.check()?;
+                        // omit verifies the sealed file again. A replacement
+                        // or a truncated movie still fails the whole export.
+                        return omit(stage, index, MOVIE_READ);
+                    }
+                    Ok(n) => {
+                        hash.update(&block[..n]);
+                        remaining -= n as u64;
+                    }
+                }
             }
             if !stage.intact(FILE) {
                 return Err(WRITE);
@@ -308,7 +327,7 @@ struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(file: &File, control: &'a Arc<Control>, reserve: super::Reserve) -> Result<Self> {
+    fn new(file: &File, control: &'a Arc<Control>, reserve: u64) -> Result<Self> {
         let pipe = Pipe::new(
             "appsrc name=frames format=time caps=\"video/x-raw,format=I420,width=960,height=540,framerate=10/1,pixel-aspect-ratio=1/1\" ! \
              x264enc name=encoder tune=zerolatency speed-preset=veryfast threads=2 bitrate=2000 key-int-max=30 ! \
@@ -339,7 +358,7 @@ impl<'a> Encoder<'a> {
                                 .try_fold(0u64, |n, b| n.checked_add(b.size() as u64))
                                 .ok_or(SPACE)?
                         };
-                        guard.space(&checked_file, bytes, 1, reserve.current(&checked_file)?)
+                        guard.space(&checked_file, bytes, 1, reserve)
                     };
                     if let Err(error) = admit() {
                         let _ = refusal.set(error);
@@ -438,7 +457,7 @@ fn render(
     chapters: &[Chapter<'_>],
     state: &Progress,
     output: &File,
-    reserve: super::Reserve,
+    reserve: u64,
 ) -> Result<(usize, f64, Vec<Cut>)> {
     gst::init().map_err(|_| UNAVAILABLE)?;
     let mut writer = Encoder::new(output, &state.control, reserve)?;
@@ -588,11 +607,7 @@ mod tests {
         original.set_len(7)?;
         let movie = stage.create(FILE).unwrap();
         let control = Arc::new(Control::default());
-        let guard = super::super::Reserve {
-            minimum: 0,
-            recheck: None,
-        };
-        let writer = Encoder::new(&movie, &control, guard).unwrap();
+        let writer = Encoder::new(&movie, &control, 0).unwrap();
         for (element, error) in [
             ("encoder", RENDER),
             ("muxer", RENDER),

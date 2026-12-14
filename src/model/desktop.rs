@@ -16,6 +16,7 @@ const DAY: i64 = 24 * HOUR;
 const DAYS: usize = 400;
 const LABELS: usize = 256;
 const RESULTS: usize = 5000;
+const CIVIL_TIME: Range<i64> = -62_135_596_800..253_402_300_800;
 
 impl Archive {
     /// A sort or an unindexed scan can spend the entire request inside
@@ -104,7 +105,7 @@ impl Archive {
              WHERE m.state=1 {scope}
                AND typeof(m.start_time) IN ('integer','real')
                AND typeof(m.end_time) IN ('integer','real')
-               AND m.start_time>=0 AND m.end_time BETWEEN m.start_time AND 253402300800
+               AND m.start_time>=0 AND m.end_time>m.start_time AND m.end_time<=253402300800
              ORDER BY m.end_time DESC");
         let mut stmt = self
             .db
@@ -125,6 +126,9 @@ impl Archive {
             };
             if !(0.0..=253_402_300_800.0).contains(&end) || !(0.0..=end).contains(&start) {
                 return Ok(false);
+            }
+            if start == end {
+                continue;
             }
             let scores = std::array::from_fn(|i| {
                 row.get::<_, u8>(3 + i)
@@ -220,22 +224,61 @@ impl Archive {
         at: f64,
         active: impl Fn() -> bool,
     ) -> Result<Vec<Clip>> {
+        self.comparison_context(cam, at, None, active)
+    }
+
+    /// When a comparison or time jump already has a verified target,
+    /// excessive context may be omitted. Never substitute a nearby clip.
+    pub fn comparison_clips_for(
+        &self,
+        cam: &Camera,
+        at: f64,
+        wanted: &Clip,
+        active: impl Fn() -> bool,
+    ) -> Result<Vec<Clip>> {
+        let camera = wanted
+            .journal
+            .as_ref()
+            .map(|(key, _)| &key.camera)
+            .or_else(|| wanted.indexed.as_ref().map(|(_, id, _)| id));
+        ensure!(
+            camera == Some(&cam.id) && (wanted.start..wanted.end).contains(&at),
+            "Invalid comparison target"
+        );
+        self.comparison_context(cam, at, Some(wanted), active)
+    }
+
+    fn comparison_context(
+        &self,
+        cam: &Camera,
+        at: f64,
+        wanted: Option<&Clip>,
+        active: impl Fn() -> bool,
+    ) -> Result<Vec<Clip>> {
         ensure!(self.stream.is_none(), "Desktop archive required");
         ensure!(at.is_finite() && active(), "Invalid comparison request");
         let mut clips = Vec::new();
         // Bound even a malformed import containing many coincident rows.
+        const MAX_ROWS: usize = 512;
         let rows = Cell::new(0);
-        self.visit_clips(
+        let scan = self.visit_clips(
             cam,
             at - 30.0..at + 30.0,
             false,
             false,
             || {
                 rows.set(rows.get() + 1);
-                rows.get() <= 512 && active()
+                rows.get() <= MAX_ROWS && active()
             },
             |clip| clips.push(clip),
-        )?;
+        );
+        // Only reaching the row budget permits this fallback. I/O errors,
+        // cancellation and changes since discovery must still abort.
+        if let Some(target) = wanted.filter(|_| rows.get() > MAX_ROWS) {
+            self.open_clip_active(target, active)?;
+            return Ok(vec![target.clone()]);
+        }
+        scan?;
         Ok(clips)
     }
 }
@@ -254,7 +297,7 @@ impl DesktopFilter {
     /// adjoining UTC intervals when the clocks repeat an hour. Never let
     /// padded event footage cross the exclusive upper boundary on open.
     pub fn playback_range(&self, at: i64, zone: TimeZone) -> Result<Range<i64>> {
-        ensure!((0..253_402_300_800).contains(&at), "Invalid event time");
+        ensure!(CIVIL_TIME.contains(&at), "Invalid event time");
         let offset = zone.offset(zone.find_interval(TimeType::Universal, at));
         let mut scan = Scan::new(self, zone)?;
         let day = scan
@@ -445,8 +488,8 @@ impl<'a> Scan<'a> {
     }
 
     fn match_time(&mut self, label: &str, start: f64, end: f64) -> Option<i64> {
-        if !(-62_135_596_800.0..253_402_300_800.0).contains(&start)
-            || !(start..=253_402_300_800.0).contains(&end)
+        if !(CIVIL_TIME.start as f64..CIVIL_TIME.end as f64).contains(&start)
+            || !(start..=CIVIL_TIME.end as f64).contains(&end)
         {
             return None;
         }
@@ -527,7 +570,12 @@ mod tests {
             )?;
             assert_eq!(archive.events.len(), count);
             if count > 0 {
-                assert_eq!(archive.overview.objects.last(), Some(&[83, 77, 0]));
+                if label == "motion" {
+                    assert_eq!(archive.events[0].start, 150);
+                    assert_eq!(archive.overview.objects[0], [0, 0, 0]);
+                }
+                assert_eq!(archive.events[count - 1].start, 100);
+                assert_eq!(archive.overview.objects[count - 1], [83, 77, 0]);
                 assert!(archive.events.iter().all(|e| e.label == "motion"));
             }
         }
@@ -639,6 +687,12 @@ mod tests {
         let mut scan = Scan::new(&filter, TimeZone::utc())?;
         assert!(scan.accepts("person", -3600.5, -3599.));
         assert_eq!(scan.finish().seek, [Some(-3600)]);
+        assert_eq!(filter.playback_range(-3600, TimeZone::utc())?, -3600..0);
+        for invalid in [-62_135_596_801, 253_402_300_800] {
+            assert!(DesktopFilter::default()
+                .playback_range(invalid, TimeZone::utc())
+                .is_err());
+        }
         Ok(())
     }
 
@@ -745,6 +799,19 @@ mod tests {
              ) INSERT INTO recordings SELECT 'gate','missing.mp4',98,102 FROM many;",
         )?;
         assert!(archive.comparison_clips(cam, 100., || true).is_err());
+        let target = &clips[1];
+        let kept = archive.comparison_clips_for(cam, 100., target, || true)?;
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].same_recording(target));
+        assert!(scoped
+            .comparison_clips_for(cam, 100., target, || true)
+            .is_err());
+        assert!(archive
+            .comparison_clips_for(cam, target.end, target, || true)
+            .is_err());
+        assert!(archive
+            .comparison_clips_for(&cfg.camera[1], 100., target, || true)
+            .is_err());
         Ok(())
     }
 

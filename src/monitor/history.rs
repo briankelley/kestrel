@@ -60,6 +60,7 @@ pub(super) struct History {
     pub entries: VecDeque<Alert>,
     pub generation: u64,
     until: Option<Instant>,
+    schedules: VecDeque<(u64, super::AlertHours)>,
     muted_through: Option<Boundary>,
 }
 
@@ -71,6 +72,7 @@ impl History {
             entries: VecDeque::with_capacity(LIMIT),
             generation: 0,
             until: None,
+            schedules: VecDeque::new(),
             muted_through: None,
         }
     }
@@ -98,7 +100,15 @@ impl History {
             if clock < until {
                 return until - clock;
             }
-            self.resume(now);
+            // The GTK loop may wake late. Place both cutoffs at expiry,
+            // not at the next refresh. Manual Resume uses the click itself.
+            let late = clock.duration_since(until);
+            let mut boundary = Boundary::new(now.saturating_sub(late.as_secs()));
+            boundary.tick = boundary
+                .tick
+                .saturating_sub(u64::try_from(late.as_micros()).unwrap_or(u64::MAX));
+            self.muted_through = Some(boundary);
+            self.until = None;
         }
         // A backwards clock step starts a new partial second. Preserve
         // the cutoff through that second, then accept genuinely new hits.
@@ -123,7 +133,17 @@ impl History {
     ) {
         // A regular scheduled start remains inclusive. An edit that opens
         // a quiet window suppresses delayed reports through the edit second.
-        if previous != current && !previous.allows(now) && current.allows(now) {
+        if previous == current {
+            return;
+        }
+        // One entry per second covers every still-eligible delayed hit.
+        // On repeated edits in one second keep the first previous value.
+        self.schedules
+            .retain(|&(end, _)| end <= now && now - end < HIGHLIGHT);
+        if self.schedules.back().is_none_or(|&(end, _)| end != now) {
+            self.schedules.push_back((now, previous));
+        }
+        if !previous.allows(now) && current.allows(now) {
             self.muted_through = Some(Boundary::new(now));
         }
     }
@@ -159,13 +179,27 @@ impl History {
         if order.is_some_and(|o| o.is_lt()) {
             return false;
         }
+        let age = tick.map_or(age, |t| {
+            age.max((glib::monotonic_time() as u64).saturating_sub(t) / 1_000_000)
+        });
         if age >= HIGHLIGHT {
-            if at == seen.time {
-                seen.lit_until = None;
+            // Consume an expired identity even if the next wall-clock
+            // sample makes its Unix timestamp appear recent again.
+            if at >= seen.time || order.is_some_and(|o| o.is_gt()) {
+                *seen = Observation {
+                    time: at,
+                    tick: tick.or(seen.tick),
+                    lit_until: None,
+                };
             }
             return false;
         }
         let accept = enabled
+            && self
+                .schedules
+                .iter()
+                .find(|(end, _)| at < *end)
+                .is_none_or(|(_, hours)| hours.allows(at))
             && cutoff.is_none_or(|b| b.allows(at, tick))
             && self.until.is_none()
             && self.muted_through.is_none_or(|b| b.allows(at, tick));
@@ -323,13 +357,14 @@ mod tests {
     fn delayed_highlight_expires_once_even_if_the_clock_moves_back() {
         let mut h = History::new(1);
         let start = Instant::now();
+        let tick_base = glib::monotonic_time() as u64;
         let mut observe = |at, now, elapsed| {
             h.observe_report(
                 0,
                 Some(at),
                 now,
                 true,
-                Some(at),
+                Some(tick_base + at),
                 start + Duration::from_secs(elapsed),
             )
         };
@@ -341,6 +376,32 @@ mod tests {
         assert!(!observe(104, 112, 4));
         assert!(!observe(104, 105, 5));
         assert_eq!(h.generation, 2);
+    }
+
+    #[test]
+    fn first_expired_report_cannot_be_revived_by_a_clock_step() {
+        let tick = glib::monotonic_time() as u64;
+        let mut h = History::new(2);
+        assert!(!h.observe(0, Some(100), 110, true));
+        assert!(!h.observe(0, Some(100), 101, true));
+        assert!(h.observe(0, Some(101), 101, true));
+        let clock = Instant::now();
+        assert!(!h.observe_report(1, Some(100), 101, true, Some(tick - 10_000_000), clock));
+        assert!(h.observe_report(1, Some(101), 101, true, Some(tick), clock));
+    }
+
+    #[test]
+    fn delayed_heartbeat_does_not_extend_a_pause() {
+        let mut h = History::new(2);
+        let clock = Instant::now();
+        h.toggle(clock, 10);
+        let late = clock + SNOOZE + Duration::from_secs(4);
+        assert!(h.remaining(late, 914).is_zero());
+        assert!(!h.observe(0, Some(910), 914, true));
+        assert!(h.observe(0, Some(912), 914, true));
+        let tick = glib::monotonic_time() as u64;
+        assert!(!h.observe_report(1, Some(911), 914, true, Some(tick - 5_000_000), late));
+        assert!(h.observe_report(1, Some(912), 914, true, Some(tick - 2_000_000), late));
     }
 
     #[test]

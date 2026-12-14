@@ -336,11 +336,13 @@ impl Detector {
                 .cadence
                 .is_some_and(|previous| gap.abs_diff(previous) <= tolerance);
             let slow = gap > period + tolerance;
-            let variable = slow
-                && self
-                    .cadence
-                    .is_some_and(|previous| previous > period + tolerance)
-                && (self.variable || (!steady && self.comparisons < 2));
+            // A slow baseline followed by a shorter interval can be
+            // variable too. Two normal intervals end that allowance.
+            let variable = self.cadence.is_some_and(|previous| {
+                let was_slow = previous > period + tolerance;
+                (self.variable && (slow || was_slow))
+                    || (was_slow && !steady && self.comparisons < 2)
+            });
             if time < last || gap > MAX_INTERVAL + tolerance {
                 self.reset_comparisons();
             } else {
@@ -462,25 +464,33 @@ pub(super) struct Segment {
 }
 
 pub(super) struct TriggerWindow {
+    known: Vec<u32>,
     detector: Arc<Mutex<Detector>>,
     start: Duration,
     end: Duration,
 }
 
 impl TriggerWindow {
-    // Snapshot on the storage worker. Include hits that arrived during the
-    // copy, but never wait for analysis to catch up before publishing a clip.
-    pub fn packed(&self) -> Option<Vec<u8>> {
-        let mut millis: Vec<u32> = self
-            .detector
-            .lock()
-            .ok()?
+    fn marks(
+        detector: &Detector,
+        start: Duration,
+        end: Duration,
+    ) -> impl Iterator<Item = u32> + '_ {
+        detector
             .hits
             .iter()
             .copied()
-            .filter(|stamp| (self.start..self.end).contains(stamp))
-            .filter_map(|stamp| (stamp - self.start).as_millis().try_into().ok())
-            .collect();
+            .filter(move |stamp| (start..end).contains(stamp))
+            .filter_map(move |stamp| (stamp - start).as_millis().try_into().ok())
+    }
+
+    // Keep the selection snapshot even when later activity has evicted
+    // those hits. Also include any late analysis available after copying.
+    pub fn packed(&self) -> Option<Vec<u8>> {
+        let mut millis = self.known.clone();
+        if let Ok(detector) = self.detector.lock() {
+            millis.extend(Self::marks(&detector, self.start, self.end));
+        }
         // Arrival order can change across a discontinuity. Sort outside the
         // detector lock and collapse hits falling in the same millisecond.
         millis.sort_unstable();
@@ -646,7 +656,7 @@ impl Motion {
         mut enqueue: impl FnMut(Segment, File) -> Result<Option<(Segment, File)>>,
     ) -> Result<()> {
         let mut i = 0;
-        while let Some(front) = self.waiting.get(i) {
+        while let Some(front) = self.waiting.get_mut(i) {
             // Fragment closure follows the muxer. A delayed decoder can still
             // report motion within the pre-roll window long after that close.
             // Compare timestamps from the same stream, never host elapsed time.
@@ -657,8 +667,17 @@ impl Motion {
                     .detector
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
+                let hit = front.retry_since.is_some() || detector.overlaps(front.start, end);
+                if hit && front.segment.triggers.is_none() {
+                    front.segment.triggers = Some(TriggerWindow {
+                        known: TriggerWindow::marks(&detector, front.start, end).collect(),
+                        detector: self.detector.clone(),
+                        start: front.start,
+                        end,
+                    });
+                }
                 (
-                    front.retry_since.is_some() || detector.overlaps(front.start, end),
+                    hit,
                     detector
                         .analyzed_through
                         .is_some_and(|t| t > end.saturating_add(detector.before)),
@@ -671,11 +690,6 @@ impl Motion {
             }
             let mut clip = self.waiting.remove(i).context("Missing buffered clip")?;
             if hit {
-                clip.segment.triggers = Some(TriggerWindow {
-                    detector: self.detector.clone(),
-                    start: clip.start,
-                    end: clip.end,
-                });
                 if let Some((segment, file)) = enqueue(clip.segment, clip.file)? {
                     clip.segment = segment;
                     clip.file = file;
@@ -743,6 +757,7 @@ mod tests {
                 ..Default::default()
             };
             Self {
+                known: Vec::new(),
                 detector: Arc::new(Mutex::new(detector)),
                 start: Duration::ZERO,
                 end: Duration::from_secs(1),
@@ -1425,6 +1440,21 @@ mod tests {
     }
 
     #[test]
+    fn alternating_gaps_across_the_slow_threshold_still_detect_motion() {
+        let mut d = Detector {
+            interval: Some(secs(1. / 3.)),
+            ..Default::default()
+        };
+        for (i, at) in [0., 2., 6., 8., 12., 14., 18.].into_iter().enumerate() {
+            d.observe(&[if i % 2 == 0 { 0 } else { 255 }; PIXELS], secs(at));
+        }
+        assert_eq!(d.hits, [secs(12.), secs(14.), secs(18.)]);
+        d.observe(&[255; PIXELS], secs(50.));
+        assert_eq!(d.comparisons, 0);
+        assert!(!d.variable);
+    }
+
+    #[test]
     fn drop_only_sampling_preserves_slow_cadence_and_resets_on_a_pause() {
         for period in [2., 5., 30., 30.2] {
             let mut d = Detector {
@@ -1747,13 +1777,19 @@ mod tests {
         drop(exhausted);
         let bus = bad.pipeline.bus().unwrap();
         for (name, start, end) in [
+            ("unreadable", Some(0), Some(1_000_000_000)),
             ("backwards", Some(10_000_000_000u64), Some(9_000_000_000u64)),
             ("unknown", Some(u64::MAX), None),
             ("later", Some(11_000_000_000), Some(12_000_000_000)),
         ] {
             let mut file = tempfile::tempfile_in(temp.path())?;
             file.write_all(b"data")?; // no movie duration
-            let location = format!("/proc/self/fd/{}", file.as_raw_fd());
+            let location = if name == "unreadable" {
+                // Reading a directory yields EISDIR even when running as root.
+                temp.path().to_string_lossy().into_owned()
+            } else {
+                format!("/proc/self/fd/{}", file.as_raw_fd())
+            };
             bad.motion
                 .as_ref()
                 .unwrap()
@@ -1820,6 +1856,7 @@ mod tests {
         assert_eq!(fs::read(store.media.join("motion-later.mp4"))?, b"data");
         // Kept only as post-roll. Distinguish no hits from missing history.
         assert!(marks("later")?.is_empty());
+        assert!(!store.media.join("motion-unreadable.mp4").exists());
         assert!(!store.media.join("motion-backwards.mp4").exists());
         assert!(!store.media.join("motion-unknown.mp4").exists());
         Ok(())
@@ -2016,6 +2053,19 @@ mod tests {
         assert!(motion.pending());
         let mut saved = Vec::new();
         motion.flush_to(true, |segment, file| {
+            let window = segment.triggers.unwrap();
+            // Time passed in the writer. Late marks and repeated marks
+            // arrive after the original hit has left the detector history.
+            window
+                .detector
+                .lock()
+                .unwrap()
+                .hits
+                .extend([secs(23.), secs(23.), secs(30.)]);
+            assert_eq!(
+                window.packed(),
+                Some([2000u32, 3000].map(u32::to_le_bytes).concat())
+            );
             saved.push((segment.start, file.as_raw_fd()));
             Ok(None)
         })?;

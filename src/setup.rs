@@ -337,7 +337,7 @@ pub(crate) fn quit(dialog: &Dialog) {
 // The nested GTK loop continues dispatching redraws, Escape and Ctrl+Q.
 // Read-only checks can drop their reply immediately. They retain their
 // worker slot until the syscall returns, even after cancellation.
-fn check<T: Send + 'static>(
+pub(crate) fn check<T: Send + 'static>(
     dialog: &Dialog,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Option<anyhow::Result<T>> {
