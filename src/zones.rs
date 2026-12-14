@@ -986,7 +986,7 @@ mod tests {
         let result = exchange_with_cleanup(
             tmp,
             &path,
-            &original,
+            &original.clone().into(),
             &checked,
             |path| fs::remove_file(path),
             || {
@@ -1126,12 +1126,17 @@ mod tests {
         let path = tmp.path().join("gate.toml");
         let other = tmp.path().join("other");
         let settings = Settings::default();
-        let outcome = save_with_sync(&path, &settings, &settings, |_| {
-            if !other.exists() {
-                fs::hard_link(&path, &other)?;
-            }
-            Ok(())
-        })?;
+        let outcome = save_with_sync(
+            &path,
+            &settings.clone().into(),
+            &settings.clone().into(),
+            |_| {
+                if !other.exists() {
+                    fs::hard_link(&path, &other)?;
+                }
+                Ok(())
+            },
+        )?;
         assert_eq!(outcome, SaveOutcome::Conflict);
         assert!(load(&path).is_err());
         fs::remove_file(&other)?;
