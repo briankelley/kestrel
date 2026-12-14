@@ -84,12 +84,16 @@ pub(super) fn replay(
         return Ok(0);
     }
     let reserved = if db.table_exists(Some("main"), "motion_clips")? {
-        recover_serviced(db, store, stopped, service)?
+        recover_serviced(db, store, &stopped, service)?
     } else {
         // A rebuilt index can lack the old journal. Leave a clean continuous
         // archive free of motion tables and still account for unknown copies.
         reserve_partials(store, None)?
     };
+    if !stopped() {
+        store.check_catalog(db)?;
+        super::continuous::init_expiry(db)?;
+    }
     if reserved != 0 {
         eprintln!("Preserved unindexed motion files. Reserving {reserved} bytes in the recording budget until the files are moved.");
     }
@@ -1181,6 +1185,8 @@ fn finish_with_metadata(
     let outcome = if let Some(intent) = publication {
         // A trigger can rewrite both rows to agree on the wrong time range,
         // or remove the stream binding. Compare to the original intent.
+        let holds =
+            super::desk::PublicationHolds::capture(&tx, &intent.camera, intent.start, intent.end)?;
         let inserted = tx.execute(
             "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
              SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
@@ -1192,7 +1198,7 @@ fn finish_with_metadata(
             (path, stamp),
         )?;
         ensure!(published == 1, "Motion publication suppressed");
-        super::desk::protect(&tx, Some(path))?;
+        holds.pin(&tx, path)?;
         // RETURNING cannot see trigger effects. Both rows must still agree
         // after the last write, or roll back to the replayable intent.
         let intact: bool = tx.query_row(
@@ -2737,6 +2743,39 @@ mod tests {
         assert_eq!(
             db.query_one("SELECT count(*) FROM recordings", [], |r| r
                 .get::<_, usize>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn motion_insert_cannot_release_an_existing_hold() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        crate::desk::tables(&db)?;
+        let cam = &cfg.camera[0];
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',1,10,1)",
+            [&cam.id],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER release AFTER INSERT ON recordings
+                          BEGIN UPDATE kestrel_bookmarks SET protected=0; END",
+        )?;
+        assert!(save(&db, &store, cam, &source(temp.path(), 2)?).is_err());
+        assert_eq!(
+            db.query_one("SELECT state FROM motion_clips", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        db.execute_batch("DROP TRIGGER release")?;
+        recover(&db, &store)?;
+        assert_eq!(
+            db.query_one("SELECT bookmark_id FROM kestrel_protected", [], |r| r
+                .get::<_, i64>(0))?,
             1
         );
         Ok(())

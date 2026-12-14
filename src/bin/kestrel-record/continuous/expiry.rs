@@ -18,7 +18,7 @@ const TABLE: &str = "CREATE TABLE kestrel_continuous_clips(
 const PARENT: &str =
     "rtrim(path,'._-~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')";
 
-fn init(db: &Connection) -> Result<()> {
+fn existing(db: &Connection) -> Result<bool> {
     let table = db
         .query_row(
             "SELECT sql FROM main.sqlite_schema WHERE name='kestrel_continuous_clips'
@@ -27,12 +27,19 @@ fn init(db: &Connection) -> Result<()> {
             |r| r.get::<_, String>(0),
         )
         .optional()?;
-    match table {
-        None => db.execute_batch(TABLE)?,
-        Some(definition) => ensure!(
-            definition == TABLE,
-            "Unexpected continuous retention journal. Preserving recordings."
-        ),
+    let Some(definition) = table else {
+        return Ok(false);
+    };
+    ensure!(
+        definition == TABLE,
+        "Unexpected continuous retention journal. Preserving recordings."
+    );
+    Ok(true)
+}
+
+pub(crate) fn init(db: &Connection) -> Result<()> {
+    if !existing(db)? {
+        db.execute_batch(TABLE)?;
     }
     db.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS kestrel_continuous_store_expiry
@@ -528,7 +535,11 @@ pub(crate) fn recover_expiry(
     stopped: impl Fn() -> bool,
     mut service: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    init(db)?;
+    // Replay needs only a recognized journal. Creating even a missing
+    // index here could consume the last page before motion claims run.
+    if !existing(db)? {
+        return Ok(());
+    }
     let mut sweep = Sweep {
         phase: Phase::Startup,
         ..Sweep::default()
