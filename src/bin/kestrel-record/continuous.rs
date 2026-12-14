@@ -326,20 +326,26 @@ impl Stage {
 
 // State 3 is a terminal dispute, not an in-flight retirement. A user may
 // protect a restored original without granting permission to expire it.
+// In state 2 a second hold may join a verified, already protected public
+// original. Leave its retirement pending until the final release.
 pub(super) fn restored(tx: &Transaction<'_>, store: &Store, id: i64) -> Result<bool> {
     let mut stmt = tx.prepare(
         "SELECT c.path,c.camera,c.bytes,c.inode,c.modified,c.directory_inode,
-       c.camera=r.camera AND c.start_time=r.start_time AND c.end_time=r.end_time AND c.bytes=r.bytes
+       c.camera=r.camera AND c.start_time=r.start_time AND c.end_time=r.end_time AND c.bytes=r.bytes,
+       c.state
        FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
        JOIN main.kestrel_continuous_clips c ON c.path=r.path
-       WHERE b.id=?1 AND c.state=3 AND r.end_time>b.start_time AND r.start_time<b.end_time",
+       WHERE b.id=?1 AND c.state IN (2,3) AND r.end_time>b.start_time AND r.start_time<b.end_time",
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
-        if !row.get::<_, bool>(6)? {
+        let path = row.get::<_, String>(0)?;
+        if !row.get::<_, bool>(6)?
+            || (row.get::<_, u8>(7)? == 2 && !events::active_hold(tx, &path)?)
+        {
             return Ok(false);
         }
-        let Some(file) = target(store, &row.get::<_, String>(0)?, &row.get::<_, String>(1)?) else {
+        let Some(file) = target(store, &path, &row.get::<_, String>(1)?) else {
             return Ok(false);
         };
         let identity = Identity {

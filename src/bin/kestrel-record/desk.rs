@@ -64,21 +64,49 @@ pub(super) fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
     } else {
         "FROM main.kestrel_bookmarks b CROSS JOIN main.recordings r WHERE ?1 IS NULL"
     };
-    let missing = format!(
+    let required = format!(
         "{scope} AND b.protected=1 AND r.camera=b.camera
-        AND r.end_time>b.start_time AND r.start_time<b.end_time
-        AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
-                       WHERE p.path=r.path AND p.bookmark_id=b.id)"
+        AND r.end_time>b.start_time AND r.start_time<b.end_time"
     );
-    tx.prepare_cached(&format!(
+    let missing = format!(
+        "SELECT 1 {required} AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
+                       WHERE p.path=r.path AND p.bookmark_id=b.id) LIMIT 1"
+    );
+    if !tx.prepare_cached(&missing)?.exists([path])? {
+        return Ok(());
+    }
+    // Keep the pre-insert scope in SQLite, including already pinned siblings.
+    // An INSERT trigger can change either the bookmark or an existing pin.
+    tx.execute(
+        &format!(
+            "CREATE TEMP TABLE kestrel_required_holds AS
+         SELECT r.path,b.id,b.camera,b.start_time,b.end_time {required}"
+        ),
+        [path],
+    )?;
+    tx.execute(
         "INSERT INTO main.kestrel_protected(path,bookmark_id)
-                                SELECT r.path,b.id {missing}"
-    ))?
-    .execute([path])?;
-    let incomplete: bool = tx
-        .prepare_cached(&format!("SELECT EXISTS(SELECT 1 {missing})"))?
-        .query_row([path], |r| r.get(0))?;
-    ensure!(!incomplete, "A protected recording is missing its hold");
+         SELECT h.path,h.id FROM temp.kestrel_required_holds h
+         WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
+                          WHERE p.path=h.path AND p.bookmark_id=h.id)",
+        [],
+    )?;
+    let lost = tx
+        .prepare(
+            "SELECT 1 FROM temp.kestrel_required_holds h
+         WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
+           JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
+           JOIN main.recordings r ON r.path=p.path AND r.camera=b.camera
+           WHERE p.path=h.path AND b.id=h.id AND b.protected=1 AND b.camera=h.camera
+             AND b.start_time=h.start_time AND b.end_time=h.end_time
+             AND r.end_time>b.start_time AND r.start_time<b.end_time) LIMIT 1",
+        )?
+        .exists([])?;
+    ensure!(
+        !lost && !tx.prepare_cached(&missing)?.exists([path])?,
+        "A protected recording is missing its hold"
+    );
+    tx.execute_batch("DROP TABLE temp.kestrel_required_holds")?;
     Ok(())
 }
 
@@ -108,7 +136,7 @@ fn clips(
     if !protect {
         return Ok(Some(Vec::new()));
     }
-    for (table, allowed) in [("motion_clips", "1"), ("kestrel_continuous_clips", "1,3")] {
+    for (table, allowed) in [("motion_clips", "1"), ("kestrel_continuous_clips", "1,2,3")] {
         if !tx.table_exists(Some("main"), table)? {
             continue;
         }
@@ -450,6 +478,40 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn repair_preserves_preexisting_holds_even_when_insert_triggers_change_the_flags() -> Result<()>
+    {
+        let (_temp, _store, db, _cfg) = fixture()?;
+        db.execute_batch(
+            "INSERT INTO kestrel_bookmarks VALUES(1,'a','First',1,10,1),(2,'a','Second',10,20,1);
+            INSERT INTO kestrel_protected VALUES('a1',1);
+            CREATE TEMP TRIGGER remove_holds AFTER INSERT ON kestrel_protected BEGIN
+               DELETE FROM kestrel_protected;
+               UPDATE kestrel_bookmarks SET protected=0;
+            END",
+        )?;
+        assert!(repair(&db).is_err());
+        assert_eq!(
+            db.query_one("SELECT sum(protected) FROM kestrel_bookmarks", [], |r| {
+                r.get::<_, usize>(0)
+            })?,
+            2
+        );
+        assert_eq!(
+            db.query_one("SELECT path FROM kestrel_protected", [], |r| r
+                .get::<_, String>(0))?,
+            "a1"
+        );
+        db.execute_batch("DROP TRIGGER remove_holds")?;
+        repair(&db)?;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM kestrel_protected", [], |r| r
+                .get::<_, usize>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_trigger_cannot_erase_or_replace_a_new_pin() -> Result<()> {
         for effect in [
             "DELETE FROM kestrel_protected WHERE path='a1'",
@@ -737,6 +799,59 @@ mod tests {
         control.retry_at = Instant::now();
         control.tick(&db, &store, &cfg);
         assert!(control.desk.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_continuous_claim_expires_only_after_the_last_verified_hold() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        let stage = store.media.join("continuous-a-1-00000001.part");
+        std::fs::write(&stage, b"clip")?;
+        crate::continuous::Stage::open(&store, "a", &stage)?.publish(&db, &store, 8., 9.)?;
+        let file = stage.with_extension("mp4");
+        let apply = |command| edit(&db, &cfg, &store, command, false);
+        assert_eq!(apply(pin())?, Answer::Saved);
+        db.execute_batch(
+            "UPDATE kestrel_continuous_clips SET state=2;
+               INSERT INTO kestrel_bookmarks VALUES(2,'a','Observe',8,9,0)",
+        )?;
+        let protect = || Action::Protect {
+            id: 2,
+            protect: true,
+        };
+        let held = stage.with_extension("moved");
+        std::fs::rename(&file, &held)?;
+        for disputed in [false, true] {
+            if disputed {
+                std::fs::write(&file, b"fake")?;
+            }
+            assert_eq!(apply(pin())?, Answer::Missing);
+            assert_eq!(apply(protect())?, Answer::Missing);
+        }
+        std::fs::remove_file(&file)?;
+        std::fs::rename(&held, &file)?;
+        assert_eq!(apply(protect())?, Answer::Saved);
+        assert_eq!(apply(pin())?, Answer::Saved);
+        let mut sweep = crate::continuous::Sweep::default();
+        for id in 1..=3 {
+            assert_eq!(
+                apply(Action::Protect { id, protect: false })?,
+                Answer::Saved
+            );
+            let removed = sweep.retry(&db, &store, |_| false)?.removed_bytes;
+            if id != 3 {
+                assert_eq!(removed, 0);
+                assert_eq!(
+                    db.query_one("SELECT state FROM kestrel_continuous_clips", [], |r| r
+                        .get::<_, usize>(0))?,
+                    2
+                );
+                assert_eq!(std::fs::read(&file)?, b"clip");
+            } else {
+                assert_eq!(removed, 4);
+                assert!(!file.exists());
+            }
+        }
         Ok(())
     }
 
