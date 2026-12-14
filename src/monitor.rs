@@ -10,7 +10,7 @@ use kestrel_wall::{
 use std::{
     path::Path,
     sync::mpsc::{self, Receiver},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod alerts;
@@ -43,9 +43,29 @@ pub struct Monitor {
     alerts: Option<std::rc::Rc<alerts::Alerts>>,
     quiet: bool,
     rows: Vec<Row>,
-    changes: Receiver<Option<Snapshot>>,
+    changes: Receiver<Report>,
+    report: Report,
+}
+
+struct Report {
+    received: Instant,
     snapshot: Option<Snapshot>,
-    last_update: std::time::Instant,
+}
+
+impl Report {
+    fn refresh(&mut self, incoming: Option<Self>, now: Instant) -> bool {
+        let changed = incoming.is_some();
+        if let Some(next) = incoming {
+            *self = next;
+        }
+        // A pending send can wait behind a full queue while GTK is busy.
+        // Never restart the freshness period when the UI eventually reads it.
+        if now.saturating_duration_since(self.received) >= Duration::from_secs(3) {
+            self.snapshot = None;
+            return true;
+        }
+        changed
+    }
 }
 
 fn field(text: &str, width: i32) -> Label {
@@ -341,15 +361,26 @@ impl Monitor {
         });
 
         let (send, changes) = mpsc::sync_channel(1);
-        if let Some(addr) = recording.then(|| Address::new(path, cfg).ok()).flatten() {
+        if recording {
+            let path = path.to_owned();
+            let config = cfg.clone();
             let _ = std::thread::Builder::new()
                 .name("wall-status".into())
-                .spawn(move || loop {
-                    let observation = addr.desktop_snapshot().ok();
-                    if send.send(observation).is_err() {
-                        break;
+                .spawn(move || {
+                    let Ok(addr) = Address::from_resolved(&path, &config) else {
+                        return;
+                    };
+                    loop {
+                        let snapshot = addr.desktop_snapshot().ok();
+                        let report = Report {
+                            received: Instant::now(),
+                            snapshot,
+                        };
+                        if send.send(report).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(900));
                     }
-                    std::thread::sleep(Duration::from_millis(900));
                 });
         }
         Self {
@@ -367,8 +398,10 @@ impl Monitor {
             quiet: false,
             rows,
             changes,
-            snapshot: None,
-            last_update: std::time::Instant::now(),
+            report: Report {
+                received: Instant::now(),
+                snapshot: None,
+            },
         }
     }
 
@@ -460,17 +493,15 @@ impl Monitor {
         // A boundary can fall between recorder snapshots.
         let crossed = self.quiet != quiet;
         self.quiet = quiet;
-        if let Ok(snapshot) = self.changes.try_recv() {
-            self.snapshot = snapshot;
-            self.last_update = std::time::Instant::now();
-        } else if self.last_update.elapsed() > Duration::from_secs(3) {
-            self.snapshot = None;
-        } else if !crossed {
-            return;
-        }
-        let snapshot = self.snapshot.as_ref();
-        if let Some(health) = &self.health {
-            health.observe(snapshot, now);
+        let refresh = self
+            .report
+            .refresh(self.changes.try_recv().ok(), Instant::now())
+            || crossed;
+        let snapshot = self.report.snapshot.as_ref();
+        if refresh {
+            if let Some(health) = &self.health {
+                health.observe(snapshot, now);
+            }
         }
         let mut active = 0;
         let mut flagged = false;
@@ -488,6 +519,10 @@ impl Monitor {
             });
             flagged |= lit;
             wall.highlight(i, lit);
+            style(&row.last, "signal", lit);
+            if !refresh {
+                continue;
+            }
             row.status.set_text(match (problem, status) {
                 (Some(problem), _) => problem.label(),
                 (_, Some(s)) if s.state == State::Watching => "Watching",
@@ -495,13 +530,23 @@ impl Monitor {
                 (_, None) => "Unknown",
             });
             row.last.set_text(&timestamp(status, now));
-            style(&row.last, "signal", lit);
             style(&row.status, "signal", !healthy && status.is_some());
             style(&row.status, "healthy", healthy);
         }
         let total = self.rows.len();
         let storage = snapshot.and_then(|s| s.storage);
         let warning = storage_warning(storage);
+        // Checkbox changes and the eight-second expiry take effect on
+        // this heartbeat, without reformatting unchanged recorder details.
+        style(&self.button, "signal", flagged);
+        style(
+            &self.button,
+            "attention",
+            (active < total || warning.is_some()) && !flagged,
+        );
+        if !refresh {
+            return;
+        }
         let detail = if let Some(s) = snapshot {
             let mut text =
                 warning.map_or_else(|| format!("{active} of {total} ready"), str::to_owned);
@@ -516,12 +561,6 @@ impl Monitor {
         self.summary.set_text(&detail);
         style(&self.summary, "signal", warning.is_some());
         self.capacity.set_text(&storage_text(storage));
-        style(&self.button, "signal", flagged);
-        style(
-            &self.button,
-            "attention",
-            (active < total || warning.is_some()) && !flagged,
-        );
         let mute = if quiet {
             "\nWall alerts quiet. Recording is unaffected."
         } else {
@@ -542,6 +581,28 @@ fn button_close() -> Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_in_the_queue_counts_towards_recorder_expiry() {
+        let start = Instant::now();
+        let report = |received| Report {
+            received,
+            snapshot: Some(Snapshot {
+                cameras: Vec::new(),
+                pending: 1,
+                storage: None,
+            }),
+        };
+        let mut cached = report(start);
+        let late = start + Duration::from_secs(4);
+        assert!(cached.refresh(Some(report(start)), late));
+        assert!(cached.snapshot.is_none());
+        assert!(cached.refresh(Some(report(late)), late));
+        assert!(!cached.refresh(None, late + Duration::from_secs(2)));
+        assert!(cached.snapshot.is_some());
+        assert!(cached.refresh(None, late + Duration::from_secs(3)));
+        assert!(cached.snapshot.is_none());
+    }
+
     #[test]
     fn storage_warnings_distinguish_limits_and_stale_reports() {
         let mut s = Storage {

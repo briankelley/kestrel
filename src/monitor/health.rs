@@ -125,7 +125,11 @@ fn disk_warning(disk: Storage) -> Option<&'static str> {
     Some(if disk.stale {
         "Check delayed"
     } else if disk.available_bytes < kestrel_wall::RECORDING_RESERVE_BYTES {
-        "Low disk space"
+        if disk.used_bytes >= disk.budget_bytes {
+            "Budget reached and disk space low"
+        } else {
+            "Low disk space"
+        }
     } else {
         "Budget reached"
     })
@@ -327,6 +331,27 @@ mod tests {
         assert_eq!(
             (issue.reason, issue.when, clear),
             (Problem::Report("Login failed"), 8, 16)
+        );
+    }
+
+    #[test]
+    fn both_storage_warnings_survive_recovery() {
+        let mut log = Log::new(1);
+        let mut health = report(State::Watching);
+        health.storage = Some(Storage {
+            used_bytes: 100,
+            budget_bytes: 100,
+            available_bytes: 0,
+            stale: false,
+        });
+        let start = Instant::now();
+        log.observe(Some(&health), 0, start);
+        health.storage.as_mut().unwrap().used_bytes = 0;
+        health.storage.as_mut().unwrap().available_bytes = u64::MAX;
+        log.observe(Some(&health), 1, start + Duration::from_secs(1));
+        assert_eq!(
+            log.cleared[0].0.reason.label(),
+            "Budget reached and disk space low"
         );
     }
 

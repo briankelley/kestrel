@@ -32,7 +32,7 @@ use std::{
 
 // Leave margin for kernel timer granularity within a 750 ms read budget.
 const READ_BUDGET: Duration = Duration::from_millis(650);
-const NUMBERED_BUDGET: Duration = Duration::from_millis(400);
+const PREFERRED_BUDGET: Duration = Duration::from_millis(400);
 const MAX_PACKET: usize = 4096;
 const SAMPLE_BYTES: usize = 2 * BYTES;
 const NUMBERED_BYTES: usize = SAMPLE_BYTES + 8;
@@ -197,6 +197,16 @@ fn send_updates(listener: &OwnedFd, encode: impl FnOnce(&mut Vec<u8>) -> Result<
 
 impl Address {
     pub fn new(config_path: &Path, config: &Config) -> Result<Self> {
+        Self::from_resolved(&config_path.canonicalize()?, config)
+    }
+
+    /// Derive the address without filesystem I/O from the concrete path
+    /// already resolved at startup. Do not follow a later replacement link.
+    pub fn from_resolved(config_path: &Path, config: &Config) -> Result<Self> {
+        ensure!(
+            config_path.is_absolute(),
+            "Expected a resolved configuration path"
+        );
         let cameras = config.camera.len();
         ensure!((1..=36).contains(&cameras), "Invalid camera count");
         let mut hash = Sha256::new();
@@ -205,7 +215,7 @@ impl Address {
             hash.update(bytes);
         };
         field(&Uid::effective().as_raw().to_be_bytes());
-        field(config_path.canonicalize()?.as_os_str().as_bytes());
+        field(config_path.as_os_str().as_bytes());
         // Hash configured storage choices without opening or even resolving
         // the recording disk. An absent option differs from an empty value.
         field(&[
@@ -265,19 +275,22 @@ impl Address {
         self.receive(connected(&self.addr)?)
     }
 
-    /// The original protocol rejects unknown fields. Prefer the extended
-    /// channel on desktop, with a single v1 read if no v2 listener exists.
+    /// The optional extended listener can be occupied by a silent or
+    /// incompatible peer. Reserve time for v1 within a single read budget.
     pub fn desktop_snapshot(&self) -> Result<Snapshot> {
-        match connected(&self.desktop) {
-            Ok(client) => self.receive(client),
-            Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::ECONNREFUSED) => self.snapshot(),
-            Err(e) => Err(e),
-        }
+        let start = Instant::now();
+        connected(&self.desktop)
+            .and_then(|client| self.receive_until(client, start + PREFERRED_BUDGET))
+            .or_else(|_| self.receive_until(connected(&self.addr)?, start + READ_BUDGET))
     }
 
     fn receive(&self, client: OwnedFd) -> Result<Snapshot> {
+        self.receive_until(client, Instant::now() + READ_BUDGET)
+    }
+
+    fn receive_until(&self, client: OwnedFd, deadline: Instant) -> Result<Snapshot> {
         let mut data = [0u8; MAX_PACKET + 1];
-        let packet = receive_packet(&client, &mut data)?;
+        let packet = packet_until(&client, &mut data, deadline)?;
         let snapshot: Snapshot = serde_json::from_slice(packet)
             .map_err(|_| anyhow::anyhow!("Invalid recorder status"))?;
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
@@ -335,7 +348,7 @@ impl Probe {
         // The recorder can keep serving v1 if v2 is occupied. Reserve
         // part of a single read budget for that independent endpoint.
         match connected(&self.numbered)
-            .and_then(|client| Self::receive_numbered(client, start + NUMBERED_BUDGET))
+            .and_then(|client| Self::receive_numbered(client, start + PREFERRED_BUDGET))
         {
             Ok(Some((id, sample))) => Ok((Some(id), sample)),
             // Clean EOF is the recorder's explicit no-sample reply.
@@ -501,14 +514,14 @@ camera = [
         server.publish_numbered(|| Some((0x102030405060708, sample)))?;
         assert_eq!(Probe::receive(v1)?, sample);
         assert_eq!(
-            Probe::receive_numbered(v2, Instant::now() + NUMBERED_BUDGET)?,
+            Probe::receive_numbered(v2, Instant::now() + PREFERRED_BUDGET)?,
             Some((0x102030405060708, sample))
         );
         for len in [SAMPLE_BYTES, NUMBERED_BYTES - 1, NUMBERED_BYTES + 1] {
             let (sender, client) =
                 socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
             send(sender.as_raw_fd(), &vec![0u8; len], MsgFlags::MSG_NOSIGNAL)?;
-            assert!(Probe::receive_numbered(client, Instant::now() + NUMBERED_BUDGET).is_err());
+            assert!(Probe::receive_numbered(client, Instant::now() + PREFERRED_BUDGET).is_err());
         }
         Ok(())
     }
@@ -664,6 +677,46 @@ camera = [
         let basic = receive_packet(&web, &mut data)?;
         assert_eq!(basic, serde_json::to_vec(&snapshot(36))?);
         assert_eq!(addr.receive(desktop)?, full);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_uses_the_basic_listener_if_another_peer_occupies_v2() -> Result<()> {
+        for silent in [false, true] {
+            let addr = address(&config()?)?;
+            let other = bound(&addr.desktop)?;
+            let server = addr.listen()?;
+            assert!(server.desktop.is_none());
+            let client = addr.clone();
+            let start = Instant::now();
+            let reader = thread::spawn(move || client.desktop_snapshot());
+            while !reader.is_finished() {
+                if !silent {
+                    send_updates(&other, |packet| {
+                        packet.extend_from_slice(b"invalid");
+                        Ok(())
+                    })?;
+                }
+                server.publish(&snapshot(2))?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(reader.join().unwrap()?, snapshot(2));
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_address_does_not_reopen_the_config() -> Result<()> {
+        let cfg = config()?;
+        let file = tempfile::NamedTempFile::new()?;
+        let path = file.path().canonicalize()?;
+        let original = Address::new(&path, &cfg)?;
+        file.close()?;
+        assert_eq!(
+            Address::from_resolved(&path, &cfg)?.desktop,
+            original.desktop
+        );
         Ok(())
     }
 

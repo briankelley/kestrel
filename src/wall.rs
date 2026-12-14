@@ -213,7 +213,7 @@ impl Wall {
                 .iter()
                 .map(|cam| kestrel_wall::zones::camera_path(&config_path, cam))
                 .collect(),
-            activity: kestrel_wall::activity::Address::new(&config_path, &cfg).ok(),
+            activity: kestrel_wall::activity::Address::from_resolved(&config_path, &cfg).ok(),
             previous: Cell::new(None),
             tiles: RefCell::new(tiles),
             focus: Cell::new(None),

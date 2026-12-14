@@ -66,11 +66,11 @@ impl History {
             }
             self.resume(now);
         }
-        if self
-            .muted_through
-            .is_some_and(|end| now < end || now - end >= HIGHLIGHT)
-        {
-            self.muted_through = None;
+        // A backwards clock step starts a new partial second. Preserve
+        // the cutoff through that second, then accept genuinely new hits.
+        if let Some(end) = self.muted_through {
+            let cutoff = end.min(now);
+            self.muted_through = (now - cutoff < HIGHLIGHT).then_some(cutoff);
         }
         Duration::ZERO
     }
@@ -103,9 +103,7 @@ impl History {
                         .position(|a| a.camera == camera && a.start <= at && at - a.start < 300)
                 })
                 .flatten();
-            if previous.is_none() {
-                self.generation = self.generation.wrapping_add(1);
-            }
+            self.generation = self.generation.wrapping_add(1);
             let mut entry = previous
                 .and_then(|i| self.entries.remove(i))
                 .unwrap_or(Alert {
@@ -133,6 +131,7 @@ mod tests {
         for (i, t) in [(0, 10), (1, 12), (0, 17), (0, 17), (0, 24)] {
             assert!(h.observe(i, Some(t), t, true));
         }
+        assert_eq!(h.generation, 4, "three distinct hits on A and one on B");
         assert_eq!(h.entries.len(), 2);
         assert_eq!((h.entries[0].start, h.entries[0].last), (10, 24));
         assert!(h.observe(0, Some(32), 32, true));
@@ -161,6 +160,31 @@ mod tests {
         }
         assert_eq!(h.entries.len(), LIMIT);
         assert_eq!(h.entries[0].start, 3000);
+    }
+
+    #[test]
+    fn a_clock_step_after_resume_never_replays_a_delayed_quiet_hit() {
+        for now in [104, 50] {
+            let mut h = History::new(1);
+            let start = Instant::now();
+            h.toggle(start, 40);
+            h.toggle(start + Duration::from_secs(65), 105);
+            assert!(h.remaining(start + Duration::from_secs(66), now).is_zero());
+            assert!(!h.observe(0, Some(now - 4), now, true));
+            assert!(!h.observe(0, Some(now), now, true));
+            assert!(h.observe(0, Some(now + 1), now + 1, true));
+            assert_eq!(h.entries.len(), 1);
+        }
+    }
+
+    #[test]
+    fn disabling_an_alert_clears_a_cached_highlight_without_replaying_it() {
+        let mut h = History::new(1);
+        assert!(h.observe(0, Some(10), 10, true));
+        assert!(!h.observe(0, Some(10), 10, false));
+        assert!(!h.observe(0, Some(10), 10, true));
+        assert!(h.observe(0, Some(11), 11, true));
+        assert!(!h.observe(0, Some(11), 19, true));
     }
 
     #[test]
