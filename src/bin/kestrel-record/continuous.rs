@@ -90,24 +90,18 @@ impl Identity {
     // A content checksum alone cannot detect a retimed or reassigned
     // pending publication after a restart. Bind the original claim in
     // the pending stamp only. The published file keeps its ordinary seal.
-    const CLAIM: &'static str = ":claim-v1:";
-
     fn pending_stamp(&self, path: &str, camera: &str, start: f64, end: f64) -> String {
-        let mut hash = Sha256::new();
-        for text in [path, camera, &self.modified] {
-            hash.update((text.len() as u64).to_be_bytes());
-            hash.update(text.as_bytes());
-        }
-        for number in [
-            start.to_bits(),
-            end.to_bits(),
-            self.bytes,
-            self.inode,
-            self.directory,
-        ] {
-            hash.update(number.to_be_bytes());
-        }
-        format!("{}{}{:x}", self.modified, Self::CLAIM, hash.finalize())
+        seal::pending_stamp(
+            &self.modified,
+            &[path, camera],
+            &[
+                start.to_bits(),
+                end.to_bits(),
+                self.bytes,
+                self.inode,
+                self.directory,
+            ],
+        )
     }
 
     fn unpack(
@@ -118,13 +112,13 @@ impl Identity {
         end: f64,
         legacy: bool,
     ) -> Option<Self> {
-        let Some(offset) = self.modified.find(Self::CLAIM) else {
+        let Some(content) = seal::pending_content(&self.modified) else {
             // A sealed claim written by the previous release has no
             // independent timing evidence. Never accept this for a live job.
             return legacy.then_some(self);
         };
-        let pending = self.modified.clone();
-        self.modified.truncate(offset);
+        let content = content.to_owned();
+        let pending = std::mem::replace(&mut self.modified, content);
         (pending == self.pending_stamp(path, camera, start, end)).then_some(self)
     }
 
