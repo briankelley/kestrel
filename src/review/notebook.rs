@@ -45,8 +45,10 @@ struct Notebook {
     window: glib::WeakRef<Window>,
     body: BoxUi,
     status: Label,
-    generation: Cell<Option<[u8; 16]>>,
+    playback: Option<BookmarkSource>,
+    listed: Cell<Option<BookmarkSource>>,
     add: Button,
+    stale: Label,
     pin: CheckButton,
     entries: RefCell<Vec<Bookmark>>,
     chosen: ComboBoxText,
@@ -85,15 +87,25 @@ fn show_result(status: Option<&Label>, message: &str, saved: bool) -> Outcome {
 }
 
 impl Notebook {
-    fn new(cfg: Arc<Config>, profile: PathBuf, dialog: &Window) -> Rc<Self> {
+    fn new(
+        cfg: Arc<Config>,
+        profile: PathBuf,
+        dialog: &Window,
+        playback: Option<BookmarkSource>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             cfg,
             profile,
             window: dialog.downgrade(),
             body: col(14),
             status: caption("Loading bookmarks…", "dim"),
-            generation: Cell::new(None),
+            playback,
+            listed: Cell::new(None),
             add: control("bookmark", "Add bookmark", "Save the selected interval"),
+            stale: caption(
+                "Archive changed. Refresh playback before adding a bookmark.",
+                "zone-warning",
+            ),
             pin: CheckButton::with_label("Protect clips from cleanup"),
             entries: RefCell::new(Vec::new()),
             chosen: ComboBoxText::new(),
@@ -124,34 +136,52 @@ impl Notebook {
             .cloned()
     }
 
+    // A list refresh can follow an archive replacement or a recorder
+    // restart. It authorizes edits to those rows, never to stale playback.
+    fn creation_generation(&self) -> Option<[u8; 16]> {
+        self.playback
+            .filter(|&p| Some(p) == self.listed.get())?
+            .generation()
+    }
+
     fn show_mark(&self) {
         let selection = self.current();
         let configured = selection.as_ref().filter(|b| b.camera.is_some());
-        let available = configured.is_some_and(|b| b.clips > 0);
-        self.play.set_sensitive(available);
+        let indexed = configured.is_some_and(|b| b.clips > 0);
+        self.play.set_sensitive(indexed);
         // Other cameras can still cover this interval after local expiry.
-        self.export.set_sensitive(configured.is_some());
+        self.export.set_sensitive(selection.is_some());
         let protected = selection.as_ref().is_some_and(|b| b.protected);
         self.protect
             .set_label(if protected { "Release…" } else { "Protect" });
-        let editable = self.generation.get().is_some();
+        let editable = self.listed.get().is_some();
         self.protect
-            .set_sensitive(editable && (protected || available));
+            .set_sensitive(editable && (protected || indexed));
         self.remove
             .set_sensitive(editable && selection.is_some() && !protected);
         let text = match selection {
             None => "No saved bookmarks".to_string(),
             Some(b) => {
-                let state = if b.camera.is_none() {
-                    "Camera removed".to_owned()
-                } else if b.clips == 0 {
-                    "No clips left".to_owned()
-                } else if b.protected {
-                    format!("Protected · {} of {} clips held", b.pinned, b.clips)
+                let camera = if b.camera.is_none() {
+                    "Camera removed · "
                 } else {
-                    format!("{} clips · Normal retention", b.clips)
+                    ""
                 };
-                format!("{}    ·    {state}", interval(b.start, b.end))
+                let state = if b.protected {
+                    format!(
+                        "Protected · {} pin{}",
+                        b.pinned,
+                        if b.pinned == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Normal retention".to_owned()
+                };
+                let plural = if b.clips == 1 { "" } else { "s" };
+                format!(
+                    "{}    ·    {camera}{} indexed overlap{plural} · {state}",
+                    interval(b.start, b.end),
+                    b.clips
+                )
             }
         };
         self.detail.set_text(&text);
@@ -178,18 +208,20 @@ impl Notebook {
                 // A new viewer cannot use the previous viewer's EDIT token.
                 // Only a list read after a recorder reply can enable edits.
                 let settled = desk::bookmarks_settled(&cfg);
-                let snapshot = Archive::motion_reader(&cfg)?.bookmark_snapshot(&cfg.camera)?;
+                let snapshot = Archive::motion_reader(&cfg)?.bound_bookmarks(&cfg.camera)?;
                 Ok((settled, snapshot))
             },
             move |res| {
                 let Some(ui) = weak.upgrade() else { return };
                 ui.chosen.remove_all();
                 ui.entries.borrow_mut().clear();
-                ui.generation.set(None);
+                ui.listed.set(None);
                 let mut index = 0;
                 match res {
-                    Ok((settled, (generation, items))) => {
-                        ui.generation.set(generation.filter(|_| settled));
+                    Ok((settled, (source, items))) => {
+                        if settled && source.generation().is_some() {
+                            ui.listed.set(Some(source));
+                        }
                         for (i, mark) in items.iter().enumerate() {
                             let name = mark
                                 .camera
@@ -207,7 +239,7 @@ impl Notebook {
                             }
                         }
                         ui.entries.replace(items);
-                        let message = if generation.is_none() {
+                        let message = if source.generation().is_none() {
                             UPDATE
                         } else if !settled {
                             UNCONFIRMED
@@ -226,8 +258,10 @@ impl Notebook {
                 if !ui.entries.borrow().is_empty() {
                     ui.chosen.set_active(Some(index as u32));
                 }
-                ui.add.set_sensitive(ui.generation.get().is_some());
-                ui.pin.set_sensitive(ui.generation.get().is_some());
+                let can_add = ui.creation_generation().is_some();
+                ui.add.set_sensitive(can_add);
+                ui.pin.set_sensitive(can_add);
+                ui.stale.set_visible(ui.listed.get().is_some() && !can_add);
                 ui.body.set_sensitive(true);
                 ui.show_mark();
             },
@@ -236,7 +270,7 @@ impl Notebook {
 
     fn change(self: &Rc<Self>, action: Action) {
         if !self.body.is_sensitive()
-            || self.generation.get().is_none()
+            || self.listed.get().is_none()
             || EDIT.with_borrow(Option::is_some)
         {
             return;
@@ -368,25 +402,29 @@ impl Notebook {
         prompt.present();
     }
 
-    fn incident(&self, source: incident::Source, span: Span) {
+    fn incident(&self, source: incident::Source, camera: Option<usize>, start: f64, end: f64) {
         if let Some(parent) = self.window.upgrade() {
             super::incident_ui::show(
                 &parent,
                 self.cfg.clone(),
                 self.profile.clone(),
                 source,
-                span.camera,
-                span.start,
-                span.end,
+                camera,
+                start,
+                end,
             );
         }
     }
 
-    fn selection(self: &Rc<Self>, native: bool, choices: Vec<(&'static str, Span)>) {
+    fn selection(
+        self: &Rc<Self>,
+        identity: Option<ArchiveIdentity>,
+        choices: Vec<(&'static str, Span)>,
+    ) {
         let group = col(10);
         class(&group, "device-card");
         self.body.add(&group);
-        let Some((_, first)) = choices.first() else {
+        let (Some(identity), Some((_, first))) = (identity, choices.first()) else {
             group.add(&caption(
                 "Open an event or recording to bookmark or export it.",
                 "dim",
@@ -416,8 +454,11 @@ impl Notebook {
             local(first.start as i64, "%b %-d %H:%M:%S")
         ));
         let buttons = row(10);
+        let native = identity.is_native();
         if native {
             group.add(&title);
+            self.stale.set_no_show_all(true);
+            group.add(&self.stale);
             buttons.add(&self.pin);
         } else {
             group.add(&caption(
@@ -433,7 +474,12 @@ impl Notebook {
         let range = selected.clone();
         export.connect_clicked(move |_| {
             if let (Some(ui), Some(s)) = (weak.upgrade(), range()) {
-                ui.incident(incident::Source::Current(native), s);
+                ui.incident(
+                    incident::Source::Current(identity),
+                    Some(s.camera),
+                    s.start,
+                    s.end,
+                );
             }
         });
         if native {
@@ -441,7 +487,7 @@ impl Notebook {
             let weak = Rc::downgrade(self);
             self.add.connect_clicked(move |_| {
                 if let (Some(ui), Some(s)) = (weak.upgrade(), selected()) {
-                    let Some(generation) = ui.generation.get() else {
+                    let Some(generation) = ui.creation_generation() else {
                         return;
                     };
                     if title.text().trim().is_empty() {
@@ -549,12 +595,18 @@ impl Review {
                 glib::Propagation::Proceed
             }
         });
-        let ui = Notebook::new(Arc::new((*self.cfg).clone()), profile, &dialog);
+        let archive = self.archive.borrow();
+        let ui = Notebook::new(
+            Arc::new((*self.cfg).clone()),
+            profile,
+            &dialog,
+            archive.as_ref().and_then(|a| a.bookmark),
+        );
         layout.pack_start(&ui.body, true, true, 0);
         layout.add(&ui.status);
         dialog.add(&layout);
-        let native = self.source.active_id().as_deref() == Some("native");
-        ui.selection(native, self.snapshot());
+        ui.selection(archive.as_ref().map(|a| a.identity), self.snapshot());
+        drop(archive);
         if self.cfg.store.is_some() {
             let group = col(10);
             class(&group, "device-card");
@@ -579,8 +631,8 @@ impl Review {
                 }
             }));
             ui.export.connect_clicked(glib::clone!(@weak ui => move |_|{
-                if let Some(mark @ Bookmark{camera:Some(camera),start,end,..})=ui.current(){
-                    ui.incident(incident::Source::Bookmark(mark.source()),Span{camera,start,end});
+                if let Some(mark)=ui.current(){
+                    ui.incident(incident::Source::Bookmark(mark.source()),mark.camera,mark.start,mark.end);
                 }
             }));
             ui.protect
@@ -649,11 +701,12 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
             ui.body.is_sensitive()
         });
     };
+    let playback = Index::new(Archive::motion_reader(&cfg)?);
     let open = || {
         let dialog = Window::new(gtk::WindowType::Toplevel);
-        let ui = Notebook::new(cfg.clone(), PathBuf::new(), &dialog);
+        let ui = Notebook::new(cfg.clone(), PathBuf::new(), &dialog, playback.bookmark);
         ui.selection(
-            true,
+            Some(playback.identity),
             vec![(
                 "Clip",
                 Span {
@@ -703,6 +756,8 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
     assert_eq!(ui.entries.borrow().len(), 1);
     assert_eq!(ui.current().unwrap().pinned, 1);
     assert!(ui.status.text().contains("Bookmark saved"));
+    assert!(ui.detail.text().contains("1 indexed overlap"));
+    assert!(ui.detail.text().contains("1 pin"));
     assert!(!desktop_io::unconfirmed());
     desk.next_edit(|_| panic!("Duplicate edit"));
     // A timed-out edit has a pending warning until the recorder replies.
@@ -714,14 +769,43 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
     load(&mut desk, &ui);
     assert!(ui.status.text().contains(Reply::Changed.message()));
     assert!(!desktop_io::unconfirmed());
-    drop(desk);
+    // The recorder restarted after playback opened. The new list is
+    // editable, but the old playback cannot authorize another hold.
+    db.execute_batch("UPDATE kestrel_notebook SET generation=randomblob(16)")?;
     ui.refresh(None, "Loaded");
+    load(&mut desk, &ui);
+    assert!(ui.stale.is_visible());
+    assert!(!ui.add.is_sensitive() && !ui.pin.is_sensitive());
+    assert!(ui.protect.is_sensitive());
+    ui.add.emit_clicked();
+    assert!(!desktop_io::saving());
+    // Even copying the same generation and index rows to a new catalog
+    // must not enable the old selection.
+    db.execute_batch("UPDATE kestrel_notebook SET generation=zeroblob(16)")?;
+    let index = temp.path().join("index.db");
+    let old = temp.path().join("old.db");
+    std::fs::rename(&index, &old)?;
+    std::fs::copy(old, &index)?;
+    let db = rusqlite::Connection::open(index)?;
+    db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(2,'old','Retired',1,2,0)")?;
+    ui.refresh(None, "Loaded");
+    load(&mut desk, &ui);
+    assert!(!ui.add.is_sensitive() && !ui.pin.is_sensitive());
+    assert!(ui.stale.is_visible());
+    assert_eq!(ui.current().unwrap().camera, None);
+    assert!(ui.remove.is_sensitive() && ui.export.is_sensitive());
+    assert!(!ui.play.is_sensitive() && !ui.protect.is_sensitive());
+    ui.add.emit_clicked();
+    assert!(!desktop_io::saving());
+    desk.next_edit(|_| panic!("Unexpected edit from stale playback"));
+    drop(desk);
+    ui.refresh(Some(1), "Loaded");
     spin(&mut || ui.body.is_sensitive());
     assert_eq!(ui.status.text(), UNCONFIRMED);
     assert!(!ui.add.is_sensitive() && !ui.protect.is_sensitive() && !ui.remove.is_sensitive());
     assert!(ui.play.is_sensitive() && ui.export.is_sensitive());
     db.execute_batch("DROP TABLE kestrel_notebook")?;
-    ui.refresh(None, "Loaded");
+    ui.refresh(Some(1), "Loaded");
     spin(&mut || ui.body.is_sensitive());
     assert_eq!(ui.status.text(), UPDATE);
     assert!(!ui.add.is_sensitive() && !ui.pin.is_sensitive());

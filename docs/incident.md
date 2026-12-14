@@ -1,6 +1,6 @@
 # Incident exports
 
-Open **Bookmarks** from **Events** or **Recordings**. Choose **Export incident** for the current selection or a saved bookmark.
+Open **Bookmarks** from **Events** or **Recordings**. Choose **Export incident** for the current selection or a saved bookmark. If its camera has been removed, the saved range still opens. Select the current cameras you want to include.
 
 Choose one or more cameras, a start and end within a 24-hour span, and a local folder. Kestrel finds the recordings that overlap the window and creates a private folder named for the start time in UTC. It can use the Kestrel recorder or an imported archive. The recorder can continue running while you export.
 
@@ -26,7 +26,7 @@ Times include the selected start and exclude the end. Recordings touching only t
 
 The exporter accepts up to 100,000 matching index rows and camera IDs up to 128 characters. Choose fewer cameras or a shorter interval for especially large archives. Duplicate rows for the same camera, time and file produce one original. Conflicting assignments of one file to different cameras or intervals stop the export.
 
-Kestrel checks the archive again before publishing. For ordinary imported SQLite tables, it uses the original row number to find each recording and verifies its camera, path, times and file identity. If a row moves, Kestrel checks the exact recording details again. For views, `WITHOUT ROWID` tables and tables with a custom `_rowid_` column, Kestrel verifies the selected recordings together on each pass. A catalog update triggers a fresh check.
+Kestrel checks that the recording folder and catalog match your selection before starting the export and again before publishing. If either changes, refresh playback or reopen Bookmarks and choose the range again. For ordinary imported SQLite tables, it uses the original row number to find each recording and verifies its camera, path, times and file identity. If a row moves, Kestrel checks the exact recording details again. For views, `WITHOUT ROWID` tables and tables with a custom `_rowid_` column, Kestrel verifies the selected recordings together on each pass. A catalog update triggers a fresh check.
 
 Use a writable local folder that supports private permissions, outside the archive and configuration folders. Symbolic links are rejected. Kestrel stages all files privately, respects the recorder's free-space reserve and checks the source identities again before publishing the folder. Existing exports are never replaced. Cancel while the export is running to discard the partial copy. A cleanup warning means you should check the destination for a remaining partial folder.
 

@@ -271,7 +271,7 @@ pub(crate) fn show(
     cfg: Arc<Config>,
     config_path: PathBuf,
     source: Source,
-    camera: usize,
+    camera: Option<usize>,
     start: f64,
     end: f64,
 ) -> Rc<Dialog> {
@@ -329,6 +329,7 @@ pub(crate) fn show(
     let all = button("All", "outline");
     let current = button("Current only", "outline");
     let none = button("None", "outline");
+    current.set_sensitive(camera.is_some());
     for b in [&all, &current, &none] {
         header.add(b);
     }
@@ -346,7 +347,7 @@ pub(crate) fn show(
             let name = crate::widgets::camera_title(&cfg, c);
             let check = CheckButton::with_label(&name);
             check.set_tooltip_text(Some(&name));
-            check.set_active(camera == i);
+            check.set_active(camera == Some(i));
             check.set_hexpand(true);
             if let Some(caption) = check.child().and_then(|w| w.downcast::<Label>().ok()) {
                 caption.set_single_line_mode(true);
@@ -355,9 +356,9 @@ pub(crate) fn show(
             }
             // Keep the current camera visible even for a long list. The
             // selection itself always uses the original profile indices.
-            let position = match i.cmp(&camera) {
-                std::cmp::Ordering::Less if camera < cfg.camera.len() => i + 1,
-                std::cmp::Ordering::Equal => 0,
+            let position = match camera {
+                Some(c) if i < c && c < cfg.camera.len() => i + 1,
+                Some(c) if i == c => 0,
                 _ => i,
             };
             list.attach(&check, (position % 2) as i32, (position / 2) as i32, 1, 1);
@@ -414,7 +415,7 @@ pub(crate) fn show(
     ] {
         b.connect_clicked(glib::clone!(@weak ui => move |_| {
             for (i, c) in ui.cameras.iter().enumerate() {
-                c.set_active(select && (!only_current || i == camera));
+                c.set_active(select && (!only_current || Some(i) == camera));
             }
         }));
     }
@@ -869,19 +870,45 @@ mod tests {
         assert_eq!(fraction(20, 10), 1.);
     }
 
+    fn fixture() -> (tempfile::TempDir, Arc<Config>, Source) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml")).unwrap();
+        cfg.store = Some(dir.path().to_owned());
+        rusqlite::Connection::open(dir.path().join("index.db")).unwrap();
+        let db = crate::model::Archive::motion_reader(&cfg).unwrap();
+        (dir, Arc::new(cfg), Source::Current(db.identity()))
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_retired_bookmark_opens_with_no_camera_selected() {
+        gtk::init().unwrap();
+        let (_dir, cfg, _) = fixture();
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        let db = crate::model::Archive::motion_reader(&cfg).unwrap();
+        let source = Source::Bookmark(db.bookmark_source().unwrap());
+        let ui = show(&parent, cfg, PathBuf::new(), source, None, 100.25, 120.5);
+        assert_eq!(ui.range().unwrap(), 100.25..120.5);
+        assert!(ui.selected().is_empty() && !ui.choose.is_sensitive());
+        ui.cameras[1].set_active(true);
+        assert_eq!(ui.selected(), vec![1]);
+        assert!(ui.choose.is_sensitive());
+        ui.window.upgrade().unwrap().close();
+    }
+
     #[test]
     #[ignore = "requires a disposable GTK display"]
     fn gtk_hidden_incident_preserves_the_job_and_shows_a_late_warning() {
         gtk::init().unwrap();
-        let cfg = Arc::new(Config::parse(include_str!("../../cameras.example.toml")).unwrap());
+        let (_dir, cfg, source) = fixture();
         let parent = Window::new(gtk::WindowType::Toplevel);
         parent.show();
         let ui = show(
             &parent,
             cfg.clone(),
             PathBuf::new(),
-            Source::Current(false),
-            0,
+            source,
+            Some(0),
             100.,
             120.,
         );
@@ -892,15 +919,7 @@ mod tests {
         assert!(!dialog.is_visible() && !dialog.is_modal());
         assert!(!ui.cancelling.get());
         assert!(Job::delayed(Status::Cancelled).is_err());
-        let recalled = show(
-            &parent,
-            cfg,
-            PathBuf::new(),
-            Source::Current(false),
-            0,
-            100.,
-            120.,
-        );
+        let recalled = show(&parent, cfg, PathBuf::new(), source, Some(0), 100., 120.);
         assert!(Rc::ptr_eq(&ui, &recalled));
         assert!(dialog.is_visible() && dialog.is_modal());
         ui.close.emit_clicked();
@@ -929,8 +948,8 @@ mod tests {
             &parent,
             ui.config.clone(),
             PathBuf::new(),
-            Source::Current(false),
-            0,
+            source,
+            Some(0),
             100.,
             120.,
         );
@@ -953,27 +972,19 @@ mod tests {
     #[ignore = "requires a disposable GTK display"]
     fn gtk_late_incident_poll_does_not_clear_a_new_retry() {
         gtk::init().unwrap();
-        let cfg = Arc::new(Config::parse(include_str!("../../cameras.example.toml")).unwrap());
+        let (_dir, cfg, source) = fixture();
         let parent = Window::new(gtk::WindowType::Toplevel);
         parent.show();
         let retry = show(
             &parent,
             cfg.clone(),
             PathBuf::new(),
-            Source::Current(false),
-            0,
+            source,
+            Some(0),
             100.,
             120.,
         );
-        let old = show(
-            &parent,
-            cfg,
-            PathBuf::new(),
-            Source::Current(false),
-            0,
-            100.,
-            120.,
-        );
+        let old = show(&parent, cfg, PathBuf::new(), source, Some(0), 100., 120.);
         let (job, release) = Job::delayed(Status::Cancelled).unwrap();
         old.track(job);
         old.hide.emit_clicked();
