@@ -470,12 +470,33 @@ impl Archive {
         camera: Option<usize>,
         filter: &DesktopFilter,
     ) -> Result<Self> {
+        Self::desktop_filtered_active(cfg, native, footage, camera, filter, || false)
+    }
+
+    /// Interrupt the actual sort/group scan when a desktop listing is dismissed.
+    /// The returned reader has no lingering interest in this one request.
+    pub fn desktop_filtered_active(
+        cfg: &Config,
+        native: bool,
+        footage: bool,
+        camera: Option<usize>,
+        filter: &DesktopFilter,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self> {
         let listing = match (footage, native) {
             (true, _) => Listing::Footage,
             (false, true) => Listing::Motion,
             (false, false) => Listing::Imported,
         };
-        Self::read(cfg, native, listing, Scope::Desktop(camera, filter))
+        let mut archive = Self::read(
+            cfg,
+            native,
+            listing,
+            Scope::Desktop(camera, filter),
+            Some(Box::new(cancelled)),
+        )?;
+        archive.db.progress_handler(0, None::<fn() -> bool>)?;
+        Ok(archive)
     }
 
     /// Apply the camera restriction before the result limit. Busy cameras
@@ -516,6 +537,7 @@ impl Archive {
                 limit,
                 page,
             },
+            None,
         )
     }
 
@@ -554,7 +576,13 @@ impl Archive {
     pub fn footage(cfg: &Config, native: bool) -> Result<Self> {
         Self::desktop(cfg, native, true, None)
     }
-    fn read(cfg: &Config, native: bool, listing: Listing, scope: Scope<'_>) -> Result<Self> {
+    fn read(
+        cfg: &Config,
+        native: bool,
+        listing: Listing,
+        scope: Scope<'_>,
+        cancelled: Option<Box<dyn Fn() -> bool + Send>>,
+    ) -> Result<Self> {
         // Stream grouped desktop rows once. Build all selector choices but
         // only materialize the first 5,000 matching events and thumbnails.
         let (selected, limit, page, desktop_filter) = match scope {
@@ -576,6 +604,8 @@ impl Archive {
         };
         if let Some(deadline) = deadline {
             page::limit_query_work(&mut archive.db, deadline)?;
+        } else {
+            archive.db.progress_handler(4096, cancelled)?;
         }
         archive.motion_listing = matches!(listing, Listing::Motion);
         if native && matches!(scope, Scope::Web { .. }) {
@@ -1351,6 +1381,24 @@ mod tests {
              CREATE VIEW event AS SELECT path AS id,camera,'person' AS label,start_time,end_time FROM recordings;",
             motion_events_sql(false)
         ))?;
+        for native in [true, false] {
+            let canceled = Archive::desktop_filtered_active(
+                &cfg,
+                native,
+                false,
+                None,
+                &DesktopFilter::default(),
+                || true,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                canceled
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(|e| e.sqlite_error_code()),
+                Some(rusqlite::ErrorCode::OperationInterrupted)
+            );
+        }
         for (native, footage) in [(true, false), (true, true), (false, true), (false, false)] {
             let all = Archive::desktop(&cfg, native, footage, None)?;
             assert_eq!(all.events.len(), 5000);
