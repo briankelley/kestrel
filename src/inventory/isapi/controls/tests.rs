@@ -174,7 +174,10 @@ fn video_validates_channel_and_paired_resolution() {
         Readback::Verified
     );
     let wrong = fixed(reported.replace(">1080<", ">720<"));
-    assert_eq!(page.readback(&draft, &wrong), Err(UNCONFIRMED));
+    let mismatch = page.readback(&draft, &wrong).unwrap();
+    assert_eq!(mismatch.status, Readback::Mismatch);
+    assert!(!mismatch.verified());
+    assert!(mismatch.timing_warning.unwrap().contains("omitted timing"));
     assert!(parse(Section::Video, &video.replace(">1<", ">2<"), caps).is_err());
     let malformed = parse(Section::Video, video, &caps.replace(",1080", "")).unwrap();
     assert_eq!(malformed.draft().values, ["H.264"]);
@@ -266,6 +269,26 @@ fn motion_enabled_interprets_numeric_readback_without_widening_edits() {
         );
         assert_eq!(check(""), Err(UNCONFIRMED));
         assert_eq!(check("<enabled>bogus</enabled>"), Err(UNCONFIRMED));
+    }
+}
+
+#[test]
+fn numeric_motion_options_round_trip_only_when_advertised() {
+    let caps = GRID_CAP.replace("true,false", "0,1");
+    for (off, on, alias) in [("0", "1", "true"), ("1", "0", "false")] {
+        let original = GRID.replace("false", off);
+        let page = parse(Section::Motion, &original, &caps).unwrap();
+        let mut draft = page.draft();
+        assert_eq!(draft.values, [off, "40"]);
+        assert_eq!(page.fields()[0].display("0"), "Off");
+        assert_eq!(page.fields()[0].display("1"), "On");
+        draft.values[0] = alias.into();
+        assert_eq!(page.edit(&draft), Err(INVALID));
+        draft.values[0] = on.into();
+        assert_eq!(page.edit(&draft).unwrap(), GRID.replace("false", on));
+        let after = parse(Section::Motion, &GRID.replace("false", alias), &caps).unwrap();
+        assert!(page.readback(&draft, &after).unwrap().verified());
+        assert_eq!(after.draft().values[0], on);
     }
 }
 
@@ -1257,6 +1280,25 @@ fn readback_compares_reported_fields_instead_of_the_editable_subset() {
     ] {
         assert_eq!(check(&wrong, VIDEO_CAP), Err(UNCONFIRMED));
     }
+}
+
+#[test]
+fn mismatched_frame_rate_keeps_the_effective_timing_warning_visible() {
+    let original = VIDEO.replace(">30<", ">150<");
+    let page = parse(Section::Video, &original, VIDEO_CAP).unwrap();
+    let mut draft = page.draft();
+    draft.values[1] = "1000".into();
+    let after = parse(
+        Section::Video,
+        &original.replace(">2000<", ">1200<"),
+        VIDEO_CAP,
+    )
+    .unwrap();
+    let confirmation = page.readback(&draft, &after).unwrap();
+    assert_eq!(confirmation.status, Readback::Mismatch);
+    assert!(!confirmation.verified());
+    assert!(confirmation.timing_warning.unwrap().contains("10 seconds"));
+    assert!(after.readings().iter().any(|(_, v)| v == "12 fps"));
 }
 
 #[test]

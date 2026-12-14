@@ -293,8 +293,8 @@ pub enum Readback {
     Verified,
     Adjusted,
     GridChanged,
-    /// Unsafe timing needs immediate recovery, even if the requested
-    /// settings did not take effect. Present the camera's actual values.
+    /// Keep the effective recorder timing visible even if an edited
+    /// setting did not take effect.
     Mismatch,
 }
 
@@ -498,7 +498,7 @@ impl Page {
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
                 if old.current() != new {
-                    if after.timing.is_err() {
+                    if timing_warning.is_some() {
                         return Ok(Confirmation {
                             status: Readback::Mismatch,
                             timing_warning,
