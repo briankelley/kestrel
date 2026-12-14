@@ -40,6 +40,27 @@ struct Edits {
     values: Vec<String>,
 }
 
+// A successful Image or Motion read cannot clear a Video mismatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Encoding {
+    #[default]
+    Ready,
+    CheckVideo,
+    Unsupported,
+    Restart,
+}
+
+impl Encoding {
+    fn reported(self, profile: &str, codec: Option<&str>) -> Self {
+        match codec {
+            None => self,
+            Some(actual) if actual == profile => Self::Ready,
+            Some("h264" | "h265") => Self::Restart,
+            Some(_) => Self::Unsupported,
+        }
+    }
+}
+
 struct Panel {
     window: glib::WeakRef<Window>,
     target: RefCell<Result<Target, &'static str>>,
@@ -49,6 +70,7 @@ struct Panel {
     section: Cell<Section>,
     busy: Cell<bool>,
     saving: Cell<bool>,
+    encoding: Cell<Encoding>,
     tabs: Vec<(Section, Button)>,
     status: Label,
     hint: Label,
@@ -146,7 +168,7 @@ impl Panel {
                 panel.busy(false);
                 match result.unwrap_or(Err("Camera settings are busy. Try again shortly.")) {
                     Ok(page) => {
-                        panel.start_preview();
+                        panel.start_preview(&page);
                         panel.display(page);
                     }
                     Err(message) => {
@@ -208,7 +230,12 @@ impl Panel {
     }
 
     fn preview_status(&self, text: &str, live: bool) {
-        self.health.set_text(text);
+        self.health.set_text(match self.encoding.get() {
+            Encoding::Ready => text,
+            Encoding::Unsupported => "Unsupported encoding. Choose H.264 or H.265 on the camera.",
+            Encoding::Restart => "Encoding differs from Camera setup. Update the profile and restart the viewer and recorder.",
+            Encoding::CheckVideo => "Encoding unconfirmed. Reload Video to check it before reconnecting.",
+        });
         self.notice.set_visible(!live);
         super::style(&self.health, "healthy", live);
     }
@@ -222,7 +249,15 @@ impl Panel {
         }
     }
 
-    fn start_preview(&self) {
+    fn start_preview(&self, page: &Page) {
+        let profile = &self.config.camera[self.index].codec;
+        self.encoding
+            .set(self.encoding.get().reported(profile, page.codec()));
+        if self.encoding.get() != Encoding::Ready {
+            self.stop_preview();
+            self.preview_status("", false);
+            return;
+        }
         if self
             .feed
             .borrow_mut()
@@ -527,14 +562,18 @@ impl Panel {
         self.busy(true);
         self.message("Applying changes and checking the camera…", false);
         let weak = Rc::downgrade(self);
-        desktop_io::save(
+        desktop_io::save_for(
+            desktop_io::Setting::Camera(
+                self.config.camera[self.index].id.clone(),
+                self.section.get(),
+            ),
             move || Ok(target.and_then(|t| t.apply(&edit.page, &draft))),
             move |result| {
                 let answer = result.unwrap_or(Err(
                     "Could not confirm the save. Reload the camera settings.",
                 ));
                 let Some(panel) = weak.upgrade() else {
-                    return if matches!(answer, Ok((_, Readback::Verified))) {
+                    return if matches!(answer, Ok((_, readback)) if readback.verified()) {
                         Outcome::Saved
                     } else {
                         Outcome::WarningUnseen
@@ -546,11 +585,7 @@ impl Panel {
                     Ok((page, readback)) => {
                         if panel.section.get() == Section::Video {
                             panel.stop_preview();
-                            if codec {
-                                panel.preview_status("New encoding requires a restart.", false);
-                            } else {
-                                panel.start_preview();
-                            }
+                            panel.start_preview(&page);
                         }
                         panel.display(page);
                         let legacy = panel
@@ -558,17 +593,23 @@ impl Panel {
                             .borrow()
                             .as_ref()
                             .is_ok_and(Target::legacy_http);
-                        let text = match (readback,codec) {
+                        let codec = codec && panel.encoding.get() == Encoding::Restart;
+                        let text = match (readback.status, codec) {
                             (Readback::Verified | Readback::Adjusted, true) if legacy => "HTTP reported the new encoding. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Verified, false) if legacy => "HTTP readback matches. Camera identity is unverified.",
                             (Readback::GridChanged, _) => "Edits applied. The camera also changed or stopped reporting its grid. Check the motion area.",
                             (Readback::Adjusted, true) => "Encoding verified. Other values changed too. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Adjusted, false) => "Edits applied. The camera adjusted other settings. Review the refreshed values.",
                             (Readback::Verified, true) => "Encoding verified. Update Camera setup and restart the viewer, recorder and any web companion. Pair Away again.",
+                            (Readback::Verified, false) if readback.timing_warning.is_some() => "The edited values match the camera.",
                             (Readback::Verified, false) => "Applied and verified on the camera.",
                         };
-                        let adjusted = readback != Readback::Verified;
-                        panel.message(text, codec || adjusted || legacy);
+                        let adjusted = !readback.verified();
+                        if let Some(warning) = readback.timing_warning {
+                            panel.message(&format!("{text}\n{warning}"), true);
+                        } else {
+                            panel.message(text, codec || adjusted || legacy);
+                        }
                         if adjusted {
                             Outcome::WarningShown
                         } else {
@@ -578,6 +619,11 @@ impl Panel {
                     Err(message) => {
                         // A failed readback may still follow a successful write.
                         // Never let an old draft be submitted a second time.
+                        if codec && panel.encoding.get() == Encoding::Ready {
+                            panel.encoding.set(Encoding::CheckVideo);
+                            panel.stop_preview();
+                            panel.preview_status("", false);
+                        }
                         for child in panel.form.children() {
                             panel.form.remove(&child);
                         }
@@ -707,6 +753,7 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
         section: Cell::new(Section::Image),
         busy: Cell::default(),
         saving: Cell::default(),
+        encoding: Cell::default(),
         tabs,
         status,
         hint,
@@ -810,4 +857,32 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
         }
         glib::Propagation::Proceed
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Encoding;
+
+    #[test]
+    fn reload_and_other_pages_preserve_the_restart_notice_until_the_codec_matches() {
+        for (launch, changed) in [("h264", "h265"), ("h265", "h264")] {
+            assert_eq!(
+                Encoding::Ready.reported(launch, Some("unsupported")),
+                Encoding::Unsupported
+            );
+            let mismatch = Encoding::Ready.reported(launch, Some(changed));
+            assert_eq!(mismatch, Encoding::Restart);
+            assert_eq!(mismatch.reported(launch, Some(changed)), mismatch);
+            assert_eq!(mismatch.reported(launch, None), mismatch);
+            assert_eq!(mismatch.reported(launch, Some(launch)), Encoding::Ready);
+            assert_eq!(
+                Encoding::CheckVideo.reported(launch, None),
+                Encoding::CheckVideo
+            );
+            assert_eq!(
+                Encoding::CheckVideo.reported(launch, Some(changed)),
+                mismatch
+            );
+        }
+    }
 }

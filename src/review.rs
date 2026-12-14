@@ -1,6 +1,6 @@
 use crate::{
     model::*,
-    video::*,
+    video::{PlaybackFile, *},
     widgets::*,
     zoom::{self, Zoom},
 };
@@ -290,7 +290,6 @@ pub struct Review {
     cfg: Rc<Config>,
     holder: BoxUi,
     parked: RefCell<Option<tokio::sync::oneshot::Receiver<Feed>>>,
-    opening: RefCell<Option<glib::JoinHandle<()>>>,
     play: Button,
     speed: ComboBoxText,
     reset: Button,
@@ -518,7 +517,6 @@ impl Review {
             cfg,
             holder,
             parked: RefCell::default(),
-            opening: RefCell::default(),
             play,
             speed,
             reset,
@@ -1180,13 +1178,7 @@ impl Review {
             self.list.remove(&row);
         }
     }
-    fn cancel_open(&self) {
-        if let Some(wait) = self.opening.take() {
-            wait.abort();
-        }
-    }
     fn clear_feed(&self) {
-        self.cancel_open();
         self.frames.clear();
         self.reset.hide();
         // Unparent video widgets on GTK before their decoders stop.
@@ -1385,7 +1377,6 @@ impl Review {
         true
     }
     fn show_clip(&self, i: usize, offset: f64) {
-        self.cancel_open();
         self.frames.clear();
         let old = self.player.borrow_mut().feed.take();
         if let Some(feed) = old {
@@ -1422,7 +1413,6 @@ impl Review {
         );
     }
     fn start_clip(&self, i: usize, offset: f64, file: Option<PlaybackFile>) {
-        self.cancel_open();
         let Some(file) = file else {
             self.blank("Cannot open video");
             return;
@@ -1451,7 +1441,6 @@ impl Review {
         let weak = self.weak.clone();
         let wait = playback_slot(move |slot| {
             let Some(review) = weak.upgrade() else { return };
-            review.opening.take();
             let Some(slot) = slot else {
                 review.blank("Playback decoders busy. Try again.");
                 return;
@@ -1471,7 +1460,9 @@ impl Review {
                 Err(_) => review.blank("Cannot open video"),
             }
         });
-        self.opening.replace(wait);
+        if let Some(wait) = wait {
+            self.reader.await_decoder(wait);
+        }
     }
     fn attach_clip(&self, i: usize, offset: f64, mut f: Feed) {
         let mut p = self.player.borrow_mut();

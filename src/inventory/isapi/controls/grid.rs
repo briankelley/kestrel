@@ -6,11 +6,22 @@ use std::fmt::Write;
 
 pub(super) const MASK: &str = "MotionDetectionLayout/layout/gridMap";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct Grid {
     cols: usize,
     rows: usize,
     bytes: Vec<u8>,
+}
+
+// Firmware may rewrite unused low bits at the end of each row. These
+// never represent watched cells, even when comparing two drafts.
+impl PartialEq for Grid {
+    fn eq(&self, other: &Self) -> bool {
+        self.size() == other.size()
+            && (self.bytes == other.bytes
+                || (0..self.rows)
+                    .all(|y| (0..self.cols).all(|x| self.watched(x, y) == other.watched(x, y))))
+    }
 }
 
 impl Grid {

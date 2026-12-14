@@ -106,6 +106,51 @@ class Review(unittest.TestCase):
         self.assertRaises(SystemExit, self.inspect, self.request, [withdrawn, self.auth])
         self.assertEqual(self.statuses[-2:], ["state=pending", "state=failure"])
 
+    def test_signed_workstation_report(self):
+        import base64
+        import tempfile
+        self.diff["files"] = [{"filename": ".github/workflows/ci.yml"}]
+        project = dict(self.owner_pr["base"]["repo"])
+        request = dict(self.owner_pr, draft=False, user={"id": 1, "type": "User"})
+        with tempfile.TemporaryDirectory() as folder:
+            key = Path(folder) / "test"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+            public = " ".join(key.with_suffix(".pub").read_text().split()[:2])
+            globals_ = policy["inspect"].__globals__
+            with patch.dict(globals_, PROJECT=(project["full_name"], 1, 1), PUBLIC_KEY=public):
+                digest = "9" * 64
+                payload = policy["report_payload"](request, digest)
+                signature = subprocess.check_output(["ssh-keygen", "-Y", "sign", "-q", "-n",
+                                                     policy["NAMESPACE"], "-f", key], input=payload)
+                token = base64.b64encode(signature).decode()
+                body = f'Notes\r\n{policy["MARKER"]}{digest} {token} -->\r\n'
+                signed = dict(request, body=body)
+                self.inspect(request, [])
+                self.assertEqual(self.statuses, ["state=pending"])
+                self.inspect(signed, [])
+                self.assertEqual(self.statuses[-2:], ["state=pending", "state=success"])
+                for change in (dict(number=19), dict(draft=True), dict(user={"id": 2, "type": "User"}),
+                               dict(user={"id": 1, "type": "Bot"}),
+                               dict(head=dict(signed["head"], ref="other")),
+                               dict(head=dict(signed["head"], repo={"id": 2})),
+                               dict(body=body * 2), dict(body=body.replace(token, "a")),
+                               dict(body=body.replace(digest, "8" * 64))):
+                    self.assertRaises(SystemExit, self.inspect, dict(signed, **change), [])
+                    self.assertEqual(self.statuses[-2:], ["state=pending", "state=failure"])
+                for change in (dict(head=dict(signed["head"], sha="d" * 40)),
+                               dict(base=dict(signed["base"], sha="e" * 40)),
+                               dict(base=dict(signed["base"], repo=dict(project, full_name="org/other")))):
+                    with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                        policy["workstation_report"](dict(signed, **change))
+                self.assertRaises(SystemExit, self.inspect, signed, [], updated=request)
+                self.assertRaises(SystemExit, self.inspect, signed, [dict(self.auth, state="failure")])
+                self.assertRaises(SystemExit, self.inspect, signed, [dict(self.auth, context="other")] * 100)
+                for later in (self.auth, dict(self.auth, state="failure")):
+                    decisions = iter(([], [later]))
+                    self.assertRaises(SystemExit, self.inspect, signed, lambda: next(decisions))
+            with patch.dict(globals_, PROJECT=("org/test", 1, 1)):
+                self.assertRaises(SystemExit, self.inspect, signed, [])
+
     def test_shared_head_never_inherits_author_privileges(self):
         self.diff["files"][0]["previous_filename"] = ".github/workflows/ci.yml"
         for request in (self.owner_pr, self.request):

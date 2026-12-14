@@ -58,6 +58,17 @@ impl StorageCache {
         Ok(sample)
     }
 
+    // A release can free archive space while the separate runtime
+    // filesystem is still full. Keep the desk active until both recover.
+    fn resume(&self, motion: bool, available: impl FnOnce() -> std::io::Result<u64>) -> bool {
+        if !self.paused.load(Ordering::Acquire)
+            || (motion && !available().is_ok_and(|bytes| bytes > super::buffer::RESERVE))
+        {
+            return false;
+        }
+        self.paused.swap(false, Ordering::AcqRel)
+    }
+
     fn snapshot(&self) -> Option<Storage> {
         let (time, mut sample) = (*self.reading.try_lock().ok()?)?;
         // Mount loss is terminal for this writer. A measurement that was
@@ -106,6 +117,7 @@ struct Total {
 struct Budget {
     total: Option<Total>,
     retention: events::Retention,
+    interrupted: events::Interrupted,
     continuous: continuous::Sweep,
     camera_retention: std::collections::HashMap<String, events::Retention>,
 }
@@ -198,6 +210,14 @@ impl Budget {
         now: f64,
         stop: &AtomicBool,
     ) -> Result<usize> {
+        let previous = self.take(db);
+        let retry = self
+            .interrupted
+            .retry(db, store, || stop.load(Ordering::Relaxed))?;
+        let resumed = self.removed(db, previous, retry);
+        if resumed != 0 || stop.load(Ordering::Relaxed) {
+            return Ok(resumed);
+        }
         let previous = self.take(db);
         let retry = self.continuous.retry(db, store, stop)?;
         let resumed = self.removed(db, previous, retry);
@@ -468,7 +488,9 @@ fn maintain_and_control(
             return Ok(());
         };
         let Some(reason) = storage_limit(sample) else {
-            if storage.paused.swap(false, Ordering::Release) {
+            if storage.resume(cfg.any_motion(), || {
+                fs2::available_space(glib::user_runtime_dir())
+            }) {
                 eprintln!("Recording space available again. Resuming capture.");
             }
             return Ok(());
@@ -924,9 +946,49 @@ mod tests {
     }
 
     #[test]
+    fn resume_requires_fresh_buffer_space_only_for_motion_or_mixed() {
+        let storage = StorageCache::default();
+        storage.paused.store(true, Ordering::Release);
+        assert!(!storage.resume(true, || Err(std::io::ErrorKind::PermissionDenied.into())));
+        assert!(!storage.resume(true, || Ok(super::super::buffer::RESERVE)));
+        assert!(storage.paused.load(Ordering::Acquire));
+        assert!(storage.resume(true, || Ok(super::super::buffer::RESERVE + 1)));
+        assert!(!storage.paused.load(Ordering::Acquire));
+        storage.paused.store(true, Ordering::Release);
+        assert!(storage.resume(false, || panic!(
+            "continuous capture needs no motion buffer"
+        )));
+    }
+
+    #[test]
+    fn retry_skips_a_page_of_nonlocal_claims_and_checks_the_persisted_version() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = Budget::default();
+        insert(&mut budget, &db, &cfg, &store, 5)?;
+        insert(&mut budget, &db, &cfg, &store, 6)?;
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16)
+             INSERT INTO kestrel_motion_expiry SELECT '/former/'||i,'other',0,1,1,1,'bad',2,2 FROM n;
+             UPDATE motion_clips SET state=2 WHERE start_time IN (5,6);
+             INSERT INTO kestrel_motion_expiry
+             SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+             FROM motion_clips WHERE state=2;
+             UPDATE kestrel_motion_expiry SET camera='other' WHERE start_time=5;",
+        )?;
+        let mut retry = events::Interrupted::default();
+        assert_eq!(retry.retry(&db, &store, || false)?.processed, 0);
+        assert_eq!(retry.retry(&db, &store, || true)?.processed, 0);
+        let batch = retry.retry(&db, &store, || false)?;
+        assert_eq!((batch.processed, batch.removed_bytes), (1, 6));
+        assert!(store.media.join("motion-segment-5.mp4").exists());
+        assert!(!store.media.join("motion-segment-6.mp4").exists());
+        Ok(())
+    }
+
+    #[test]
     fn full_protected_store_accepts_release_before_restarting_capture() -> Result<()> {
         use kestrel_wall::activity::desk::{change, Action, Answer};
-        for startup in [true, false] {
+        for (startup, interrupted) in [(true, false), (false, false), (true, true)] {
             let (_temp, mut cfg, store, db) = accounting_store()?;
             cfg.retention_hours = Some(1);
             let store = Arc::new(store);
@@ -934,12 +996,24 @@ mod tests {
             super::super::desk::tables(&db)?;
             insert(&mut Budget::default(), &db, &cfg, &store, 5)?;
             let path = store.media.join("motion-segment-5.mp4");
+            if interrupted {
+                db.execute_batch(
+                    "UPDATE motion_clips SET state=2 WHERE start_time=5;
+                     INSERT INTO kestrel_motion_expiry
+                     SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+                     FROM motion_clips WHERE state=2;",
+                )?;
+            }
             // Simulate a missed late pin on an older index and restart.
             db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(1,'gate','Test',5,6,1)")?;
             super::super::desk::tables(&db)?;
             // A second hold needs its own release before the clip can expire.
             db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(2,'gate','Second',5,6,1)")?;
             super::super::desk::tables(&db)?;
+            if interrupted {
+                events::recover(&db, &store)?;
+                assert!(path.exists());
+            }
             let generation = db.query_row(
                 "SELECT generation FROM kestrel_notebook WHERE id=1",
                 [],
@@ -984,7 +1058,12 @@ mod tests {
             assert!(!path.exists());
             let sample = output.storage().unwrap();
             assert_eq!(sample.used_bytes, 50);
-            assert_eq!(output.paused(), sample.available_bytes < RESERVE);
+            let low_buffer =
+                fs2::available_space(glib::user_runtime_dir())? <= super::super::buffer::RESERVE;
+            assert_eq!(
+                output.paused(),
+                sample.available_bytes < RESERVE || low_buffer
+            );
             output.finish()?;
         }
         Ok(())

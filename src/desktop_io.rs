@@ -47,7 +47,9 @@ pub fn read<T: Send + 'static>(
 #[derive(Hash, Eq, PartialEq, Debug)]
 pub enum Setting {
     Profile,
+    Camera(String, kestrel_wall::inventory::isapi::controls::Section),
     Recording,
+    Detection(u32),
     Login,
     Zones(std::path::PathBuf),
 }
@@ -72,6 +74,10 @@ pub enum Outcome {
 impl Saves {
     fn complete(&mut self, setting: Setting, result: Outcome) {
         self.pending -= 1;
+        self.record(setting, result);
+    }
+
+    fn record(&mut self, setting: Setting, result: Outcome) {
         match result {
             Outcome::Saved => {
                 self.unseen.remove(&setting);
@@ -113,6 +119,12 @@ pub fn save_for<T: Send + 'static>(
         let outcome = done(result);
         SAVES.with_borrow_mut(|state| state.complete(setting, outcome));
     });
+}
+
+// A delayed recorder reply settles an already dispatched save. Updating
+// its warning must not finish another setting's active write.
+pub fn settled(setting: Setting, outcome: Outcome) {
+    SAVES.with_borrow_mut(|state| state.record(setting, outcome));
 }
 
 pub fn saving() -> bool {
@@ -284,6 +296,33 @@ mod tests {
     }
 
     #[test]
+    fn delayed_detection_reply_updates_only_its_own_warning() {
+        SAVES.set(Saves {
+            pending: 2,
+            ..Saves::default()
+        });
+        SAVES.with_borrow_mut(|state| state.complete(Setting::Detection(1), Outcome::WarningShown));
+        settled(Setting::Detection(1), Outcome::WarningUnseen);
+        assert!(unconfirmed());
+        settled(Setting::Detection(0), Outcome::Saved);
+        assert!(unconfirmed());
+        settled(Setting::Detection(1), Outcome::Saved);
+        assert!(!unconfirmed());
+        assert!(saving());
+        SAVES.with_borrow_mut(|state| {
+            state.closing = true;
+            state.complete(Setting::Detection(2), Outcome::WarningUnseen);
+        });
+        assert!(!saving());
+        assert!(unconfirmed());
+        settled(Setting::Detection(2), Outcome::Saved);
+        assert!(!unconfirmed());
+        settled(Setting::Detection(2), Outcome::WarningShown);
+        assert!(unconfirmed());
+        SAVES.set(Saves::default());
+    }
+
+    #[test]
     fn a_confirmed_retry_clears_only_the_corresponding_warning() {
         let mut state = Saves {
             pending: 5,
@@ -298,6 +337,25 @@ mod tests {
         assert_eq!(state.unseen, HashSet::from([Setting::Login]));
         state.complete(Setting::Login, Outcome::Saved);
         assert!(state.unseen.is_empty());
+    }
+
+    #[test]
+    fn camera_and_profile_warnings_are_independent_even_across_pages() {
+        use kestrel_wall::inventory::isapi::controls::Section::{Image, Video};
+        let mut state = Saves {
+            pending: 6,
+            ..Saves::default()
+        };
+        let page = || Setting::Camera("gate".into(), Image);
+        state.complete(page(), Outcome::WarningUnseen);
+        state.complete(Setting::Profile, Outcome::Saved);
+        state.complete(Setting::Camera("garage".into(), Image), Outcome::Saved);
+        state.complete(Setting::Camera("gate".into(), Video), Outcome::Saved);
+        assert_eq!(state.unseen, HashSet::from([page()]));
+        state.complete(Setting::Profile, Outcome::WarningUnseen);
+        state.complete(page(), Outcome::Saved);
+        assert_eq!(state.unseen, HashSet::from([Setting::Profile]));
+        assert_eq!(state.pending, 0);
     }
 
     #[test]

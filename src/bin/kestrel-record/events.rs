@@ -283,7 +283,7 @@ pub(super) fn save_from(
     tx.commit()?;
     // From here an interruption leaves a recoverable entry. A disputed
     // publication is still a failure even if recovery can safely skip it.
-    match finish(db, store, path, Some(&intent))? {
+    match finish(db, store, path, Completion::Publish(&intent))? {
         Outcome::Published(bytes) => Ok(bytes),
         _ => {
             anyhow::bail!("Could not publish motion clip. Inspect staged files and motion_disputes")
@@ -664,7 +664,13 @@ impl Intent {
     }
 }
 
-fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> Result<Outcome> {
+enum Completion<'a> {
+    Publish(&'a Intent),
+    Recovery,
+    Expiry,
+}
+
+fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Result<Outcome> {
     let output = &store.media;
     let name = local_name(&store.root, path)?
         .context("Refusing to modify a file outside this event store")?;
@@ -675,6 +681,13 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
     verify()?;
     let Some(version) = Version::load(&tx, "motion_clips", path)? else {
         return Ok(Outcome::Held);
+    };
+    let live = match job {
+        Completion::Publish(intent) => Some(intent),
+        Completion::Expiry if version.state != 2 || protected(&tx, path)? => {
+            return Ok(Outcome::Held)
+        }
+        Completion::Recovery | Completion::Expiry => None,
     };
     if version.state == 1
         || (version.state == 2 && !version.claimed(&tx, path)?)
@@ -874,7 +887,10 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     }
     let mut invalid = 0;
     for path in paths {
-        if matches!(finish(db, store, &path, None)?, Outcome::Held) {
+        if matches!(
+            finish(db, store, &path, Completion::Recovery)?,
+            Outcome::Held
+        ) {
             invalid += 1;
         }
     }
@@ -921,6 +937,70 @@ pub(super) struct Retention {
 pub(super) struct Batch {
     pub processed: usize,
     pub removed_bytes: u64,
+}
+
+// A reconstructed hold can defer recovery until well after startup. Walk
+// the small claim table in bounded pages, including held and malformed rows
+// in the limit so an unreadable prefix cannot starve later releases.
+#[derive(Default)]
+pub(super) struct Interrupted {
+    next: Option<i64>,
+}
+
+impl Interrupted {
+    pub fn retry(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Batch> {
+        const PAGE: usize = 16;
+        let mut batch = Batch {
+            processed: 0,
+            removed_bytes: 0,
+        };
+        if !db.table_exists(Some("main"), "kestrel_motion_expiry")? || stopped() {
+            return Ok(batch);
+        }
+        let mut paths = Vec::new();
+        let mut count = 0;
+        {
+            let mut query = db.prepare_cached(
+                "SELECT rowid,path FROM main.kestrel_motion_expiry WHERE rowid>=?1 ORDER BY rowid LIMIT ?2"
+            )?;
+            let mut rows = query.query((self.next.unwrap_or(i64::MIN), PAGE))?;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                self.next = row.get::<_, i64>(0)?.checked_add(1);
+                if let Ok(path) = row.get_ref(1)?.as_str() {
+                    if matches!(local_name(&store.root, path), Ok(Some(_))) {
+                        paths.push(path.to_owned());
+                    }
+                }
+            }
+        }
+        if count < PAGE {
+            self.next = None;
+        }
+        for path in paths {
+            if stopped() {
+                break;
+            }
+            // Re-read the full claim, publication and all pins under the
+            // writer lock before attempting any filesystem operation.
+            let removed = match finish(db, store, &path, Completion::Expiry)? {
+                Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
+                Outcome::Held => continue,
+                Outcome::Published(_) => anyhow::bail!("Unexpected publication during retry"),
+            };
+            batch.processed += 1;
+            batch.removed_bytes = batch
+                .removed_bytes
+                .checked_add(removed)
+                .context("Invalid expiry byte count")?;
+        }
+        Ok(batch)
+    }
 }
 
 impl Retention {
@@ -1034,7 +1114,7 @@ impl Retention {
                 "Motion journal changed during expiry"
             );
             tx.commit()?;
-            let removed = match finish(db, store, path, None)? {
+            let removed = match finish(db, store, path, Completion::Expiry)? {
                 Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
                 Outcome::Published(_) => anyhow::bail!("Unexpected publication during retention"),
                 Outcome::Held => continue,

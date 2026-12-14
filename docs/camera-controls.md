@@ -1,6 +1,6 @@
 # Camera controls
 
-Press **I** on the live wall, choose **Device** beside a camera, then **Camera controls**. Kestrel reads the selected page from that camera and starts a temporary, full-frame preview. The wall keeps its zoom and layout. **Close** or **Esc** returns to the wall.
+Press **I** on the live wall, choose **Device** beside a camera, then **Camera controls**. Kestrel opens **Image** first. The temporary full-frame preview starts only after a settings page loads successfully. If Image is unavailable, try **Video** or **Motion**. A camera can lack Image controls while its RTSP stream works normally. The wall keeps its zoom and layout. **Close** or **Esc** returns to the wall.
 
 ## Edit a page
 
@@ -42,7 +42,7 @@ Before writing, Kestrel checks the local camera entry, the device identity and t
 2. Restart any [web companion](web.md), including an independently launched `kestrel-web`. A changed profile invalidates [Away](away.md) access. Relaunch Away and pair again if you use it.
 3. Check the live tile and any web preview. For motion recording, trigger an event. Wait for a new clip to finish and verify playback. Check an older clip as well.
 
-The keyframe interval is a frame count. Divide it by the frame rate to get seconds between keyframes. At 15 fps, 30 frames gives two seconds. Kestrel warns when an edited pair exceeds the ten-second recording target or timing information is unavailable. It rejects intervals of 30 seconds or more to allow two groups of frames within the recorder’s 60-second timeout. Actual frame rates can fall below the configured maximum. If live video works but clips stop finishing, restore a shorter interval and verify a fresh clip. Restarting alone leaves the camera setting unchanged.
+The keyframe interval is a frame count. Divide it by the frame rate to get seconds between keyframes. At 15 fps, 30 frames gives two seconds. Kestrel warns when an edited pair exceeds the ten-second recording target or timing information is unavailable. It rejects edits to these fields that would put keyframes 30 seconds or more apart, allowing two groups of frames within the recorder’s 60-second timeout. After any Video edit, Kestrel checks the timing reported by the camera again. Firmware may change the timing along with another setting. Actual frame rates can fall below the configured maximum. If live video works but clips stop finishing, restore a shorter interval and verify a fresh clip. Restarting alone leaves the camera setting unchanged.
 
 ## Compatibility and privacy
 
