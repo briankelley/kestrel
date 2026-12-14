@@ -71,7 +71,12 @@ pub(super) fn snapshot(input: &File, active: impl Fn() -> bool) -> Result<File> 
     Ok(output)
 }
 
-pub fn convert(input: &File, cam: &Camera, deadline: Instant) -> Result<File> {
+pub fn convert(
+    input: &File,
+    cam: &Camera,
+    deadline: Instant,
+    active: impl Fn() -> bool,
+) -> Result<File> {
     ensure!(Instant::now() < deadline, "Conversion timed out");
     let meta = input.metadata()?;
     ensure!(
@@ -95,27 +100,44 @@ pub fn convert(input: &File, cam: &Camera, deadline: Instant) -> Result<File> {
     } else {
         None
     };
-    // A plugin can be installed while a particular profile or another NVENC
-    // session is unavailable. All attempts share the same wall-clock limit.
-    for decode in [true, false] {
-        if decode && !hardware_decode {
-            continue;
-        }
-        for encoder in hardware_encode.into_iter().chain([SOFTWARE]) {
-            ensure!(Instant::now() < deadline, "Conversion timed out");
-            if let Ok(file) = transcode(
+    attempts(
+        hardware_decode,
+        hardware_encode,
+        deadline,
+        active,
+        |decode, encoder| {
+            let file = transcode(
                 input,
                 codec,
                 cam.force_square_pixels,
                 decode,
                 encoder,
                 deadline,
-            ) {
-                if movie_seconds(&file)
-                    .is_some_and(|out| out <= MAX_SECONDS + 0.1 && (out - seconds).abs() < 0.5)
-                {
-                    return Ok(file);
-                }
+            )
+            .ok()?;
+            let out = movie_seconds(&file)?;
+            (out <= MAX_SECONDS + 0.1 && (out - seconds).abs() < 0.5).then_some(file)
+        },
+    )
+}
+
+// Each attempt owns the pipeline through its shutdown. A failed hardware
+// attempt must not launch another pipeline for a disconnected browser.
+fn attempts<T>(
+    hardware_decode: bool,
+    hardware_encode: Option<&'static str>,
+    deadline: Instant,
+    active: impl Fn() -> bool,
+    mut run: impl FnMut(bool, &'static str) -> Option<T>,
+) -> Result<T> {
+    for decode in [true, false] {
+        if decode && !hardware_decode {
+            continue;
+        }
+        for encoder in hardware_encode.into_iter().chain([SOFTWARE]) {
+            ensure!(Instant::now() < deadline && active(), "Conversion expired");
+            if let Some(result) = run(decode, encoder) {
+                return Ok(result);
             }
         }
     }
@@ -310,6 +332,28 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_during_a_failed_attempt_stops_only_unneeded_fallbacks() {
+        for disconnect in [true, false] {
+            let waiting = std::cell::Cell::new(true);
+            let mut tried = Vec::new();
+            let result = attempts(
+                true,
+                Some("hardware"),
+                Instant::now() + TIMEOUT,
+                || waiting.get(),
+                |decode, encoder| {
+                    tried.push((decode, encoder));
+                    waiting.set(!disconnect);
+                    (!decode && encoder == SOFTWARE).then_some(())
+                },
+            );
+            assert_eq!(result.is_err(), disconnect);
+            assert_eq!(tried[0], (true, "hardware"));
+            assert_eq!(tried.len(), if disconnect { 1 } else { 4 });
+        }
+    }
+
+    #[test]
     fn both_codecs_become_seekable_anonymous_avc() -> Result<()> {
         gst::init()?;
         for (codec, square) in [("h265", true), ("h264", false)] {
@@ -321,7 +365,7 @@ mod tests {
                 codec: codec.into(),
                 force_square_pixels: square,
             };
-            let mut output = convert(&input, &cam, Instant::now() + TIMEOUT)?;
+            let mut output = convert(&input, &cam, Instant::now() + TIMEOUT, || true)?;
             check_output(&mut output, square)?;
         }
         Ok(())
@@ -347,11 +391,17 @@ mod tests {
             codec: "h264".into(),
             force_square_pixels: false,
         };
-        assert!(convert(&input, &cam, Instant::now()).is_err());
-        assert!(convert(&fixture("h264", 155)?, &cam, Instant::now() + TIMEOUT).is_err());
+        assert!(convert(&input, &cam, Instant::now(), || true).is_err());
+        assert!(convert(
+            &fixture("h264", 155)?,
+            &cam,
+            Instant::now() + TIMEOUT,
+            || true
+        )
+        .is_err());
         input.set_len(MAX_INPUT + 1)?;
-        assert!(convert(&input, &cam, Instant::now() + TIMEOUT).is_err());
-        assert!(convert(&anonymous_file()?, &cam, Instant::now() + TIMEOUT).is_err());
+        assert!(convert(&input, &cam, Instant::now() + TIMEOUT, || true).is_err());
+        assert!(convert(&anonymous_file()?, &cam, Instant::now() + TIMEOUT, || true).is_err());
         Ok(())
     }
 

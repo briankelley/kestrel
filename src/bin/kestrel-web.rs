@@ -141,8 +141,7 @@ impl Location {
 struct App {
     location: Location,
     config: Arc<Config>,
-    zone_paths: Vec<PathBuf>,
-    zone_epoch: [u8; 16],
+    zone_files: Vec<ZoneFile>,
     sample: bool,
     port: u16,
     access: access::Access,
@@ -158,8 +157,21 @@ type Shared = Arc<App>;
 type WebResult<T> = Result<T, StatusCode>;
 
 struct CachedStatus {
+    started: Instant,
     read_at: Instant,
     snapshot: Option<activity::Snapshot>,
+}
+
+impl CachedStatus {
+    fn read(address: Option<&activity::Address>) -> Self {
+        let started = Instant::now();
+        let snapshot = address.and_then(|a| a.snapshot().ok());
+        Self {
+            started,
+            read_at: Instant::now(),
+            snapshot,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -189,32 +201,14 @@ impl App {
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE);
         }
         tokio::task::spawn_blocking(move || {
-            let snapshot = address.snapshot().ok();
-            *cache = Some(CachedStatus {
-                read_at: Instant::now(),
-                snapshot: snapshot.clone(),
-            });
+            let report = CachedStatus::read(Some(&address));
+            let snapshot = report.snapshot.clone();
+            *cache = Some(report);
             snapshot
         })
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    }
-
-    // Scope validators to this server's camera assignments without including
-    // stream URLs, file paths or their hashes in anything sent to browsers.
-    fn zone_snapshot(&self, index: usize) -> WebResult<(zones::Settings, String)> {
-        let profile =
-            zones::load_profile(&self.zone_paths[index]).map_err(|_| StatusCode::CONFLICT)?;
-        // The browser edits one all-day mask. Never flatten a scheduled
-        // camera or return a validator for a partial view of its rules.
-        if profile.night.is_some() {
-            return Err(StatusCode::LOCKED);
-        }
-        let current = profile.day;
-        let bytes = serde_json::to_vec(&(self.zone_epoch, &self.config.camera[index].id, &current))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        Ok((current, format!("\"{:x}\"", Sha256::digest(bytes))))
     }
 
     fn authorize(
@@ -470,15 +464,138 @@ async fn jpeg(
     Ok(response)
 }
 
+const ZONE_TIMEOUT: Duration = Duration::from_secs(5);
+static ZONE_WORKERS: Semaphore = Semaphore::const_new(4);
+
+// Keep sidecar reads and syncs off the shared blocking pool. A timed-out
+// request loses its wait, never the capacity held by a stalled worker.
+async fn zone_before<T: Send + 'static>(
+    slots: &'static Semaphore,
+    deadline: Instant,
+    work: impl FnOnce(&dyn Fn() -> bool) -> WebResult<T> + Send + 'static,
+) -> WebResult<T> {
+    let permit = slots
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let (reply, wait) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("web-zones".into())
+        .spawn(move || {
+            let _permit = permit;
+            let active = || !reply.is_closed() && Instant::now() < deadline;
+            if active() {
+                let result = work(&active);
+                let _ = reply.send(result);
+            }
+        })
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let result = tokio::time::timeout_at(deadline.into(), wait)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if Instant::now() >= deadline {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    result
+}
+
+struct ZoneFile {
+    path: PathBuf,
+    key: [u8; 32],
+    revision: std::sync::RwLock<u64>,
+}
+
+impl ZoneFile {
+    fn new(path: PathBuf, epoch: [u8; 16], camera: &str) -> Self {
+        // Validators must be server- and camera-specific, with no stream
+        // addresses or file names included in anything sent to browsers.
+        let key = Sha256::new()
+            .chain_update(epoch)
+            .chain_update(camera)
+            .finalize()
+            .into();
+        Self {
+            path,
+            key,
+            revision: Default::default(),
+        }
+    }
+
+    fn snapshot(&self, revision: u64) -> WebResult<(zones::Settings, String)> {
+        let profile = zones::load_profile(&self.path).map_err(|_| StatusCode::CONFLICT)?;
+        // The browser edits one all-day mask. Never flatten a scheduled
+        // camera or return a validator for a partial view of its rules.
+        if profile.night.is_some() {
+            return Err(StatusCode::LOCKED);
+        }
+        let current = profile.day;
+        let bytes = serde_json::to_vec(&(self.key, revision, &current))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok((current, format!("\"{:x}\"", Sha256::digest(bytes))))
+    }
+
+    fn read(&self) -> WebResult<(zones::Settings, String)> {
+        let revision = self.revision.try_read().map_err(|_| StatusCode::CONFLICT)?;
+        self.snapshot(*revision)
+    }
+
+    fn save(
+        &self,
+        headers: &HeaderMap,
+        input: &zones::Settings,
+        active: &dyn Fn() -> bool,
+        publish: impl FnOnce(
+            &std::path::Path,
+            &zones::Settings,
+            &zones::Settings,
+        ) -> Result<zones::SaveOutcome>,
+    ) -> WebResult<Response> {
+        input
+            .validate()
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        // A reload cannot return the old validator while a delayed
+        // publication is still in flight, even before its directory lock.
+        let mut revision = self
+            .revision
+            .try_write()
+            .map_err(|_| StatusCode::CONFLICT)?;
+        let (original, etag) = self.snapshot(*revision)?;
+        if !headers.get_all(header::IF_MATCH).iter().eq([etag.as_str()]) {
+            return Err(StatusCode::PRECONDITION_FAILED);
+        }
+        if !active() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        // Desktop changes can race this check. Preserve the checked writer
+        // and let a rejected draft retry with its original validator.
+        let result = match publish(&self.path, &original, input) {
+            Err(e) if e.is::<zones::ProfileTooLarge>() => {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE)
+            }
+            Ok(zones::SaveOutcome::Conflict) => return Err(StatusCode::CONFLICT),
+            Ok(zones::SaveOutcome::Saved) => Ok(StatusCode::NO_CONTENT.into_response()),
+            Ok(zones::SaveOutcome::VisibleNotSynced) => {
+                Ok(Json(json!({"durable": false})).into_response())
+            }
+            Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        };
+        // Even writing the same rule may have published a new file. Never
+        // accept the old validator after a lost reply or failed confirmation.
+        *revision = revision.wrapping_add(1);
+        result
+    }
+}
+
 async fn settings(
     State(app): State<Shared>,
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
 ) -> WebResult<Response> {
     let index = app.authorize(&user, &id, Permission::Zones)?;
-    let (current, etag) = tokio::task::spawn_blocking(move || app.zone_snapshot(index))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    let (current, etag) = zone_before(&ZONE_WORKERS, Instant::now() + ZONE_TIMEOUT, move |_| {
+        app.zone_files[index].read()
+    })
+    .await?;
     Ok(([(header::ETAG, etag)], Json(current)).into_response())
 }
 
@@ -537,33 +654,24 @@ async fn set_zones(
     if !headers.contains_key(header::IF_MATCH) {
         return Err(StatusCode::PRECONDITION_REQUIRED);
     }
-    tokio::task::spawn_blocking(move || {
-        input
-            .validate()
-            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-        let (original, etag) = app.zone_snapshot(index)?;
-        // Require exactly one strong tag from the editor's GET. In particular,
-        // If-Match: * must never allow an unconditional overwrite.
-        if !headers.get_all(header::IF_MATCH).iter().eq([etag.as_str()]) {
-            return Err(StatusCode::PRECONDITION_FAILED);
-        }
-        // A native or browser editor may have saved after the read above.
-        match zones::save_checked(&app.zone_paths[index], &original, &input).map_err(|e| {
-            if e.is::<zones::ProfileTooLarge>() {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
-        })? {
-            zones::SaveOutcome::Saved => Ok(StatusCode::NO_CONTENT.into_response()),
-            zones::SaveOutcome::Conflict => Err(StatusCode::CONFLICT),
-            zones::SaveOutcome::VisibleNotSynced => {
-                Ok(Json(json!({"durable": false})).into_response())
-            }
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    let result = zone_before(
+        &ZONE_WORKERS,
+        Instant::now() + ZONE_TIMEOUT,
+        move |active| app.zone_files[index].save(&headers, &input, active, zones::save_checked),
+    )
+    .await;
+    zone_save_reply(result)
+}
+
+fn zone_save_reply(result: WebResult<Response>) -> WebResult<Response> {
+    match result {
+        Err(StatusCode::SERVICE_UNAVAILABLE) => Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"outcome":"unknown","reload":true,
+                "message":"Reload zones, check the current rule and save again when storage is available."})),
+        ).into_response()),
+        other => other,
+    }
 }
 
 fn archive_tab(headers: &HeaderMap) -> WebResult<u128> {
@@ -592,6 +700,9 @@ async fn events(
 enum Search {
     At {
         at: f64,
+    },
+    Playhead {
+        playhead: f64,
     },
     Follow {
         at: f64,
@@ -647,6 +758,9 @@ async fn list_events(
         None => Query::Direct(EventPage::Latest),
         Some(Search::At { at }) => Query::Direct(EventPage::Near(
             Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+        )),
+        Some(Search::Playhead { playhead }) => Query::Direct(EventPage::Near(
+            Moment::playhead(playhead, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         )),
         Some(Search::Follow {
             at,
@@ -974,12 +1088,11 @@ async fn main() -> Result<()> {
             .iter()
             .map(|_| Arc::new(Semaphore::new(1)))
             .collect(),
-        zone_paths: cfg
+        zone_files: cfg
             .camera
             .iter()
-            .map(|cam| zones::camera_path_resolved(&path, cam))
+            .map(|cam| ZoneFile::new(zones::camera_path_resolved(&path, cam), zone_epoch, &cam.id))
             .collect(),
-        zone_epoch,
         location: Location {
             launch,
             resolved: path,
@@ -1019,6 +1132,127 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matching(tag: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_MATCH, tag.parse().unwrap());
+        headers
+    }
+
+    async fn assert_reload(result: WebResult<Response>) -> Result<()> {
+        let response = zone_save_reply(result).unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await?;
+        let receipt: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(receipt["outcome"], "unknown");
+        assert_eq!(receipt["reload"], true);
+        assert!(receipt.get("durable").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zone_timeout_keeps_capacity_and_requires_a_fresh_validator() -> Result<()> {
+        static POOL: Semaphore = Semaphore::const_new(1);
+        let root = tempfile::tempdir()?;
+        let zone = Arc::new(ZoneFile::new(
+            root.path().join("zones/gate.toml"),
+            [0; 16],
+            "gate",
+        ));
+        let (input, tag) = zone.read().unwrap();
+        let headers = matching(&tag);
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = zone.clone();
+        // Save the same values, then block confirmation past the HTTP deadline.
+        let result = zone_before(
+            &POOL,
+            Instant::now() + Duration::from_millis(500),
+            move |active| {
+                worker.save(&headers, &input, active, |path, original, draft| {
+                    let saved = zones::save_checked(path, original, draft)?;
+                    wait.recv_timeout(Duration::from_secs(5))?;
+                    Ok(saved)
+                })
+            },
+        )
+        .await;
+        assert_reload(result).await?;
+        assert_eq!(zone.read().unwrap_err(), StatusCode::CONFLICT);
+        let busy = zone_before(&POOL, Instant::now() + ZONE_TIMEOUT, |_| Ok(())).await;
+        assert_eq!(busy, Err(StatusCode::TOO_MANY_REQUESTS));
+        release.send(())?;
+        let _permit = tokio::time::timeout(Duration::from_secs(2), POOL.acquire()).await??;
+        let (input, new) = zone.read().unwrap();
+        assert_ne!(new, tag);
+        assert_eq!(
+            zone.save(&matching(&tag), &input, &|| true, zones::save_checked)
+                .unwrap_err(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            zone.save(&matching(&new), &input, &|| true, zones::save_checked)
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_zone_confirmation_is_unknown_even_after_publication() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let zone = ZoneFile::new(root.path().join("zones/gate.toml"), [0; 16], "gate");
+        let (mut draft, tag) = zone.read().unwrap();
+        draft.sensitivity = 74;
+        let canceled = zone.save(&matching(&tag), &draft, &|| false, zones::save_checked);
+        assert_reload(canceled).await?;
+        assert!(!zone.path.exists());
+        let failed = zone.save(
+            &matching(&tag),
+            &draft,
+            &|| true,
+            |path, original, input| {
+                ensure!(zones::save_checked(path, original, input)? == zones::SaveOutcome::Saved);
+                Err(io::Error::other("simulated final read failure").into())
+            },
+        );
+        assert_reload(failed).await?;
+        let (visible, fresh) = zone.read().unwrap();
+        assert_eq!(visible, draft);
+        assert_eq!(
+            zone.save(&matching(&fresh), &visible, &|| true, zones::save_checked)
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abandoned_zone_read_cannot_free_a_blocked_worker() -> Result<()> {
+        static POOL: Semaphore = Semaphore::const_new(1);
+        let (ready, entered) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (state, finished) = tokio::sync::oneshot::channel();
+        let reading = tokio::spawn(zone_before(
+            &POOL,
+            Instant::now() + ZONE_TIMEOUT,
+            move |active| {
+                let _ = ready.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                let _ = state.send(active());
+                Ok(())
+            },
+        ));
+        entered.await?;
+        reading.abort();
+        assert!(reading.await.unwrap_err().is_cancelled());
+        assert_eq!(POOL.available_permits(), 0);
+        release.send(())?;
+        assert!(!finished.await?);
+        let _permit = tokio::time::timeout(Duration::from_secs(2), POOL.acquire()).await??;
+        Ok(())
+    }
 
     #[test]
     fn browser_loopback_authorities_only_omit_the_default_http_port() {
