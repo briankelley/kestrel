@@ -92,6 +92,41 @@ struct Identity {
 }
 
 impl Identity {
+    // A content checksum alone cannot detect a retimed or reassigned
+    // pending publication after a restart. Bind the original claim in
+    // the pending stamp only. The published file keeps its ordinary seal.
+    fn pending_stamp(&self, path: &str, camera: &str, start: f64, end: f64) -> String {
+        seal::pending_stamp(
+            &self.modified,
+            &[path, camera],
+            &[
+                start.to_bits(),
+                end.to_bits(),
+                self.bytes,
+                self.inode,
+                self.directory,
+            ],
+        )
+    }
+
+    fn unpack(
+        mut self,
+        path: &str,
+        camera: &str,
+        start: f64,
+        end: f64,
+        legacy: bool,
+    ) -> Option<Self> {
+        let Some(content) = seal::pending_content(&self.modified) else {
+            // A sealed claim written by the previous release has no
+            // independent timing evidence. Never accept this for a live job.
+            return legacy.then_some(self);
+        };
+        let content = content.to_owned();
+        let pending = std::mem::replace(&mut self.modified, content);
+        (pending == self.pending_stamp(path, camera, start, end)).then_some(self)
+    }
+
     fn matches(&self, file: &Metadata, parent: &Metadata) -> bool {
         file.is_file()
             && file.uid() == Uid::effective().as_raw()
@@ -179,6 +214,9 @@ impl Stage {
                 anyhow::bail!("Unrecognized continuous journal. Preserving the existing catalog")
             }
         }
+        let pending = self
+            .identity
+            .pending_stamp(&self.path, &self.camera, start, end);
         let intent = (
             &self.path,
             &self.camera,
@@ -186,7 +224,7 @@ impl Stage {
             end,
             self.identity.bytes,
             self.identity.inode,
-            &self.identity.modified,
+            &pending,
             self.identity.directory,
         );
         let inserted = tx.execute(
@@ -318,6 +356,9 @@ fn finish(
         return Ok(false);
     };
     let Some(target) = target(store, path, &camera) else {
+        return Ok(false);
+    };
+    let Some(identity) = identity.unpack(path, &camera, start, end, live.is_none()) else {
         return Ok(false);
     };
     if !seal::present(&identity.modified)
@@ -802,6 +843,35 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_retimed_pending_files_and_accepts_legacy_seals() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let (staged, first) = claim(&db, &store, 0)?;
+        let (second, renamed) = claim(&db, &store, 1)?;
+        fs::rename(second, &renamed)?;
+        // The previous release stored only the mtime and content digest.
+        let (old, legacy) = claim(&db, &store, 2)?;
+        let seal = seal::create(&File::open(&old)?, &old.metadata()?)?;
+        db.execute(
+            "UPDATE kestrel_continuous_pending SET modified=?1 WHERE start_time>30",
+            [seal],
+        )?;
+        let (_, good) = claim(&db, &store, 3)?;
+        db.execute("UPDATE kestrel_continuous_pending SET start_time=start_time+100,end_time=end_time+100 WHERE start_time<30",[])?;
+        drop(db);
+        let db = store.open_index()?;
+        for _ in 0..2 {
+            recover(&db, &store)?;
+            assert_eq!(counts(&db)?, (2, 2));
+            assert_eq!(fs::read(&staged)?, b"clip");
+            assert!(!first.exists());
+            assert_eq!(fs::read(&renamed)?, b"clip");
+            assert_eq!(fs::read(&legacy)?, b"clip");
+            assert_eq!(fs::read(&good)?, b"clip");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn live_publication_requires_the_original_span_after_commit() -> Result<()> {
         let (_temp, _cfg, store, db) = setup()?;
         let file = part(&store, 0);
@@ -819,6 +889,7 @@ mod tests {
             &stage.path,
             Some((&stage, 100., 101.))
         )?);
+        recover(&db, &store)?;
         assert_eq!(counts(&db)?, (0, 1));
         assert_eq!(fs::read(file)?, b"clip");
         other.execute(

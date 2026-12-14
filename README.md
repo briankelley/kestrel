@@ -242,9 +242,11 @@ If an archive moves, the recorder leaves motion entries that still reference the
 
 Automatic deletion is opt-in. The folder default expires only motion clips. Each per-camera override replaces that default and can also expire eligible continuous recordings. Omit `retention_hours` in a policy to disable automatic deletion for that policy. Omitting it at the top level leaves explicit camera deadlines in effect. Kestrel verifies file identity and protection before deleting. Imported media, unverified continuous files and protected clips are excluded.
 
-New recordings carry a SHA-256 checksum in the recorder journal. Kestrel checks the file contents before recovery or automatic deletion, even when the filename, size and modification time all match. If a checksum is missing or differs, Kestrel holds the file for inspection. Older indexed motion clips without checksums remain playable and count toward the storage limit. Automatic retention cannot free that space. Check the recorder log for held entries and verify available storage before upgrading. Interrupted writes from an earlier version should finish on that version before upgrading.
+Turning off automatic deletion stops new claims. Kestrel finishes an interrupted motion deletion only when the recording still matches the clip version and cutoff saved in `kestrel_motion_expiry`. It holds corrected entries, malformed rows and older deletion requests without that evidence for inspection. Indexed clips still count toward the budget.
 
-For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
+New recordings carry a SHA-256 checksum in the recorder journal. For interrupted motion writes, Kestrel also checks the original recording times, camera and stream binding before publishing the clip. Kestrel checks the file contents before recovery or automatic deletion, even when the filename, size and modification time all match. If a checksum is missing or differs, Kestrel holds the file for inspection. Older indexed motion clips without checksums remain playable and count toward the storage limit. Automatic retention cannot free that space. Check the recorder log for held entries and verify available storage before upgrading. Interrupted writes from an earlier version should finish on that version before upgrading.
+
+For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. New pending entries also bind the recording times and camera to the file checksum. Older sealed entries can still finish recovery, but their original timing cannot be independently verified. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
 
 ### Upgrades and rollback
 
@@ -252,7 +254,7 @@ Update the viewer and recorder together. Bookmark and classifier changes use a l
 
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
 
-An older recorder may ignore protected bookmarks or lack recovery for newer recording journals. Keep independent copies of important footage and use a recorder that understands your existing data. Avoid downgrading while holds, newer profiles or pending operations are present.
+An older recorder may ignore protected bookmarks or lack the checks that preserved disputed files. Keep independent copies of important footage. Avoid downgrading while newer profiles, holds, pending writes or unresolved deletions are present.
 
 Follow these steps to roll back.
 
