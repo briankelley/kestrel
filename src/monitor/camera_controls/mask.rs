@@ -1,0 +1,381 @@
+//! Edit the camera's native cells over an uncropped preview. A pointer
+//! gesture is one undo operation, even when dragged back over itself.
+use super::{action, copy, Panel};
+use crate::{widgets::*, zone_editor::Frame};
+use gtk::{cairo, gdk, prelude::*, Button, EventBox};
+use kestrel_wall::inventory::isapi::controls::Grid;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+type Point = (usize, usize);
+
+#[derive(Clone, Copy)]
+struct Drag {
+    frame: Frame,
+    start: Point,
+    end: Point,
+    watch: bool,
+}
+
+fn cell(frame: Frame, pos: (f64, f64), size: Point, clamp: bool) -> Option<Point> {
+    let (x, y) = frame.point(pos, clamp)?;
+    Some((
+        ((x * size.0 as f64) as usize).min(size.0 - 1),
+        ((y * size.1 as f64) as usize).min(size.1 - 1),
+    ))
+}
+
+fn inside(x: usize, y: usize, drag: Drag) -> bool {
+    let ((a, b), (c, d)) = (drag.start, drag.end);
+    (a.min(c)..=a.max(c)).contains(&x) && (b.min(d)..=b.max(d)).contains(&y)
+}
+
+fn fill(grid: &mut Grid, start: Point, end: Point, watch: bool) {
+    for y in start.1.min(end.1)..=start.1.max(end.1) {
+        for x in start.0.min(end.0)..=start.0.max(end.0) {
+            grid.set(x, y, watch);
+        }
+    }
+}
+
+pub(super) struct Mask {
+    pub surface: EventBox,
+    pub tools: gtk::Box,
+    pub grid: RefCell<Option<Grid>>,
+    aspect: Cell<Option<f64>>,
+    drag: Cell<Option<Drag>>,
+    cursor: Cell<Option<Point>>,
+    watching: Cell<bool>,
+    watch: Button,
+    erase: Button,
+    all: Button,
+    none: Button,
+    undo: Button,
+    count: gtk::Label,
+    history: RefCell<Vec<Grid>>,
+}
+
+impl Mask {
+    pub fn new() -> Self {
+        let surface = EventBox::new();
+        surface.set_visible_window(false);
+        surface.set_above_child(true);
+        surface.set_can_focus(true);
+        surface.set_hexpand(true);
+        surface.set_vexpand(true);
+        surface.set_no_show_all(true);
+        surface.add_events(
+            gdk::EventMask::BUTTON_PRESS_MASK
+                | gdk::EventMask::BUTTON_RELEASE_MASK
+                | gdk::EventMask::POINTER_MOTION_MASK,
+        );
+        if let Some(a) = surface.accessible() {
+            a.set_name("Camera motion grid");
+            a.set_description("Move with arrows and toggle cells with Space.");
+        }
+        let tools = col(9);
+        let count = copy("", "zone-camera");
+        tools.add(&count);
+        let mode = row(6);
+        mode.set_homogeneous(true);
+        let watch = action("zones", "Watch", "Add cells to the camera detector");
+        let erase = action("minus", "Erase", "Remove cells from the camera detector");
+        mode.add(&watch);
+        mode.add(&erase);
+        tools.add(&mode);
+        let changes = row(6);
+        let all = action("tiles", "All", "Watch every cell");
+        let none = action("clear", "Clear", "Erase the entire grid");
+        let undo = action("undo", "Undo", "Undo the last grid edit");
+        for control in [&all, &none, &undo] {
+            class(control, "outline");
+            changes.pack_start(control, true, true, 0);
+        }
+        tools.add(&changes);
+        let tip = "Drag a rectangle on the picture. Right-drag to erase. Use arrows and Space for individual cells.";
+        tools.add(&copy(tip, "dim"));
+        Self {
+            surface,
+            tools,
+            count,
+            watching: Cell::new(true),
+            watch,
+            erase,
+            all,
+            none,
+            undo,
+            grid: RefCell::default(),
+            aspect: Cell::default(),
+            drag: Cell::default(),
+            cursor: Cell::default(),
+            history: RefCell::default(),
+        }
+    }
+
+    pub fn load(&self, grid: Option<Grid>) {
+        self.grid.replace(grid);
+        self.history.borrow_mut().clear();
+        self.drag.set(None);
+        self.cursor.set(None);
+        self.watching.set(true);
+        active(&self.watch, true);
+        active(&self.erase, false);
+        self.refresh();
+    }
+
+    pub fn preview(&self, aspect: Option<f64>) {
+        if self.aspect.replace(aspect) != aspect {
+            self.drag.set(None);
+            self.refresh();
+        }
+    }
+
+    fn frame(&self) -> Option<Frame> {
+        Frame::fit(
+            (
+                self.surface.allocated_width(),
+                self.surface.allocated_height(),
+            ),
+            self.aspect.get()?,
+        )
+    }
+
+    fn refresh(&self) {
+        let grid = self.grid.borrow();
+        let available = grid.is_some() && self.aspect.get().is_some();
+        self.surface.set_visible(available);
+        self.tools.set_sensitive(available);
+        self.undo.set_sensitive(!self.history.borrow().is_empty());
+        if let Some(grid) = grid.as_ref() {
+            let (cols, rows) = grid.size();
+            self.count.set_text(&format!(
+                "{cols} × {rows} grid    ·    {} cells watched",
+                grid.count()
+            ));
+        }
+        self.surface.queue_draw();
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut Grid)) {
+        let mut current = self.grid.borrow_mut();
+        let Some(grid) = current.as_mut() else { return };
+        let before = grid.clone();
+        change(grid);
+        if before != *grid {
+            let mut undo = self.history.borrow_mut();
+            if undo.len() >= 64 {
+                undo.remove(0);
+            }
+            undo.push(before);
+        }
+    }
+
+    fn drag(&self, pos: (f64, f64), finish: bool) {
+        let Some(mut drag) = self.drag.take() else {
+            return;
+        };
+        if self.frame() != Some(drag.frame) {
+            return;
+        }
+        let Some(size) = self.grid.borrow().as_ref().map(Grid::size) else {
+            return;
+        };
+        let Some(point) = cell(drag.frame, pos, size, true) else {
+            return;
+        };
+        drag.end = point;
+        if finish {
+            self.edit(|g| fill(g, drag.start, drag.end, drag.watch));
+        } else {
+            self.drag.set(Some(drag));
+        }
+        self.surface.queue_draw();
+    }
+
+    fn draw(&self, cr: &cairo::Context) {
+        let data = self.grid.borrow();
+        let (Some(grid), Some(f)) = (data.as_ref(), self.frame()) else {
+            return;
+        };
+        let (cols, rows) = grid.size();
+        let (w, h) = (f.w / cols as f64, f.h / rows as f64);
+        let drag = self.drag.get().filter(|d| d.frame == f);
+        let cursor = self.cursor.get().filter(|_| self.surface.has_focus());
+        let _ = cr.save();
+        cr.translate(f.left, f.top);
+        for y in 0..rows {
+            for x in 0..cols {
+                let (left, top) = (x as f64 * w, y as f64 * h);
+                if let Some(d) = drag.filter(|&d| inside(x, y, d)) {
+                    if d.watch {
+                        cr.set_source_rgba(0.15, 1., 0.7, 0.52);
+                    } else {
+                        cr.set_source_rgba(1., 0.37, 0.19, 0.56);
+                    }
+                } else if grid.watched(x, y) {
+                    cr.set_source_rgba(0.08, 0.92, 0.64, 0.31);
+                } else {
+                    continue;
+                }
+                cr.rectangle(left, top, w, h);
+                let _ = cr.fill();
+            }
+        }
+        for i in 0..=cols {
+            cr.move_to(i as f64 * w, 0.);
+            cr.line_to(i as f64 * w, f.h);
+        }
+        for i in 0..=rows {
+            cr.move_to(0., i as f64 * h);
+            cr.line_to(f.w, i as f64 * h);
+        }
+        cr.set_source_rgba(0., 0., 0., 0.36);
+        cr.set_line_width(2.);
+        let _ = cr.stroke_preserve();
+        cr.set_source_rgba(1., 1., 1., 0.67);
+        cr.set_line_width(0.9);
+        let _ = cr.stroke();
+        if let Some((x, y)) = cursor {
+            cr.set_line_width(2.5);
+            cr.set_source_rgb(1., 0.82, 0.32);
+            cr.rectangle(x as f64 * w, y as f64 * h, w, h);
+            let _ = cr.stroke();
+        }
+        let _ = cr.restore();
+    }
+
+    pub fn connect(panel: &Rc<Panel>) {
+        let m = &panel.mask;
+        let area = &m.surface;
+        for (btn, watch) in [(&m.watch, true), (&m.erase, false)] {
+            let weak = Rc::downgrade(panel);
+            btn.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    p.mask.watching.set(watch);
+                    active(&p.mask.watch, watch);
+                    active(&p.mask.erase, !watch);
+                }
+            });
+        }
+        for (btn, watch) in [(&m.all, true), (&m.none, false)] {
+            let weak = Rc::downgrade(panel);
+            btn.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    p.mask.edit(|g| {
+                        let (w, h) = g.size();
+                        fill(g, (0, 0), (w - 1, h - 1), watch);
+                    });
+                    p.mask.refresh();
+                    p.changed();
+                }
+            });
+        }
+        let weak = Rc::downgrade(panel);
+        m.undo.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                if let Some(g) = p.mask.history.borrow_mut().pop() {
+                    p.mask.grid.replace(Some(g));
+                }
+                p.mask.refresh();
+                p.changed();
+            }
+        });
+        let weak = Rc::downgrade(panel);
+        area.connect_draw(move |_, cr| {
+            if let Some(p) = weak.upgrade() {
+                p.mask.draw(cr);
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(panel);
+        area.connect_button_press_event(move |area, e| {
+            if let Some(p) = weak.upgrade() {
+                let m = &p.mask;
+                if matches!(e.button(), 1 | 3) && e.event_type() == gdk::EventType::ButtonPress {
+                    if let (Some(frame), Some(grid)) = (m.frame(), m.grid.borrow().as_ref()) {
+                        if let Some(start) = cell(frame, e.position(), grid.size(), false) {
+                            let watch = e.button() == 1 && m.watching.get();
+                            m.cursor.set(None);
+                            m.drag.set(Some(Drag {
+                                frame,
+                                start,
+                                end: start,
+                                watch,
+                            }));
+                            area.grab_focus();
+                            area.queue_draw();
+                        }
+                    }
+                }
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(panel);
+        area.connect_motion_notify_event(move |_, e| {
+            if let Some(p) = weak.upgrade() {
+                p.mask.drag(e.position(), false);
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(panel);
+        area.connect_button_release_event(move |_, e| {
+            if let Some(p) = weak.upgrade() {
+                p.mask.drag(e.position(), true);
+                p.mask.refresh();
+                p.changed();
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(panel);
+        area.connect_grab_broken_event(move |area, _| {
+            if let Some(p) = weak.upgrade() {
+                p.mask.drag.take();
+                area.queue_draw();
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(panel);
+        area.connect_key_press_event(move |area, e| {
+            use gdk::keys::constants as key;
+            let Some(p) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let m = &p.mask;
+            let Some((w, h)) = m.grid.borrow().as_ref().map(Grid::size) else {
+                return glib::Propagation::Proceed;
+            };
+            let (x, y) = m.cursor.get().unwrap_or((0, 0));
+            m.cursor.set(Some(match e.keyval() {
+                key::Left => (x.saturating_sub(1), y),
+                key::Right => ((x + 1).min(w - 1), y),
+                key::Up => (x, y.saturating_sub(1)),
+                key::Down => (x, (y + 1).min(h - 1)),
+                key::space => {
+                    m.edit(|grid| grid.set(x, y, !grid.watched(x, y)));
+                    m.refresh();
+                    p.changed();
+                    (x, y)
+                }
+                _ => return glib::Propagation::Proceed,
+            }));
+            area.queue_draw();
+            glib::Propagation::Stop
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edges_hit_last_cell_and_letterbox_cannot_start_a_drag() {
+        let frame = Frame::fit((1000, 800), 2.).unwrap();
+        assert_eq!(cell(frame, (999., 149.), (22, 15), false), None);
+        assert_eq!(cell(frame, (0., 150.), (22, 15), false), Some((0, 0)));
+        assert_eq!(cell(frame, (1000., 650.), (22, 15), false), Some((21, 14)));
+        assert_eq!(cell(frame, (1050., 850.), (22, 15), true), Some((21, 14)));
+        assert_eq!(cell(frame, (500., 400.), (22, 15), false), Some((11, 7)));
+    }
+}

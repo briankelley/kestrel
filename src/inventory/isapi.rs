@@ -1,4 +1,4 @@
-//! One operator-requested, read-only survey of the configured camera.
+//! On-demand camera surveys and explicit native controls for configured devices.
 use super::{Camera, Motion, Survey, CONTROLS};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::{
@@ -7,6 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub mod controls;
 #[cfg(test)]
 mod tests;
 mod transport;

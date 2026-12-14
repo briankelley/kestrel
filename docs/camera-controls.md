@@ -1,0 +1,39 @@
+# Camera controls
+
+Press **I** on the live wall, choose **Device** beside a camera, then **Camera controls**. Kestrel reads the selected page from that camera and starts a temporary, full-frame preview. The wall keeps its zoom and layout. **Close** or **Esc** returns to the wall.
+
+## Edit a page
+
+- **Image** offers brightness, contrast, saturation, sharpness, exposure, shutter, gain, day and night switching, Smart IR, dynamic range, white balance and noise reduction where supported. Scroll the controls beside the preview to see the full list. Smart IR adjusts overexposure suppression. Direct lamp control is separate and unavailable here.
+- **Video** offers supported resolution pairs, H.264 or H.265 encoding, frame rate, rate control, bitrate, quality and keyframe interval. Use **CBR** for constant bitrate or **VBR limit** for the variable bitrate ceiling. The camera may ignore a setting that belongs to an inactive mode.
+- **Motion** edits the camera’s built-in detector, sensitivity, highlight setting and grid. Kestrel’s recording triggers and zones stay separate. To edit those, right-click a tile on the live wall.
+
+Controls depend on the camera’s reported settings and capabilities. A field with only one available option is read-only. Unsupported fields stay hidden.
+
+**Reset edits** restores the values read when you opened the page. **Reload** fetches them again. Switching pages or closing asks before discarding unsaved changes.
+
+## Draw a camera motion grid
+
+Green cells mark the area the camera watches. Wait for the live preview, choose **Watch**, then click a cell or drag a rectangle. Choose **Erase** or drag with the right mouse button to remove cells. The grid follows the visible picture, excluding letterbox bars.
+
+- **All** selects every cell. **Clear** empties the grid. **Undo** reverses the most recent grid operation.
+- For keyboard editing, focus the grid, use the arrow keys to move and press **Space** to toggle a cell.
+- Turn on **Motion detection** if the camera should use the grid. Existing camera schedules and notification links remain under the camera’s control.
+
+A preview requires an available stream connection. If the camera refuses another connection, close an unused viewer and choose **Reload**. Drawing stays disabled without a live picture. Some firmware uses regions or proprietary layouts that cannot be edited as a grid.
+
+## Apply and verify
+
+The preview shows what the camera currently sends. Moving controls only changes a draft. Choose **Apply…**, check the camera name and changes, then **Apply to camera**. This changes the device for everyone using it.
+
+**Changing video settings can interrupt live viewing and recording.** After an encoding change, set the same codec in **Camera setup** and restart the viewer and recorder. Kestrel leaves the running recorder and local profile alone.
+
+Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. A timeout or a failed verification can mean the new values took effect. **Reload** and inspect them before trying again. Kestrel never automatically retries or rolls back a write.
+
+**Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
+
+## Compatibility and privacy
+
+Use a supported ISAPI stream such as `/Streaming/Channels/101` on a private IPv4 address. The configured stream login must have access to the camera settings. Kestrel needs `/usr/bin/curl`, HTTP Digest support, a device serial number and usable settings and capability documents. Network requests use certificate-verified HTTPS on port 443 for RTSPS or HTTP on port 80 for RTSP. Use HTTP only on a trusted camera network. The preview uses the configured RTSP or RTSPS stream.
+
+Camera settings and credentials stay out of command arguments. The editor keeps the documents and grid in memory. It follows no redirects and supplies no camera settings to the browser. The [ISAPI motion layout](https://vcentri.com/load/131/teach/1_01bcb27c9c5b05dc9d2d8e5ff801cf9b9b4e965a.pdf#page=170) uses a hexadecimal bitmap with byte-aligned rows. Kestrel preserves padding bits when editing it.
