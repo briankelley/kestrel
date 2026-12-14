@@ -298,7 +298,7 @@ const MAX_CLIP_BYTES: u64 = 32 << 20;
 struct Job {
     published: Publication,
     verified: Option<std::fs::Metadata>,
-    no_frames: bool,
+    problem: Option<&'static str>,
     threshold: u8,
     policy: Weak<Policy>,
 }
@@ -368,10 +368,15 @@ impl Job {
                 && info.uid() == nix::unistd::Uid::effective().as_raw()
                 && info.len() == p.bytes
                 && p.bytes <= MAX_CLIP_BYTES
-                && seal::same_time(&info, &p.stamp)
-                && seal::create(&file, &info)? == p.stamp,
+                && seal::same_time(&info, &p.stamp),
             "Unverified classifier input"
         );
+        // At most one bounded clip is ever copied. Retention can reclaim
+        // the original immediately, even if a decoder or GPU gets stuck.
+        let mut snapshot = File::from(memfd_create("kestrel-analysis", MFdFlags::MFD_CLOEXEC)?);
+        seal::verified_copy(&file, &info, &p.stamp, &snapshot)?;
+        drop(file);
+        snapshot.rewind()?;
         store.check_catalog(&db)?;
         ensure!(
             self.active()
@@ -380,7 +385,7 @@ impl Job {
             "Recording changed"
         );
         self.verified = Some(info);
-        Ok(file)
+        Ok(snapshot)
     }
 
     // Publication has already committed. Save the scores and success status
@@ -587,6 +592,12 @@ impl Queue {
                     }
                     let scores = if Instant::now() >= retry {
                         let Ok(clip) = job.open(&store) else {
+                            // The receiver checks publication and permission again
+                            // under the same transaction as the status update.
+                            job.problem = Some("Cannot read recording");
+                            if results.send((job, None)).is_err() {
+                                break;
+                            }
                             continue;
                         };
                         // Start only when a real frame needs inference.
@@ -600,7 +611,8 @@ impl Queue {
                         }
                         match result {
                             Ok(scores) => {
-                                job.no_frames = scores.is_none();
+                                job.problem =
+                                    scores.is_none().then_some("No decodable motion frames");
                                 scores
                             }
                             Err(_) => {
@@ -682,7 +694,7 @@ impl Objects {
         let job = Job {
             published,
             verified: None,
-            no_frames: false,
+            problem: None,
             threshold: policy.threshold,
             policy: Arc::downgrade(policy),
         };
@@ -725,10 +737,8 @@ impl Objects {
                     continue;
                 }
                 "Could not save labels"
-            } else if job.no_frames {
-                "No decodable motion frames"
             } else {
-                "Check GPU, model and decoder"
+                job.problem.unwrap_or("Check GPU, model and decoder")
             };
             // Failure reporting must not let the same trigger mutate the clip
             // outside the transaction that guarded the attempted label write.
@@ -803,7 +813,7 @@ mod tests {
                     ..Publication::default()
                 },
                 verified: None,
-                no_frames: false,
+                problem: None,
                 policy: Arc::downgrade(policy),
                 threshold: policy.threshold,
             })
@@ -1034,7 +1044,11 @@ mod tests {
         drop(probe);
         let mut job = jobs.try_recv()?;
         let mut bytes = Vec::new();
-        job.open(&store)?.read_to_end(&mut bytes)?;
+        let mut snapshot = job.open(&store)?;
+        let archive = path.metadata()?;
+        let info = snapshot.metadata()?;
+        assert_ne!((info.dev(), info.ino()), (archive.dev(), archive.ino()));
+        snapshot.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"sealed");
         results.send((job, Some([91, 0, 0]))).unwrap();
         objects.receive(&db, &store, &cfg);
@@ -1077,6 +1091,57 @@ mod tests {
             )?,
             91
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_publication_reports_only_while_current() -> Result<()> {
+        let (_temp, cfg, store, db, published) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        // The fixture's publication is current but the media is missing.
+        objects.submit(&db, &store, published.clone());
+        let status = || {
+            db.query_one("SELECT status FROM kestrel_classifiers", [], |r| {
+                r.get::<_, String>(0)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while status()? == "Waiting for motion" {
+            objects.receive(&db, &store, &cfg);
+            ensure!(
+                Instant::now() < deadline,
+                "Worker silently dropped an unreadable clip"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status()?, "Cannot read recording");
+        db.execute(
+            "UPDATE kestrel_classifiers SET status='Waiting for motion'",
+            [],
+        )?;
+        for stale in ["expired", "revoked"] {
+            objects.submit(&db, &store, published.clone());
+            let reply = objects
+                .queue
+                .as_ref()
+                .unwrap()
+                .rx
+                .recv_timeout(Duration::from_secs(3))?;
+            let (results, rx) = mpsc::sync_channel(1);
+            let (tx, _jobs) = mpsc::sync_channel(1);
+            objects.queue = Some(Queue { tx, rx });
+            if stale == "expired" {
+                db.execute("UPDATE motion_clips SET state=2", [])?;
+            } else {
+                objects.enabled.clear();
+            }
+            results.send(reply).unwrap();
+            objects.receive(&db, &store, &cfg);
+            assert_eq!(status()?, "Waiting for motion");
+            assert!(!db.prepare("SELECT 1 FROM kestrel_objects")?.exists([])?);
+            objects.queue = None;
+            db.execute("UPDATE motion_clips SET state=1", [])?;
+        }
         Ok(())
     }
 
