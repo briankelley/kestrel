@@ -1031,11 +1031,18 @@ camera = [
     }
 
     #[test]
-    fn quiet_maintenance_releases_expired_catalogs_without_a_login() -> Result<()> {
+    fn expiry_releases_catalogs_even_when_the_account_watcher_stalls() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (access, reader, operator) = two_accounts(root.path())?;
         let old = sign_in(&access, "reader", &reader);
         let current = sign_in(&access, "operator", &operator);
+        let (ready, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        access
+            .sweep
+            .send(watch::Work::Pause(ready, resume))
+            .unwrap();
+        blocked.recv_timeout(Duration::from_secs(2))?;
         let stale = {
             let mut active = access.lock().unwrap();
             let record = active.sessions.get_mut(session(&old).unwrap()).unwrap();
@@ -1049,6 +1056,7 @@ camera = [
         assert!(stale.upgrade().is_none());
         assert_eq!(access.lock().unwrap().sessions.len(), 1);
         assert!(access.user(&current).is_ok());
+        release.send(())?;
         Ok(())
     }
 

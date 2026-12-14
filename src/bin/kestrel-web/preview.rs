@@ -124,21 +124,21 @@ struct Recorder {
 
 impl Recorder {
     fn allows(&self, camera: usize, opening: bool) -> bool {
-        let requested = Instant::now();
+        self.allows_since(camera, opening.then(Instant::now))
+    }
+
+    fn allows_since(&self, camera: usize, requested: Option<Instant>) -> bool {
         let Ok(mut latest) = self.latest.lock() else {
             return false;
         };
         // New connections, including decoder fallback, require a report
-        // received after their request. A concurrent read can serve all.
+        // started after their request. A reader may have paused between
+        // receiving a report and publishing it to the shared cache.
         if latest.as_ref().is_none_or(|entry| {
             entry.read_at.elapsed() >= Duration::from_millis(500)
-                || (opening && entry.read_at <= requested)
+                || requested.is_some_and(|at| entry.started <= at)
         }) {
-            let snapshot = self.address.as_ref().and_then(|a| a.snapshot().ok());
-            *latest = Some(super::CachedStatus {
-                read_at: Instant::now(),
-                snapshot,
-            });
+            *latest = Some(super::CachedStatus::read(self.address.as_ref()));
         }
         latest
             .as_ref()
@@ -613,6 +613,26 @@ mod tests {
     }
 
     #[test]
+    fn a_late_status_publication_cannot_authorize_a_new_connection() {
+        let end = Instant::now();
+        let started = end - Duration::from_secs(2);
+        let recorder = Recorder {
+            address: None,
+            latest: Mutex::new(Some(super::super::CachedStatus {
+                started,
+                read_at: end,
+                snapshot: Some(report(activity::State::Watching)),
+            })),
+        };
+        // Completion governs ordinary expiry. An opener waiting before
+        // the read began can share it, but a later opener needs a new read.
+        assert!(recorder.allows(0, false));
+        assert!(recorder.allows_since(0, Some(started - Duration::from_millis(1))));
+        assert!(!recorder.allows_since(0, Some(started + Duration::from_millis(1))));
+        assert!(!recorder.allows(0, false));
+    }
+
+    #[test]
     fn recorder_priority_is_per_camera_and_rechecked_before_fallback() -> Result<()> {
         use activity::State::*;
         let dir = tempfile::tempdir()?;
@@ -629,6 +649,7 @@ mod tests {
         let recorder = previews.recorder.as_ref().unwrap();
         let set = |state| {
             *recorder.latest.lock().unwrap() = Some(super::super::CachedStatus {
+                started: Instant::now(),
                 read_at: Instant::now(),
                 snapshot: Some(report(state)),
             });
