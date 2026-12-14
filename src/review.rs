@@ -1136,12 +1136,13 @@ impl Review {
     }
     fn clear_feed(&self) {
         self.frames.clear();
-        self.player.borrow_mut().feed = None;
-        self.parked.take();
         self.reset.hide();
+        // Unparent video widgets on GTK before their decoders stop.
         for w in self.holder.children() {
             self.holder.remove(&w);
         }
+        self.player.borrow_mut().feed = None;
+        self.parked.take();
     }
     fn reset_playback(&self) {
         self.reader.cancel();
