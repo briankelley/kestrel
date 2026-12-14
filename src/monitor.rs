@@ -320,7 +320,7 @@ impl Monitor {
                 let weak = std::rc::Rc::downgrade(alerts);
                 alert.connect_toggled(move |_| {
                     if let Some(alerts) = weak.upgrade() {
-                        alerts.history.borrow_mut().alert_changed(index, now());
+                        alerts.alert_changed(index);
                     }
                 });
             }
