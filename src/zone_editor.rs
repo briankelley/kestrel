@@ -20,6 +20,7 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
+    sync::{Condvar, Mutex},
 };
 
 type Point = (f64, f64);
@@ -115,6 +116,13 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub(crate) fn load(path: PathBuf) -> Self {
+        // The save worker can outlive its editor. Wait here on the read
+        // worker, before taking a baseline for either live or replay edits.
+        drop(
+            PUBLISHED
+                .wait_while(PENDING.lock().unwrap(), |paths| paths.contains(&path))
+                .unwrap(),
+        );
         let loaded = zones::load(&path);
         let invalid_file = loaded.is_err();
         let settings = loaded.unwrap_or_default();
@@ -131,6 +139,7 @@ impl Draft {
         anyhow::ensure!(!self.invalid_file, "Invalid motion settings file");
         anyhow::ensure!(self.drag.is_none(), "Finish drawing the zone first");
         self.settings.validate()?;
+        PENDING.lock().unwrap().push(self.path.clone());
         Ok(Publication {
             path: self.path.clone(),
             original: self.original.clone(),
@@ -157,10 +166,25 @@ impl Draft {
     }
 }
 
+// Register before dispatch, not when the worker starts. Dropping an
+// undispatched or failed publication must wake any waiting reader too.
+static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static PUBLISHED: Condvar = Condvar::new();
+
 struct Publication {
     path: PathBuf,
     original: Settings,
     settings: Settings,
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        let mut paths = PENDING.lock().unwrap();
+        if let Some(index) = paths.iter().position(|path| path == &self.path) {
+            paths.swap_remove(index);
+        }
+        PUBLISHED.notify_all();
+    }
 }
 
 impl Publication {
@@ -1096,10 +1120,21 @@ mod tests {
             context.iteration(false);
             started.recv_timeout(Duration::from_secs(2))?;
             draft.settings.sensitivity = 10;
+            let (send, reopened) = sync_channel(1);
+            let same_camera = path.clone();
+            let reader = std::thread::spawn(move || {
+                let _ = send.send(Draft::load(same_camera));
+            });
+            assert!(reopened.recv_timeout(Duration::from_millis(100)).is_err());
+            assert!(!Draft::load(temp.path().join("other.toml")).invalid_file);
             context.spawn_local(async move {
                 let _ = release.send(());
             });
             assert_eq!(context.block_on(result)??, SaveOutcome::Saved);
+            let reopened = reopened.recv_timeout(Duration::from_secs(2))?;
+            reader.join().unwrap();
+            assert_eq!(reopened.settings.sensitivity, 77);
+            assert_eq!(reopened.snapshot()?.save()?, SaveOutcome::Saved);
             assert_eq!(zones::load(&path)?.sensitivity, 77);
             assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
             Ok(())
@@ -1147,8 +1182,9 @@ mod tests {
         let lock = std::fs::File::open(path.parent().unwrap())?;
         lock.lock()?;
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
-        assert_eq!(zones::load(&path)?, draft.original);
+        assert!(zones::load(&path).is_err());
         drop(lock);
+        assert_eq!(zones::load(&path)?, draft.original);
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(zones::load(&path)?.sensitivity, 79);
         Ok(())
