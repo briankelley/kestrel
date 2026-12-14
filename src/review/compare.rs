@@ -1034,9 +1034,11 @@ mod tests {
                     .as_ref()
                     .and_then(Feed::displayed_time)
                     .is_some()
+                // The first draw can arrive before the pending seek and
+                // decoder state have settled. The sidebar updates on tick.
+                && review.compare.cameras[0].1.text().as_str() == "Original"
         })?;
-        review.tick();
-        assert_eq!(review.compare.cameras[0].1.text().as_str(), "Original");
+        assert!(Picture::current(&review) == (0, Picture::Ready));
         fs::remove_file(dir.path().join("left.mp4"))?;
         review.compare_camera(1);
         wait_until(|| !review.compare.switching())?;
