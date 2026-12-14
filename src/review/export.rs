@@ -53,7 +53,7 @@ pub(super) enum Status {
 
 #[derive(Default)]
 struct Control {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     copied: AtomicU64,
     result: OnceLock<Status>,
     #[cfg(test)]
@@ -268,6 +268,13 @@ impl Request {
         .map_err(|_| SOURCE)
     }
 
+    fn prepare_export(&self, archive: &mut Archive, control: &Control) -> Result<()> {
+        let canceled = control.cancelled.clone();
+        archive
+            .prepare_export(&self.clips, move || canceled.load(Ordering::Relaxed))
+            .map_err(|_| SOURCE)
+    }
+
     fn parent(&self) -> Result<File> {
         self.checked_parent(&self.destination)
     }
@@ -339,7 +346,8 @@ impl Request {
 
     fn save(&self, control: &Control) -> Result<Status> {
         control.check()?;
-        let archive = self.archive()?;
+        let mut archive = self.archive()?;
+        self.prepare_export(&mut archive, control)?;
         let parent = self.parent()?;
         let start = self.clips[0].start;
         let (first, suffix) = match self.still {
@@ -482,7 +490,8 @@ impl Request {
         // Retention can retire an earlier file while we copy a later one.
         // Check every identity and journal row again before making the bundle visible.
         control.check()?;
-        let current = self.archive()?;
+        let mut current = self.archive()?;
+        self.prepare_export(&mut current, control)?;
         if !archive.same_archive(&current) {
             return Err(SOURCE);
         }
@@ -499,13 +508,17 @@ impl Request {
         // retires a source. Recheck membership and file identity after it
         // without hashing the entire selection for a third time.
         control.check()?;
-        let latest = self.archive()?;
+        let mut latest = self.archive()?;
+        self.prepare_export(&mut latest, control)?;
         if !archive.same_archive(&latest) {
             return Err(SOURCE);
         }
         for clip in &self.clips {
             control.check()?;
-            latest.recheck_publication(clip).map_err(|_| SOURCE)?;
+            if latest.recheck_publication(clip).is_err() {
+                control.check()?;
+                return Err(SOURCE);
+            }
         }
         // A rename during the space probe preserves the pinned directory
         // identity but may have moved it into a protected tree.

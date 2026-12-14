@@ -10,7 +10,7 @@ Choose one or more cameras, a start and end within a 24-hour span, and a local f
 
 Open **index.html** in a local browser. Keep the whole folder together. The page works offline.
 
-- **Play incident** starts the chronological review. Use **Previous**, **Next** or a camera clip to jump between excerpts. Simultaneous views play in sequence. The camera selector filters the clip list.
+- **Play incident** starts the chronological review. Use **Previous**, **Next** or a camera clip to jump between excerpts. A button labeled **Overlapping original** plays the entire recording from its first frame, including any footage outside the selected window. Simultaneous views play in sequence. The camera selector filters the clip list.
 - **Recording coverage** shows the indexed times for each selected camera. Expand a camera to see gaps. A camera with no accessible clips has a gap for the whole window.
 - **MP4** beside a clip saves its original file. Overlapping originals are available even when their entire time range is already in another clip.
 - **Review video** opens the optional silent H.264 compilation. It uses a 960 × 540 frame, samples up to ten pictures per second and labels each excerpt with its camera ID and start in UTC. It skips gaps and repeated coverage of the same camera. The final sampled picture of each excerpt displays for one tenth of a second. Playback duration differs from the elapsed wall-clock time.
@@ -26,7 +26,7 @@ Times include the selected start and exclude the end. Recordings touching only t
 
 The exporter accepts up to 100,000 matching index rows and camera IDs up to 128 characters. Choose fewer cameras or a shorter interval for especially large archives. Duplicate rows for the same camera, time and file produce one original. Conflicting assignments of one file to different cameras or intervals stop the export.
 
-Kestrel checks the archive again before publishing. For ordinary imported SQLite tables, it uses the original row number to find each recording and verifies its camera, path, times and file identity. If a row moves or the archive uses a view, a `WITHOUT ROWID` table or its own `_rowid_` column, these checks can take longer without an index on the recording path.
+Kestrel checks the archive again before publishing. For ordinary imported SQLite tables, it uses the original row number to find each recording and verifies its camera, path, times and file identity. If a row moves, Kestrel checks the exact recording details again. For views, `WITHOUT ROWID` tables and tables with a custom `_rowid_` column, Kestrel verifies the selected recordings together on each pass. A catalog update triggers a fresh check.
 
 Use a writable local folder that supports private permissions, outside the archive and configuration folders. Symbolic links are rejected. Kestrel stages all files privately, respects the recorder's free-space reserve and checks the source identities again before publishing the folder. Existing exports are never replaced. Cancel while the export is running to discard the partial copy. A cleanup warning means you should check the destination for a remaining partial folder.
 

@@ -400,6 +400,7 @@ impl Spec {
             Err(Errno::ENOENT) => (),
             Err(_) => return Err(DESTINATION),
         }
+        request.prepare_export(&mut archive, control)?;
         let request = Arc::new(request);
         let reserve = Reserve::new(&request, &parent)?;
         // Only the manifest and HTML report are required beyond the

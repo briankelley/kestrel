@@ -5,6 +5,7 @@ use rusqlite::{Connection, FileControl, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 mod desktop;
+mod export;
 mod marks;
 mod notebook;
 pub use notebook::{Bookmark, Classifier};
@@ -355,6 +356,7 @@ pub struct Archive {
     identity: ArchiveIdentity,
     motion_listing: bool,
     playback_cache: PlaybackCache,
+    imported_selection: Option<export::Membership>,
     canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
     pub events: Vec<Event>,
@@ -489,6 +491,7 @@ impl Archive {
         );
         Ok(Self {
             playback_cache: PlaybackCache::default(),
+            imported_selection: None,
             canceled: None,
             db,
             root,
@@ -1118,14 +1121,20 @@ impl Archive {
     }
 
     fn recording_member(&self, camera: &str, path: &str, clip: &Clip) -> Result<bool> {
+        if let Some(batch) = &self.imported_selection {
+            if batch.contains(&self.db, camera, path, clip)? {
+                return Ok(true);
+            }
+        }
         if let Some(rowid) = clip.imported_rowid {
-            if self
-                .db
-                .prepare_cached(
-                    "SELECT 1 FROM recordings WHERE _rowid_=?5 AND camera=?1 AND path=?2
+            if self.import_has_rowid()?
+                && self
+                    .db
+                    .prepare_cached(
+                        "SELECT 1 FROM recordings WHERE _rowid_=?5 AND camera=?1 AND path=?2
                  AND start_time=?3 AND end_time=?4",
-                )?
-                .exists((camera, path, clip.start, clip.end, rowid))?
+                    )?
+                    .exists((camera, path, clip.start, clip.end, rowid))?
             {
                 return Ok(true);
             }
@@ -1811,6 +1820,87 @@ mod tests {
         reader.recheck_publication(clip)?;
         db.execute("DELETE FROM recordings WHERE path='clip-0.mp4'", [])?;
         assert!(reader.recheck_publication(clip).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incident_revalidation_handles_an_import_rebuilt_without_rowids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','clip.mp4',0,1);",
+        )?;
+        fs::write(dir.path().join("clip.mp4"), b"sample")?;
+        let source = Archive::imported_reader(&cfg)?;
+        let mut clips = Vec::new();
+        source.visit_recordings(&cfg.camera[0], 0.0..1., || true, |c| clips.push(c))?;
+        let clip = &clips[0];
+        assert!(clip.imported_rowid.is_some());
+        source.open_clip(clip)?;
+        db.execute_batch(
+            "ALTER TABLE recordings RENAME TO old;
+             CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time) WITHOUT ROWID;
+             INSERT INTO recordings SELECT * FROM old;",
+        )?;
+        source.recheck_publication(clip)?;
+        let reader = Archive::imported_reader(&cfg)?;
+        reader.open_clip(clip)?;
+        db.execute_batch("UPDATE recordings SET camera='other'")?;
+        assert!(reader.recheck_publication(clip).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incident_view_batches_membership_and_rechecks_after_a_catalog_change() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE originals(camera,path,start_time,end_time);
+             CREATE VIEW recordings AS SELECT * FROM originals;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)
+             INSERT INTO originals SELECT 'other','unused',i,i+1 FROM n;",
+        )?;
+        for i in 0..48 {
+            let file = format!("clip-{i}.mp4");
+            fs::write(dir.path().join(&file), b"sample")?;
+            db.execute("INSERT INTO originals VALUES('gate',?1,?2,?2+1)", (file, i))?;
+        }
+        let mut reader = Archive::imported_reader(&cfg)?;
+        let mut clips = Vec::new();
+        reader.visit_recordings(&cfg.camera[0], 0.0..48., || true, |c| clips.push(c))?;
+        assert_eq!(clips.len(), 48);
+        reader.prepare_export(&clips, || false)?;
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        reader.db.progress_handler(
+            1024,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )?;
+        for clip in &clips {
+            reader.open_clip(clip)?;
+            reader.recheck_publication(clip)?;
+        }
+        let work = ticks.load(Ordering::Relaxed);
+        eprintln!("48 view members required {work} SQLite progress ticks");
+        assert!(work < 180, "Unexpected full scans, {work} progress ticks");
+        db.execute_batch("INSERT INTO originals VALUES('other','unrelated',5,7)")?;
+        reader.recheck_publication(&clips[0])?;
+        db.execute_batch("UPDATE originals SET end_time=1.25 WHERE path='clip-0.mp4'")?;
+        assert!(reader.recheck_publication(&clips[0]).is_err());
         Ok(())
     }
 
