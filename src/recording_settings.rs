@@ -91,15 +91,7 @@ impl Line {
         let initial = cfg.policy(&camera.id);
         let default = cfg.recording_default();
         let custom = cfg.recording.contains_key(&camera.id);
-        let duplicate = cfg
-            .camera
-            .iter()
-            .any(|c| c.id != camera.id && c.name == camera.name);
-        let title = if duplicate {
-            format!("{} · {}", camera.id, camera.name)
-        } else {
-            camera.name.clone()
-        };
+        let title = camera_title(cfg, camera);
         let name = label(&title, "evtitle");
         name.set_xalign(0.);
         name.set_width_chars(14);

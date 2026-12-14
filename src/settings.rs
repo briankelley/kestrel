@@ -171,8 +171,9 @@ fn picker(parent: &gtk::Box, cfg: &Config, selected: usize) -> gtk::ComboBoxText
         a.set_name("Camera");
     }
     for camera in &cfg.camera {
-        choose.append_text(&camera.name);
+        choose.append_text(&camera_title(cfg, camera));
     }
+    choose.connect_changed(|choose| choose.set_tooltip_text(choose.active_text().as_deref()));
     choose.set_active(Some(selected as u32));
     if let Some(cell) = choose
         .cells()
@@ -269,6 +270,7 @@ fn show(
     cfg: Rc<Config>,
     edit: Editor,
     saving: Rc<Cell<bool>>,
+    classifier: Rc<detection::Session>,
 ) {
     if wall.arranging() || wall.editing() {
         return;
@@ -391,7 +393,7 @@ fn show(
             || Route::Setup(Section::Recording),
         );
         capture.add(&line(
-            "In Events or Recordings, open Bookmarks and choose Protect clips from cleanup to keep important footage.",
+            "To keep footage independently of automatic cleanup, use Save a copy in Events or Recordings and choose a folder outside the recording store.",
             "dim",
         ));
         let motion = pages.page("motion", "zones", "Motion zones");
@@ -409,7 +411,8 @@ fn show(
         ));
         let detection = pages.page("objects", "pulse", "Object labels");
         if cfg.store.is_some() && cfg.any_motion() {
-            detection::Panel::new(&detection, cfg.clone(), selected).connect(&detection);
+            detection::Panel::new(&detection, cfg.clone(), selected, classifier)
+                .connect(&detection);
         } else {
             detection.add(&line(
                 "Enable motion recording on a camera to classify events.",
@@ -471,6 +474,7 @@ pub fn control(
 ) -> Button {
     let edit = Rc::new(edit);
     let saving = Rc::new(Cell::new(false));
+    let classifier = Rc::new(detection::Session::default());
     let settings = button("settings", "Settings", "Settings  (Ctrl+,)");
     class(&settings, "preferences");
     settings.set_can_focus(true);
@@ -488,6 +492,7 @@ pub fn control(
                 cfg.clone(),
                 edit.clone(),
                 saving.clone(),
+                classifier.clone(),
             );
         }
     });
