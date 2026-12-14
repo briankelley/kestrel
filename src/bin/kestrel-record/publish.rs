@@ -296,25 +296,32 @@ impl Budget {
         now: f64,
         stop: &AtomicBool,
     ) -> Result<usize> {
-        let previous = self.take(db);
-        let retry = self
-            .interrupted
-            .retry(db, store, |n| yield_expiry(stop, &self.clips, n))?;
-        let resumed = self.removed(db, previous, retry);
-        if self.interrupted.take_restored() {
-            self.invalidate_pins();
+        // A pressure continuation advances only unfinished sweeps. Two
+        // different page lengths must not restart each other indefinitely.
+        if !self.resume_pages || self.interrupted.scanning() {
+            let previous = self.take(db);
+            let retry = self
+                .interrupted
+                .retry(db, store, |n| yield_expiry(stop, &self.clips, n))?;
+            let resumed = self.removed(db, previous, retry);
+            if self.interrupted.take_restored() {
+                self.invalidate_pins();
+            }
+            if resumed != 0 || stop.load(Ordering::Relaxed) {
+                return Ok(resumed);
+            }
         }
-        if resumed != 0 || stop.load(Ordering::Relaxed) {
-            return Ok(resumed);
+        if !self.resume_pages || self.continuous.retrying() {
+            let previous = self.take(db);
+            let retry = self
+                .continuous
+                .retry(db, store, |n| yield_expiry(stop, &self.clips, n))?;
+            let resumed = self.removed(db, previous, retry);
+            if resumed != 0 || stop.load(Ordering::Relaxed) {
+                return Ok(resumed);
+            }
         }
-        let previous = self.take(db);
-        let retry = self
-            .continuous
-            .retry(db, store, |n| yield_expiry(stop, &self.clips, n))?;
-        let resumed = self.removed(db, previous, retry);
-        if resumed != 0 || stop.load(Ordering::Relaxed) {
-            return Ok(resumed);
-        }
+        let resume_pages = std::mem::take(&mut self.resume_pages);
         if cfg.recording.is_empty() {
             // Preserve expiry across cameras removed from older profiles.
             return match cfg.recording_default().retention_hours {
@@ -325,7 +332,6 @@ impl Budget {
         // After an empty pass under pressure, only advance continuous
         // cursors that still have pages. Restarting completed cameras on
         // each turn could keep two uneven scans chasing each other forever.
-        let resume_pages = std::mem::take(&mut self.resume_pages);
         // With overrides, retired camera IDs are held. Never use another
         // camera's shorter cutoff. Stop after one productive batch per tick.
         for cam in &cfg.camera {
@@ -364,7 +370,9 @@ impl Budget {
     }
 
     fn scanning(&self) -> bool {
-        self.continuous.scanning(None)
+        self.interrupted.scanning()
+            || self.continuous.retrying()
+            || self.continuous.scanning(None)
             || self.retention.scanning()
             || self
                 .camera_retention
@@ -678,13 +686,18 @@ fn maintain_batch(
         budget.resume_pages |= budget.scanning();
         return Ok(false);
     }
-    if expired == 0 {
-        // A bounded page can end inside a long held prefix.
-        // Give the desk a turn before continuing under storage pressure.
-        if budget.scanning() {
-            budget.resume_pages = true;
-            return Ok(true);
+    if budget.scanning() {
+        // Empty writer queues do not mean idle muxers. Drain inputs now,
+        // and resume only on a fresh successful measurement above.
+        if !storage.paused.swap(true, Ordering::Release) {
+            eprintln!("{reason} Capture paused while checking further expiry pages.");
         }
+        if expired == 0 {
+            budget.resume_pages = true;
+        }
+        return Ok(true);
+    }
+    if expired == 0 {
         // A protected store must still accept release requests through
         // its only writer. Keep the control loop and mount checks alive
         // while the camera pipelines drain. Resume only on a fresh,
@@ -1750,6 +1763,113 @@ mod tests {
     }
 
     #[test]
+    fn an_upgrade_can_reclaim_a_legacy_motion_claim_before_desk_ddl() -> Result<()> {
+        for partial in ["none", "pins", "bookmarks"] {
+            let (_temp, cfg, store, db) = accounting_store()?;
+            insert(&mut Budget::default(), &db, &cfg, &store, 7)?;
+            let path = store.media.join("motion-segment-7.mp4");
+            if partial != "pins" {
+                db.execute_batch("DROP TABLE kestrel_protected")?;
+            }
+            if partial == "bookmarks" {
+                db.execute_batch(
+                    "CREATE TABLE kestrel_bookmarks(id,camera,title,start_time,end_time,protected);
+                    INSERT INTO kestrel_bookmarks VALUES(1,'gate','Hold',7,8,1);",
+                )?;
+            }
+            db.execute_batch(
+                "UPDATE motion_clips SET state=2 WHERE camera='gate';
+                 INSERT INTO kestrel_motion_expiry SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+                   FROM motion_clips WHERE state=2;
+                 CREATE TABLE filler(bytes);
+                 INSERT INTO filler VALUES(zeroblob(262144));
+                 CREATE TRIGGER reclaim AFTER DELETE ON recordings WHEN old.start_time=7
+                    BEGIN DELETE FROM filler; END;
+                 VACUUM;",
+            )?;
+            let pages: u64 = db.query_one("PRAGMA page_count", [], |r| r.get(0))?;
+            db.execute_batch(&format!("PRAGMA max_page_count={pages}"))?;
+            let result = events::prepare_index(&db, &cfg, &store);
+            assert!(db.is_autocommit());
+            if partial == "none" {
+                result?;
+                assert!(!path.exists());
+                assert!(db.table_exists(Some("main"), "kestrel_bookmarks")?);
+                assert!(!events::Interrupted::unfinished(&db)?);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&path)?, vec![1; 7]);
+                assert!(events::Interrupted::unfinished(&db)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_finishes_uneven_claim_pages_without_restarting_the_shorter_sweep() -> Result<()> {
+        for released in [None, Some("motion"), Some("continuous")] {
+            let (_temp, mut cfg, store, db) = accounting_store()?;
+            cfg.retention_hours = None;
+            cfg.motion_only = false;
+            events::prepare(&db, &cfg, &store, 100)?;
+            db.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16)
+                   INSERT INTO kestrel_motion_expiry SELECT '/former/'||i,'old',0,1,1,1,'bad',2,2 FROM n;
+                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<96)
+                   INSERT INTO kestrel_continuous_clips SELECT '/former/'||i,'old',0,1,1,1,'bad',1,2 FROM n;",
+            )?;
+            let mut budget = Budget::default();
+            let limit = match released {
+                Some("motion") => {
+                    insert(&mut budget, &db, &cfg, &store, 5)?;
+                    db.execute_batch("UPDATE motion_clips SET state=2 WHERE camera='gate';
+                        INSERT INTO kestrel_motion_expiry SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+                            FROM motion_clips WHERE state=2;")?;
+                    54
+                }
+                Some(_) => {
+                    let stage = store.media.join("continuous-garage-1-00000005.part");
+                    std::fs::write(&stage, b"video")?;
+                    continuous::Stage::open(&store, "garage", &stage)?
+                        .publish(&db, &store, 5., 6.)?;
+                    db.execute_batch("UPDATE kestrel_continuous_clips SET state=2")?;
+                    54
+                }
+                None => 49,
+            };
+            let stop = AtomicBool::new(false);
+            let cache = StorageCache {
+                available: Some(RESERVE + 1),
+                ..Default::default()
+            };
+            let mut pages = 0;
+            while maintain_batch(&db, &cfg, &store, limit, &stop, &cache, &mut budget)? {
+                pages += 1;
+                assert!(
+                    pages < 5,
+                    "retry sweep restarted before periodic maintenance"
+                );
+                assert_eq!(cache.pause(), Some(Pause::Archive));
+            }
+            assert_eq!(pages, if released == Some("motion") { 1 } else { 3 });
+            assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
+            assert_eq!(cache.pause().is_some(), released.is_none());
+            if released.is_none() {
+                assert!(maintain_batch(
+                    &db,
+                    &cfg,
+                    &store,
+                    limit,
+                    &stop,
+                    &cache,
+                    &mut budget
+                )?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn full_pin_repair_reclaims_only_unheld_interrupted_work() -> Result<()> {
         let (_temp, cfg, store, db) = accounting_store()?;
         events::prepare(&db, &cfg, &store, 100)?;
@@ -2010,6 +2130,7 @@ mod tests {
         let mut pages = 0;
         while maintain_batch(&db, &cfg, &store, limit, &stop, &storage, &mut budget)? {
             pages += 1;
+            assert_eq!(storage.pause(), Some(Pause::Archive));
             assert!(
                 pages <= 33,
                 "pressure scan failed to yield after the last page"
