@@ -109,6 +109,8 @@ impl ViewSettings {
         if before.alert_hours != now.alert_hours {
             self.alert_hours = now.alert_hours;
         }
+        self.notifications
+            .preserve_changes(before.notifications, now.notifications);
         if before.order != now.order {
             self.order.clone_from(&now.order);
         }
@@ -401,6 +403,40 @@ mod tests {
         assert_eq!(saved.labels, now.labels);
         assert_eq!(saved.order, now.order);
         assert_ne!(saved.balanced, before.balanced);
+
+        let options = |enabled: bool, sound: bool, seconds: u64| {
+            toml::from_str::<Notifications>(&format!(
+                "enabled={enabled}\nsound={sound}\nrepeat_seconds={seconds}"
+            ))
+            .unwrap()
+        };
+        for (current, stored, expected) in [
+            (
+                options(true, false, 60),
+                options(false, true, 300),
+                options(true, true, 300),
+            ),
+            (
+                options(false, true, 60),
+                options(true, false, 300),
+                options(true, true, 300),
+            ),
+            (
+                options(false, false, 900),
+                options(true, true, 30),
+                options(true, true, 900),
+            ),
+            (
+                before.notifications,
+                options(true, true, 30),
+                options(true, true, 30),
+            ),
+        ] {
+            now.notifications = current;
+            saved.notifications = stored;
+            saved.preserve_changes(&before, &now);
+            assert_eq!(saved.notifications, expected);
+        }
     }
 
     #[test]

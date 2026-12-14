@@ -39,6 +39,18 @@ impl Default for Notifications {
 }
 
 impl Notifications {
+    pub(crate) fn preserve_changes(&mut self, before: Self, now: Self) {
+        if before.enabled != now.enabled {
+            self.enabled = now.enabled;
+        }
+        if before.sound != now.sound {
+            self.sound = now.sound;
+        }
+        if before.repeat_seconds != now.repeat_seconds {
+            self.repeat_seconds = now.repeat_seconds;
+        }
+    }
+
     pub(crate) fn unchanged(&self) -> bool {
         *self == Self::default()
     }

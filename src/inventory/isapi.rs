@@ -39,8 +39,15 @@ fn channel(camera: &Camera) -> Option<u16> {
     (id >= 101 && id % 100 > 0 && raw == id.to_string()).then_some(id)
 }
 
+/// A browser link may use HTTP. A survey sends the stream login and
+/// always targets HTTPS, including when the video itself uses RTSP.
+pub fn survey_origin(camera: &Camera) -> Option<String> {
+    channel(camera)?;
+    Some(portal(camera)?.replacen("http://", "https://", 1))
+}
+
 pub fn supported(camera: &Camera) -> bool {
-    portal(camera).is_some() && channel(camera).is_some()
+    survey_origin(camera).is_some()
 }
 
 pub struct Reading {
@@ -50,16 +57,18 @@ pub struct Reading {
     pub state: SaveState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SaveState {
     Partial,
-    Unconfirmed,
+    NotSaved,
+    /// The current readable snapshot, if any. Durability is unknown.
+    Unconfirmed(Option<Survey>),
     Saved,
 }
 
 /// Perform all I/O on a worker. Reuse only the configured stream login.
 pub fn refresh(config: &Path, camera: &Camera, user: &str, password: &str) -> Result<Reading> {
-    let origin = portal(camera).ok_or(INVALID)?;
+    let origin = survey_origin(camera).ok_or(INVALID)?;
     let channel = channel(camera).ok_or(INVALID)?;
     let reading = survey(channel, |path| {
         transport::get(&format!("{origin}ISAPI/{path}"), user, password)
@@ -68,16 +77,28 @@ pub fn refresh(config: &Path, camera: &Camera, user: &str, password: &str) -> Re
         reading,
         &super::state_dir(),
         super::binding(config, camera),
+        super::finish_save,
     ))
 }
 
-fn save_complete(mut reading: Reading, state: &Path, binding: String) -> Reading {
+fn save_complete(
+    mut reading: Reading,
+    state: &Path,
+    binding: String,
+    finish: impl FnOnce(&Path, &std::fs::File) -> anyhow::Result<()>,
+) -> Reading {
     // A partial response can still be inspected, but should never erase
     // a previously saved grid or set of controls.
     if reading.survey.motion.is_some() && !reading.survey.image.is_empty() {
-        reading.state = match super::publish(state, binding, reading.survey.clone()) {
-            Ok(()) => SaveState::Saved,
-            Err(_) => SaveState::Unconfirmed,
+        reading.state = match super::publish(state, binding.clone(), reading.survey.clone(), finish)
+        {
+            Ok(super::Publication::Confirmed) => SaveState::Saved,
+            Err(_) => SaveState::NotSaved,
+            Ok(super::Publication::Unconfirmed(_)) => {
+                // Reopen through the active directory with the same checks as
+                // a fresh panel visit. Never infer persistence from a rename.
+                SaveState::Unconfirmed(super::load_at(state, &binding).ok().flatten())
+            }
         };
     }
     reading

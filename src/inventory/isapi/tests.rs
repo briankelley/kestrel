@@ -24,6 +24,7 @@ fn origin_and_channel_come_from_the_configured_private_stream() {
     let cam = camera("rtsp://172.31.2.3/streaming/channels/101");
     assert!(supported(&cam));
     assert_eq!(portal(&cam).as_deref(), Some("http://172.31.2.3/"));
+    assert_eq!(survey_origin(&cam).as_deref(), Some("https://172.31.2.3/"));
     for host in [
         "example.invalid",
         "192.0.2.1",
@@ -98,9 +99,19 @@ fn partial_readings_and_wrong_channel_replies_stay_off_disk() {
     let dir = tempfile::tempdir().unwrap();
     let mut full = [INFO, STREAM, MOTION, IMAGE].into_iter();
     let full = survey(202, |_| Ok(full.next().map(str::to_owned))).unwrap();
-    let saved = save_complete(full, dir.path(), "fixture".into());
+    let saved = save_complete(
+        full,
+        dir.path(),
+        "fixture".into(),
+        super::super::finish_save,
+    );
     assert_eq!(saved.state, SaveState::Saved);
-    let partial = save_complete(partial, dir.path(), "fixture".into());
+    let partial = save_complete(
+        partial,
+        dir.path(),
+        "fixture".into(),
+        super::super::finish_save,
+    );
     assert_eq!(partial.state, SaveState::Partial);
     let folder = super::super::directory(dir.path(), false).unwrap().unwrap();
     assert_eq!(
@@ -115,6 +126,39 @@ fn partial_readings_and_wrong_channel_replies_stay_off_disk() {
         let mut replies = [INFO.into(), a, MOTION.into(), b].into_iter();
         assert_eq!(survey(202, |_| Ok(replies.next())).err(), Some(MISMATCH));
     }
+}
+
+#[test]
+fn unconfirmed_replace_reloads_the_active_snapshot_without_claiming_durability() {
+    use super::super::{finish_save, load_at};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let reading = |when| {
+        let mut full = [INFO, STREAM, MOTION, IMAGE].into_iter();
+        let mut result = survey(202, |_| Ok(full.next().map(str::to_owned))).unwrap();
+        result.survey.observed_at = when;
+        result
+    };
+    let save = |at| save_complete(reading(at), state, "test".into(), finish_save);
+    let first = save(100);
+    assert_eq!(first.state, SaveState::Saved);
+    assert_eq!(save(99).state, SaveState::NotSaved);
+    assert_eq!(load_at(state, "test").unwrap(), Some(first.survey));
+    let second = save_complete(reading(101), state, "test".into(), |_, _| {
+        anyhow::bail!("Simulated directory sync failure")
+    });
+    let active = load_at(state, "test").unwrap();
+    assert_eq!(active, Some(second.survey));
+    assert_eq!(second.state, SaveState::Unconfirmed(active));
+
+    // A replaced directory can leave the renamed snapshot visible only
+    // through the retired descriptor. The UI must clear its cached copy.
+    let retired = save_complete(reading(102), state, "test".into(), |state, folder| {
+        std::fs::rename(state.join("kestrel/devices"), state.join("retired"))?;
+        finish_save(state, folder)
+    });
+    assert_eq!(retired.state, SaveState::Unconfirmed(None));
+    assert_eq!(load_at(state, "test").unwrap(), None);
 }
 
 #[test]
@@ -174,7 +218,7 @@ fn exchange(responses: Vec<String>) -> (Result<Option<String>>, Vec<String>) {
         }
         requests
     });
-    let reading = transport::get(&url, "fixture", "secret\\\"value");
+    let reading = transport::loopback(&url, "fixture", "secret\\\"value");
     (reading, worker.join().unwrap())
 }
 
@@ -225,9 +269,24 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
 }
 
 #[test]
+fn plaintext_survey_never_connects_or_exposes_a_login() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!(
+        "http://{}/ISAPI/System/deviceInfo",
+        listener.local_addr().unwrap()
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(transport::get(&url, "fixture", "private").is_err());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn unsupported_logins_are_refused_before_process_launch() {
     for (user, pw) in [("u:name", "pw"), ("user", "secret\nnext"), ("user\r", "pw")] {
-        let failure = transport::get("http://127.0.0.1:1/", user, pw).unwrap_err();
+        let failure = transport::get("https://127.0.0.1:1/", user, pw).unwrap_err();
         assert!(failure.contains("format") && !failure.contains("secret"));
     }
 }

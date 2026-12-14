@@ -6,11 +6,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-const FAILED: &str = "Camera did not respond. Check its connection and web service.";
+const FAILED: &str = "Survey failed. Check camera HTTPS and certificate trust, or import a survey.";
 const MAX_XML: usize = 64 * 1024;
 const MAX_OUTPUT: usize = MAX_XML + 4; // newline and three-digit status code
 
 fn settings(url: &str, user: &str, password: &str) -> Result<String> {
+    if url.contains(['"', '\\']) || url.contains(char::is_control) {
+        return Err(super::INVALID);
+    }
     let mut config = format!("url = \"{url}\"\n");
     if !user.is_empty() {
         if user.contains(':')
@@ -29,7 +32,21 @@ fn settings(url: &str, user: &str, password: &str) -> Result<String> {
 }
 
 pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String>> {
-    let config = settings(url, user, password)?;
+    if !url.starts_with("https://") {
+        return Err("Camera surveys require verified HTTPS.");
+    }
+    request(settings(url, user, password)?, "=https")
+}
+
+// Exercise the Digest challenge with a local HTTP fixture and no real login.
+// The installed survey client accepts only HTTPS.
+#[cfg(test)]
+pub(super) fn loopback(url: &str, user: &str, password: &str) -> Result<Option<String>> {
+    assert!(url.starts_with("http://127.0.0.1:"));
+    request(settings(url, user, password)?, "=http")
+}
+
+fn request(config: String, protocol: &str) -> Result<Option<String>> {
     let mut curl = Command::new("/usr/bin/curl")
         .env_clear()
         .args([
@@ -40,7 +57,7 @@ pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String
             "--noproxy",
             "*",
             "--proto",
-            "=http,https",
+            protocol,
             "--connect-timeout",
             "2",
             "--max-time",
