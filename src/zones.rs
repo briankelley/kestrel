@@ -27,6 +27,7 @@ const MAX_BYTES: u64 = 64 * 1024;
 const MAX_PAIR_BYTES: u64 = 2 * MAX_BYTES + 16 * 1024;
 pub const MAX_WINDOWS: usize = 8;
 pub const MAX_CUSTOM: usize = 32;
+pub const MAX_HOLD_MS: u16 = 10_000;
 const MAX_PROFILE_BYTES: u64 = MAX_PAIR_BYTES + MAX_WINDOWS as u64 * (MAX_BYTES + 16 * 1024);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +88,7 @@ impl Settings {
             "Choose a sensitivity from 1 to 100"
         );
         ensure!(
-            self.filters.minimum_ms <= 10_000,
+            self.filters.minimum_ms <= MAX_HOLD_MS,
             "Choose a motion duration of up to 10 seconds"
         );
         ensure!(

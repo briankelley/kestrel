@@ -851,11 +851,16 @@ impl Editor {
                         }
                         editor.refresh();
                     }
-                    Err(_) => {
+                    Err(error) => {
                         editor.refresh();
                         let d = editor.draft.borrow();
+                        let message = if error.is::<zones::ProfileTooLarge>() {
+                            "Motion profile too large. Reduce the number of zones or rules before saving."
+                        } else {
+                            "Could not save zones. Check the settings directory."
+                        };
                         editor.feedback.set_text(&save_feedback(
-                            "Could not save zones. Check the settings directory.",
+                            message,
                             d.outcome,
                             d.sync_pending,
                         ));
@@ -870,8 +875,13 @@ impl Editor {
 
     pub fn set_aspect(&self, aspect: Option<f64>) {
         if self.aspect.replace(aspect) != aspect {
-            self.draft.borrow_mut().drag = None;
-            self.refresh();
+            if self.draft.borrow_mut().drag.take().is_some() {
+                self.refresh();
+            } else if !self.busy() {
+                // A picture change does not change the selected rule or Watch.
+                // Reloading its spin buttons would discard uncommitted text.
+                self.refresh_picture(&self.draft.borrow());
+            }
         }
         if self.test.poll() {
             self.update_test();
@@ -1030,10 +1040,14 @@ impl Editor {
         self.period.update(&d);
         self.weekly.update(&d);
         self.filters.update(&d);
-        let coverage = self.update_summary(&d.settings);
         self.update_undo();
         self.clear
             .set_sensitive(d.drag.is_none() && !zones.is_empty());
+        self.refresh_picture(&d);
+    }
+
+    fn refresh_picture(&self, d: &Draft) {
+        let coverage = self.update_summary(&d.settings);
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
         } else if self.aspect.get().is_none() && d.needs_image() {
@@ -1174,6 +1188,39 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn oversized_downgrade_explains_what_to_reduce() -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+        gtk::init().unwrap();
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let mut profile = zones::Profile::default();
+        profile.day.zones = vec![rect((0., 0.), (0.5, 1.), false); 1200];
+        profile.day.filters.minimum_ms = 100;
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &profile)?,
+            SaveOutcome::Saved
+        );
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.filters.minimum_ms = 0;
+        let editor = Editor::new(false, true);
+        editor.begin("Test", draft, Some(1.));
+        editor.commit(|| ());
+        let start = Instant::now();
+        while editor.busy() && start.elapsed() < Duration::from_secs(5) {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let feedback = editor.feedback.text();
+        assert!(
+            feedback.contains("too large") && feedback.contains("zones"),
+            "{feedback}"
+        );
+        assert_eq!(zones::load_profile(&path)?, profile);
+        Ok(())
+    }
 
     #[test]
     fn losing_video_cannot_hide_an_uncertain_save() {
