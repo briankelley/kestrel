@@ -1,5 +1,5 @@
 //! Camera-local motion settings. Coordinates refer to the full, unzoomed frame.
-use crate::model::Camera;
+use crate::{hours, model::Camera};
 use anyhow::{ensure, Context, Result};
 use nix::{fcntl::OFlag, unistd::Uid};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use std::{
 pub const WIDTH: usize = 160;
 pub const HEIGHT: usize = 90;
 const FORMAT: &str = "kestrel-motion-zones-v1";
+const SCHEDULED_FORMAT: &str = "kestrel-motion-zones-v2";
 const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,11 +124,71 @@ pub fn camera_path(config: &Path, cam: &Camera) -> PathBuf {
     settings_path(config, &format!("{}-{}", cam.id, &digest[..32]))
 }
 
+/// A camera has one all-day rule until the operator explicitly adds a
+/// night rule. Save the pair together so two editors cannot mix revisions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub day: Settings,
+    pub night: Option<Night>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Night {
+    #[serde(with = "hours::clock")]
+    pub start: u16,
+    #[serde(with = "hours::clock")]
+    pub end: u16,
+    pub settings: Settings,
+}
+
+impl Night {
+    pub fn includes(&self, minute: u16) -> bool {
+        hours::includes(self.start, self.end, minute)
+    }
+}
+
+impl Profile {
+    pub fn validate(&self) -> Result<()> {
+        self.day.validate()?;
+        if let Some(night) = &self.night {
+            ensure!(
+                night.start < hours::DAY && night.end < hours::DAY && night.start != night.end,
+                "Choose distinct night start and end times"
+            );
+            night.settings.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn at(&self, minute: u16) -> &Settings {
+        self.night
+            .as_ref()
+            .filter(|n| n.includes(minute))
+            .map_or(&self.day, |n| &n.settings)
+    }
+
+    fn format(&self) -> &'static str {
+        if self.night.is_some() {
+            SCHEDULED_FORMAT
+        } else {
+            FORMAT
+        }
+    }
+}
+
+impl From<Settings> for Profile {
+    fn from(day: Settings) -> Self {
+        Self { day, night: None }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     format: String,
     settings: Settings,
+    night: Option<Night>,
 }
 
 // Pin the directory throughout a save, including creation of the temporary file.
@@ -171,7 +232,7 @@ fn pinned(dir: &File, path: &Path) -> Result<PathBuf> {
     )
 }
 
-fn read(path: &Path) -> Result<Option<Settings>> {
+fn read(path: &Path) -> Result<Option<Profile>> {
     let result = File::options()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -194,16 +255,33 @@ fn read(path: &Path) -> Result<Option<Settings>> {
     // Never include an excerpt of unknown file contents in diagnostics.
     let doc: Document =
         toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid motion settings file"))?;
-    ensure!(doc.format == FORMAT, "Unknown motion settings format");
-    doc.settings.validate()?;
-    Ok(Some(doc.settings))
+    let profile = Profile {
+        day: doc.settings,
+        night: doc.night,
+    };
+    ensure!(
+        doc.format == profile.format(),
+        "Unknown motion settings format"
+    );
+    profile.validate()?;
+    Ok(Some(profile))
 }
 
-pub fn load(path: &Path) -> Result<Settings> {
+pub fn load_profile(path: &Path) -> Result<Profile> {
     let Some(dir) = directory(path, false)? else {
-        return Ok(Settings::default());
+        return Ok(Profile::default());
     };
     Ok(read(&pinned(&dir, path)?)?.unwrap_or_default())
+}
+
+/// Single-rule clients must not mistake a schedule for an all-day rule.
+pub fn load(path: &Path) -> Result<Settings> {
+    let profile = load_profile(path)?;
+    ensure!(
+        profile.night.is_none(),
+        "Open the day and night rules in the desktop viewer"
+    );
+    Ok(profile.day)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,19 +295,28 @@ pub enum SaveOutcome {
 }
 
 pub fn save_checked(path: &Path, original: &Settings, settings: &Settings) -> Result<SaveOutcome> {
+    save_profile_checked(path, &original.clone().into(), &settings.clone().into())
+}
+
+pub fn save_profile_checked(
+    path: &Path,
+    original: &Profile,
+    settings: &Profile,
+) -> Result<SaveOutcome> {
     save_with_sync(path, original, settings, File::sync_all)
 }
 
 fn save_with_sync(
     path: &Path,
-    original: &Settings,
-    settings: &Settings,
+    original: &Profile,
+    settings: &Profile,
     mut sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
     settings.validate()?;
     let text = toml::to_string(&Document {
-        format: FORMAT.to_owned(),
-        settings: settings.clone(),
+        format: settings.format().to_owned(),
+        settings: settings.day.clone(),
+        night: settings.night.clone(),
     })?;
     ensure!(
         text.len() as u64 <= MAX_BYTES,
@@ -256,7 +343,7 @@ fn save_with_sync(
             .is_some_and(|m| (m.dev(), m.ino()) == (identity.dev(), identity.ino()))
     };
     let current = read(&target)?;
-    if current.as_ref().unwrap_or(&Settings::default()) != original || !still_active() {
+    if current.as_ref().unwrap_or(&Profile::default()) != original || !still_active() {
         return Ok(SaveOutcome::Conflict);
     }
     if current.is_some() {
@@ -288,6 +375,116 @@ fn save_with_sync(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn pair() -> Profile {
+        Profile {
+            day: Settings::default(),
+            night: Some(Night {
+                start: 18 * 60 + 30,
+                end: 6 * 60,
+                settings: Settings {
+                    sensitivity: 80,
+                    zones: vec![strip(0.5, 0.5, false)],
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn local_boundaries_are_start_inclusive_and_end_exclusive() {
+        let mut profile = pair();
+        for (minute, expected) in [
+            (0, 80),
+            (359, 80),
+            (360, 50),
+            (1109, 50),
+            (1110, 80),
+            (1439, 80),
+        ] {
+            assert_eq!(profile.at(minute).sensitivity, expected);
+        }
+        let rule = profile.night.as_mut().unwrap();
+        rule.start = 60;
+        rule.end = 90;
+        assert!(!rule.includes(59));
+        assert!(rule.includes(60));
+        assert!(!rule.includes(90));
+    }
+
+    #[test]
+    fn schedules_save_and_conflict_as_a_unit_and_leave_single_rule_files_compatible() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let original = Settings::default();
+        save(&path, &original)?;
+        let single = fs::read_to_string(&path)?;
+        assert!(single.contains(FORMAT) && !single.contains("night"));
+        let base = load_profile(&path)?;
+        let profile = pair();
+        assert_eq!(
+            save_profile_checked(&path, &base, &profile)?,
+            SaveOutcome::Saved
+        );
+        assert_eq!(load_profile(&path)?, profile);
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("18:30") && text.contains("06:00"));
+        assert!(load(&path).is_err());
+        assert_eq!(
+            save_checked(&path, &original, &original)?,
+            SaveOutcome::Conflict
+        );
+        let mut changed = profile.clone();
+        changed.night.as_mut().unwrap().settings.sensitivity = 10;
+        assert_eq!(
+            save_profile_checked(&path, &profile, &changed)?,
+            SaveOutcome::Saved
+        );
+        assert_eq!(
+            save_profile_checked(&path, &profile, &base)?,
+            SaveOutcome::Conflict
+        );
+        assert_eq!(load_profile(&path)?, changed);
+        assert_eq!(
+            save_profile_checked(&path, &changed, &base)?,
+            SaveOutcome::Saved
+        );
+        assert_eq!(fs::read_to_string(&path)?, single);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_schedules_cannot_replace_either_rule() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let profile = pair();
+        let base = Profile::default();
+        assert_eq!(
+            save_profile_checked(&path, &base, &profile)?,
+            SaveOutcome::Saved
+        );
+        let valid = fs::read_to_string(&path)?;
+        for bad in [
+            valid.replace("18:30", "24:15"),
+            valid.replace("18:30", "06:00"),
+            valid.replace(SCHEDULED_FORMAT, FORMAT),
+            valid.replace("18:30", "private-value"),
+        ] {
+            fs::write(&path, &bad)?;
+            assert!(!load_profile(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("private-value"));
+            assert!(save_profile_checked(&path, &profile, &base).is_err());
+            assert_eq!(fs::read_to_string(&path)?, bad);
+        }
+        fs::write(&path, &valid)?;
+        let mut invalid = pair();
+        invalid.night.as_mut().unwrap().settings.sensitivity = 0;
+        assert!(save_profile_checked(&path, &profile, &invalid).is_err());
+        assert_eq!(load_profile(&path)?, profile);
+        Ok(())
+    }
 
     fn save(path: &Path, settings: &Settings) -> Result<()> {
         let original = load(path)?;
@@ -484,21 +681,26 @@ mod tests {
         let parent = tmp.path().metadata()?.ino();
         for original in [&base, &changed] {
             let mut calls = 0;
-            let outcome = save_with_sync(&path, original, &changed, |dir| {
-                calls += 1;
-                if dir.metadata()?.ino() == parent {
-                    Err(io::Error::other("parent sync failed"))
-                } else {
-                    Ok(())
-                }
-            })?;
+            let outcome = save_with_sync(
+                &path,
+                &original.clone().into(),
+                &changed.clone().into(),
+                |dir| {
+                    calls += 1;
+                    if dir.metadata()?.ino() == parent {
+                        Err(io::Error::other("parent sync failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
             assert_eq!(calls, 2);
             assert_eq!(outcome, SaveOutcome::VisibleNotSynced);
             assert_eq!(load(&path)?, changed);
         }
         let folder = path.parent().unwrap();
         let moved = tmp.path().join("old");
-        let outcome = save_with_sync(&path, &changed, &base, |_| {
+        let outcome = save_with_sync(&path, &changed.clone().into(), &base.clone().into(), |_| {
             if !moved.exists() {
                 fs::rename(folder, &moved)?;
                 fs::create_dir(folder)?;
@@ -556,7 +758,7 @@ mod tests {
             sensitivity: 90,
             ..base.clone()
         };
-        let outcome = save_with_sync(&path, &base, &changed, |_| {
+        let outcome = save_with_sync(&path, &base.clone().into(), &changed.clone().into(), |_| {
             Err(io::Error::other("synthetic sync failure"))
         })?;
         assert_eq!(outcome, SaveOutcome::VisibleNotSynced);

@@ -3,22 +3,8 @@ use crate::widgets::*;
 use gtk::{gdk, prelude::*, ComboBoxText, Entry, Label};
 use std::cell::Cell;
 
-const DAY: u16 = 24 * 60;
+use kestrel_wall::hours::{includes, minute, time, DAY};
 const INITIAL: AlertHours = AlertHours(Some((22 * 60, 7 * 60)));
-
-fn time(minute: u16) -> String {
-    format!("{:02}:{:02}", minute / 60, minute % 60)
-}
-
-fn minute(text: &str) -> Option<u16> {
-    let (hh, mm) = text.split_once(':')?;
-    if hh.len() != 2 || mm.len() != 2 || !hh.bytes().chain(mm.bytes()).all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let h = hh.parse::<u16>().ok()?;
-    let m = mm.parse::<u16>().ok()?;
-    (h < 24 && m < 60).then_some(h * 60 + m)
-}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(from = "toml::Value", into = "String")]
@@ -37,8 +23,7 @@ impl AlertHours {
     fn includes(self, minute: u16) -> bool {
         match self.0 {
             None => true,
-            Some((a, b)) if a < b => (a..b).contains(&minute),
-            Some((a, b)) => minute >= a || minute < b,
+            Some((a, b)) => includes(a, b, minute),
         }
     }
 
