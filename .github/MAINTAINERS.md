@@ -4,13 +4,21 @@ Use a trusted copy of the review tool outside the pull request checkout. It quer
 
 Run `python3 -I tools/review.py OWNER/REPO NUMBER` to check a revision. The tool checks the exact base and head, check providers, workflows, review threads and approvals. It rejects stale branches, incomplete comparisons and changes over 100 files. A successful CodeRabbit check can still contain findings. Resolve those before merging. A passing result cannot establish that an implementation is safe.
 
-An outside contribution needs the owner's approval on the current revision and active protection on GitHub. Allow only Rust or CSS under src and tests, Markdown under docs and the top-level README. Handle build, dependency, workflow and other sensitive changes in a separate maintainer PR. Treat changes proposed by automation as outside contributions too.
+An outside contribution needs the owner's approval on the current revision and active protection on GitHub. Allow only Rust or CSS under src and tests, Markdown under docs and the top-level README. Handle build, dependency, workflow and other sensitive changes in a separate maintainer PR. Treat dependency bots, other outside automation and mixed-origin work as outside contributions too.
 
 This tool is read-only. It requires the trusted policy result on the exact base and head for every author. Follow the [independent verification steps](QUALITY.md) from a trusted installation, review the security assessment and check the revision again before using GitHub to squash and merge. A human maintainer makes that decision for all outside contributions. For work produced directly for the owner, follow the explicit delegation limits in the [review guide](QUALITY.md).
 
 ## Sensitive changes
 
-GitHub shares a commit status across all PRs with the same head. The server applies the same path policy to every author, branch and fork. A change touching a sensitive path, including either side of a rename, needs explicit authorization from the personal repository owner. This applies to owner-authored PRs too. The local helper still rejects outside contributions that touch those paths.
+The server checks both sides of renames. Sensitive paths require a personal owner decision or a signed report for work produced directly for the owner. A matching login or branch alone grants nothing. The local review tool always rejects outside changes to sensitive paths.
+
+### Delegated workstation verification
+
+The private controller accepts only locally registered owner revisions from this repository. It verifies provenance, the full diff, tests, hosted checks, review findings and independent scans before signing a digest of the evidence. Its Ed25519 key stays off GitHub. The trusted workflow verifies the signed report in the PR description against a pinned public key. The signature covers the repository and owner IDs, PR number, branch, base, head and evidence digest. A change to any of them requires fresh verification. The report grants no PR approval and cannot override an owner decision. If the status history could hide a withdrawal, the workflow fails closed.
+
+GitHub shares a commit status across PRs with the same head. Never infer permission to merge a particular PR from that status. The private controller checks the registration and report for that specific PR again before merging. Forks, bots, ambiguous provenance and any outside contribution still require a human decision. Rotate or remove the pinned key through independent owner review if control of the workstation changes.
+
+### Personal authorization
 
 Review the full comparison against current main first. Only the owner should run the following command, from a trusted shell, with the two full hashes they reviewed. Never give the owner's token to a workflow or a PR checkout.
 
@@ -25,6 +33,8 @@ gh api -X POST "repos/OWNER/REPO/statuses/$head" \
 Rerun **Trusted change policy** on that exact revision. The workflow verifies the latest authorization status, its creator's numeric ID and both hashes. It rechecks the open PR, current main and the authorization's status ID before reporting success. Replacing a decision during a run requires a fresh run. Authorization covers every PR for this exact comparison. A new base or head needs fresh authorization. If the status has fallen outside the most recent 100 statuses, repeat the review and authorization. Organization repositories need a different owner policy.
 
 ### Withdrawing authorization
+
+Removing the signed report alone cannot revoke a previous signature. Use an explicit denial to withdraw either form of authorization.
 
 1. Hold merges and dismiss existing approvals on all PRs sharing this head. Post the owner status above with `state=failure` and the same two hashes.
 2. Rerun **Trusted change policy** for the current comparison. Posting an owner status does not itself trigger the workflow or replace its previous result. [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) queues policy runs by head SHA, including runs on other PRs. An in-flight run can finish before the withdrawal rerun starts.
