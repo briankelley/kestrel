@@ -266,10 +266,41 @@ impl Closed {
         stamp: Option<Duration>,
         frame_ns: u64,
     ) -> Result<Self> {
-        let stage = continuous::Stage::open(store, camera, path)?;
-        let movie = stage
-            .duration()
-            .context("Cannot read a closed recording fragment. Check storage.")?;
+        let inspected = continuous::Stage::open(store, camera, path).and_then(|stage| {
+            let movie = stage.duration()?;
+            Ok((stage, movie))
+        });
+        Self::from_read(store, camera, fragment, stamp, frame_ns, inspected)
+    }
+
+    fn from_read(
+        store: &Store,
+        camera: &str,
+        fragment: Fragment,
+        stamp: Option<Duration>,
+        frame_ns: u64,
+        inspected: Result<(continuous::Stage, Option<Duration>)>,
+    ) -> Result<Self> {
+        let (stage, movie) = match inspected {
+            Ok(pair) => pair,
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::UnexpectedEof
+                    ) || e.raw_os_error() == Some(nix::libc::EIO)
+                }) =>
+            {
+                // A read failure is not an absent duration. Preserve the
+                // original without guessing its timing. Drain this camera
+                // only if the shared directory and writer lock still match.
+                // Receipt, sync and catalog failures remain fatal.
+                store.check_directory()?;
+                eprintln!("{camera}: cannot read a closed continuous fragment ({error}). Preserving the unindexed file. Check the recording disk.");
+                return Ok(Self { receipt: None });
+            }
+            Err(error) => return Err(error),
+        };
         let receipt = if let Some((_, wall, length)) = fragment.span(stamp, movie, frame_ns) {
             Some(Box::new(continuous::handoff::Receipt::persist(
                 stage,
@@ -1493,6 +1524,61 @@ mod tests {
             (1., 9.)
         );
         assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"queued");
+        Ok(())
+    }
+
+    #[test]
+    fn closed_fragment_read_failure_is_local_for_live_and_deferred_inputs() -> Result<()> {
+        use continuous::handoff::{Deferred, Handoffs};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp, _cfg, store, db) = accounting_store()?;
+        let part = store.media.join("continuous-b-1-00000000.part");
+        std::fs::write(&part, b"unreadable")?;
+        let fragment = || Fragment {
+            timing: Some((Duration::ZERO, 10.)),
+            opened: Instant::now(),
+        };
+        let stamp = Some(Duration::from_secs(1));
+        let failed_read = || {
+            Closed::from_read(
+                &store,
+                "b",
+                fragment(),
+                stamp,
+                0,
+                Err(std::io::Error::from_raw_os_error(nix::libc::EIO).into()),
+            )
+        };
+        let mut budget = Budget::default();
+        let closed = failed_read()?;
+        assert_eq!(
+            closed.finalize("b", &db, &store, &mut budget)?,
+            Finalized::Untimed
+        );
+        if !nix::unistd::Uid::effective().is_root() {
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o200))?;
+            let closed = Closed::prepare(&store, "b", &part, fragment(), stamp, 0);
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
+            assert!(closed?.receipt.is_none());
+        }
+
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        let mut deferred = Deferred::new(Arc::new(Handoffs::default()), Some(failed_read()?));
+        assert!(!deferred.flush(&output, "b")?);
+        assert!(deferred.flush(&output, "b")?);
+        assert!(jobs.try_recv().is_err());
+        release.send(())?;
+        output.finish()?;
+        index_continuous(&db, &store, &mut budget, 12)?;
+        continuous::recover(&db, &store)?;
+        assert_eq!(indexed_bytes(&db)?, 62);
+        assert_eq!(std::fs::read(&part)?, b"unreadable");
+        assert!(!part.with_extension("mp4").exists());
+
+        std::fs::rename(&store.root, temp.path().join("detached"))?;
+        assert!(failed_read().is_err());
         Ok(())
     }
 

@@ -111,6 +111,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn check_directory(&self) -> Result<fs::Metadata> {
+        self.check_legacy_lock()?;
+        self.location.check_directory()
+    }
+
     pub fn check_mount(&self, cfg: &Config) -> Result<fs::Metadata> {
         self.check_legacy_lock()?;
         self.location.check_mount(cfg)
@@ -136,8 +141,7 @@ impl Store {
     // A SQLite writer lock excludes competing transactions, not an external
     // rename of the database or its directory. Recheck at destructive steps.
     pub fn check_catalog(&self, db: &Connection) -> Result<()> {
-        self.check_legacy_lock()?;
-        let parent = self.location.check_directory()?;
+        let parent = self.check_directory()?;
         let index = self.media.join("index.db").symlink_metadata()?;
         ensure!(
             index.is_file() && index.nlink() == 1 && index.dev() == parent.dev(),
@@ -161,8 +165,7 @@ impl Store {
     }
 
     pub fn open_index(&self) -> Result<Connection> {
-        self.check_legacy_lock()?;
-        let parent = self.location.check_directory()?;
+        let parent = self.check_directory()?;
         let index = self.media.join("index.db");
         // SQLite canonicalizes /proc/self/fd paths. Create an empty index only
         // through the pinned directory and never grant SQLite CREATE itself.
@@ -198,8 +201,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         let verify = || {
-            self.check_legacy_lock()?;
-            self.location.check_directory()?;
+            self.check_directory()?;
             self.check_index(&db, &expected)
         };
         verify()?;
