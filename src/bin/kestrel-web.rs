@@ -330,6 +330,7 @@ async fn authenticate(
         )
     });
     let headers = app.origin.session(req.headers(), clip)?;
+    let terminal = app.access.terminal_grant();
     let (profile, catalog) = tokio::task::spawn_blocking(move || {
         let (profile, catalog) = app.access.user(&headers)?;
         app.location.check()?;
@@ -339,7 +340,28 @@ async fn authenticate(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     req.extensions_mut().insert(profile);
     req.extensions_mut().insert(catalog);
-    Ok(next.run(req).await)
+    let response = next.run(req).await;
+    match terminal {
+        Some(grant) => terminal_response(grant, response),
+        None => Ok(response),
+    }
+}
+
+fn terminal_response(grant: access::TerminalGrant, response: Response) -> WebResult<Response> {
+    use futures_util::StreamExt;
+    // A preview can wait on the next frame, and a response body may not
+    // be polled until long after the handler returns. Check at both points.
+    if !grant.current() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(response.map(|body| {
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            if !grant.current() {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            chunk.map_err(io::Error::other)
+        }))
+    }))
 }
 
 async fn login(
@@ -908,6 +930,9 @@ async fn main() -> Result<()> {
             }
             // The process owns no recorder and has no durable account to remove.
             // Stop serving even if a browser keeps an old download open.
+            if let Some(app) = terminal.upgrade() {
+                app.access.stop_terminal();
+            }
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 std::process::exit(0);

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
 };
 use subtle::ConstantTimeEq;
@@ -219,6 +219,25 @@ impl TerminalStart {
 
 const PAIR_WINDOW: Duration = Duration::from_secs(300);
 
+// A terminal can redeem exactly one key and never replaces the session.
+// Pending requests and slow readers must not keep that session alive.
+#[derive(Clone)]
+pub(crate) struct TerminalGrant {
+    started: TerminalStart,
+    active: Weak<Mutex<Active>>,
+}
+
+impl TerminalGrant {
+    pub(crate) fn current(&self) -> bool {
+        self.started.elapsed() < TTL
+            && self.active.upgrade().is_some_and(|active| {
+                active
+                    .lock()
+                    .is_ok_and(|state| state.paired && !state.sessions.is_empty())
+            })
+    }
+}
+
 fn confirm(dir: &Path, active: &Mutex<Active>, profile: &Profile) -> Result<bool, StatusCode> {
     if accounts::current(dir, profile)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -305,6 +324,26 @@ impl Access {
         }
     }
 
+    pub fn terminal_grant(&self) -> Option<TerminalGrant> {
+        match self.source {
+            Source::Terminal { started } => Some(TerminalGrant {
+                started,
+                active: Arc::downgrade(&self.active),
+            }),
+            Source::Saved(_) => None,
+        }
+    }
+
+    pub fn stop_terminal(&self) {
+        if matches!(self.source, Source::Terminal { .. }) {
+            if let Ok(mut state) = self.lock() {
+                // Stop redemption too, including a login in flight at EOF.
+                state.paired = true;
+                state.sessions.clear();
+            }
+        }
+    }
+
     fn current(&self, profile: &Profile) -> Result<bool, StatusCode> {
         match &self.source {
             Source::Saved(saved) => confirm(&saved.dir, &self.active, profile),
@@ -347,7 +386,9 @@ impl Access {
     }
 
     pub fn download(&self, profile: &Profile) -> Result<Lease, StatusCode> {
-        self.media(profile, true)
+        let mut lease = self.media(profile, true)?;
+        lease.terminal = self.terminal_grant();
+        Ok(lease)
     }
 
     pub fn login(&self, input: Credentials) -> Result<String, StatusCode> {
@@ -531,16 +572,83 @@ camera = [
         assert!(access.login(credentials("other", &key)).is_err());
         let first = sign_in(&access, "away", &key);
         let account = access.user(&first).unwrap().0;
+        let grant = access.terminal_grant().unwrap();
+        assert!(grant.current());
         assert_eq!(account.live, ["a"]);
         assert_eq!(account.events, ["b"]);
         assert!(account.zones.is_empty());
         assert!(!access.terminal_done());
         assert!(access.login(credentials("away", &key)).is_err());
         access.logout(&first);
+        assert!(!grant.current());
         assert!(access.terminal_done());
         assert!(access.login(credentials("away", &key)).is_err());
         assert!(access.user(&first).is_err());
         assert!(before == accounts::list(&cfg, &dir)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_retirement_drops_late_previews_and_download_chunks() -> Result<()> {
+        use axum::{body::to_bytes, response::IntoResponse};
+        use futures_util::StreamExt;
+        use std::io;
+
+        struct Paused {
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+        impl io::Read for Paused {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.entered.take().unwrap().send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                out.fill(1);
+                Ok(out.len())
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        let (access, key) = Access::terminal(&cfg, "a", "b")?;
+        let cookie = sign_in(&access, "away", &key);
+        let profile = access.user(&cookie).unwrap().0;
+        let grant = access.terminal_grant().unwrap();
+        let preview = || {
+            (
+                [(header::CONTENT_TYPE, "image/jpeg")],
+                b"private frame".as_slice(),
+            )
+                .into_response()
+        };
+        let pending = crate::terminal_response(grant.clone(), preview()).unwrap();
+        let lease = || access.download(&profile).unwrap();
+        let mut partial =
+            crate::media::download_body(io::repeat(1), 180_000, lease()).into_data_stream();
+        assert_eq!(partial.next().await.unwrap()?.len(), 64 * 1024);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, block) = mpsc::channel();
+        let body = crate::media::download_body(
+            Paused {
+                entered: Some(entered),
+                release: block,
+            },
+            128,
+            lease(),
+        );
+        let client = tokio::spawn(to_bytes(body, 128));
+        tokio::time::timeout(Duration::from_secs(3), started).await??;
+        access.stop_terminal();
+        release.send(())?;
+        assert!(client.await?.is_err());
+        assert!(partial.next().await.unwrap().is_err());
+        assert!(to_bytes(pending.into_body(), 128).await.is_err());
+        assert_eq!(
+            crate::terminal_response(grant, preview()).unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (stopped, key) = Access::terminal(&cfg, "a", "")?;
+        stopped.stop_terminal();
+        assert!(stopped.login(credentials("away", &key)).is_err());
         Ok(())
     }
 
@@ -557,6 +665,7 @@ camera = [
             },
         };
         assert!(access.terminal_done());
+        assert!(!access.terminal_grant().unwrap().current());
         assert!(matches!(
             access.user(&cookie),
             Err(StatusCode::UNAUTHORIZED)
