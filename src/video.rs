@@ -1133,6 +1133,7 @@ mod tests {
                     })),
                     viewport_revision: 0,
                     square_pixels: false,
+                    clip_codec: None,
                     clip: Some(file),
                     playback_slot: Some(slot),
                     trim: None,

@@ -189,11 +189,14 @@ fn open_at(
 // Retention may retire a clip between discovery and this final open.
 // Only an unfiltered first visit may advance across a gap. Reuse the
 // bounded window so cancellation and the original scan budget still apply.
-fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, File)> {
-    clips
-        .iter()
-        .enumerate()
-        .find_map(|(index, clip)| archive.open_clip(clip).ok().map(|file| (index, 0., file)))
+fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, PlaybackFile)> {
+    clips.iter().enumerate().find_map(|(index, clip)| {
+        archive
+            .open_clip(clip)
+            .and_then(PlaybackFile::inspect)
+            .ok()
+            .map(|file| (index, 0., file))
+    })
 }
 
 impl Selection {
@@ -225,7 +228,11 @@ impl Selection {
                     if candidate.start - clip.start <= offset {
                         return None;
                     }
-                    archive.open_clip(candidate).ok().map(|file| (i, 0., file))
+                    archive
+                        .open_clip(candidate)
+                        .and_then(PlaybackFile::inspect)
+                        .ok()
+                        .map(|file| (i, 0., file))
                 })
             })
             .ok_or_else(|| anyhow::anyhow!("No verified clip at this time"))?;
@@ -453,7 +460,7 @@ mod tests {
         assert!(open_at(&archive, &clips, (0, 0.)).is_none());
         let (index, offset, file) = open_initial(&archive, &clips).unwrap();
         assert_eq!((index, offset), (1, 0.));
-        assert_eq!(std::io::read_to_string(file)?, "second");
+        assert_eq!(std::io::read_to_string(file.file())?, "second");
         Ok(())
     }
 
