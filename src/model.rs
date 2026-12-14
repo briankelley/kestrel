@@ -403,9 +403,9 @@ pub struct Archive {
     directory: File,
     identity: ArchiveIdentity,
     motion_listing: bool,
-    // Current group containing the saved native clip, resolved in the
-    // same SQLite snapshot as the event list for this browser page.
-    native_resume: Option<f64>,
+    // Only a still-published edge authorizes the exact native tuple cutoff.
+    // Check it in the same SQLite snapshot as the browser's event list.
+    native_edge_present: bool,
     playback_cache: PlaybackCache,
     canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
@@ -621,7 +621,7 @@ impl Archive {
                 catalog: (info.dev(), info.ino()),
             },
             motion_listing: native,
-            native_resume: None,
+            native_edge_present: false,
             stream: None,
             events: Vec::new(),
             overview: Overview::default(),
@@ -904,27 +904,17 @@ impl Archive {
                 } else {
                     "motion_events".to_owned()
                 };
-                if edge.is_some() {
-                    // An older member may expire, shifting the group's start.
-                    // Locate the saved recording in the same authorized stream
-                    // before applying the event cutoff. A removed edge falls
-                    // back to the original start, never an unrelated group.
-                    format!("WITH grouped AS {source}, boundary AS (
-                       SELECT COALESCE((SELECT start_time FROM grouped
-                          WHERE start_time<=?5 AND end_time>=?6 AND EXISTS (
-                             SELECT 1 FROM recordings r
-                             JOIN motion_clips m USING(camera,path,start_time,end_time)
-                             JOIN motion_origins o ON o.path=m.path
-                             WHERE r.camera=?2 AND o.source=?3 AND r.path=?7
-                               AND r.start_time=?5 AND r.end_time=?6 AND m.state=1)
-                          LIMIT 1),?4) AS pivot)
-                       SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time,pivot
-                       FROM grouped CROSS JOIN boundary {filter} {window}
-                       ORDER BY start_time {direction} {cap}")
+                let check = if edge.is_some() {
+                    ",EXISTS (SELECT 1 FROM recordings r
+                         JOIN motion_clips m USING(camera,path,start_time,end_time)
+                         JOIN motion_origins o ON o.path=m.path
+                         WHERE r.camera=?2 AND o.source=?3 AND r.path=?6
+                           AND r.start_time=?4 AND r.end_time=?5 AND m.state=1)"
                 } else {
-                    format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time
+                    ""
+                };
+                format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time{check}
                      FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
-                }
             }
             Listing::Footage => {
                 let scope = if camera.is_some() { "AND camera=:camera" } else { "" };
@@ -982,11 +972,12 @@ impl Archive {
                 }
             }
             if let Some(key) = page.boundary() {
-                args.push(&key.start);
                 if let Some((start, end, path)) = edge {
                     args.push(start);
                     args.push(end);
                     args.push(path);
+                } else {
+                    args.push(&key.start);
                 }
                 if imported {
                     args.push(&key.id);
@@ -1047,7 +1038,7 @@ impl Archive {
                             .then(|| base.join(key).join(format!("{id}.webp")))
                     });
                     if edge.is_some() && archive.events.is_empty() {
-                        archive.native_resume = Some(r.get(6)?);
+                        archive.native_edge_present = r.get(6)?;
                     }
                     archive.events.push(Event {
                         id: id.map(str::to_owned),
