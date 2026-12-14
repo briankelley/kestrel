@@ -90,7 +90,7 @@ pub fn convert(
         "h265" => "h265",
         _ => bail!("Unsupported clip codec"),
     };
-    let codec = mp4::video_codec(input)?.unwrap_or(fallback);
+    let codec = mp4::playback_codec(input).unwrap_or(fallback);
     let hardware_decode = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some();
     // Some distributions ship the legacy NVENC plugin alongside its CUDA
     // successor. Newer drivers may reject all the legacy preset identifiers.
