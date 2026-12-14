@@ -104,10 +104,29 @@ async fn start(child: &gio::Subprocess, stamp: [u8; 32]) -> Option<Vec<u8>> {
     if error.is_some() || n != stamp.len() {
         return None;
     }
-    gio::DataInputStream::new(&child.stdout_pipe()?)
-        .read_line_future(glib::Priority::DEFAULT)
-        .await
-        .ok()
+    response(&child.stdout_pipe()?).await
+}
+
+const READY: &[u8] = b"Kestrel web companion on http://127.0.0.1:8976/";
+
+async fn response(stream: &gio::InputStream) -> Option<Vec<u8>> {
+    let limit = READY.len() + 1;
+    let mut line = Vec::with_capacity(limit);
+    while line.len() < limit {
+        let bytes = stream
+            .read_bytes_future(limit - line.len(), glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        if let Some(end) = bytes.iter().position(|&c| c == b'\n') {
+            line.extend_from_slice(&bytes[..end]);
+            return Some(line);
+        }
+        line.extend_from_slice(&bytes);
+    }
+    None
 }
 
 impl Sharing {
@@ -204,7 +223,7 @@ impl Sharing {
             let result =
                 glib::future_with_timeout(Duration::from_secs(8), start(&child, stamp)).await;
             let problem = match result.as_ref().ok().and_then(|s| s.as_deref()) {
-                Some(b"Kestrel web companion on http://127.0.0.1:8976/") => {
+                Some(READY) => {
                     if let Some(panel) = weak.upgrade() {
                         panel.web_state(State::Running, "http://127.0.0.1:8976/");
                     }
@@ -227,5 +246,27 @@ impl Sharing {
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_requires_a_delimiter_within_the_response_limit() {
+        let context = glib::MainContext::new();
+        let read = |bytes: &[u8]| {
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(bytes));
+            let result = context.block_on(response(stream.upcast_ref()));
+            assert!(stream.tell() <= (READY.len() + 1) as i64);
+            result
+        };
+        assert_eq!(read(&[READY, b"\n"].concat()).as_deref(), Some(READY));
+        assert_eq!(read(b"PORT_BUSY\n").unwrap(), b"PORT_BUSY");
+        assert_eq!(read(b"PROFILE_CHANGED\n").unwrap(), b"PROFILE_CHANGED");
+        assert_eq!(read(READY), None);
+        assert_eq!(read(&vec![b'x'; 65536]), None);
+        assert_eq!(read(&[READY, b"X\n"].concat()), None);
     }
 }
