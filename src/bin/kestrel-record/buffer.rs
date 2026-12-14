@@ -44,6 +44,18 @@ impl Reservation {
         reserve: u64,
         open: impl FnOnce() -> Result<File>,
     ) -> Result<bool> {
+        self.admit_with(bytes, reserve, open, |file, offset, len| {
+            fallocate(file, FallocateFlags::FALLOC_FL_KEEP_SIZE, offset, len)
+        })
+    }
+
+    fn admit_with(
+        &mut self,
+        bytes: u64,
+        reserve: u64,
+        open: impl FnOnce() -> Result<File>,
+        allocate: impl Fn(&File, i64, i64) -> nix::Result<()>,
+    ) -> Result<bool> {
         // mp4mux writes sequentially and seeks back to patch headers. Charging
         // even rewrites is conservative and does not alter the logical EOF.
         let end = self
@@ -71,12 +83,11 @@ impl Reservation {
                 if available.saturating_sub(reserve) < step {
                     return Ok(false);
                 }
-                fallocate(
-                    &file,
-                    FallocateFlags::FALLOC_FL_KEEP_SIZE,
-                    self.allocated.try_into()?,
-                    step.try_into()?,
-                )?;
+                match allocate(&file, self.allocated.try_into()?, step.try_into()?) {
+                    // Another tmpfs user can win after the free-space probe.
+                    Err(nix::errno::Errno::ENOSPC) => return Ok(false),
+                    result => result?,
+                }
                 self.allocated += step;
             }
         }
@@ -295,6 +306,19 @@ mod tests {
         drop(file);
         assert!(held_by_writer.metadata()?.blocks() * 512 >= 2 * QUANTUM);
         assert_eq!(held_by_writer.metadata()?.len(), QUANTUM + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tmpfs_can_fill_between_the_space_check_and_allocation() -> Result<()> {
+        let mut claim = Reservation::default();
+        let file = tempfile::tempfile_in("/dev/shm")?;
+        let mut try_reserve =
+            |error| claim.admit_with(1, 0, || Ok(file.try_clone()?), |_, _, _| Err(error));
+        assert!(try_reserve(nix::errno::Errno::EIO).is_err());
+        assert!(!try_reserve(nix::errno::Errno::ENOSPC)?);
+        assert_eq!((claim.sent, claim.allocated), (0, 0));
+        assert!(claim.admit(1, 0, || Ok(file))?);
         Ok(())
     }
 
