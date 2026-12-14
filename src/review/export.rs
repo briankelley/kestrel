@@ -72,7 +72,41 @@ impl std::ops::Deref for Bundle {
 }
 
 impl Bundle {
-    pub(super) fn verified(&self) -> bool {
+    pub(super) async fn verify_location(&self, slow: impl FnOnce()) -> Result<()> {
+        let check = self.clone();
+        Self::check_location(
+            std::time::Duration::from_secs(4),
+            move || check.verified(),
+            slow,
+        )
+        .await
+    }
+
+    async fn check_location(
+        timeout: std::time::Duration,
+        verify: impl FnOnce() -> bool + Send + 'static,
+        slow: impl FnOnce(),
+    ) -> Result<()> {
+        use std::time::Instant;
+        const TIMEOUT: &str = "Folder check timed out. Try checking the location again.";
+        let deadline = Instant::now() + timeout;
+        let mut task = gtk::gio::spawn_blocking(move || (verify(), Instant::now()));
+        match glib::future_with_timeout(timeout, &mut task).await {
+            // GTK can see both futures ready when it resumes processing.
+            Ok(Ok((_, completed))) if completed >= deadline => Err(TIMEOUT),
+            Ok(Ok((true, _))) => Ok(()),
+            Ok(_) => Err("Could not verify the saved folder. Check the destination."),
+            Err(_) => {
+                // Report the timeout now, keeping the button occupied until
+                // the filesystem returns. Never use a late result.
+                slow();
+                let _ = task.await;
+                Err(TIMEOUT)
+            }
+        }
+    }
+
+    fn verified(&self) -> bool {
         open_folder(&self.path).is_ok_and(|folder| same(&folder, &self.pin))
     }
     #[cfg(test)]
@@ -1729,6 +1763,53 @@ mod tests {
             );
         }
         assert!(VolumePath::resolve(mounts, b"12", Path::new("/unrelated")).is_err());
+    }
+
+    #[test]
+    fn late_folder_success_stays_a_timeout_after_the_worker_finishes() {
+        use std::sync::mpsc;
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let (release, waiting) = mpsc::channel();
+                    let late = Bundle::check_location(
+                        Duration::from_millis(30),
+                        move || waiting.recv_timeout(Duration::from_secs(3)).is_ok(),
+                        || release.send(()).unwrap(),
+                    )
+                    .await;
+                    let invalid =
+                        Bundle::check_location(Duration::from_secs(3), || false, || {}).await;
+                    assert!(late.unwrap_err().contains("timed out"));
+                    assert!(invalid.unwrap_err().contains("Could not verify"));
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_late_folder_reply_is_rejected_when_gtk_dispatches_both_together() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let task = context.spawn_local(Bundle::check_location(
+                    Duration::from_millis(30),
+                    || {
+                        thread::sleep(Duration::from_millis(60));
+                        true
+                    },
+                    || {},
+                ));
+                context.iteration(false);
+                thread::sleep(Duration::from_millis(100));
+                assert!(context
+                    .block_on(task)
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("timed out"));
+            })
+            .unwrap();
     }
 
     #[test]
