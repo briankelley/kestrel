@@ -747,14 +747,15 @@ fn main() -> anyhow::Result<()> {
     heartbeat.remove();
     // The cleanup dialog can dispatch GTK events long after the wall
     // closes. End any browser session before waiting for the disk.
-    if let Some(panel) = local_web {
-        panel.stop_web();
-    }
+    let web_shutdown = local_web.and_then(|panel| panel.stop_web());
     window.hide();
     review.leave();
     library.leave();
     wall.stop();
     copies.shutdown();
+    if web_shutdown.is_some_and(|stop| !stop.wait()) {
+        eprintln!("Could not confirm the local web companion stopped.");
+    }
     Ok(())
 }
 
@@ -768,6 +769,7 @@ mod tests {
     fn desktop_save_recovery() {
         // GTK requires both cases to use the same initialization thread.
         gtk::init().unwrap();
+        sharing::check_refresh();
         settings::check_login_retry();
         setup::check_stalled_exit();
         let (release, stall) = std::sync::mpsc::channel();
