@@ -28,7 +28,7 @@ pub const BUSY: &str =
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
 const CONFIG: &str = "Camera setup changed or unavailable. Reopen Kestrel to use the latest setup.";
 const UNCONFIRMED: &str =
-    "Could not verify every change. Reload and check the camera before trying again.";
+    "The camera may have changed. Reload and check its settings before trying again.";
 pub(super) const UNSUPPORTED: &str = "This camera did not report editable controls for this page.";
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -276,26 +276,33 @@ impl Target {
         if self.fingerprint()? != page.fingerprint {
             return Err(CHANGED);
         }
-        transport::put(
+        let uncertain = match transport::put(
             &url,
             &self.user,
             &self.password,
             &body,
             page.revision.as_deref(),
             self.mode,
-        )
-        .map_err(|error| {
-            if error == transport::STALE {
-                CHANGED
-            } else {
-                UNCONFIRMED
-            }
-        })?;
+        ) {
+            Ok(()) => false,
+            // A lost reply can lead curl to resend a completed PUT. The
+            // first write may have changed the revision before the 412.
+            // Recheck the same device, never issue another PUT here.
+            Err(transport::STALE | transport::FAILED) => true,
+            Err(_) => return Err(UNCONFIRMED),
+        };
         let after = self.reported(page.section).map_err(|_| UNCONFIRMED)?;
         if page.fingerprint != after.fingerprint {
             return Err(UNCONFIRMED);
         }
-        let readback = page.readback(draft, &after)?;
+        let readback = if uncertain {
+            Confirmation {
+                status: Readback::Unconfirmed,
+                timing_warning: after.timing_warning(),
+            }
+        } else {
+            page.readback(draft, &after)?
+        };
         Ok((after, readback))
     }
 }
@@ -306,8 +313,10 @@ pub enum Readback {
     Verified,
     Adjusted,
     GridChanged,
-    /// Unsafe timing needs immediate recovery, even if the requested
-    /// settings did not take effect. Present the camera's actual values.
+    /// Current settings were read back but the write was not acknowledged.
+    Unconfirmed,
+    /// Keep the effective recorder timing visible even if an edited
+    /// setting did not take effect.
     Mismatch,
 }
 
@@ -511,7 +520,7 @@ impl Page {
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
                 if old.current() != new {
-                    if after.timing.is_err() {
+                    if timing_warning.is_some() {
                         return Ok(Confirmation {
                             status: Readback::Mismatch,
                             timing_warning,

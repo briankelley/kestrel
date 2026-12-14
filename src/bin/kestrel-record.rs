@@ -650,20 +650,16 @@ impl Capture {
                                 // clips, retaining refused saves for normal retry.
                                 motion.flush(output.motion()?, cam, true)?;
                             }
-                            if motion.full()? {
-                                motion.discard_closed(&path)?;
-                            } else {
-                                motion.push(
-                                    start,
-                                    length,
-                                    motion::Segment {
-                                        path,
-                                        start: wall,
-                                        end: wall + length.as_secs_f64(),
-                                        triggers: None,
-                                    },
-                                )?;
-                            }
+                            motion.push(
+                                start,
+                                length,
+                                motion::Segment {
+                                    path,
+                                    start: wall,
+                                    end: wall + length.as_secs_f64(),
+                                    triggers: None,
+                                },
+                            )?;
                             if full && self.drain_until.is_none() {
                                 eprintln!("{}: motion analysis backlog, reconnecting", cam.id);
                                 self.detector_stalled = true;
@@ -959,10 +955,11 @@ fn main() -> Result<()> {
         .parse()?;
     let limit = limit_gib.checked_mul(GIB).context("Invalid limit")?;
     ensure!(limit > 0, "Use a positive limit");
-    let store = Arc::new(Store::open(&cfg, false)?);
+    let (store, lock) = Store::open_profile(&cfg, &path)?;
     // Capture and publication can finish independently. The last writer
     // out of the store releases the capture lease and both archive locks.
-    let lock = Arc::new(store.lock_profile(&path)?);
+    let store = Arc::new(store);
+    let lock = Arc::new(lock);
     store.verify(&cfg)?;
     let db = store.open_index()?;
     gst::init()?;

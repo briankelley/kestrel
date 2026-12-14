@@ -22,7 +22,7 @@ Green cells mark the area the camera watches. Wait for the live preview, choose 
 
 A preview requires an available stream connection. If the camera refuses another connection, close an unused viewer and choose **Reload**. Drawing stays disabled without a live picture. Some firmware uses regions or proprietary layouts that cannot be edited as a grid.
 
-If the camera reports a grid but withholds editing, the controls show a read-only map of the watched cells. You can inspect the layout even without a live picture.
+If the camera reports a grid but withholds editing or the live picture is unavailable, a read-only map shows the last layout reported by the camera. Unsaved edits stay separate. If the picture changes shape or disappears during a drag, wait for the live grid and draw the rectangle again.
 
 ## Apply and verify
 
@@ -34,7 +34,7 @@ Kestrel checks the serial number just before sending the page and includes an HT
 
 Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. Kestrel can verify a value even if the camera no longer offers it for editing. For example, a camera may report H265 after you select H.265.
 
-**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. Kestrel does not roll back camera changes. After a timeout or a failed verification, choose **Reload** and check the values before trying again.
+**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. On a stale or missing reply Kestrel tries to read the same camera again. A refreshed page shows what the camera now reports, and the save stays unconfirmed. Check those settings and any recording warning before trying again. If the page is unavailable, choose **Reload**. Kestrel does not roll back camera changes.
 
 **Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
 

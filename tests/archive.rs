@@ -40,6 +40,70 @@ fn fixture() -> (TempDir, Config) {
 }
 
 #[test]
+fn offline_alias_remap_keeps_imported_playback_beneath_the_pinned_directory() -> anyhow::Result<()>
+{
+    use std::process::Command;
+    let (dir, mut cfg) = fixture();
+    let root = cfg.recordings.as_ref().unwrap();
+    let alias = dir.path().join("old");
+    symlink(root, &alias)?;
+    let outside = dir.path().join("outside.mp4");
+    fs::write(&outside, b"outside")?;
+    symlink(&outside, root.join("escape.mp4"))?;
+    let source = cfg.archive_db.as_ref().unwrap();
+    let db = Connection::open(source)?;
+    db.execute_batch("DELETE FROM recordings")?;
+    for name in ["second.mp4", "escape.mp4", "../outside.mp4"] {
+        db.execute(
+            "INSERT INTO recordings VALUES('gate', ?1, 10, 20)",
+            [alias.join(name).to_str().unwrap()],
+        )?;
+    }
+    drop(db);
+    let original = dir.path().join("original.db");
+    let refreshed = dir.path().join("refreshed.db");
+    let import = |src: &Path, dest: &Path| {
+        let mut command = Command::new("python3");
+        command.arg("tools/import-frigate.py").arg(src).arg(dest);
+        command
+    };
+    assert!(import(source, &original).status()?.success());
+    cfg.archive_db = Some(original.clone());
+    let cam = &cfg.camera[0];
+    assert!(Archive::imported_reader(&cfg)?
+        .clips(cam, 10, 20)?
+        .is_empty());
+    let wrong_alias = import(&original, &refreshed)
+        .arg("--recordings")
+        .arg(root)
+        .arg("--alias")
+        .arg(dir.path())
+        .output()?;
+    assert!(!wrong_alias.status.success() && !refreshed.exists());
+    assert!(import(&original, &refreshed)
+        .arg("--recordings")
+        .arg(root)
+        .arg("--alias")
+        .arg(&alias)
+        .status()?
+        .success());
+    cfg.archive_db = Some(refreshed);
+    fs::remove_file(&alias)?;
+    symlink(dir.path(), &alias)?;
+    let archive = Archive::imported_reader(&cfg)?;
+    let clips = archive.clips(cam, 10, 20)?;
+    assert_eq!(clips.len(), 1);
+    assert_eq!(
+        std::io::read_to_string(archive.open_clip(&clips[0])?)?,
+        "second"
+    );
+    fs::remove_file(root.join("second.mp4"))?;
+    symlink(outside, root.join("second.mp4"))?;
+    assert!(archive.clips(cam, 10, 20)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn event_uses_overlapping_clips_and_resolves_thumbnail() {
     let (_temp, cfg) = fixture();
     let a = Archive::open(&cfg).unwrap();
@@ -553,6 +617,7 @@ fn legacy_inline_ordinals_cross_ties_with_different_end_times() -> anyhow::Resul
         id: Some("x".into()),
         row,
         details: None,
+        clip: None,
     };
     let list = |page| Archive::camera_event_page(&cfg, false, 0, 50, &page);
     let older = list(EventPage::Older(inline(Some(2))))?;

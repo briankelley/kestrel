@@ -24,12 +24,39 @@ use tokio::sync::Semaphore;
 const MAX_USERS: usize = 64;
 const MAX_BYTES: usize = 64 * 1024;
 
-/// Publication or removal already happened in either case. In particular,
+/// Publication or removal already happened in every case. In particular,
 /// a directory sync failure is not grounds to retry or delete a new key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Change {
     Durable,
     VisibleNotSynced,
+    CleanupPending,
+    CleanupAndSyncPending,
+}
+
+impl Change {
+    pub fn sync_failed(self) -> bool {
+        matches!(self, Self::VisibleNotSynced | Self::CleanupAndSyncPending)
+    }
+
+    pub fn cleanup_pending(self) -> bool {
+        matches!(self, Self::CleanupPending | Self::CleanupAndSyncPending)
+    }
+}
+
+fn finish_change(
+    locked: DirectoryLock,
+    clean: bool,
+    sync: impl FnOnce() -> std::io::Result<()>,
+) -> Change {
+    // The selected revision and its displaced file are settled. A stalled
+    // sync must not keep another account from being revoked.
+    drop(locked);
+    match (clean, sync()) {
+        (true, result) => outcome(result),
+        (false, Ok(())) => Change::CleanupPending,
+        (false, Err(_)) => Change::CleanupAndSyncPending,
+    }
 }
 
 fn outcome(sync: std::io::Result<()>) -> Change {
@@ -586,13 +613,9 @@ pub fn update_checked_if_current(
         let clean =
             selected.matches(&displaced).unwrap_or(false) && fs::remove_file(&displaced).is_ok();
         published = grant.published(&file, &body);
-        let change = outcome(profiles.sync_all().and(recovery.sync_all()));
-        drop(locked);
-        Ok(if clean {
-            change
-        } else {
-            Change::VisibleNotSynced
-        })
+        Ok(finish_change(locked, clean, || {
+            profiles.sync_all().and(recovery.sync_all())
+        }))
     })?;
     Ok((change, published))
 }
@@ -1055,13 +1078,9 @@ fn remove(
     }
     active()?;
     verify_directory(dir, &profiles)?;
+    let pin = profiles.try_clone()?;
     let clean = selected.retire(&path)?;
-    let change = outcome(profiles.sync_all());
-    Ok(if clean {
-        change
-    } else {
-        Change::VisibleNotSynced
-    })
+    Ok(finish_change(profiles, clean, || pin.sync_all()))
 }
 
 /// The CLI can revoke a named profile without a readable camera config.
@@ -1567,6 +1586,33 @@ camera = [
             assert!(ready);
             Ok(())
         })
+    }
+
+    #[test]
+    fn final_account_sync_is_unlocked_and_reports_cleanup_separately() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("access");
+        let pin = prepare_sidecar(&path)?;
+        for clean in [false, true] {
+            for durable in [false, true] {
+                let lock = lock_current(&path, &pin)?;
+                let sync_pin = lock.try_clone()?;
+                let change = finish_change(lock, clean, || {
+                    let other = File::open(&path)?;
+                    other
+                        .try_lock()
+                        .expect("revocation must be able to proceed during sync");
+                    if durable {
+                        sync_pin.sync_all()
+                    } else {
+                        Err(std::io::Error::other("sync"))
+                    }
+                });
+                assert_eq!(change.sync_failed(), !durable);
+                assert_eq!(change.cleanup_pending(), !clean);
+            }
+        }
+        Ok(())
     }
 
     #[test]

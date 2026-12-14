@@ -224,12 +224,19 @@ static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 pub(super) fn isolated<T: Send + 'static>(
     active: &dyn Fn() -> bool,
     run: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let slot = DECODERS.try_acquire().context("Replay decoders busy")?;
-    super::super::isolated("replay-decoder", slot, active, run)
+) -> Result<Option<T>> {
+    let Ok(slot) = DECODERS.try_acquire() else {
+        return Ok(None);
+    };
+    super::super::isolated("replay-decoder", slot, active, run).map(Some)
 }
 
-pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> Result<Vec<Frame>> {
+pub(super) fn analyze_indexed(
+    file: &File,
+    cam: &Camera,
+    indexed: f64,
+    active: &dyn Fn() -> bool,
+) -> Result<Vec<Frame>> {
     let started = Instant::now();
     let check = || -> Result<()> {
         ensure!(active(), "Clip analysis cancelled");
@@ -248,10 +255,14 @@ pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> R
         "Invalid clip size"
     );
     let source = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let length = mp4::duration(file)?.context("Missing MP4 duration")?;
+    // Fragmented movies may leave the movie-header duration at zero.
+    // The index is a fallback, never permission to exceed the frame, time
+    // or memory limits. Storage errors must still stop replay.
+    let movie = mp4::duration(file)?;
+    let length = movie.map_or(indexed, |d| d.as_secs_f64());
     ensure!(
-        length <= Duration::from_secs(MAX_SECONDS),
-        "Clip exceeds 30 seconds"
+        length > 0. && length <= MAX_SECONDS as f64,
+        "Invalid duration or clip exceeds 30 seconds"
     );
     // The camera may have changed its encoder since this clip was recorded.
     let codec = mp4::video_codec(file)?.unwrap_or(fallback);
@@ -321,7 +332,14 @@ pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> R
                 message.type_() == gst::MessageType::Eos,
                 "Cannot decode clip"
             );
-            return std::mem::take(&mut *state()?).finish(length.as_secs_f64());
+            let batch = std::mem::take(&mut *state()?);
+            if movie.is_none() {
+                ensure!(
+                    batch.end <= MAX_SECONDS as f64 + 0.02,
+                    "Clip exceeds 30 seconds"
+                );
+            }
+            return batch.finish(length);
         }
     })();
     let stopped = pipeline.set_state(gst::State::Null);
@@ -388,7 +406,8 @@ mod tests {
             blocked.push(release);
         }
         let busy = super::super::settings(&|| true, |_| Ok(None));
-        let result = super::super::replay_result(Ok(Some((vec![], "test".into(), busy))));
+        use super::super::{replay_result, Decoded, DECODER_BUSY};
+        let result = replay_result(Ok(Some(Decoded::Ready(vec![], "test".into(), busy))));
         assert_eq!(result.err(), Some(super::super::BUSY));
         assert_ne!(
             super::super::replay_result(Ok(None)).err(),
@@ -398,7 +417,7 @@ mod tests {
             super::super::replay_result(Err(glib::FutureWithTimeoutError)).err(),
             Some(super::super::BUSY)
         );
-        assert_eq!(isolated(&|| true, |_| Ok(18))?, 18);
+        assert_eq!(isolated(&|| true, |_| Ok(18))?, Some(18));
         for release in blocked {
             release.send(())?;
         }
@@ -417,15 +436,29 @@ mod tests {
             assert!(result.is_err());
             stalled.push((release, finished));
             if stalled.len() == 1 {
-                assert_eq!(isolated(&|| true, |_| Ok(17))?, 17);
+                assert_eq!(isolated(&|| true, |_| Ok(17))?, Some(17));
             }
         }
-        assert!(isolated(&|| true, |_| Ok(0)).is_err());
+        assert_eq!(isolated(&|| true, |_| Ok(0))?, None);
+        assert_eq!(
+            replay_result(Ok(Some(Decoded::Busy))).err(),
+            Some(DECODER_BUSY)
+        );
+        assert_ne!(replay_result(Ok(None)).err(), Some(DECODER_BUSY));
+        assert_ne!(
+            replay_result(Err(glib::FutureWithTimeoutError)).err(),
+            Some(DECODER_BUSY)
+        );
         for (release, finished) in stalled {
             release.send(())?;
             assert!(!finished.recv_timeout(Duration::from_secs(2))?);
         }
         Ok(())
+    }
+
+    // Non-fragmented fixtures must also work without an indexed fallback.
+    fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> Result<Vec<Frame>> {
+        analyze_indexed(file, cam, 0., active)
     }
 
     fn camera(codec: &str) -> Camera {
@@ -443,6 +476,17 @@ mod tests {
     }
 
     fn fixture_rate(codec: &str, pattern: &str, count: u32, fps: u32, period: u32) -> Result<File> {
+        fixture_mux(codec, pattern, count, fps, period, "mp4mux")
+    }
+
+    fn fixture_mux(
+        codec: &str,
+        pattern: &str,
+        count: u32,
+        fps: u32,
+        period: u32,
+        mux: &str,
+    ) -> Result<File> {
         gst::init()?;
         let file = tempfile::tempfile_in("/dev/shm")?;
         let encoder = if codec == "h264" {
@@ -454,7 +498,7 @@ mod tests {
             "videotestsrc num-buffers={count} pattern={pattern} ! \
              video/x-raw,width=320,height=240,framerate={fps}/{period},pixel-aspect-ratio=4/3,format=I420 ! \
              {encoder} tune=zerolatency speed-preset=ultrafast key-int-max=6 ! \
-             {codec}parse ! mp4mux ! filesink name=fixture"
+             {codec}parse ! {mux} ! filesink name=fixture"
         ))?
         .downcast::<gst::Pipeline>()
         .unwrap();
@@ -634,6 +678,26 @@ mod tests {
         assert_eq!(analyze(&input, &cam, &|| true)?.len(), 15);
         input.set_len(input.metadata()?.len() / 2)?;
         assert!(analyze(&input, &cam, &|| true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_replay_uses_the_index_when_the_movie_clock_is_zero() -> Result<()> {
+        let input = fixture_mux(
+            "h264",
+            "ball",
+            18,
+            6,
+            1,
+            "mp4mux fragment-duration=1000 streamable=true",
+        )?;
+        assert!(mp4::duration(&input)?.is_none());
+        let cam = camera("h264");
+        let frames = analyze_indexed(&input, &cam, 3., &|| true)?;
+        assert_eq!(frames.len(), 9);
+        for invalid in [0., f64::NAN, 4., 31.] {
+            assert!(analyze_indexed(&input, &cam, invalid, &|| true).is_err());
+        }
         Ok(())
     }
 

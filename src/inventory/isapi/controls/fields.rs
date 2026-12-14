@@ -61,6 +61,8 @@ impl Field {
         match text {
             "true" | "open" => "On".into(),
             "false" | "close" => "Off".into(),
+            "1" if self.key == "enabled" => "On".into(),
+            "0" if self.key == "enabled" => "Off".into(),
             _ if self.key == WIDTH => text.replace('x', " × "),
             _ if self.key == FPS => integer(text)
                 .map(|n| format!("{} fps", f64::from(n) / 100.))
@@ -232,7 +234,11 @@ const VIDEO: &[Spec] = &[
     (GOP, "Keyframe interval", Level(1, 4096)),
 ];
 const MOTION: &[Spec] = &[
-    ("enabled", "Motion detection", SWITCH),
+    (
+        "enabled",
+        "Motion detection",
+        Choice(&["true", "false", "0", "1"]),
+    ),
     (
         "MotionDetectionLayout/sensitivityLevel",
         "Sensitivity",

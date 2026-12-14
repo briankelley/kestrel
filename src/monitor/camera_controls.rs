@@ -402,6 +402,21 @@ impl Panel {
         }
     }
 
+    // The streaming thread can invalidate the painted geometry between
+    // timer ticks. Never start or commit a gesture against a stale overlay.
+    fn grid_ready(&self) -> bool {
+        if self.busy.get() {
+            self.mask.cancel_drag();
+            return false;
+        }
+        let aspect = self.feed.try_borrow_mut().ok().and_then(|mut feed| {
+            let feed = feed.as_mut()?;
+            feed.check();
+            feed.editing_aspect()
+        });
+        self.mask.accept_preview(aspect)
+    }
+
     fn tick(&self) {
         let mut feed = self.feed.borrow_mut();
         let Some(feed) = feed.as_mut() else { return };
@@ -438,16 +453,11 @@ impl Panel {
             ));
         }
         if self.section.get() == Section::Motion {
-            if self.mask.grid.borrow().is_some() {
+            if let Some(grid) = page.reported_grid() {
                 self.form
                     .add(&gtk::Separator::new(gtk::Orientation::Horizontal));
                 self.form.add(&self.mask.tools);
-            } else if let Some(grid) = page.reported_grid() {
-                self.form.add(&copy(
-                    "Reported grid · read only. Green cells are watched.",
-                    "dim",
-                ));
-                self.form.add(&mask::reported(grid));
+                self.form.add(&self.mask.reported(grid));
             } else {
                 self.form.add(&copy(
                     "This camera did not report a supported motion grid.",
@@ -746,6 +756,8 @@ impl Panel {
                             .is_ok_and(Target::legacy_http);
                         let codec = codec && panel.encoding.get() == Encoding::Restart;
                         let text = match (readback.status, codec) {
+                            (Readback::Unconfirmed, true) => "The camera may have changed. Check the refreshed encoding and Camera setup before restarting the viewer and recorder.",
+                            (Readback::Unconfirmed, false) => "The save is unconfirmed. The camera may have changed. Check these refreshed settings before trying again.",
                             (Readback::Mismatch, _) => "The requested values did not match. Check the reported settings.",
                             (Readback::Verified | Readback::Adjusted, true) if legacy => "HTTP reported the new encoding. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Verified, false) if legacy => "HTTP readback matches. Camera identity is unverified.",

@@ -38,6 +38,37 @@ pub(super) fn limit_query_work(db: &mut rusqlite::Connection, end: Instant) -> R
     Ok(())
 }
 
+/// A private index boundary, never decoded from a browser request.
+#[derive(Clone)]
+pub struct ClipKey {
+    start: f64,
+    end: f64,
+    path: String,
+}
+
+impl ClipKey {
+    fn from_clip(clip: &Clip) -> Result<Self> {
+        let path = clip
+            .journal
+            .as_ref()
+            .map(|(key, _)| &key.path)
+            .or_else(|| clip.indexed.as_ref().map(|(_, _, path)| path))
+            .ok_or_else(|| anyhow::anyhow!("Missing recording identity"))?;
+        Ok(Self {
+            start: clip.start,
+            end: clip.end,
+            path: path.clone(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Timeline {
+    pub clips: Vec<(usize, Clip)>,
+    pub previous: Option<ClipKey>,
+    pub next: Option<ClipKey>,
+}
+
 /// Sort on the actual start, not the whole-second label shown in the UI.
 /// Native motion groups have unique starts within one camera source.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -51,6 +82,8 @@ pub struct EventKey {
     pub details: Option<(f64, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row: Option<i64>,
+    #[serde(skip)]
+    pub clip: Option<ClipKey>,
 }
 
 impl From<&Event> for EventKey {
@@ -60,6 +93,7 @@ impl From<&Event> for EventKey {
             id: event.id.clone(),
             details: Some((event.exact_end, event.label.clone())),
             row: event.row,
+            clip: None,
         }
     }
 }
@@ -69,6 +103,7 @@ impl From<Moment> for EventKey {
         Self {
             start: at.0,
             row: None,
+            clip: None,
             id: None,
             details: None,
         }
@@ -127,9 +162,9 @@ impl EventPage {
             }
             Self::Older(key) | Self::Newer(key) => {
                 let (op, direction) = if matches!(self, Self::Newer(_)) {
-                    (">", "ASC")
+                    (if key.clip.is_some() { ">=" } else { ">" }, "ASC")
                 } else {
-                    ("<", "DESC")
+                    (if key.clip.is_some() { "<=" } else { "<" }, "DESC")
                 };
                 // Match SQLite's NULL-first ascending order for imported IDs.
                 let predicate = if imported && key.details.is_some() {
@@ -169,6 +204,7 @@ enum PageDetail<'a> {
     Ordinary,
     Marked,
     Follow(&'a Clip),
+    Timeline(&'a EventPage),
 }
 
 impl Archive {
@@ -258,6 +294,7 @@ impl Archive {
         active: impl Fn() -> bool,
     ) -> Result<Vec<(usize, Clip)>> {
         self.read_page(cam, camera, at, limit, active, PageDetail::Ordinary)
+            .map(|page| page.clips)
     }
 
     /// Opt in only when listing one authorized stream's published events.
@@ -275,6 +312,7 @@ impl Archive {
             "Scoped motion archive required"
         );
         self.read_page(cam, camera, at, limit, active, PageDetail::Marked)
+            .map(|page| page.clips)
     }
 
     /// Reopen the original comparison in this page's archive, then rank it
@@ -307,6 +345,25 @@ impl Archive {
             active,
             PageDetail::Follow(target),
         )
+        .map(|page| page.clips)
+    }
+
+    /// Browse in index order, continuing a split event before advancing
+    /// to the next event. Native listings must remain stream-scoped.
+    pub fn timeline_clips(
+        &self,
+        cam: &Camera,
+        camera: usize,
+        page: &EventPage,
+        limit: usize,
+        active: impl Fn() -> bool,
+    ) -> Result<Timeline> {
+        ensure!(
+            !self.identity.native || (self.stream.is_some() && self.motion_listing),
+            "Scoped motion archive required"
+        );
+        ensure!(page.moment().is_none(), "Untimed page required");
+        self.read_page(cam, camera, None, limit, active, PageDetail::Timeline(page))
     }
 
     fn read_page(
@@ -317,7 +374,7 @@ impl Archive {
         limit: usize,
         active: impl Fn() -> bool,
         detail: PageDetail<'_>,
-    ) -> Result<Vec<(usize, Clip)>> {
+    ) -> Result<Timeline> {
         let with_marks = self.stream.is_none() || !matches!(detail, PageDetail::Ordinary);
         ensure!(
             self.events.len() <= if at.is_some() { MAX_CANDIDATES } else { 50 } && limit <= 512,
@@ -325,7 +382,7 @@ impl Archive {
         );
         ensure!(active(), "Archive scan canceled");
         let Some(journal) = self.clip_journal(cam)? else {
-            return Ok(Vec::new());
+            return Ok(Timeline::default());
         };
         let mut args = Vec::<Value>::new();
         let mut spans = Vec::new();
@@ -345,22 +402,45 @@ impl Archive {
             ]);
         }
         if spans.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+            return Ok(Timeline::default());
         }
         args.push(cam.id.clone().into());
         if let Some(stream) = &self.stream {
             args.push(stream.source.clone().into());
         }
+        let forwards = matches!(detail, PageDetail::Timeline(EventPage::Newer(_)));
+        // If the boundary event was removed, the first remaining event
+        // must still start at its own edge, without a foreign clip filter.
+        let resume = if let PageDetail::Timeline(page) = detail {
+            page.boundary()
+                .filter(|key| {
+                    self.events.first().is_some_and(|event| {
+                        event.exact_start == key.start
+                            && event.id == key.id
+                            && event.row == key.row
+                            && key.details.as_ref().is_some_and(|(end, label)| {
+                                event.exact_end == *end && event.label == *label
+                            })
+                    })
+                })
+                .and_then(|key| key.clip.as_ref())
+        } else {
+            None
+        };
+        let boundary = if let Some(key) = resume {
+            let op = if forwards { ">" } else { "<" };
+            args.extend([key.start.into(), key.end.into(), key.path.clone().into()]);
+            format!(
+                "AND (w.pos<>0 OR (r.start_time,r.end_time,r.path COLLATE BINARY) {op} (?,?,?))"
+            )
+        } else {
+            String::new()
+        };
         // Use the original index key, not the resolved filesystem path.
         // Imported rows can reference the same file for different spans.
         let priority = if let PageDetail::Follow(clip) = detail {
-            let path = clip
-                .journal
-                .as_ref()
-                .map(|(key, _)| &key.path)
-                .or_else(|| clip.indexed.as_ref().map(|(_, _, path)| path))
-                .ok_or_else(|| anyhow::anyhow!("Missing recording identity"))?;
-            args.extend([path.clone().into(), clip.start.into(), clip.end.into()]);
+            let key = ClipKey::from_clip(clip)?;
+            args.extend([key.path.into(), key.start.into(), key.end.into()]);
             "(r.path COLLATE BINARY=? AND r.start_time=? AND r.end_time=?) DESC,"
         } else {
             ""
@@ -369,19 +449,23 @@ impl Archive {
         // displays its clips earliest first. A clip ending at the target
         // seeks 100 ms back, so an adjacent clip wins at the exact cut.
         let jump = self.motion_listing && at.is_some() && !matches!(detail, PageDetail::Follow(_));
-        let order = match at {
-            Some(when) if jump => {
-                args.push(when.0.into());
+        let order = if let Some(when) = at {
+            args.push(when.0.into());
+            let ties = if jump {
+                "w.first DESC,r.start_time,r.path"
+            } else {
+                "r.end_time<=:at,r.start_time DESC,w.pos,r.path"
+            };
+            format!(
                 "CASE WHEN r.start_time>:at THEN r.start_time-:at
                       WHEN r.end_time>:at THEN 0
                       ELSE ABS(:at-(r.start_time+MAX(0,r.end_time-r.start_time-0.1))) END,
-                 w.first DESC,r.start_time,r.path"
-            }
-            Some(when) => {
-                args.push(when.0.into());
-                "MAX(0,r.start_time-:at,:at-r.end_time),r.end_time<=:at,r.start_time DESC,w.pos,r.path"
-            }
-            None => "w.pos,r.start_time DESC,r.path",
+                 {ties}"
+            )
+        } else if forwards {
+            "w.pos,r.start_time,r.end_time,r.path COLLATE BINARY".into()
+        } else {
+            "w.pos,r.start_time DESC,r.end_time DESC,r.path COLLATE BINARY DESC".into()
         };
         // A native event starts at its first recording, even if the chosen
         // hour cuts a later clip. Imported events can begin mid-recording.
@@ -400,7 +484,7 @@ impl Archive {
              SELECT r.path,r.start_time,r.end_time,w.pos
              FROM windows w JOIN recordings r ON r.camera=? {lower}
                 AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
-                AND r.end_time>w.lo AND {bounds} {}
+                AND r.end_time>w.lo AND {bounds} {} {boundary}
              ORDER BY {priority}{order} LIMIT {}",
             spans.join(","),
             self.clip_filter(journal && self.motion_listing),
@@ -447,10 +531,26 @@ impl Archive {
                 clips.push((index, clip));
             }
         }
+        let mut result = Timeline::default();
+        if matches!(detail, PageDetail::Timeline(_)) {
+            if let Some((0, first)) = clips.first().filter(|_| resume.is_some()) {
+                result.previous = Some(ClipKey::from_clip(first)?);
+            }
+            // One index-only lookahead does not open another file or
+            // exceed the candidate budget, even on its very last row.
+            if let Some((event, last)) = clips.last().filter(|_| clips.len() == limit) {
+                if let Some(row) = rows.next()? {
+                    if row.get::<_, usize>(3)? == *event {
+                        result.next = Some(ClipKey::from_clip(last)?);
+                    }
+                }
+            }
+        }
         clips.sort_by(|(a, first), (b, second)| {
             a.cmp(b).then_with(|| first.start.total_cmp(&second.start))
         });
-        Ok(clips)
+        result.clips = clips;
+        Ok(result)
     }
 }
 

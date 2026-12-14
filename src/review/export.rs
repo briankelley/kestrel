@@ -368,6 +368,10 @@ impl Request {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(_) => return Err(PRIVATE),
             };
+            // A protected tree can include a mount on another device.
+            if tree && path.starts_with(&root) {
+                return Ok(true);
+            }
             let folder = open_folder(&root).map_err(|_| PRIVATE)?;
             Ok(same(&dir, &folder) || (tree && destination.under(&VolumePath::read(&folder)?)))
         };
@@ -503,9 +507,9 @@ impl Request {
         stage: &mut Stage,
         reserve: u64,
     ) -> Result<()> {
-        let mut index = stage.create("index.txt")?;
+        let mut index = IndexFile::new(stage)?;
         if reserve != 0 {
-            control.space(&index, self.total, self.clips.len(), reserve)?;
+            control.space(&index.file, self.total, self.clips.len(), reserve)?;
         }
         writeln!(
             index,
@@ -537,7 +541,7 @@ impl Request {
             stage.seal_media(&name, &output, bytes, &digest, control)?;
             if reserve != 0 {
                 control.space(
-                    &index,
+                    &index.file,
                     self.total - control.copied.load(Ordering::Relaxed),
                     self.clips.len() - n,
                     reserve,
@@ -570,8 +574,7 @@ impl Request {
             )
             .map_err(|_| WRITE)?;
         }
-        index.sync_all().map_err(|_| WRITE)?;
-        stage.seal("index.txt", &index)
+        index.finish(stage, control)
     }
 
     fn publish(
@@ -631,6 +634,43 @@ impl Request {
             Some(bundle) => Status::SavedUnsynced(bundle),
             None => Status::SavedUnlocated { synced },
         })
+    }
+}
+
+// Keep a digest of the text we actually wrote, independent of what a
+// different process might leave at the same descriptor before readback.
+struct IndexFile {
+    file: File,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl IndexFile {
+    fn new(stage: &mut Stage) -> Result<Self> {
+        Ok(Self {
+            file: stage.create("index.txt")?,
+            hash: Sha256::new(),
+            bytes: 0,
+        })
+    }
+
+    fn finish(self, stage: &mut Stage, control: &Control) -> Result<()> {
+        self.file.sync_all().map_err(|_| WRITE)?;
+        let digest = format!("{:x}", self.hash.finalize());
+        stage.seal_media("index.txt", &self.file, self.bytes, &digest, control)
+    }
+}
+
+impl Write for IndexFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(bytes)?;
+        self.hash.update(&bytes[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -947,15 +987,6 @@ impl Stage {
         Ok(file)
     }
 
-    fn seal(&mut self, name: &str, file: &File) -> Result<()> {
-        let info = file.metadata().map_err(|_| WRITE)?;
-        if info.len() == 0 || !info.is_file() || info.nlink() != 1 {
-            return Err(WRITE);
-        }
-        self.sealed.insert(name.to_owned(), Some(info));
-        Ok(())
-    }
-
     fn seal_media(
         &mut self,
         name: &str,
@@ -971,14 +1002,13 @@ impl Stage {
         if !info.is_file() || info.nlink() != 1 || info.len() != bytes {
             return Err(WRITE);
         }
-        let hash = kestrel_wall::seal::sha256_while(file, &info, || control.check().is_ok());
-        if hash.as_deref().is_ok_and(|hash| hash != digest) {
+        let hash = kestrel_wall::seal::sha256_while(file, &info, || control.check().is_ok())
+            .map_err(|_| control.check().err().unwrap_or(WRITE))?;
+        if hash != digest {
             return Err(WRITE);
         }
-        if hash.is_err() && control.check().is_ok() {
-            return Err(WRITE);
-        }
-        // A cancelled read may clean up only the unchanged original.
+        // Cancellation during readback leaves the entry disputed. Only
+        // matching bytes authorize either publication or cleanup.
         self.sealed.insert(name.to_owned(), Some(info));
         control.check()
     }
@@ -1247,6 +1277,29 @@ mod tests {
         assert_eq!(request.save(&ample()), Err(still::DECODE));
         assert!(f.empty());
     }
+    #[test]
+    fn still_export_uses_original_pts_in_large_imports() {
+        let (f, source, _) = jpeg_fixture(5);
+        // Sparse padding in a valid free box, without a half-gigabyte fixture.
+        let mut input = File::options().append(true).open(&source).unwrap();
+        input.write_all(&(512u32 << 20).to_be_bytes()).unwrap();
+        input.write_all(b"free").unwrap();
+        input
+            .set_len(input.metadata().unwrap().len() - 8 + (512 << 20))
+            .unwrap();
+        let mut request = f.request(false);
+        request.clips.truncate(1);
+        request
+            .select_frame(&f.config.camera[0], 1.09, false)
+            .unwrap();
+        let Status::Complete(path) = request.save(&ample()).unwrap() else {
+            panic!()
+        };
+        let index = fs::read_to_string(path.join("index.txt")).unwrap();
+        assert!(index.contains(&still::timestamp(1.25 + 1.).unwrap()));
+        assert!(!index.contains(&still::timestamp(1.25 + 1.09).unwrap()));
+    }
+
     #[test]
     fn one_verified_jpeg_uses_the_frame_clock_and_preserves_its_source() {
         let (f, source, original) = jpeg_fixture(5);
@@ -1708,6 +1761,60 @@ mod tests {
     }
 
     #[test]
+    fn symlinked_recording_root_still_protects_a_nested_mount() {
+        let fixture = Fixture::new();
+        let mut request = fixture.request(false);
+        let link = fixture.temp.path().join("imported");
+        std::os::unix::fs::symlink("/dev", &link).unwrap();
+        request.config.recordings = Some(link);
+        let nested = tempfile::tempdir_in("/dev/shm").unwrap();
+        assert_eq!(request.checked_parent(nested.path()).unwrap_err(), PRIVATE);
+        assert!(request.parent().is_ok());
+    }
+
+    #[test]
+    fn a_modified_index_is_neither_published_nor_deleted() {
+        let fixture = Fixture::new();
+        let mut control = ample();
+        control.available = Some(|worker, file, _| {
+            let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+            if path.ends_with("index.txt") && worker.copied.load(Ordering::Relaxed) > 0 {
+                use std::os::unix::fs::FileExt;
+                file.write_all_at(b"altered", 0).unwrap();
+            }
+            64 << 30
+        });
+        let result = fixture.request(true).save(&control).unwrap();
+        let Status::CleanupFailed(Some(path)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(fs::read(path.join("index.txt"))
+            .unwrap()
+            .starts_with(b"altered"));
+        assert!(!path.join("000001.mp4").exists());
+    }
+
+    #[test]
+    fn a_cancelled_checksum_cannot_authorize_deleting_an_edit() {
+        let fixture = Fixture::new();
+        let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+        let name = "000001.mp4";
+        let mut file = stage.create(name).unwrap();
+        file.write_all(b"source").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"source"));
+        let path = fixture.destination.join(&stage.name).join(name);
+        fs::write(&path, b"edited").unwrap();
+        let control = ample();
+        control.cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            stage.seal_media(name, &file, 6, &digest, &control),
+            Err(CANCELLED)
+        );
+        assert!(!stage.cleanup());
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
+
+    #[test]
     fn in_place_edits_before_sealing_are_never_published_or_deleted() {
         for name in ["frame.jpg", "000001.mp4"] {
             let fixture = Fixture::new();
@@ -1861,10 +1968,9 @@ mod tests {
     fn an_unexpected_file_is_neither_published_nor_removed() {
         let fixture = Fixture::new();
         let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
-        let mut index = stage.create("index.txt").unwrap();
+        let mut index = IndexFile::new(&mut stage).unwrap();
         index.write_all(b"index").unwrap();
-        index.sync_all().unwrap();
-        stage.seal("index.txt", &index).unwrap();
+        index.finish(&mut stage, &ample()).unwrap();
         let dir = fixture.destination.join(&stage.name);
         fs::write(dir.join("unexpected"), b"private").unwrap();
         assert_eq!(stage.publish("bundle", &ample()), Err(WRITE));
