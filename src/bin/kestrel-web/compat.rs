@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn abandoned_conversion_stops_even_when_the_bus_is_silent() -> Result<()> {
         gst::init()?;
-        let pipe = gst::parse_launch("appsrc ! fakesink")?
+        let pipe = gst::parse::launch("appsrc ! fakesink")?
             .downcast::<gst::Pipeline>()
             .unwrap();
         // Never supply a buffer or EOS. Suppress startup messages too, so
