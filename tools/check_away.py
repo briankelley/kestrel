@@ -34,14 +34,17 @@ def read_pair(fd):
     raise RuntimeError("No terminal pairing instructions")
 
 
-def request(port, method, path, cookie="", payload=None):
+def request(port, method, path, cookie=None, payload=None):
     target = f"127.0.0.1:{port}"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        headers = {"Origin": "http://" + target, "Cookie": cookie, "Content-Type": "application/json"}
+        headers = {"Origin": "http://" + target, "Content-Type": "application/json"}
+        if cookie:
+            headers.update({"Cookie": cookie[0], "X-Kestrel-Session": cookie[1]})
         conn.request(method, "/api/" + path, None if payload is None else json.dumps(payload), headers)
         res = conn.getresponse()
-        return res.status, res.read(), res.getheader("Set-Cookie", "").split(";")[0]
+        proof = res.getheader("X-Kestrel-Session", "")
+        return res.status, res.read(), (res.getheader("Set-Cookie", "").split(";")[0], proof)
     finally:
         conn.close()
 
@@ -55,7 +58,8 @@ def trial(config, mode):
             port, key = read_pair(master)
             credentials = {"username": "away", "key": key}
             status, _, cookie = request(port, "POST", "login", payload=credentials)
-            check(status == 204 and cookie, "Terminal sign-in failed")
+            check(status == 204 and all(cookie), "Terminal sign-in failed")
+            check(request(port, "GET", "cameras", (cookie[0], ""))[0] == 401, "Cookie accepted alone")
             check(request(port, "POST", "login", payload=credentials)[0] == 401, "Key reused")
             status, data, _ = request(port, "GET", "cameras", cookie)
             check(status == 200, "Could not list cameras")
