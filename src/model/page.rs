@@ -27,6 +27,8 @@ pub(super) fn limit_query_work(db: &mut rusqlite::Connection, end: Instant) -> R
 pub struct EventKey {
     pub start: f64,
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<i64>,
 }
 
 impl From<&Event> for EventKey {
@@ -34,6 +36,7 @@ impl From<&Event> for EventKey {
         Self {
             start: event.exact_start,
             id: event.id.clone(),
+            row: event.row,
         }
     }
 }
@@ -42,6 +45,7 @@ impl From<Moment> for EventKey {
     fn from(at: Moment) -> Self {
         Self {
             start: at.0 as f64,
+            row: None,
             id: None,
         }
     }
@@ -99,8 +103,8 @@ impl EventPage {
                 // Match SQLite's NULL-first ascending order for imported IDs.
                 let predicate = if imported {
                     format!(
-                        "AND (start_time,id IS NOT NULL,COALESCE(id,'')) {op}
-                             (:start,:tie IS NOT NULL,COALESCE(:tie,''))"
+                        "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,position) {op}
+                             (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
                     )
                 } else {
                     format!("AND start_time {op} :start")
@@ -112,7 +116,7 @@ impl EventPage {
 }
 
 impl Event {
-    pub(super) fn window(&self, at: Option<Moment>) -> std::ops::Range<f64> {
+    pub(super) fn window(&self, at: Option<Moment>) -> Option<std::ops::Range<f64>> {
         let (left, right) = match at {
             Some(at) => (
                 (at.0 - Moment::RADIUS) as f64,
@@ -120,7 +124,10 @@ impl Event {
             ),
             None => (self.exact_end - 3600., self.exact_end),
         };
-        self.exact_start.max(left)..self.exact_end.min(right)
+        let overlap = self.exact_start.max(left)..self.exact_end.min(right);
+        let point = self.exact_start == self.exact_end
+            && (at.is_none() || (left..right).contains(&self.exact_start));
+        (point || !overlap.is_empty()).then_some(overlap)
     }
 }
 
@@ -165,7 +172,7 @@ impl Archive {
         let Some(journal) = self.clip_journal(cam)? else {
             return Ok(None);
         };
-        let filter = self.clip_filter();
+        let filter = self.clip_filter(false);
         let limit = if self.stream.is_some() {
             format!("LIMIT {}", MAX_CANDIDATES + 1)
         } else {
@@ -254,11 +261,9 @@ impl Archive {
             if event.camera != camera {
                 continue;
             }
-            let window = event.window(at);
-            let point = event.exact_start == event.exact_end;
-            if window.start > window.end || (window.start == window.end && !point) {
+            let Some(window) = event.window(at) else {
                 continue;
-            }
+            };
             spans.push("(?,?,?,?)");
             args.extend([
                 Value::Integer(index as i64),
@@ -296,7 +301,7 @@ impl Archive {
                 AND r.end_time>w.lo {}
              ORDER BY {order} LIMIT {}",
             spans.join(","),
-            self.clip_filter(),
+            self.clip_filter(journal && self.motion_listing),
             MAX_CANDIDATES + 1
         ))?;
         let mut rows = query.query(params_from_iter(args))?;
