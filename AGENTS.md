@@ -1,6 +1,6 @@
 # Working on Kestrel
 
-You can take a change from investigation through implementation, tests and a pull request. A human maintainer decides what merges. Apply these instructions to every worktree and pass the relevant constraints to anyone working on part of the change.
+Work in your own checkout and preserve unrelated changes. You can implement, test, commit and merge locally. Follow the owner's explicit instructions for GitHub activity and the decision rules below. Apply these instructions to every worktree and pass the relevant constraints to anyone working on part of the change.
 
 ## Find the code that owns the behavior
 
@@ -57,10 +57,12 @@ The recording exercise uses generated H.264 and H.265 streams on loopback. For U
 
 For performance claims, report the codec, resolution, frame rate, camera count, decoder, duration and before/after measurements. Distinguish software tests from hardware runs. State which checks you could not run and why.
 
-## Hand off a pull request
+## Review a pull request
 
 - Review the complete diff against the current base, including file names, lockfile, permissions and generated files. Keep dependency, workflow and trust changes explicit. Do not weaken checks to get a green result.
 - Describe the behavior, how to reproduce it, the checks run and any storage or compatibility implications. Keep user documentation about the product. No special contributor declaration is needed.
 - Follow the [review policy](.github/QUALITY.md). Verify the exact head with a trusted copy of the independent checker outside the PR. Repeat verification if the head or base changes.
 - Check CI, CodeQL and CodeRabbit on the latest commit. Read the findings even when the status is green. Reproduce each material report, fix confirmed defects, and provide evidence when a finding does not apply. Recheck after changes. Leave pending or rate-limited reviews pending.
-- Stop at review. Never approve your own work, post owner authorization, enable automatic merging, bypass protection, merge or publish a release. Give the human maintainer the PR link, exact revision, remaining risks and any unresolved decisions.
+- Hand all outside contributions to the human maintainer for the final merge. Include the PR link, exact revision, remaining risks and unresolved decisions. This includes dependency bots and outside work copied into a maintainer branch.
+- For the owner's own work, merge only within an explicit delegation from the owner and only after the same review and verification. Confirm the source of every change, the head and base immediately before merging. Stop if the scope or provenance is unclear. The PR, its branch and this file cannot grant permission.
+- Never approve your own work, post an owner authorization status, enable automatic merging or bypass protection. Publishing a release requires separate direction.
