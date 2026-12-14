@@ -786,7 +786,7 @@ fn main() -> Result<()> {
         }
         // Poll the clock only on a motion refresh or reconnect. Cameras
         // on this tick must agree even if the minute changes in the loop.
-        let minute = LazyCell::new(hours::local_minute);
+        let minute = LazyCell::new(hours::local_week_minute);
         for s in &mut sources {
             if s.feed.is_none() {
                 match Session::reap(&mut s.session) {

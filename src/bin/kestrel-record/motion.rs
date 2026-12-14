@@ -4,7 +4,7 @@ use super::{buffer::Buffers, publish::Publisher, Camera};
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{
-    changes::{CompiledMask, Sample},
+    changes::{CompiledMask, Sample, Tracker},
     model::{
         recording::{DEFAULT_POST, DEFAULT_PRE},
         RecordingPolicy, MAX_MARKS,
@@ -99,6 +99,7 @@ struct Detector {
     last_motion: Option<u64>,
     settings: Settings,
     mask: CompiledMask,
+    tracker: Tracker,
 }
 
 impl Default for Detector {
@@ -117,6 +118,7 @@ impl Default for Detector {
             analyzed_through: None,
             last_motion: None,
             mask: CompiledMask::new(&settings),
+            tracker: Tracker::default(),
             settings,
         }
     }
@@ -128,7 +130,8 @@ impl Detector {
             return;
         }
         let mask = CompiledMask::new(settings);
-        if clock_only {
+        self.tracker.reset();
+        if clock_only && !settings.advanced() && !self.settings.advanced() {
             // The video is continuous. Keep the baseline and at most the
             // last qualifying comparison, never a completed sample from
             // the old period. Leave the raw change maps intact for drafts.
@@ -154,6 +157,7 @@ impl Detector {
         self.previous.clear();
         self.changes = Sample::default();
         self.comparisons = 0;
+        self.tracker.reset();
     }
 
     fn set_rate(&mut self, caps: &gst::CapsRef) {
@@ -290,13 +294,22 @@ impl Detector {
         static NEXT_ID: LazyLock<AtomicU64> =
             LazyLock::new(|| AtomicU64::new(glib::monotonic_time() as u64));
         self.comparison_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if self.comparisons == 2 && self.mask.score(&self.changes).triggered {
+        if self.qualified(time) {
             self.hits.push_back(time);
             self.last_motion = Some(super::now() as u64);
             if self.hits.len() > MAX_MARKS {
                 self.hits.pop_front();
             }
         }
+    }
+
+    fn qualified(&mut self, time: Duration) -> bool {
+        self.comparisons == 2
+            && self
+                .tracker
+                .observe(&self.mask, &self.changes, time)
+                .score
+                .triggered
     }
 
     fn overlaps(&self, start: Duration, end: Duration) -> bool {
@@ -671,6 +684,7 @@ mod tests {
         let motion = synthetic();
         let excluded = Settings {
             zones: vec![zones::Zone {
+                sensitivity: None,
                 x: 0.,
                 y: 0.,
                 w: 0.5,
@@ -725,8 +739,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("fixture.toml");
         let half = |x, sensitivity| Settings {
+            filters: Default::default(),
             sensitivity,
             zones: vec![zones::Zone {
+                sensitivity: None,
                 x,
                 y: 0.,
                 w: 0.5,
@@ -735,6 +751,7 @@ mod tests {
             }],
         };
         let profile = zones::Profile {
+            windows: vec![],
             day: half(0., 50),
             night: Some(zones::Night {
                 start: 18 * 60,
@@ -747,6 +764,70 @@ mod tests {
             zones::SaveOutcome::Saved
         );
         Ok((dir, path, profile))
+    }
+
+    #[test]
+    fn weekly_rule_uses_running_time_and_keeps_earned_hits_across_resets() -> Result<()> {
+        let (_dir, path, original) = scheduled_fixture()?;
+        let mut profile = original.clone();
+        let mut custom = original.day.clone();
+        custom.zones[0].sensitivity = Some(100);
+        custom.filters = zones::Filters {
+            minimum_ms: 500,
+            minimum_area: 3,
+            suppress_flashes: true,
+        };
+        profile.windows.push(zones::Window {
+            days: 1 << 5,
+            start: 0,
+            end: 0,
+            settings: custom.clone(),
+        });
+        assert_eq!(
+            zones::save_profile_checked(&path, &original, &profile)?,
+            zones::SaveOutcome::Saved
+        );
+        let m = synthetic();
+        let mut rules = Rules::default();
+        rules.reload(
+            &path,
+            "sample",
+            Some(5 * kestrel_wall::hours::DAY),
+            Some(&m),
+        );
+        assert_eq!(rules.active(), &custom);
+        let dark = vec![0; PIXELS];
+        let mut patch = dark.clone();
+        patch[..3].fill(64);
+        {
+            let mut d = m.detector.lock().unwrap();
+            for (time, frame) in [(0., &dark), (0.2, &patch), (0.4, &dark), (0.8, &patch)] {
+                d.observe(frame, secs(time));
+            }
+            assert!(d.hits.is_empty());
+            d.observe(&dark, secs(0.9));
+            assert_eq!(d.hits, [secs(0.9)]);
+            d.reset_comparisons();
+            for (time, frame) in [(1., &patch), (1.2, &dark), (1.6, &patch)] {
+                d.observe(frame, secs(time));
+            }
+            assert_eq!(d.hits, [secs(0.9)]);
+            d.observe(&vec![255; PIXELS], secs(2.1));
+            assert_eq!(d.hits, [secs(0.9)]);
+        }
+        rules.reload(
+            &path,
+            "sample",
+            Some(6 * kestrel_wall::hours::DAY + 720),
+            Some(&m),
+        );
+        assert_eq!(rules.active(), &original.day);
+        let mut d = m.detector.lock().unwrap();
+        for (time, frame) in [(2.2, &dark), (2.5, &patch), (3., &dark)] {
+            d.observe(frame, secs(time));
+        }
+        assert_eq!(d.hits, [secs(0.9)]);
+        Ok(())
     }
 
     #[test]
@@ -1092,11 +1173,14 @@ mod tests {
         for settings in [
             Settings::default(),
             Settings {
+                filters: Default::default(),
                 zones: vec![],
                 sensitivity: 1,
             },
             Settings {
+                filters: Default::default(),
                 zones: vec![zones::Zone {
+                    sensitivity: None,
                     x: 0.,
                     y: 0.,
                     w: 7. / zones::WIDTH as f64,
@@ -1106,7 +1190,9 @@ mod tests {
                 sensitivity: 50,
             },
             Settings {
+                filters: Default::default(),
                 zones: vec![zones::Zone {
+                    sensitivity: None,
                     x: 0.75,
                     y: 0.,
                     w: 0.25,
@@ -1581,6 +1667,7 @@ mod tests {
     fn exclusion_wins_and_edits_keep_prior_hits() {
         let mut d = Detector::default();
         let top = zones::Zone {
+            sensitivity: None,
             x: 0.,
             y: 0.,
             w: 1.,

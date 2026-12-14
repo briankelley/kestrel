@@ -2,11 +2,13 @@
 //! gesture updates the motion preview immediately, but takes one undo step.
 use super::{Draft, Editor, Zone};
 use gtk::{gdk, prelude::*, Label};
+use kestrel_wall::zones::Filters;
 use std::rc::Rc;
 
 pub(super) enum Change {
     Zones(Vec<Zone>, Option<usize>),
     Sensitivity(u8),
+    Filters(Filters),
 }
 
 #[derive(Default)]
@@ -27,6 +29,13 @@ impl Draft {
 
     pub(super) fn remember(&mut self) {
         self.push(Change::Zones(self.settings.zones.clone(), self.selected));
+    }
+
+    pub(super) fn set_filters(&mut self, filters: Filters) {
+        if self.settings.filters != filters {
+            self.push(Change::Filters(self.settings.filters));
+            self.settings.filters = filters;
+        }
     }
 
     // A slider drag can emit dozens of values. Save a single change on
@@ -84,6 +93,7 @@ impl Draft {
                 self.selected = selected;
             }
             Some(Change::Sensitivity(value)) => self.settings.sensitivity = value,
+            Some(Change::Filters(filters)) => self.settings.filters = filters,
             None => {}
         }
     }
@@ -146,6 +156,7 @@ impl Editor {
                 }
                 value.set_text(&amount.to_string());
                 editor.update_summary(&editor.draft.borrow().settings);
+                editor.filters.update(&editor.draft.borrow());
                 editor.update_undo();
                 editor.update_test();
             }

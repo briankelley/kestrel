@@ -4,12 +4,14 @@ use crate::{
     desktop_io::{self, Outcome},
     widgets::*,
 };
+mod filters;
 mod history;
 mod interaction;
 mod labels;
 mod period;
 mod preview;
 mod trail;
+mod weekly;
 use gtk::{cairo, gdk, gdk::keys::constants as key, prelude::*, Button, Label};
 use history::{Change, Slider};
 use interaction::{Corner, Drag, Tool};
@@ -92,6 +94,7 @@ fn rect((x, y): Point, (u, v): Point, exclude: bool) -> Zone {
         w: (u - x).abs(),
         h: (v - y).abs(),
         exclude,
+        sensitivity: None,
     }
 }
 
@@ -104,6 +107,7 @@ pub(crate) struct Draft {
     path: PathBuf,
     original: zones::Profile,
     period: period::Period,
+    weekly: weekly::Weekly,
     settings: Settings,
     history: Vec<Change>,
     slider: Slider,
@@ -116,7 +120,7 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub(crate) fn load(path: PathBuf) -> Self {
-        Self::load_at(path, kestrel_wall::hours::local_minute())
+        Self::load_at(path, kestrel_wall::hours::local_week_minute())
     }
 
     pub(crate) fn load_at(path: PathBuf, minute: Option<u16>) -> Self {
@@ -147,6 +151,7 @@ impl Draft {
             // newly visible settings and still detect another writer.
             if let Ok(profile) = self.profile() {
                 self.original = profile;
+                self.weekly_saved();
             }
         }
     }
@@ -182,6 +187,8 @@ pub struct Editor {
     sensitivity: gtk::Scale,
     trigger: Label,
     period: period::Controls,
+    weekly: weekly::Controls,
+    filters: filters::Controls,
     controls: gtk::ScrolledWindow,
     test: Preview,
     draft: RefCell<Draft>,
@@ -266,6 +273,7 @@ impl Editor {
         let body = col(10);
         controls.add(&body);
         panel.pack_start(&controls, true, true, 0);
+        let weekly = weekly::Controls::new(&body);
         let period = period::Controls::new(&body);
         let hint = copy("", "zone-copy");
         body.add(&hint);
@@ -293,7 +301,7 @@ impl Editor {
         let undo = button(
             "undo",
             "Undo",
-            "Undo last zone or sensitivity change  (Ctrl+Z)",
+            "Undo last zone, sensitivity or filter change  (Ctrl+Z)",
         );
         let clear = button("clear", "Clear all", "Restore full-frame detection");
         actions.add(&undo);
@@ -302,7 +310,7 @@ impl Editor {
         body.add(&actions);
         body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let line = row(8);
-        line.add(&label("Sensitivity", "evtitle"));
+        line.add(&label("Default sensitivity", "evtitle"));
         spacer(&line);
         let value = label("", "zone-camera");
         line.add(&value);
@@ -320,6 +328,7 @@ impl Editor {
         sensitivity.set_tooltip_text(Some(
             "Higher values detect smaller changes. Use ← and → to adjust.",
         ));
+        let filters = filters::Controls::new(&body);
         let test = Preview::new(next, sample);
         body.add(&test.panel);
         body.pack_start(&col(0), true, true, 0);
@@ -392,6 +401,8 @@ impl Editor {
             sensitivity,
             trigger,
             period,
+            weekly,
+            filters,
             controls,
             test,
             draft: RefCell::new(Draft::default()),
@@ -403,6 +414,8 @@ impl Editor {
             sample,
         });
         e.connect_period();
+        e.connect_weekly();
+        e.connect_filters();
         let cancel = e.cancel.clone();
         close.connect_clicked(move |_| cancel.emit_clicked());
         for (button, tool) in [
@@ -583,21 +596,31 @@ impl Editor {
         &self,
         name: &str,
         draft: Draft,
-        samples: impl Iterator<Item = &'a kestrel_wall::changes::Sample>,
+        samples: impl Iterator<
+            Item = (
+                std::time::Duration,
+                Option<&'a kestrel_wall::changes::Sample>,
+            ),
+        >,
     ) {
         self.test.recorded(samples, draft.baseline());
         self.begin(name, draft, None);
     }
 
-    pub fn replay_frame(&self, aspect: f64, sample: Option<kestrel_wall::changes::Sample>) {
-        self.test.show_sample(sample);
+    pub fn replay_frame(
+        &self,
+        index: usize,
+        aspect: f64,
+        sample: Option<kestrel_wall::changes::Sample>,
+    ) {
+        self.test.show_sample(index, sample);
         self.set_aspect(Some(aspect));
         self.update_test();
         self.surface.queue_draw();
     }
 
-    pub fn draft_mask(&self) -> kestrel_wall::changes::CompiledMask {
-        kestrel_wall::changes::CompiledMask::new(&self.draft.borrow().preview())
+    pub fn next_hit(&self, index: usize) -> Option<usize> {
+        self.test.next_hit(&self.draft.borrow().preview(), index)
     }
 
     pub fn paint_still(&self, cr: &cairo::Context, image: &gtk::gdk_pixbuf::Pixbuf) {
@@ -614,6 +637,7 @@ impl Editor {
     }
 
     fn begin(&self, name: &str, draft: Draft, aspect: Option<f64>) {
+        self.weekly.restore(&draft);
         self.period.restore(&draft);
         let sensitivity = draft.settings.sensitivity;
         *self.draft.borrow_mut() = draft;
@@ -670,7 +694,11 @@ impl Editor {
     }
 
     pub fn commit(self: &Rc<Self>, saved: impl FnOnce() + 'static) {
-        if self.sample || self.busy() || !self.save.is_sensitive() {
+        if self.sample || self.busy() {
+            return;
+        }
+        self.filters.commit_entry();
+        if !self.save.is_sensitive() {
             return;
         }
         if desktop_io::saving() {
@@ -787,6 +815,8 @@ impl Editor {
             self.watch.upcast_ref(),
             self.ignore.upcast_ref(),
             self.edit.upcast_ref(),
+            self.weekly.add.upcast_ref(),
+            self.weekly.remove.upcast_ref(),
         ]
         .into_iter()
         .chain(self.period.focus_controls())
@@ -904,6 +934,8 @@ impl Editor {
             accessible.set_name(&name);
         }
         self.period.update(&d);
+        self.weekly.update(&d);
+        self.filters.update(&d);
         let coverage = self.update_summary(&d.settings);
         self.update_undo();
         self.clear
@@ -916,6 +948,8 @@ impl Editor {
             problem
         } else if coverage == 0. {
             "Leave some of the picture active."
+        } else if d.settings.filters.minimum_area > 0 && d.settings.validate().is_err() {
+            "Reduce the size filter or watch a larger connected area."
         } else {
             ""
         };
@@ -930,10 +964,25 @@ impl Editor {
     fn update_summary(&self, settings: &Settings) -> f64 {
         let zones = &settings.zones;
         let included = zones.iter().filter(|z| !z.exclude).count();
-        let watched = settings.mask().into_iter().filter(|p| *p).count();
-        let pixels = settings.effective_threshold(watched);
-        let unit = if pixels == 1 { "pixel" } else { "pixels" };
-        let threshold = format!("{pixels} changed {unit} · 2 checks");
+        let mask = kestrel_wall::changes::CompiledMask::new(settings);
+        let watched = mask.watched_pixels();
+        let selected = self
+            .draft
+            .borrow()
+            .selected
+            .filter(|&i| zones.get(i).is_some_and(|z| z.sensitivity.is_some()));
+        let threshold = match mask.group_threshold(selected) {
+            Some(pixels) => {
+                let unit = if pixels == 1 { "pixel" } else { "pixels" };
+                if selected.is_some() {
+                    format!("This Watch · {pixels} {unit} · 2 checks")
+                } else {
+                    format!("{pixels} changed {unit} · 2 checks")
+                }
+            }
+            None if selected.is_some() || watched == 0 => "No active pixels here.".to_owned(),
+            None => "Select a Watch to see its threshold.".to_owned(),
+        };
         if self.trigger.text().as_str() != threshold {
             self.trigger.set_text(&threshold);
         }

@@ -5,7 +5,7 @@ use crate::widgets::*;
 use gtk::{cairo, prelude::*, Button, Label, ProgressBar};
 use kestrel_wall::{
     activity::Probe,
-    changes::Sample,
+    changes::{Decision, Sample, Suppressed},
     zones::{HEIGHT, WIDTH},
 };
 use std::{
@@ -65,6 +65,7 @@ pub(super) struct Preview {
     next_trigger: Option<Button>,
     practice: bool,
     frame: RefCell<Option<Sample>>,
+    frame_index: Cell<usize>,
     trail: RefCell<Trail>,
     inbox: RefCell<Option<Receiver<Reading>>>,
     last: RefCell<Option<Reading>>,
@@ -120,6 +121,7 @@ impl Preview {
             next_trigger: next_trigger.cloned(),
             practice,
             frame: RefCell::default(),
+            frame_index: Cell::new(0),
             trail: RefCell::new(Trail::new(&Settings::default())),
             inbox: RefCell::new(None),
             last: RefCell::new(None),
@@ -156,13 +158,13 @@ impl Preview {
         }
     }
 
-    pub fn recorded<'a>(&self, samples: impl Iterator<Item = &'a Sample>, original: &Settings) {
+    pub fn recorded<'a>(
+        &self,
+        samples: impl Iterator<Item = (Duration, Option<&'a Sample>)>,
+        original: &Settings,
+    ) {
         let mut trail = Trail::new(original);
-        let at = Instant::now();
-        for sample in samples {
-            trail.update(at, Some(*sample));
-        }
-        trail.toggle();
+        trail.recorded(samples);
         self.trail.replace(trail);
         self.modes[1].set_label("Frame");
         self.modes[1].set_tooltip_text(Some("Movement at the selected frame."));
@@ -180,8 +182,13 @@ impl Preview {
         self.trail.borrow_mut().published(settings);
     }
 
-    pub fn show_sample(&self, sample: Option<Sample>) {
+    pub fn show_sample(&self, index: usize, sample: Option<Sample>) {
+        self.frame_index.set(index);
         self.frame.replace(sample);
+    }
+
+    pub fn next_hit(&self, settings: &Settings, index: usize) -> Option<usize> {
+        self.trail.borrow().next_hit(settings, index)
     }
 
     pub fn stop(&self) {
@@ -264,27 +271,28 @@ impl Preview {
             return;
         }
         let observation = self.last.borrow();
-        let recorded = self.frame.borrow();
-        let score = recorded
-            .as_ref()
-            .or_else(|| observation.as_ref().and_then(Reading::fresh))
-            .filter(|_| ready)
-            .map(|sample| sample.score(settings));
+        let trail = self.trail.borrow();
+        let index = self.next_trigger.as_ref().map(|_| self.frame_index.get());
+        let score =
+            if ready && (trail.held() || observation.as_ref().and_then(Reading::fresh).is_some()) {
+                trail.decision(settings, index)
+            } else {
+                None
+            };
         let (status, ratio, hit) = match &score {
             None if self.next_trigger.is_some() => ("Baseline", 0., false),
             None if observation.is_none() => ("Waiting…", 0., false),
             None => ("Unavailable", 0., false),
-            Some(score) => {
-                let caption = if score.triggered {
-                    "Would trigger"
-                } else if score.changed >= score.threshold {
-                    "Needs repeat"
-                } else if score.changed > 0 {
-                    "Below threshold"
-                } else if score.ignored > 0 {
-                    "Ignored"
-                } else {
-                    "Quiet"
+            Some(Decision { score, suppressed }) => {
+                let caption = match suppressed {
+                    Some(Suppressed::Brief) => "Too short",
+                    Some(Suppressed::Flash) => "Light change",
+                    Some(Suppressed::Small) => "Too small",
+                    None if score.triggered => "Would trigger",
+                    None if score.changed >= score.threshold => "Needs repeat",
+                    None if score.changed > 0 => "Below threshold",
+                    None if score.ignored > 0 => "Ignored",
+                    None => "Quiet",
                 };
                 (
                     caption,
@@ -299,7 +307,6 @@ impl Preview {
         } else {
             self.panel.style_context().remove_class("triggered");
         }
-        let trail = self.trail.borrow();
         if let Some(next) = &self.next_trigger {
             let counts = trail.summary(settings);
             let available = counts.is_some_and(|(_, draft, _)| draft > 0);
