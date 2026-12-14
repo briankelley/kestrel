@@ -1,10 +1,48 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 reviews:
-  profile: chill
+  profile: assertive
+  auto_approvals:
+    enabled: false
+  path_instructions:
+    - path: "src/**"
+      instructions: >-
+        Check credential handling, untrusted media paths, memory bounds, loss of the
+        recording disk, retention safety, shutdown and recovery. Flag any path that
+        can start a competing recorder or delete unrelated footage.
+    - path: ".github/**"
+      instructions: >-
+        Check fork permissions, untrusted input, action pinning, secret exposure
+        and attempts to skip or impersonate checks.
+    - path: "tools/**"
+      instructions: >-
+        Flag code that executes from a contributor checkout during privileged operations,
+        grants new trust or weakens revision and reviewer verification.
   abort_on_close: true
   collapse_walkthrough: true
   auto_review:
     enabled: true
     auto_incremental_review: true
+    base_branches:
+      - "^(feat|fix|ci)/.+"
     auto_pause_after_reviewed_commits: 0
     drafts: false
+  commit_status: true
+  fail_commit_status: true
+  slop_detection:
+    enabled: true
+    include_all_authors: true
+  high_level_summary: true
+  high_level_summary_in_walkthrough: true
+  high_level_summary_instructions: >-
+    Write for a maintainer who operates cameras. In plain English, explain what
+    changes on screen or disk, what could break, and one practical way to verify
+    the change. Put risks to recordings, privacy or access first. Distinguish
+    tests you saw pass from tests that are still needed. Keep it under 120 words.
+  merge_risk_instructions: >-
+    Treat deletion, archive migrations, camera permissions, credential handling,
+    unsafe Rust, new listeners, build scripts, dependency sources, CI and review
+    policy changes as high risk. Check the failure path and regression coverage.
+    Flag blocking work on the UI thread, unbounded queues, unchecked time or
+    size arithmetic and new production panic paths. Ask for a concrete reason
+    for lint exceptions or ignored tests. Prioritize reproducible consequences.
+  poem: false
