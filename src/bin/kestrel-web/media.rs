@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kestrel_wall::model::{
-    stream_identity, Archive, Camera, Clip, Config, EventKey, EventPage, Moment,
+    stream_identity, Archive, Camera, Clip, Config, Event, EventKey, EventPage, Moment,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -65,45 +65,75 @@ struct Handles {
     cursors: [Vec<Arc<SavedKey>>; 2],
 }
 
-// Imported identifiers can exceed the entire request body limit. Never
-// truncate the ordering key, or retain an arbitrarily large string per
-// session. Only oversized boundaries use an anonymous temporary file.
-// Both writing and reading run in the bounded archive worker.
+// Imported keys never leave the server. Keep short IDs in memory, but
+// use anonymous files for IDs larger than the inline budget. Both writing
+// and reading run in the bounded archive worker. Preserve the exact bytes
+// without their potentially much larger escaped JSON representation.
 pub(super) struct SavedKey {
     camera: usize,
     token: String,
-    file: File,
-    length: usize,
+    start: f64,
+    row: Option<i64>,
+    id: SavedId,
+}
+
+enum SavedId {
+    Inline(Option<String>),
+    Large { file: File, length: usize },
 }
 
 impl SavedKey {
-    fn encode(camera: usize, key: Option<EventKey>, saved: &mut Vec<Arc<Self>>) -> Result<Value> {
+    fn encode(
+        camera: usize,
+        imported: bool,
+        key: Option<EventKey>,
+        saved: &mut Vec<Arc<Self>>,
+    ) -> Result<Value> {
         let Some(key) = key else {
             return Ok(Value::Null);
         };
-        if key.id.as_ref().is_none_or(|id| id.len() <= INLINE_ID) {
+        if !imported {
             return Ok(serde_json::to_value(key)?);
         }
         let mut random = [0; 32];
         getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("Cannot initialize cursor"))?;
         let token = format!("{:x}", Sha256::digest(random));
-        let file = tempfile::tempfile()?;
-        let bytes = serde_json::to_vec(&key)?;
-        file.write_all_at(&bytes, 0)?;
+        let id = match key.id {
+            Some(id) if id.len() > INLINE_ID => {
+                let file = tempfile::tempfile()?;
+                file.write_all_at(id.as_bytes(), 0)?;
+                SavedId::Large {
+                    file,
+                    length: id.len(),
+                }
+            }
+            id => SavedId::Inline(id),
+        };
         let boundary = json!({"cursor":token});
         saved.push(Arc::new(Self {
             camera,
             token,
-            file,
-            length: bytes.len(),
+            start: key.start,
+            row: key.row,
+            id,
         }));
         Ok(boundary)
     }
 
     pub(super) fn read(&self) -> Result<EventKey> {
-        let mut bytes = vec![0; self.length];
-        self.file.read_exact_at(&mut bytes, 0)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let id = match &self.id {
+            SavedId::Inline(id) => id.clone(),
+            SavedId::Large { file, length } => {
+                let mut bytes = vec![0; *length];
+                file.read_exact_at(&mut bytes, 0)?;
+                Some(String::from_utf8(bytes)?)
+            }
+        };
+        Ok(EventKey {
+            start: self.start,
+            id,
+            row: self.row,
+        })
     }
 }
 
@@ -245,6 +275,7 @@ pub(super) struct Page {
 }
 
 struct PendingEvent {
+    identity: Option<[u8; 32]>,
     row: Value,
     clips: Vec<PendingClip>,
 }
@@ -271,7 +302,22 @@ fn fingerprint(cam: &Camera, clip: &Clip) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn clip_id(salt: &[u8; 32], fingerprint: &[u8; 32]) -> String {
+// Use the archive's full imported ordering key. A camera may reuse an ID
+// across starts, and even the same exact start and ID can occur twice.
+fn event_fingerprint(event: &Event) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"kestrel-event-v1");
+    hash.update(event.camera.to_be_bytes());
+    hash.update(event.exact_start.to_be_bytes());
+    hash.update(event.row.unwrap_or(1).to_be_bytes());
+    hash.update([u8::from(event.id.is_some())]);
+    if let Some(id) = &event.id {
+        hash.update(id.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn session_id(salt: &[u8; 32], fingerprint: &[u8; 32]) -> String {
     let mut hash = Sha256::new();
     hash.update(fingerprint);
     hash.update(salt);
@@ -340,8 +386,9 @@ impl Page {
                 events.push((
                     event,
                     PendingEvent {
+                        identity: sample.then(|| event_fingerprint(event)),
                         row: json!({
-                            "id": event.id, "duration": event.duration,
+                            "duration": event.duration,
                             "start": event.start, "end": event.end,
                         }),
                         clips,
@@ -390,8 +437,8 @@ impl Page {
         let mut cursors = Vec::new();
         Ok(Self {
             events: events.into_iter().map(|(_, row)| row).collect(),
-            older: SavedKey::encode(camera, older, &mut cursors)?,
-            newer: SavedKey::encode(camera, newer, &mut cursors)?,
+            older: SavedKey::encode(camera, sample, older, &mut cursors)?,
+            newer: SavedKey::encode(camera, sample, newer, &mut cursors)?,
             cursors,
         })
     }
@@ -429,11 +476,12 @@ impl Catalog {
         for mut event in page.events {
             let mut clips = Vec::with_capacity(event.clips.len());
             for mut clip in event.clips {
-                let id = clip_id(salt, &clip.fingerprint);
+                let id = session_id(salt, &clip.fingerprint);
                 clip.row["id"] = Value::String(id.clone());
                 index.insert(id, clip.handle);
                 clips.push(clip.row);
             }
+            event.row["id"] = json!(event.identity.map(|id| session_id(salt, &id)));
             event.row["clips"] = Value::Array(clips);
             events.push(event.row);
         }
@@ -524,7 +572,7 @@ impl Catalog {
         let Some((identity, clip)) = found else {
             return Ok(Value::Null);
         };
-        let id = clip_id(
+        let id = session_id(
             self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
             &identity,
         );
@@ -983,10 +1031,11 @@ mod tests {
         for sample in [false, true] {
             let list = catalog.list(&cfg, 0, sample, None)?;
             let event = &list["events"][0];
-            assert_eq!(
-                event.get("id"),
-                Some(&if sample { json!("gate") } else { Value::Null })
-            );
+            if sample {
+                assert_eq!(event["id"].as_str().unwrap().len(), 64);
+            } else {
+                assert_eq!(event.get("id"), Some(&Value::Null));
+            }
             assert_eq!(event["duration"], if sample { 7.0 } else { 10.0 });
             assert_eq!(event["start"], if sample { 103 } else { 100 });
             assert_eq!(event["clips"][0]["start"], 100.0);
@@ -1132,17 +1181,33 @@ mod tests {
         let catalog = Catalog::default();
         let first = catalog.list(&cfg, 0, true, None)?;
         assert_eq!(first["events"].as_array().unwrap().len(), 1);
-        let key = serde_json::from_value(first["older"].clone())?;
-        let other = Page::build(&cfg, 0, true, &EventPage::Older(key), &|| true)?;
+        let key = |cursor: &Value| {
+            catalog
+                .cursor(0, cursor["cursor"].as_str().unwrap())
+                .unwrap()
+                .read()
+        };
+        let other = Page::build(
+            &cfg,
+            0,
+            true,
+            &EventPage::Older(key(&first["older"])?),
+            &|| true,
+        )?;
         assert_eq!(other.events.len(), 1);
+        let other = catalog.publish(other, None).unwrap();
+        assert_ne!(first["events"][0]["id"], other["events"][0]["id"]);
         let back = Page::build(
             &cfg,
             0,
             true,
-            &EventPage::Newer(serde_json::from_value(other.newer)?),
+            &EventPage::Newer(key(&other["newer"])?),
             &|| true,
         )?;
-        assert_eq!(back.events.len(), 1);
+        assert_eq!(
+            catalog.publish(back, None).unwrap()["events"],
+            first["events"]
+        );
         db.execute(
             "INSERT INTO event VALUES('missing','gate','none',250,251)",
             [],
@@ -1193,12 +1258,20 @@ mod tests {
         )?;
         assert_eq!(page.events.len(), 2);
         let mut reached = false;
+        let catalog = Catalog::default();
+        let page = catalog.publish(page, None).unwrap();
+        let key = |direction: &str| {
+            catalog
+                .cursor(0, page[direction]["cursor"].as_str().unwrap())
+                .unwrap()
+                .read()
+        };
         for cursor in [
-            EventPage::Older(serde_json::from_value(page.older)?),
-            EventPage::Newer(serde_json::from_value(page.newer)?),
+            EventPage::Older(key("older")?),
+            EventPage::Newer(key("newer")?),
         ] {
             let next = Page::build(&cfg, 0, true, &cursor, &|| true)?;
-            reached |= next.events.iter().any(|e| e.row["id"] == "middle");
+            reached |= next.events.iter().any(|e| e.row["start"] == 100);
         }
         assert!(reached);
         Ok(())

@@ -608,7 +608,10 @@ async fn list_events(
     };
     if let Query::Direct(page) = &query {
         if let Some(key) = page.boundary() {
-            if !(0.0..253_402_300_800.0).contains(&key.start)
+            // Older clients can echo a short imported key inline. Archive
+            // ordering accepts finite dates outside the Jump picker range.
+            if !key.start.is_finite()
+                || (!app.sample && Moment::precise(key.start).is_none())
                 || key.row.is_some_and(|row| !app.sample || row < 2)
                 || key
                     .id

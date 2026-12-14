@@ -757,6 +757,26 @@ class WebInteractions(unittest.TestCase):
         self.assertNotIn("if-none-match", restored.value.headers)
         page.wait_for_selector(".tile:visible.ready")
 
+    def test_repeated_imported_id_keeps_the_paused_clip_on_refresh(self):
+        page = self.page
+        self.video = synthetic_clip()
+        page.route("**/0/clips/*", self.serve_video)
+        self.events = [
+            dict(id="repeated", start=t, end=t+8, duration=8,
+                 clips=[dict(id=handle, start=t, end=t+8)])
+            for t, handle in [(200, "new"), (100, "other"), (100, "selected")]
+        ]
+        page.click("#events-tab")
+        page.locator(".event").nth(2).click()
+        page.wait_for_function("document.querySelector('video').currentSrc.endsWith('/selected')")
+        page.wait_for_selector("#inspect-in:enabled")
+        page.eval_on_selector("video", "v => { v.pause(); v.currentTime = 3; }")
+        page.wait_for_function("!document.querySelector('video').seeking")
+        page.click("#refresh")
+        page.wait_for_selector("#refresh:enabled")
+        self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/0/clips/selected")
+        self.assertTrue(page.eval_on_selector("video", "v => v.paused && v.currentTime >= 2.9"))
+
     def test_overlap_precise_duration_and_selection_with_same_start(self):
         def clip(start, end):
             return dict(id=str(start), start=start, end=end)

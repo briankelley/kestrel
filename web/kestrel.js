@@ -1613,6 +1613,13 @@ function eventRows(data) {
   return data.events.filter(e => e.clips.length).sort((a, b) => b.start - a.start);
 }
 
+function matchesSelection(row) {
+  // Imported IDs now include the precise timestamp and tie position. Keep
+  // the start check for native rows and older companions that reuse IDs.
+  return selectedEvent && row.start === selectedEvent.start &&
+    (row.id ?? null) === (selectedEvent.id ?? null);
+}
+
 function displayEvents(rows, nearest, refresh, move = null) {
   const list = $("event-list");
   const scroll = $("event-scroll");
@@ -1625,9 +1632,8 @@ function displayEvents(rows, nearest, refresh, move = null) {
   // Resolve the current selection after the request. Playback may have
   // advanced, and two imported events may include the same clip.
   const sameClip = clip => clip.id === activeClip?.id;
-  const sameEvent = selectedEvent && rows.find(row => selectedEvent.id != null
-    ? row.id === selectedEvent.id
-    : row.id == null && row.start === selectedEvent.start);
+  const matches = rows.filter(matchesSelection);
+  const sameEvent = matches.find(row => row.clips.some(sameClip)) || matches[0];
   $("event-gap").textContent = nearest?.gap ?? "";
   const row = sameEvent || rows.find(row => row.clips.some(sameClip)) || nearest?.row ||
     (move === "newer" ? rows.at(-1) : rows[0]);
@@ -1708,13 +1714,13 @@ async function loadEvents({jump = false, turn = null} = {}) {
     // A busy camera can push a playing clip off Latest between refreshes.
     // Make at most one bounded lookup and require the same recording.
     const hasClip = result => result.events.some(row =>
-      (selectedEvent?.id == null || row.id === selectedEvent.id) &&
-      row.clips.some(clip => clip.id === activeClip?.id));
+      matchesSelection(row) && row.clips.some(clip => clip.id === activeClip?.id));
     if (refresh && activeClip && at === null && (data.older || data.newer) && !hasClip(data)) {
       const when = Math.floor(playbackPosition());
-      const nearby = await read({at: when});
+      // Older imports can be paged even outside the Jump picker's range.
+      const nearby = when >= 0 && when < 253402300800 ? await read({at: when}) : null;
       if (controller !== eventRequest) return;
-      if (hasClip(nearby)) {
+      if (nearby && hasClip(nearby)) {
         data = nearby;
         page = null;
         at = when;
