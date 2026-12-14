@@ -159,6 +159,7 @@ struct Budget {
     retention: events::Retention,
     interrupted: events::Interrupted,
     continuous: continuous::Sweep,
+    resume_pages: bool,
     camera_retention: std::collections::HashMap<String, events::Retention>,
 }
 
@@ -241,6 +242,7 @@ impl Budget {
     fn invalidate_pins(&mut self) {
         self.retention = events::Retention::default();
         self.camera_retention.clear();
+        self.resume_pages = false;
         self.total = None;
     }
 
@@ -284,6 +286,10 @@ impl Budget {
                 None => Ok(0),
             };
         }
+        // After an empty pass under pressure, only advance continuous
+        // cursors that still have pages. Restarting completed cameras on
+        // each turn could keep two uneven scans chasing each other forever.
+        let resume_pages = std::mem::take(&mut self.resume_pages);
         // With overrides, retired camera IDs are held. Never use another
         // camera's shorter cutoff. Stop after one productive batch per tick.
         for cam in &cfg.camera {
@@ -291,6 +297,9 @@ impl Budget {
             let Some(hours) = rule.retention_hours else {
                 continue;
             };
+            if resume_pages && !rule.motion() && !self.continuous.scanning(Some(&cam.id)) {
+                continue;
+            }
             let cutoff = now - f64::from(hours) * 3600.;
             let previous = self.take(db);
             let batch = if rule.motion() {
@@ -316,8 +325,9 @@ impl Budget {
         Ok(0)
     }
 
-    fn scanning_motion(&self) -> bool {
-        self.retention.scanning()
+    fn scanning(&self) -> bool {
+        self.continuous.scanning(None)
+            || self.retention.scanning()
             || self
                 .camera_retention
                 .values()
@@ -550,7 +560,7 @@ fn maintain_batch(
             return Ok(None);
         }
         let mut used = budget.used(db)?;
-        if expired == 0 && used >= limit && !budget.scanning_motion() {
+        if expired == 0 && used >= limit && !budget.scanning() {
             // Confirm the full index before reporting a budget stop. Avoid
             // rescanning between productive backlog batches.
             budget.total = None;
@@ -572,9 +582,10 @@ fn maintain_batch(
         return Ok(false);
     };
     if expired == 0 {
-        // A bounded motion page can end inside a long held prefix.
+        // A bounded page can end inside a long held prefix.
         // Give the desk a turn before continuing under storage pressure.
-        if budget.scanning_motion() {
+        if budget.scanning() {
+            budget.resume_pages = true;
             return Ok(true);
         }
         // A protected store must still accept release requests through
@@ -1441,6 +1452,56 @@ mod tests {
     }
 
     #[test]
+    fn motion_retention_can_page_after_a_full_index_upgrade() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.retention_hours = Some(1);
+        cfg.recording.insert("gate".into(), cfg.recording_default());
+        events::prepare(&db, &cfg, &store, 100)?;
+        let mut budget = Budget::default();
+        insert(&mut budget, &db, &cfg, &store, 5)?;
+        let file = store.media.join("motion-segment-5.mp4");
+        db.execute_batch(
+            "DROP INDEX IF EXISTS motion_camera_expiry;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+             INSERT INTO motion_clips SELECT 'former-'||i,'other',0,2,10,1,x'01',1 FROM n;",
+        )?;
+        let pages: u64 = db.query_one("PRAGMA page_count", [], |r| r.get(0))?;
+        db.execute_batch(&format!("PRAGMA max_page_count={}", pages + 2))?;
+        events::prepare_index(&db, &cfg, &store)?;
+        events::replay(&db, &store, 100, || Ok(true))?;
+        super::super::store::prepare_camera_time(&db, u64::MAX)?;
+        let installed = || {
+            db.query_one(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='motion_camera_expiry')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        assert!(!installed()? && db.is_autocommit());
+        budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        assert!(file.exists(), "fallback scan must yield between raw pages");
+        for _ in 0..45 {
+            budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+            if !file.exists() {
+                break;
+            }
+        }
+        assert!(!file.exists());
+        db.execute_batch("PRAGMA max_page_count=10000")?;
+        super::super::store::prepare_camera_time(&db, u64::MAX)?;
+        assert!(installed()?);
+        assert_eq!(
+            db.query_one(
+                "SELECT sql FROM main.sqlite_schema WHERE name='motion_camera_expiry'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "CREATE INDEX motion_camera_expiry ON motion_clips(camera,state,end_time)"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn tied_motion_prefixes_yield_even_when_every_row_is_pinned_or_invalid() -> Result<()> {
         for per_camera in [false, true] {
             let (_temp, mut cfg, store, mut db) = accounting_store()?;
@@ -1539,12 +1600,18 @@ mod tests {
             "visited {} VM instructions",
             calls.load(Ordering::Relaxed)
         );
-        for _ in 0..33 {
-            if !file.exists() {
-                break;
-            }
-            budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        let storage = StorageCache::default();
+        let stop = AtomicBool::new(false);
+        let limit = budget.used(&db)?;
+        let mut pages = 0;
+        while maintain_batch(&db, &cfg, &store, limit, &stop, &storage, &mut budget)? {
+            pages += 1;
+            assert!(
+                pages <= 33,
+                "pressure scan failed to yield after the last page"
+            );
         }
+        assert!(pages >= 30);
         assert!(!file.exists());
         assert_eq!(
             db.query_one("SELECT count(*) FROM kestrel_continuous_clips", [], |r| {

@@ -283,6 +283,13 @@ impl Sweep {
         self.cameras.clear();
     }
 
+    pub fn scanning(&self, camera: Option<&str>) -> bool {
+        match camera {
+            Some(id) => self.cameras.contains_key(id),
+            None => !self.cameras.is_empty(),
+        }
+    }
+
     pub fn unfinished(&self, db: &Connection) -> Result<bool> {
         Ok(!self.cameras.is_empty()
             || self.pending.is_some()

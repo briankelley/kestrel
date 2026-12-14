@@ -120,7 +120,6 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
             modified TEXT NOT NULL, state INTEGER NOT NULL CHECK(state IN (0,1,2)));
          CREATE INDEX IF NOT EXISTS motion_expiry ON motion_clips(state,end_time);
-         CREATE INDEX IF NOT EXISTS motion_camera_expiry ON motion_clips(camera,state,end_time);
          CREATE TABLE IF NOT EXISTS kestrel_motion_expiry(
             path TEXT PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
             end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
@@ -1143,10 +1142,26 @@ impl Retention {
         let mut held = false;
         let mut visited = 0;
         let mut resume = None;
-        let (index, condition) = if camera.is_some() {
+        // A full disk can defer the optional per-camera index. Keep
+        // paging raw entries through the original index in that case.
+        let indexed = camera.is_some()
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index'
+             AND sql='CREATE INDEX motion_camera_expiry ON motion_clips(camera,state,end_time)')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let (index, condition) = if indexed {
             ("motion_camera_expiry", "camera=?3")
         } else {
             ("motion_expiry", "?3 IS NULL")
+        };
+        // The fallback also visits other cameras' entries. Keep the total
+        // work bounded when multiple policies scan the same older index.
+        let page = if !indexed && camera.is_some() {
+            PAGE / 2
+        } else {
+            PAGE
         };
         // Separate seeks keep both sides of a timestamp tie indexed.
         let tie = if after.is_some() {
@@ -1166,9 +1181,9 @@ impl Retention {
             let mut rows = query.query((
                 from,
                 cutoff,
-                camera,
+                camera.filter(|_| indexed),
                 after.unwrap_or(i64::MIN),
-                PAGE - visited,
+                page - visited,
             ))?;
             while batch.len() < BATCH {
                 let Some(row) = rows.next()? else { break };
@@ -1184,6 +1199,13 @@ impl Retention {
                     end: row.get(2)?,
                     after: Some(row.get(8)?),
                 });
+                if !indexed
+                    && camera.is_some_and(|id| {
+                        row.get_ref(0).ok().and_then(|v| v.as_str().ok()) != Some(id)
+                    })
+                {
+                    continue;
+                }
                 if row.get::<_, bool>(9)? {
                     held = true;
                     continue;
@@ -1199,7 +1221,7 @@ impl Retention {
                 }
                 batch.push((path.to_owned(), version));
             }
-            if visited == PAGE || batch.len() == BATCH {
+            if visited == page || batch.len() == BATCH {
                 break;
             }
         }
@@ -1258,7 +1280,7 @@ impl Retention {
                 .checked_add(removed)
                 .context("Invalid expiry byte count")?;
         }
-        if visited == PAGE || batch.len() == BATCH {
+        if visited == page || batch.len() == BATCH {
             self.skipped = resume;
         } else if held || self.skipped.is_some() {
             self.skipped = Some(Watermark {
