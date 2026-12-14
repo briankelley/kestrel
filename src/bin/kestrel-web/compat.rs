@@ -384,7 +384,7 @@ mod tests {
                 codec: live.into(),
                 force_square_pixels: false,
             };
-            let mut movie = convert(&input, &cam, Instant::now() + TIMEOUT)?;
+            let mut movie = convert(&input, &cam, Instant::now() + TIMEOUT, || true)?;
             check_output(&mut movie, false)?;
         }
         Ok(())
