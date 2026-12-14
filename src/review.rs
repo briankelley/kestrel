@@ -293,6 +293,7 @@ pub struct Review {
     count: Label,
     refresh: Button,
     scanning: RefCell<Option<glib::JoinHandle<()>>>,
+    deferred_decoder: Cell<bool>,
     retry: RefCell<Option<(Filters, bool)>>,
     scan_gate: Arc<tokio::sync::Semaphore>,
     preview_gate: Arc<tokio::sync::Semaphore>,
@@ -520,6 +521,7 @@ impl Review {
             count,
             refresh,
             scanning: RefCell::new(None),
+            deferred_decoder: Cell::new(false),
             retry: RefCell::default(),
             scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_gate: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -804,6 +806,7 @@ impl Review {
 
     fn accept_results(&self, result: Option<Scan>, filters: Filters, preserve: bool) {
         self.scanning.take();
+        let deferred = self.deferred_decoder.replace(false);
         self.loading(false);
         self.list.set_sensitive(true);
         self.refresh
@@ -813,6 +816,8 @@ impl Review {
             self.refresh.set_label("Retry");
             if !preserve {
                 self.blank("Cannot read the archive. Try Refresh.");
+            } else if deferred {
+                self.resume_pending_seek();
             }
             return;
         };
@@ -827,6 +832,9 @@ impl Review {
             self.refresh.set_label("Retry");
             self.refresh
                 .set_tooltip_text(Some("Refresh failed. Showing previous results."));
+            if deferred {
+                self.resume_pending_seek();
+            }
             return;
         }
         if archive.is_none() {
@@ -1161,6 +1169,7 @@ impl Review {
         self.parked.take();
     }
     fn reset_playback(&self) {
+        self.deferred_decoder.set(false);
         self.reader.cancel();
         self.clip_list.set(ClipList::Unavailable);
         self.timeline.clear();
@@ -1234,13 +1243,7 @@ impl Review {
                 self.refresh.set_label("Retry");
                 self.refresh
                     .set_tooltip_text(Some("Refresh failed. Keeping previous playback."));
-                let p = self.player.borrow();
-                if p.feed.is_none() {
-                    // The refresh superseded a pending cross-clip seek.
-                    let (i, offset) = (p.active, p.seek.unwrap_or(0.));
-                    drop(p);
-                    self.show_clip(i, offset);
-                }
+                self.resume_pending_seek();
             } else {
                 self.blank("Recording unavailable");
             }
@@ -1348,7 +1351,18 @@ impl Review {
         }
         true
     }
+    // A failed refresh may have superseded a pending seek. Recheck the
+    // clip on the retained archive before requesting another decoder.
+    fn resume_pending_seek(&self) {
+        let p = self.player.borrow();
+        if p.feed.is_none() && p.active < p.clips.len() {
+            let (i, offset) = (p.active, p.seek.unwrap_or(0.));
+            drop(p);
+            self.show_clip(i, offset);
+        }
+    }
     fn show_clip(&self, i: usize, offset: f64) {
+        self.deferred_decoder.set(false);
         self.frames.clear();
         let old = self.player.borrow_mut().feed.take();
         if let Some(feed) = old {
@@ -1414,7 +1428,13 @@ impl Review {
         let wait = playback_slot(move |slot| {
             let Some(review) = weak.upgrade() else { return };
             let Some(slot) = slot else {
-                review.blank("Playback decoders busy. Try again.");
+                if review.scanning.borrow().is_some() {
+                    // Refresh still needs the previous clips and latest seek
+                    // to reconcile the playhead once the index arrives.
+                    review.deferred_decoder.set(true);
+                } else {
+                    review.blank("Playback decoders busy. Try again.");
+                }
                 return;
             };
             let p = review.player.borrow();
@@ -1833,6 +1853,80 @@ mod tests {
         assert_eq!(retained_clip(&retained, &old[1], 10.), None);
         std::fs::write(temp.path().join("b.mp4"), b"replacement")?;
         assert_eq!(retained_clip(&list()?, &old[1], 5.), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display and exclusive playback slots"]
+    fn refresh_preserves_a_seek_when_the_previous_decoder_wait_expires() -> anyhow::Result<()> {
+        use std::time::Duration;
+        gtk::init()?;
+        let ctx = glib::MainContext::default();
+        let wait = |ready: &dyn Fn() -> bool| {
+            ctx.block_on(async {
+                glib::future_with_timeout(Duration::from_secs(3), async {
+                    while !ready() {
+                        glib::timeout_future(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+            })
+        };
+        // Occupy every slot so no decoder can start on these fixture bytes.
+        let slots = Rc::new(RefCell::new(Vec::new()));
+        for _ in 0..4 {
+            let held = slots.clone();
+            assert!(playback_slot(move |p| held.borrow_mut().push(p.unwrap())).is_none());
+        }
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','a.mp4',100,110);",
+        )?;
+        std::fs::write(temp.path().join("a.mp4"), b"fixture")?;
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&window, temp.path().join("test.toml"));
+        let review = Review::new(Rc::new(cfg), None, true, copies);
+        review.enter(None, false, None);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
+        review.toggle();
+        review.scrub(4.125, false);
+        for success in [true, false] {
+            // Arm the real slot timeout, then start Refresh immediately
+            // before GTK delivers it. Keep the scan in its first stage.
+            ctx.block_on(glib::timeout_future(Duration::from_millis(50)));
+            std::thread::sleep(Duration::from_millis(2050));
+            let gate = review.scan_gate.clone().try_acquire_owned()?;
+            review.refresh();
+            wait(&|| review.deferred_decoder.get() || review.player.borrow().clips.is_empty())?;
+            assert!(review.scanning.borrow().is_some());
+            assert_eq!(review.player.borrow().clips.len(), 1);
+            assert!(review.player.borrow().paused);
+            let at = if success { 5.25 } else { 6.375 };
+            review.scrub(at, false);
+            if !success {
+                review.scan_gate.close();
+            }
+            drop(gate);
+            wait(&|| {
+                review.scanning.borrow().is_none() && review.clip_list.get() == ClipList::Ready
+            })?;
+            let player = review.player.borrow();
+            assert!(player.paused);
+            assert_eq!(player.seek, Some(at));
+            assert_eq!(review.scale.value(), at);
+        }
+        // Even a failed scan must resume the old seek. A second timeout
+        // after Refresh ends still reports the usual decoder pressure.
+        wait(&|| review.player.borrow().clips.is_empty())?;
+        assert_eq!(
+            review.name.text().as_str(),
+            "Playback decoders busy. Try again."
+        );
+        review.leave();
         Ok(())
     }
 
