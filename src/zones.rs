@@ -229,6 +229,15 @@ struct Document {
 }
 
 // Pin the directory throughout a save, including creation of the temporary file.
+// A child started during I/O can inherit the open file description
+// until exec. Release our advisory lock even if a duplicate survives.
+struct DirectoryLock<'a>(&'a File);
+impl Drop for DirectoryLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn directory(path: &Path, create: bool) -> Result<Option<File>> {
     let parent = path.parent().context("Missing motion settings directory")?;
     let parent = if parent.as_os_str().is_empty() {
@@ -315,6 +324,7 @@ pub fn load_profile(path: &Path) -> Result<Profile> {
     // A recorder reload keeps the last accepted mask on errors and retries.
     // Do not block its other cameras behind a potentially slow disk sync.
     dir.try_lock_shared().context("Motion settings busy")?;
+    let _lock = DirectoryLock(&dir);
     Ok(read(&pinned(&dir, path)?)?
         .map(|(settings, _)| settings)
         .unwrap_or_default())
@@ -495,6 +505,7 @@ fn save_with_sync(
         Err(fs::TryLockError::WouldBlock) => return Ok(SaveOutcome::Conflict),
         Err(e) => return Err(e).context("Cannot lock motion settings"),
     }
+    let _lock = DirectoryLock(&dir);
     let target = pinned(&dir, path)?;
     let key = Sha256::digest(target.file_name().unwrap().as_encoded_bytes());
     let mut tmp = tempfile::Builder::new()
@@ -1166,6 +1177,28 @@ mod tests {
         fs::remove_file(&path)?;
         assert_eq!(save_checked(&path, winner, &base)?, SaveOutcome::Conflict);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_directory_descriptor_does_not_keep_the_save_locked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = settings_path(&tmp.path().join("config.toml"), "gate");
+        let base = Settings::default();
+        let changed = Settings {
+            sensitivity: 90,
+            ..base.clone()
+        };
+        let mut inherited = None;
+        let outcome = save_with_sync(&path, &base, &changed, |dir| {
+            if inherited.is_none() {
+                inherited = Some(dir.try_clone()?);
+            }
+            dir.sync_all()
+        })?;
+        assert_eq!(outcome, SaveOutcome::Saved);
+        assert!(inherited.is_some());
+        assert_eq!(load(&path)?, changed);
         Ok(())
     }
 
