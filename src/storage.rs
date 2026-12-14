@@ -252,14 +252,19 @@ fn unique_uuid(dir: &Path, matches: impl Fn(&Path) -> io::Result<bool>) -> Optio
         }
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
-        if valid_uuid(&name)
-            && entry.file_type().ok()?.is_symlink()
-            && matches(&entry.path()).ok()?
-        {
-            if found.is_some() {
-                return None;
+        if !valid_uuid(&name) || !entry.file_type().ok()?.is_symlink() {
+            continue;
+        }
+        match matches(&entry.path()) {
+            Ok(false) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+            Ok(true) => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(name);
             }
-            found = Some(name);
         }
     }
     found
@@ -375,6 +380,19 @@ mod tests {
         symlink("target", dir.join("c0-ffee"))?;
         assert_eq!(detect().as_deref(), Some("c0-ffee"));
         symlink("target", dir.join("de-ad"))?;
+        assert!(detect().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_skips_dangling_links_but_not_other_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("target"), b"")?;
+        symlink("target", dir.path().join("abcd"))?;
+        symlink("missing", dir.path().join("dcba"))?;
+        let detect = || unique_uuid(dir.path(), |p| Ok(p.metadata()?.is_file()));
+        assert_eq!(detect().as_deref(), Some("abcd"));
+        symlink("aabb", dir.path().join("aabb"))?;
         assert!(detect().is_none());
         Ok(())
     }
