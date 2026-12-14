@@ -756,8 +756,7 @@ impl Archive {
         let thumbs = cfg
             .thumbnails
             .as_ref()
-            .filter(|_| desktop_filter.is_some() && matches!(listing, Listing::Imported))
-            .and_then(|p| p.canonicalize().ok());
+            .filter(|_| desktop_filter.is_some() && matches!(listing, Listing::Imported));
         // Omitting LIMIT lets SQLite stream a sorted desktop result without
         // maintaining an unbounded top-N index. The web has its own limit.
         let imported_page = limit.is_some() && matches!(listing, Listing::Imported);
@@ -885,13 +884,11 @@ impl Archive {
                     {
                         continue;
                     }
-                    let thumbnail = thumbs.as_ref().zip(id.as_ref()).and_then(|(base, id)| {
-                        let path = base
-                            .join(key)
-                            .join(format!("{id}.webp"))
-                            .canonicalize()
-                            .ok()?;
-                        path.starts_with(base).then_some(path)
+                    // This is a logical filename only. The preview worker performs
+                    // the sole lookup beneath the directory pinned before this scan.
+                    let thumbnail = thumbs.zip(id.as_ref()).and_then(|(base, id)| {
+                        (!id.is_empty() && id.len() <= 250 && !id.contains(['/', '\0']))
+                            .then(|| base.join(key).join(format!("{id}.webp")))
                     });
                     archive.events.push(Event {
                         id,
