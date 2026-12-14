@@ -1,7 +1,10 @@
 //! Camera-local motion settings. Coordinates refer to the full, unzoomed frame.
 use crate::model::Camera;
 use anyhow::{ensure, Context, Result};
-use nix::{fcntl::OFlag, unistd::Uid};
+use nix::{
+    fcntl::{renameat2, OFlag, RenameFlags, AT_FDCWD},
+    unistd::Uid,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -107,6 +110,16 @@ pub fn settings_path(config: &Path, camera_id: &str) -> PathBuf {
 fn resolved_path(config: &Path, camera_id: &str) -> PathBuf {
     let mut dir = config.as_os_str().to_owned();
     dir.push(".motion-zones");
+    if let Some(base) = config
+        .file_name()
+        .filter(|name| name.len() + ".motion-zones".len() > 255)
+    {
+        // A distinct suffix cannot alias a literal short profile name.
+        let hash = Sha256::digest(base.as_encoded_bytes());
+        dir = config
+            .with_file_name(format!(".kestrel-{hash:x}.zones"))
+            .into_os_string();
+    }
     // Valid camera IDs are already plain filenames. Keep even arbitrary input
     // within the sidecar directory and separate from valid IDs.
     let mut name = camera_id.replace('%', "%25").replace('/', "%2F");
@@ -180,7 +193,7 @@ fn pinned(dir: &File, path: &Path) -> Result<PathBuf> {
     )
 }
 
-fn read(path: &Path) -> Result<Option<Settings>> {
+fn read(path: &Path) -> Result<Option<(Settings, File)>> {
     let result = File::options()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -195,7 +208,7 @@ fn read(path: &Path) -> Result<Option<Settings>> {
         "Use a regular motion settings file owned by this user"
     );
     let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    (&file).take(MAX_BYTES + 1).read_to_string(&mut text)?;
     ensure!(
         text.len() as u64 <= MAX_BYTES,
         "Motion settings file is too large"
@@ -205,14 +218,60 @@ fn read(path: &Path) -> Result<Option<Settings>> {
         toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid motion settings file"))?;
     ensure!(doc.format == FORMAT, "Unknown motion settings format");
     doc.settings.validate()?;
-    Ok(Some(doc.settings))
+    Ok(Some((doc.settings, file)))
 }
 
 pub fn load(path: &Path) -> Result<Settings> {
     let Some(dir) = directory(path, false)? else {
         return Ok(Settings::default());
     };
-    Ok(read(&pinned(&dir, path)?)?.unwrap_or_default())
+    Ok(read(&pinned(&dir, path)?)?
+        .map(|(settings, _)| settings)
+        .unwrap_or_default())
+}
+
+fn same_file(path: &Path, file: &File) -> bool {
+    matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b))
+        if a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+// A restore outside Kestrel may ignore the directory lock. Exchange the
+// names atomically so the displaced file survives until we can check it
+// against the still-open descriptor from validation.
+fn exchange(
+    mut tmp: tempfile::NamedTempFile,
+    target: &Path,
+    original: &Settings,
+    checked: &File,
+) -> Result<bool> {
+    let swap = |other: &Path| {
+        renameat2(
+            AT_FDCWD,
+            other,
+            AT_FDCWD,
+            target,
+            RenameFlags::RENAME_EXCHANGE,
+        )
+    };
+    match swap(tmp.path()) {
+        Ok(()) => (),
+        Err(nix::errno::Errno::ENOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    // Never let TempFile's destructor delete a file installed by a restore.
+    tmp.disable_cleanup(true);
+    let expected = same_file(tmp.path(), checked)
+        && matches!(read(tmp.path()), Ok(Some((s, _))) if s == *original);
+    if expected {
+        fs::remove_file(tmp.path())?;
+    } else if same_file(target, tmp.as_file()) {
+        swap(tmp.path())?;
+        // If a second restore intervened, preserve both unexpected files.
+        if same_file(tmp.path(), tmp.as_file()) {
+            fs::remove_file(tmp.path())?;
+        }
+    }
+    Ok(expected)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,11 +324,21 @@ fn save_with_sync(
             .is_some_and(|m| (m.dev(), m.ino()) == (identity.dev(), identity.ino()))
     };
     let current = read(&target)?;
-    if current.as_ref().unwrap_or(&Settings::default()) != original || !still_active() {
+    if current
+        .as_ref()
+        .map(|(s, _)| s)
+        .unwrap_or(&Settings::default())
+        != original
+        || !still_active()
+    {
         return Ok(SaveOutcome::Conflict);
     }
-    if current.is_some() {
-        tmp.persist(&target)?;
+    let published = tmp.as_file().try_clone()?;
+    if let Some((_, checked)) = current {
+        if !exchange(tmp, &target, original, &checked)? {
+            dir.sync_all()?;
+            return Ok(SaveOutcome::Conflict);
+        }
     } else if let Err(e) = tmp.persist_noclobber(&target) {
         if e.error.kind() == io::ErrorKind::AlreadyExists {
             return Ok(SaveOutcome::Conflict);
@@ -283,7 +352,7 @@ fn save_with_sync(
         .and_then(|parent| sync_directory(&parent));
     // A restore can move the pinned directory without touching its lock.
     // Do not claim that a publication in the old directory is visible.
-    if !still_active() {
+    if !still_active() || !same_file(&target, &published) {
         return Ok(SaveOutcome::Conflict);
     }
     Ok(if synced.is_ok() {
@@ -480,6 +549,37 @@ mod tests {
         cam.id.pop();
         cam.url.push('2');
         assert_ne!(camera_path(&cfg, &cam), long);
+        Ok(())
+    }
+
+    #[test]
+    fn long_profile_names_do_not_alias_or_exceed_the_directory_limit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sidecar = |len| settings_path(&tmp.path().join("a".repeat(len)), "gate");
+        let original = sidecar(255 - ".motion-zones".len());
+        assert_eq!(original.parent().unwrap().file_name().unwrap().len(), 255);
+        let long = sidecar(247);
+        assert_ne!(long, sidecar(248));
+        save(&long, &Settings::default())?;
+        assert!(long.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_sidecar_cannot_be_clobbered_after_validation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        save(&path, &Settings::default())?;
+        let (original, checked) = read(&path)?.unwrap();
+        let restored = dir.path().join("restored");
+        fs::write(&restored, b"a replacement that must survive")?;
+        let id = restored.metadata()?.ino();
+        fs::rename(&restored, &path)?;
+        let tmp = tempfile::NamedTempFile::new_in(dir.path())?;
+        assert!(!exchange(tmp, &path, &original, &checked)?);
+        assert_eq!(path.metadata()?.ino(), id);
+        assert_eq!(fs::read(&path)?, b"a replacement that must survive");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 
