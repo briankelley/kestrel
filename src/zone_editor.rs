@@ -152,7 +152,8 @@ impl Draft {
     }
 
     fn needs_image(&self) -> bool {
-        self.outcome != Some(SaveOutcome::VisibleNotSynced) || self.original != self.settings
+        self.outcome != Some(SaveOutcome::VisibleNotSynced)
+            || self.profile().ok().as_ref() != Some(&self.original)
     }
 }
 
