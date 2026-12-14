@@ -26,7 +26,7 @@ pub const BUSY: &str =
     "Camera controls are busy. Your edits are still here. Try Apply again shortly.";
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
 const CONFIG: &str = "Camera setup changed or unavailable. Reopen Kestrel to use the latest setup.";
-const UNCONFIRMED: &str =
+pub const UNCONFIRMED: &str =
     "The camera may have changed. Reload and check its settings before trying again.";
 pub(super) const UNSUPPORTED: &str = "This camera did not report editable controls for this page.";
 

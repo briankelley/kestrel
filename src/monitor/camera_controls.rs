@@ -8,7 +8,7 @@ use crate::{
 };
 use gtk::{gdk, prelude::*, Button, Label, ResponseType, Window};
 use kestrel_wall::inventory::isapi::controls::{
-    Draft, Field, Limits, Page, Readback, Section, Target, BUSY,
+    Draft, Field, Limits, Page, Readback, Section, Target, BUSY, UNCONFIRMED,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -145,6 +145,14 @@ enum Encoding {
 }
 
 impl Encoding {
+    // Firmware can change the codec as a side effect of a timing edit.
+    fn after_failed_write(self, section: Section, dispatched: bool) -> Self {
+        if section == Section::Video && dispatched {
+            Self::CheckVideo
+        } else {
+            self
+        }
+    }
     fn reported(self, profile: &str, codec: Option<&str>) -> Self {
         match codec {
             None => self,
@@ -698,10 +706,7 @@ impl Panel {
             move |result| {
                 let (answer, prior) = match result {
                     Ok((answer, edit)) => (answer, Some(edit)),
-                    Err(_) => (
-                        Err("Could not confirm the save. Reload the camera settings."),
-                        None,
-                    ),
+                    Err(_) => (Err(UNCONFIRMED), None),
                 };
                 let Some(panel) = weak.upgrade() else {
                     return if !codec && matches!(answer, Ok((_, readback)) if readback.verified()) {
@@ -716,7 +721,7 @@ impl Panel {
                     Ok((page, readback)) => {
                         if panel.section.get() == Section::Video {
                             panel.stop_preview();
-                            if codec && page.codec().is_none() {
+                            if page.codec().is_none() {
                                 panel.encoding.set(Encoding::CheckVideo);
                             }
                             panel.start_preview(&page);
@@ -765,8 +770,11 @@ impl Panel {
                     Err(message) => {
                         // A failed readback may still follow a successful write.
                         // Never let an old draft be submitted a second time.
-                        if codec && panel.encoding.get() == Encoding::Ready {
-                            panel.encoding.set(Encoding::CheckVideo);
+                        let next = panel
+                            .encoding
+                            .get()
+                            .after_failed_write(panel.section.get(), message == UNCONFIRMED);
+                        if panel.encoding.replace(next) != next {
                             panel.stop_preview();
                             panel.preview_status("", false);
                         }
@@ -1008,7 +1016,7 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
 
 #[cfg(test)]
 mod tests {
-    use super::Encoding;
+    use super::{Encoding, Section};
 
     #[test]
     #[ignore = "requires a disposable GTK display"]
@@ -1081,6 +1089,25 @@ mod tests {
         );
         assert_eq!(draft.get(), 45);
         Ok(())
+    }
+
+    #[test]
+    fn frame_rate_changes_can_change_encoding_even_without_a_codec_edit() {
+        let pending = Encoding::Ready.after_failed_write(Section::Video, true);
+        assert_eq!(pending, Encoding::CheckVideo);
+        assert_eq!(pending.reported("h265", None), Encoding::CheckVideo);
+        assert_eq!(pending.reported("h265", Some("h264")), Encoding::Restart);
+        assert_eq!(pending.reported("h265", Some("h265")), Encoding::Ready);
+        for section in [Section::Image, Section::Motion] {
+            assert_eq!(
+                Encoding::Ready.after_failed_write(section, true),
+                Encoding::Ready
+            );
+        }
+        assert_eq!(
+            Encoding::Ready.after_failed_write(Section::Video, false),
+            Encoding::Ready
+        );
     }
 
     #[test]
