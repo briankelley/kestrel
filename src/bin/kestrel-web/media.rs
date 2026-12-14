@@ -227,6 +227,11 @@ impl Conversions {
         if let Some(hit) = self.lookup(&key)? {
             return Ok(Some(hit));
         }
+        // Reject a busy miss without reading the source. This is just
+        // a probe. The final claim still happens after all archive I/O.
+        if self.try_converter()?.is_none() {
+            return Ok(None);
+        }
         let input = super::compat::snapshot(file, &active)?;
         source.checked_parts()?;
         self.cached_or_convert(key, || {
@@ -252,6 +257,14 @@ impl Conversions {
         Ok(Some(output))
     }
 
+    fn try_converter(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>> {
+        match self.converter.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(_) => anyhow::bail!("Conversion unavailable"),
+        }
+    }
+
     // A conversion can take seconds. Keep cached seeks and original clips
     // responsive, and leave other readers available for ordinary playback.
     fn cached_or_convert(
@@ -262,10 +275,8 @@ impl Conversions {
         if let Some(hit) = self.lookup(&key)? {
             return Ok(Some(hit));
         }
-        let _guard = match self.converter.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
-            Err(_) => anyhow::bail!("Conversion unavailable"),
+        let Some(_guard) = self.try_converter()? else {
+            return Ok(None);
         };
         if let Some(hit) = self.lookup(&key)? {
             return Ok(Some(hit));
@@ -787,13 +798,50 @@ fn body_with_timeout<R: Read + Send + 'static>(
     ))
 }
 
-pub fn stream(
-    mut file: File,
+pub(super) enum StreamFile {
+    Original(PlaybackFile),
+    Compatible(File),
+}
+
+// A pinned descriptor survives path replacement, but an in-place edit
+// can change the bytes during a read. Check before publishing each block,
+// inside the same blocking job that owns the file and download lease.
+struct Versioned {
+    file: File,
+    version: Metadata,
+}
+
+impl Read for Versioned {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(out)?;
+        if !kestrel_wall::seal::unchanged(&self.version, &self.file.metadata()?) {
+            return Err(io::Error::other("Recording changed during playback"));
+        }
+        Ok(n)
+    }
+}
+
+pub(super) fn stream(
+    source: StreamFile,
     filename: &str,
     headers: &HeaderMap,
     permit: Lease,
 ) -> Result<Response, StatusCode> {
-    let len = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?.len();
+    let (mut file, version) = match source {
+        StreamFile::Original(original) => {
+            let (_, version) = original
+                .checked_parts()
+                .map_err(|_| StatusCode::NOT_FOUND)?;
+            let version = version.clone();
+            (original.into_file(), version)
+        }
+        StreamFile::Compatible(file) => {
+            // Derivatives are sealed before they leave the converter.
+            let version = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?;
+            (file, version)
+        }
+    };
+    let len = version.len();
     if len == 0 {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -822,7 +870,7 @@ pub fn stream(
     }
     builder
         .header(header::CONTENT_LENGTH, size)
-        .body(download_body(file, size, permit))
+        .body(download_body(Versioned { file, version }, size, permit))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -881,7 +929,7 @@ mod tests {
         std::fs::write(file.path(), b"bytes")?;
         let open = |headers: &HeaderMap| {
             stream(
-                file.reopen().unwrap(),
+                StreamFile::Compatible(file.reopen().unwrap()),
                 "clip.mp4",
                 headers,
                 slots.acquire("reader").unwrap(),
@@ -908,6 +956,55 @@ mod tests {
         assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(slots.shared.available_permits(), QUOTA_SIZE);
         assert_eq!(slots.accounts["reader"].available_permits(), QUOTA_SIZE);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn original_range_rejects_changes_before_headers_and_between_blocks() -> Result<()> {
+        use futures_util::StreamExt;
+        let (root, cfg) = playback_fixture()?;
+        let writer = File::options()
+            .write(true)
+            .open(root.path().join("fixture.mp4"))?;
+        writer.set_len(2 * 65536)?;
+        let catalog = Catalog::default();
+        let list = catalog.list(&cfg, 0, true, None)?;
+        let id = list["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let (during, name) = catalog.file_active(&cfg, 0, true, id, || true)?;
+        let (before, _) = catalog.file_active(&cfg, 0, true, id, || true)?;
+        let slots = solo();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=1-".parse()?);
+        let response = stream(
+            StreamFile::Original(during),
+            &name,
+            &headers,
+            slots.acquire("reader").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            "bytes 1-131071/131072"
+        );
+        let mut blocks = response.into_body().into_data_stream();
+        assert_eq!(blocks.next().await.unwrap()?.len(), 65536);
+        writer.write_all_at(b"edited", 65537)?;
+        writer.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        assert!(blocks.next().await.unwrap().is_err());
+        assert_eq!(slots.shared.available_permits(), QUOTA_SIZE);
+        writer.set_len(180_000)?;
+        assert_eq!(
+            stream(
+                StreamFile::Original(before),
+                &name,
+                &headers,
+                slots.acquire("reader").unwrap()
+            )
+            .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(slots.shared.available_permits(), QUOTA_SIZE);
         Ok(())
     }
 
@@ -1059,6 +1156,33 @@ mod tests {
         assert_eq!(snapshot.metadata()?.len(), 131072);
         assert!(snapshot.set_len(0).is_err());
         assert!(conversions.compatible.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn busy_converter_skips_uncached_reads_and_still_serves_cached_clips() -> Result<()> {
+        let (_root, cfg) = playback_fixture()?;
+        let catalog = Catalog::default();
+        let list = catalog.list(&cfg, 0, true, None)?;
+        let id = list["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let open = || catalog.file_active(&cfg, 0, true, id, || true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cam = &cfg.camera[0];
+        let conversions = Conversions::default();
+        let (source, _) = open()?;
+        let key = Conversions::key(cam, source.checked_parts()?.1);
+        let held = conversions.converter.lock().unwrap();
+        assert!(conversions
+            .compatible(cam, source, deadline, || panic!("staged a busy miss"))?
+            .is_none());
+        drop(held);
+        conversions
+            .cached_or_convert(key, || Ok(tempfile::tempfile()?))?
+            .unwrap();
+        let _held = conversions.converter.lock().unwrap();
+        assert!(conversions
+            .compatible(cam, open()?.0, deadline, || panic!("staged a hit"))?
+            .is_some());
         Ok(())
     }
 
@@ -1685,13 +1809,15 @@ mod tests {
         let fresh_request = open()?;
         let during = open()?;
         let cold = Conversions::default();
-        // If staging accepts the edit, a busy converter would return Ok(None).
-        // Don't let a decoder error on this synthetic input mask a failed check.
-        let _busy = cold.converter.lock().unwrap();
+        // A competing conversion wins after the initial availability
+        // probe. If staging accepts the edit, this would return Ok(None)
+        // instead of failing the final identity check.
+        let busy = std::cell::OnceCell::new();
         let blocks = std::cell::Cell::new(0);
         let staged = cold.compatible(cam, during, deadline, || {
             blocks.set(blocks.get() + 1);
             if blocks.get() == 2 {
+                busy.set(cold.converter.try_lock().unwrap()).unwrap();
                 writer.write_all_at(b"changed", 65536).unwrap();
                 writer.set_modified(info.modified().unwrap()).unwrap();
             }
