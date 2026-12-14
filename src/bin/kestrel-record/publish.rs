@@ -547,6 +547,25 @@ impl Publisher {
         let storage = Arc::new(StorageCache::default());
         let mut budget = Budget::default();
         let mut control = super::desk::Control::new(&db, &cfg);
+        // Keep the same authenticated listener through recovery and normal
+        // operation. No camera can start until recovery and accounting finish.
+        let limit = if stop.load(Ordering::Relaxed) {
+            limit
+        } else {
+            let limit = events::replay(&db, &store, limit, || {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                store.verify_catalog(&cfg, &db)?;
+                control.tick(&db, &store, &cfg);
+                Ok(true)
+            })?;
+            // Never compete with journal recovery for index build space.
+            if !stop.load(Ordering::Relaxed) {
+                super::store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
+            }
+            limit
+        };
         maintain_and_control(
             &db,
             &cfg,
@@ -1222,6 +1241,79 @@ mod tests {
         assert_eq!(
             cache.paused.load(Ordering::Acquire),
             sample.available_bytes < RESERVE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_accepts_release_before_the_next_continuous_claim_page() -> Result<()> {
+        use kestrel_wall::activity::desk::{change, Action, Answer};
+
+        let (_temp, cfg, store, db) = accounting_store()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<64)
+             INSERT INTO kestrel_continuous_clips
+             SELECT 'unknown-'||i,'garage',1.,2.,1,1,x'01',1,2 FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<64)
+             INSERT INTO motion_clips SELECT 'held-'||i,'garage',1.,2.,1,1,x'01',2 FROM n;
+             INSERT INTO kestrel_bookmarks VALUES(1,'garage','Test',5,7,1);",
+        )?;
+        let staged = store.media.join("continuous-garage-1-00000001.part");
+        std::fs::write(&staged, b"video")?;
+        continuous::Stage::open(&store, "garage", &staged)?.publish(&db, &store, 5., 7.)?;
+        let file = staged.with_extension("mp4");
+        db.execute_batch(
+            "UPDATE kestrel_continuous_clips SET state=2 WHERE start_time=5;
+             INSERT INTO kestrel_protected SELECT path,2 FROM motion_clips WHERE state=2;",
+        )?;
+        events::prepare_index(&db, &cfg, &store)?;
+        assert!(events::protected(
+            &db,
+            store.root.join(file.file_name().unwrap()).to_str().unwrap()
+        )?);
+        let mut control = super::super::desk::Control::new(&db, &cfg);
+        let mut turns = 0;
+        events::replay(&db, &store, 100, || {
+            turns += 1;
+            if turns == 2 {
+                // Deliver a real authenticated request after the first page
+                // and before the last, while the recording is still pinned.
+                assert!(file.exists());
+                let client = cfg.clone();
+                let reply = thread::spawn(move || {
+                    change(
+                        &client,
+                        &Action::Protect {
+                            id: 1,
+                            protect: false,
+                        },
+                    )
+                });
+                let until = Instant::now() + Duration::from_secs(3);
+                while !reply.is_finished() {
+                    assert!(Instant::now() < until);
+                    control.tick(&db, &store, &cfg);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(reply.join().unwrap()?, Answer::Saved);
+            }
+            Ok(true)
+        })?;
+        assert!(turns >= 6);
+        assert!(!file.exists());
+        assert_eq!(
+            db.query_one(
+                "SELECT count(*) FROM kestrel_continuous_clips WHERE state=2",
+                [],
+                |r| r.get::<_, usize>(0)
+            )?,
+            64
+        );
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_clips WHERE state=2", [], |r| r
+                .get::<_, usize>(0))?,
+            64
         );
         Ok(())
     }

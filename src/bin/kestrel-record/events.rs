@@ -20,23 +20,35 @@ use std::{
     path::Path,
 };
 
-/// The journal belongs to the store, independent of the current recording
-/// mode. Replay already claimed operations before the first budget check.
-/// Only the motion writer can select new rows for expiry.
+#[cfg(test)]
 pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
+    prepare_index(db, cfg, store)?;
+    replay(db, store, limit, || Ok(true))
+}
+
+pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Result<()> {
     store.verify_catalog(cfg, db)?;
     // Reconstruct any missing holds *before* replay can remove a file.
     super::desk::tables(db)?;
     super::continuous::recover(db, store)?;
-    super::continuous::recover_expiry(db, store)?;
-    let has_journal: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='motion_clips')",
-        [],
-        |row| row.get(0),
-    )?;
-    let reserved = if cfg.any_motion() || has_journal {
+    if cfg.any_motion() || db.table_exists(Some("main"), "motion_clips")? {
         init(db)?;
-        recover(db, store)?
+    }
+    Ok(())
+}
+
+/// The journal belongs to the store, independent of the current recording
+/// mode. Replay claims before the first budget check, yielding for desk
+/// commands only between pages with no statement or writer lock held.
+pub(super) fn replay(
+    db: &Connection,
+    store: &Store,
+    limit: u64,
+    mut service: impl FnMut() -> Result<bool>,
+) -> Result<u64> {
+    super::continuous::recover_expiry(db, store, &mut service)?;
+    let reserved = if db.table_exists(Some("main"), "motion_clips")? {
+        recover_serviced(db, store, service)?
     } else {
         // A rebuilt index can lack the old journal. Leave a clean continuous
         // archive free of motion tables and still account for unknown copies.
@@ -859,37 +871,73 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
     Ok(outcome)
 }
 
+#[cfg(test)]
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
-    // Check every path once on startup, even when retention is off. A hold
-    // leaves the recording, journal and original stream binding intact.
-    let mut paths = Vec::new();
+    recover_serviced(db, store, || Ok(true))
+}
+
+fn recover_serviced(
+    db: &Connection,
+    store: &Store,
+    mut service: impl FnMut() -> Result<bool>,
+) -> Result<u64> {
+    // Check every path once on startup, even when retention is off. Count
+    // protected and malformed rows toward the same page limit as claims.
+    const PAGE: usize = 32;
     let mut held = 0usize;
     let mut unverified = 0usize;
-    {
-        let mut query = db.prepare(
-            "SELECT path,state,modified FROM motion_clips m WHERE state<>2
-            OR NOT EXISTS (SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)",
-        )?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let Ok(path) = row.get_ref(0)?.as_str() else {
-                unverified += 1;
-                continue;
-            };
-            let Ok(state) = row.get::<_, u8>(1) else {
-                unverified += 1;
-                continue;
-            };
-            if !matches!(local_name(&store.root, path), Ok(Some(_))) {
-                held += 1;
-            } else if !row
-                .get_ref(2)?
-                .as_str()
-                .is_ok_and(|stamp| seal::present(content_stamp(state, stamp)))
-            {
-                unverified += 1;
-            } else if matches!(state, 0 | 2) {
-                paths.push(path.to_owned());
+    let mut invalid = 0usize;
+    let mut attempted = 0usize;
+    let mut next = Some(i64::MIN);
+    while let Some(first) = next.take() {
+        if !service()? {
+            return Ok(0);
+        }
+        let mut paths = Vec::new();
+        {
+            let mut query = db.prepare_cached(
+                "SELECT path,state,modified,rowid,
+                        EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)
+                 FROM motion_clips m WHERE rowid>=?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let mut rows = query.query((first, PAGE))?;
+            let mut visited = 0;
+            while let Some(row) = rows.next()? {
+                visited += 1;
+                if visited == PAGE {
+                    next = row.get::<_, i64>(3)?.checked_add(1);
+                }
+                let Ok(state) = row.get::<_, u8>(1) else {
+                    unverified += 1;
+                    continue;
+                };
+                if state == 2 && row.get::<_, bool>(4)? {
+                    continue;
+                }
+                let Ok(path) = row.get_ref(0)?.as_str() else {
+                    unverified += 1;
+                    continue;
+                };
+                if !matches!(local_name(&store.root, path), Ok(Some(_))) {
+                    held += 1;
+                } else if !row
+                    .get_ref(2)?
+                    .as_str()
+                    .is_ok_and(|stamp| seal::present(content_stamp(state, stamp)))
+                {
+                    unverified += 1;
+                } else if matches!(state, 0 | 2) {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+        attempted += paths.len();
+        for path in paths {
+            if matches!(
+                finish(db, store, &path, Completion::Recovery)?,
+                Outcome::Held
+            ) {
+                invalid += 1;
             }
         }
     }
@@ -899,20 +947,8 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     if unverified != 0 {
         eprintln!("Holding {unverified} motion entries without a content digest. Automatic recovery and expiry skip them. Indexed clips still count toward the recording budget.");
     }
-    if !paths.is_empty() {
-        eprintln!(
-            "Resuming {} interrupted motion journal operation(s).",
-            paths.len()
-        );
-    }
-    let mut invalid = 0;
-    for path in paths {
-        if matches!(
-            finish(db, store, &path, Completion::Recovery)?,
-            Outcome::Held
-        ) {
-            invalid += 1;
-        }
+    if attempted > 0 {
+        eprintln!("Retried {attempted} interrupted motion journal operation(s).");
     }
     if invalid > 0 {
         eprintln!("Holding {invalid} malformed motion entries or unconfirmed journal claims. Files were preserved.");
