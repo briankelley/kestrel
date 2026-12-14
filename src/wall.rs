@@ -3,16 +3,11 @@ use gtk::{prelude::*, Align, Box as BoxUi, Button, Label};
 use std::{
     cell::{Cell, RefCell},
     fs::File,
-    path::Path,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-#[derive(serde::Deserialize)]
-struct ViewSettings {
-    balanced: bool,
-    labels: bool,
-}
+pub(crate) mod preferences;
 
 struct Tile {
     shell: gtk::EventBox,
@@ -208,36 +203,6 @@ impl Wall {
         for t in self.tiles.borrow().iter() {
             t.badge
                 .set_visible(self.labels.get() && !t.waiting.is_visible());
-        }
-    }
-    pub fn restore_view(&self, path: &Path) {
-        let Ok(data) = std::fs::read_to_string(path) else {
-            return;
-        };
-        if let Ok(view) = toml::from_str::<ViewSettings>(&data) {
-            if self.balanced.get() != view.balanced {
-                self.toggle_layout();
-            }
-            if self.labels.get() != view.labels {
-                self.toggle_labels();
-            }
-        }
-    }
-    pub fn save_view(&self, path: &Path) {
-        let data = format!(
-            "balanced = {}\nlabels = {}\n",
-            self.balanced.get(),
-            self.labels.get()
-        );
-        if std::fs::read_to_string(path).as_ref().ok() == Some(&data) {
-            return;
-        }
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&temp, data)
-            .and_then(|_| std::fs::rename(&temp, path))
-            .is_err()
-        {
-            eprintln!("Could not save display preferences");
         }
     }
     pub fn step(&self, delta: i32) {

@@ -236,10 +236,16 @@ fn main() -> anyhow::Result<()> {
     window.show_all();
     wall.select(None);
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
-    let preferences = default_path.with_file_name("view.toml");
-    if path == default_path {
-        wall.restore_view(&preferences);
-    }
+    // An archive-only launch must never rewrite the live wall settings.
+    let preferences = if !samples && path == default_path {
+        wall::preferences::Session::restore(&wall, default_path.with_file_name("view.toml"))
+            .inspect_err(|_| {
+                eprintln!("Display preferences unavailable. Keeping the existing file.")
+            })
+            .ok()
+    } else {
+        None
+    };
     let wa = wall.clone();
     let r = review.clone();
     let lib = library.clone();
@@ -256,8 +262,10 @@ fn main() -> anyhow::Result<()> {
     });
     gtk::main();
     window.hide();
-    if path == default_path {
-        wall.save_view(&preferences);
+    if let Some(session) = preferences {
+        if session.finish(&wall).is_err() {
+            eprintln!("Could not save display preferences.");
+        }
     }
     review.leave();
     library.leave();
