@@ -171,6 +171,9 @@ impl Editor {
     }
 
     pub fn undo(&self) {
+        if self.busy() {
+            return;
+        }
         let amount = {
             let mut d = self.draft.borrow_mut();
             d.undo();

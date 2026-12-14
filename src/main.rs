@@ -614,6 +614,11 @@ fn main() -> anyhow::Result<()> {
             if let Some(p) = autosave.borrow_mut().as_mut() {
                 unsaved.set_visible(!p.update(&wa, motion.then(|| status.borrow()).as_deref()));
             }
+            if desktop_io::unconfirmed() {
+                unsaved.set_text("Check settings");
+                unsaved.set_tooltip_text(Some("A background save could not be confirmed. Reopen the affected settings to check them."));
+                unsaved.show();
+            }
         }
         wa.tick();
         status.borrow_mut().tick(&wa);

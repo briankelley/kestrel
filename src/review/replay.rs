@@ -116,14 +116,17 @@ impl Replay {
         r
     }
 
-    fn close(&self, save: bool) {
-        if save
-            && !self
-                .session
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.editor.save.is_sensitive() && s.editor.commit())
-        {
+    fn close(self: &Rc<Self>, save: bool) {
+        let session = self.session.borrow().clone();
+        if save {
+            if let Some(session) = session {
+                let weak = Rc::downgrade(self);
+                session.editor.commit(move || {
+                    if let Some(replay) = weak.upgrade() {
+                        replay.close(false);
+                    }
+                });
+            }
             return;
         }
         self.reader.cancel();

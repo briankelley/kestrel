@@ -331,9 +331,17 @@ impl Wall {
             .open(&cam.name, self.zone_paths[i].clone(), probe, aspect);
     }
 
-    pub fn finish_edit(&self, save: bool) {
-        if !self.editing() || (save && (!self.editor.save.is_sensitive() || !self.editor.commit()))
-        {
+    pub fn finish_edit(self: &Rc<Self>, save: bool) {
+        if !self.editing() {
+            return;
+        }
+        if save {
+            let weak = Rc::downgrade(self);
+            self.editor.commit(move || {
+                if let Some(wall) = weak.upgrade() {
+                    wall.finish_edit(false);
+                }
+            });
             return;
         }
         if let Some(i) = self.focus.get() {

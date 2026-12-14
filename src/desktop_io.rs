@@ -77,14 +77,30 @@ pub fn save<T: Send + 'static>(
 ) {
     // Register before dispatch so Ctrl+Q in the very next event sees it.
     let mut state = SAVES.get();
+    let busy = state.pending != 0 || state.closing;
     state.pending += 1;
     SAVES.set(state);
     glib::MainContext::ref_thread_default().spawn_local(async move {
-        let outcome = done(run(&WRITES, work).await);
+        let result = if busy {
+            Err(anyhow::anyhow!(
+                "Another save is in progress. Try again shortly."
+            ))
+        } else {
+            run(&WRITES, work).await
+        };
+        let outcome = done(result);
         let mut state = SAVES.get();
         state.complete(outcome);
         SAVES.set(state);
     });
+}
+
+pub fn saving() -> bool {
+    SAVES.get().pending != 0
+}
+
+pub fn unconfirmed() -> bool {
+    SAVES.get().unseen
 }
 
 pub fn closing() -> bool {
@@ -193,6 +209,17 @@ mod tests {
             );
             assert_eq!(SAVES.get().pending, 1);
             context.iteration(false);
+            let (reply, second) = tokio::sync::oneshot::channel();
+            save(
+                || Ok(()),
+                move |result| {
+                    let _ = reply.send(result);
+                    Outcome::WarningShown
+                },
+            );
+            assert!(context.block_on(second)?.is_err());
+            assert!(saving());
+            assert!(!unconfirmed());
             let mut state = SAVES.get();
             state.closing = true;
             SAVES.set(state);
