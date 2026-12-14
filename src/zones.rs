@@ -1416,21 +1416,19 @@ mod tests {
             let (original, checked, previous, pending) = interrupt(&path)?;
             let mut baseline = original.clone();
             if stale {
-                baseline.sensitivity += 1;
+                baseline.day.sensitivity += 1;
             }
-            let draft = Settings {
-                sensitivity: 91,
-                ..original.clone()
-            };
-            let outcome = save_checked(&path, &baseline, &draft)?;
+            let mut draft = original.clone();
+            draft.day.sensitivity = 91;
+            let outcome = save_profile_checked(&path, &baseline, &draft)?;
             assert!(!pending.exists() && !previous.exists());
             if stale {
                 assert_eq!(outcome, SaveOutcome::Conflict);
                 assert!(same_file(&path, &checked));
-                assert_eq!(load(&path)?, original);
+                assert_eq!(load_profile(&path)?, original);
             } else {
                 assert_eq!(outcome, SaveOutcome::Saved);
-                assert_eq!(load(&path)?, draft);
+                assert_eq!(load_profile(&path)?, draft);
             }
         }
         Ok(())
