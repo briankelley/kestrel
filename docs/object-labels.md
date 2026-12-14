@@ -31,4 +31,6 @@ tools/install-object-runtime.sh "$site" /path/to/model.onnx
 
 The helper copies the model and native libraries to `$XDG_DATA_HOME/kestrel/objects` (normally `~/.local/share/kestrel/objects`). It refuses to overwrite an existing directory. The worker loads these libraries privately and runs without Python. Ensure a service uses the same data directory and can read the files and access the GPU.
 
-If **Apply** reports an unavailable worker, check the installation paths. If the recorder later reports **Check GPU, model and decoder**, check the driver, available GPU memory, runtime, model shape and FFmpeg. An accepted setting only confirms the presence of the files. Actual inference starts after motion.
+If **Apply** reports an unavailable worker, check the installation paths. If the archive cannot supply motion samples, its motion table uses an older or customized format. Kestrel leaves that table intact. You can disable a previously saved policy and keep recording motion.
+
+Saving a policy checks the installation files and archive format. Actual inference starts after motion. If the recorder later reports **Check GPU, model and decoder**, check the driver, available GPU memory, runtime, model shape and FFmpeg.

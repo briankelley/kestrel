@@ -265,6 +265,9 @@ fn edit(
                 if !(10..=99).contains(&value) {
                     return Ok(Answer::Invalid);
                 }
+                if !kestrel_wall::model::Classifier::supports_samples(&tx) {
+                    return Ok(Answer::NoMotionSamples);
+                }
                 if !available {
                     return Ok(Answer::Unavailable);
                 }
@@ -452,6 +455,7 @@ mod tests {
     fn classifier_saves_require_the_submitted_binding_and_threshold() -> Result<()> {
         let (_temp, store, db, mut cfg) = fixture()?;
         cfg.motion_only = true;
+        db.execute_batch(kestrel_wall::model::MARKED_ORIGINS)?;
         let classify = |threshold| {
             edit(
                 &db,
@@ -477,6 +481,53 @@ mod tests {
         db.execute_batch("DROP TRIGGER ignore_disable")?;
         assert_eq!(classify(None)?, Answer::Saved);
         assert_eq!(classify(None)?, Answer::Saved);
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_requires_motion_samples_but_an_old_policy_can_always_be_disabled() -> Result<()> {
+        let (_temp, store, db, mut cfg) = fixture()?;
+        cfg.motion_only = true;
+        let configure = |threshold| {
+            edit(
+                &db,
+                &cfg,
+                &store,
+                Action::Classify {
+                    camera: 0,
+                    threshold,
+                },
+                true,
+            )
+        };
+        db.execute_batch(
+            "CREATE TABLE motion_origins(
+            path TEXT PRIMARY KEY, source TEXT NOT NULL);
+             CREATE TABLE audit(path,source);
+             CREATE TRIGGER binding AFTER INSERT ON motion_origins
+             BEGIN INSERT INTO audit SELECT * FROM motion_origins; END;",
+        )?;
+        let reply = configure(Some(55))?;
+        assert!(reply.message().contains("archive"), "{reply:?}");
+        let read = || kestrel_wall::model::Archive::motion_reader(&cfg)?.classifier(&cfg.camera[0]);
+        assert!(read()?.is_none());
+        db.execute(
+            "INSERT INTO kestrel_classifiers(camera,source,threshold,status,last_seen)
+             VALUES('a',?1,60,'GPU active',123)",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        let policy = read()?.unwrap();
+        assert_eq!(policy.status, reply.message());
+        assert_eq!(policy.last_seen, None);
+        assert_eq!(configure(None)?, Answer::Saved);
+        assert!(read()?.is_none());
+        db.execute_batch("INSERT INTO motion_origins VALUES('clip','source')")?;
+        assert_eq!(
+            db.query_row("SELECT path FROM audit", [], |r| r.get::<_, String>(0))?,
+            "clip"
+        );
+        db.execute_batch("ALTER TABLE motion_origins ADD COLUMN kestrel_trigger_ms TEXT")?;
+        assert_eq!(configure(Some(55))?, reply);
         Ok(())
     }
 
