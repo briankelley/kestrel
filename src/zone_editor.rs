@@ -185,6 +185,21 @@ pub struct Editor {
     sample: bool,
 }
 
+fn save_feedback(warning: &str, outcome: Option<SaveOutcome>) -> String {
+    let notice = match outcome {
+        Some(SaveOutcome::VisibleNotSynced) =>
+            "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry.",
+        Some(SaveOutcome::Conflict) =>
+            "Another save is in progress or the settings changed. Retry or reopen Motion zones to reload.",
+        _ => return warning.to_owned(),
+    };
+    if warning.is_empty() {
+        notice.to_owned()
+    } else {
+        format!("{notice}\n{warning}")
+    }
+}
+
 fn copy(text: &str, style: &str) -> Label {
     let w = label(text, style);
     w.set_xalign(0.);
@@ -870,13 +885,7 @@ impl Editor {
         } else {
             ""
         };
-        self.feedback.set_text(match (warning, d.outcome) {
-            ("", Some(SaveOutcome::VisibleNotSynced)) =>
-                "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry.",
-            ("", Some(SaveOutcome::Conflict)) =>
-                "Another save is in progress or the settings changed. Try Save again. If this persists, reopen Motion zones to reload.",
-            _ => warning
-        });
+        self.feedback.set_text(&save_feedback(warning, d.outcome));
         self.feedback.set_visible(!self.feedback.text().is_empty());
         self.save
             .set_sensitive(!self.sample && d.drag.is_none() && warning.is_empty());
@@ -982,6 +991,15 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_video_cannot_hide_an_uncertain_save() {
+        let waiting = "Waiting for the camera image…";
+        let notice = save_feedback(waiting, Some(SaveOutcome::VisibleNotSynced));
+        assert!(notice.contains("disk sync failed") && notice.contains(waiting));
+        assert!(save_feedback(waiting, Some(SaveOutcome::Conflict)).contains("reload"));
+        assert_eq!(save_feedback(waiting, None), waiting);
+    }
 
     #[test]
     fn a_drag_can_be_scored_without_committing_the_zone() {
