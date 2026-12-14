@@ -150,6 +150,18 @@ pub fn settled(setting: Setting, outcome: Outcome) {
     SAVES.with_borrow_mut(|state| state.record(setting, outcome));
 }
 
+// Only a visible terminal recorder reply can retire the timeout warning.
+// A connection error leaves the edit's outcome unknown even when shown.
+pub fn bookmark_reply(received: bool, outcome: Outcome) {
+    SAVES.with_borrow_mut(|state| {
+        if received && matches!(outcome, Outcome::WarningShown) && !state.closing {
+            state.unseen.remove(&Setting::Bookmarks);
+        } else {
+            state.record(Setting::Bookmarks, outcome);
+        }
+    });
+}
+
 // A definitive rejection can arrive after the operation timed out.
 // Acknowledge only this camera, and only while its message is visible.
 pub fn saw_rejection(camera: u32) {
@@ -326,6 +338,26 @@ mod tests {
             SAVES.set(Saves::default());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn a_delayed_bookmark_rejection_only_clears_a_visible_terminal_warning() {
+        SAVES.set(Saves::default());
+        settled(Setting::Bookmarks, Outcome::WarningUnseen);
+        bookmark_reply(false, Outcome::WarningShown);
+        assert!(unconfirmed(), "a lost reply cannot confirm the result");
+        bookmark_reply(true, Outcome::WarningUnseen);
+        assert!(unconfirmed());
+        SAVES.with_borrow_mut(|state| state.closing = true);
+        bookmark_reply(true, Outcome::WarningShown);
+        assert!(unconfirmed());
+        SAVES.with_borrow_mut(|state| state.closing = false);
+        settled(Setting::Detection(1), Outcome::WarningUnseen);
+        bookmark_reply(true, Outcome::WarningShown);
+        assert!(unconfirmed(), "other settings retain their warnings");
+        settled(Setting::Detection(1), Outcome::Saved);
+        assert!(!unconfirmed());
+        SAVES.set(Saves::default());
     }
 
     #[test]
