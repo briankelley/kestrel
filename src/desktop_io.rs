@@ -12,6 +12,28 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// Release the advisory lock on every return, even if a helper forked
+/// during the write still holds the same file description until exec.
+pub(crate) struct DirectoryLock<'a>(&'a std::fs::File);
+
+impl<'a> DirectoryLock<'a> {
+    pub(crate) fn try_acquire(dir: &'a std::fs::File) -> std::io::Result<Self> {
+        fs2::FileExt::try_lock_exclusive(dir)?;
+        Ok(Self(dir))
+    }
+
+    pub(crate) fn acquire(dir: &'a std::fs::File) -> std::io::Result<Self> {
+        fs2::FileExt::lock_exclusive(dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for DirectoryLock<'_> {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(self.0);
+    }
+}
+
 static READS: Semaphore = Semaphore::const_new(4);
 static WRITES: Semaphore = Semaphore::const_new(2);
 

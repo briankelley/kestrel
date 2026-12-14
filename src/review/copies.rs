@@ -395,11 +395,11 @@ impl Copies {
         heading.add(&label("Cancelling the recording copy…", "heading"));
         body.add(&heading);
         body.add(&label("Cleanup will finish once the disk responds.", "dim"));
-        let hide = Button::with_label("Hide and finish in background");
+        let hide = Button::with_label("Minimize and finish in background");
         let weak = cleanup.downgrade();
         hide.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade() {
-                window.hide();
+                window.iconify();
             }
         });
         body.add(&hide);
@@ -414,7 +414,7 @@ impl Copies {
         body.add(&exit);
         cleanup.add(&body);
         cleanup.connect_delete_event(|window, _| {
-            window.hide();
+            window.iconify();
             glib::Propagation::Stop
         });
         cleanup.connect_key_press_event(|window, event| {
@@ -423,7 +423,7 @@ impl Copies {
                 || (event.state().contains(ModifierType::CONTROL_MASK)
                     && matches!(event.keyval(), key::q | key::Q))
             {
-                window.hide();
+                window.iconify();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -432,7 +432,6 @@ impl Copies {
         let done = wait.clone();
         let start = std::time::Instant::now();
         let mut announced = false;
-        let mut reminded = false;
         glib::timeout_add_local(Duration::from_millis(75), move || {
             if leave.get() || !active() {
                 cleanup.hide();
@@ -442,12 +441,6 @@ impl Copies {
             if !announced && start.elapsed() >= Duration::from_millis(300) {
                 announced = true;
                 cleanup.show_all();
-            }
-            if !reminded && start.elapsed() >= Duration::from_secs(8) {
-                reminded = true;
-                if !cleanup.is_visible() {
-                    cleanup.show_all();
-                }
             }
             glib::ControlFlow::Continue
         });
