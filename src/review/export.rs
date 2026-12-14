@@ -257,6 +257,7 @@ impl Request {
             archive_db: cfg.archive_db.clone(),
             store: cfg.store.clone(),
             store_uuid: cfg.store_uuid.clone(),
+            store_identity: cfg.store_identity.clone(),
             motion_only: cfg.motion_only,
             retention_hours: None,
             thumbnails: cfg.thumbnails.clone(),

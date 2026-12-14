@@ -332,7 +332,7 @@ fn main() -> anyhow::Result<()> {
     let config = cfg.clone();
     let camera_file = path.clone();
     let preferences_button = settings::control(&window, &wall, profile, move |window, section| {
-        setup::open(&launch_path, window, &camera_file, &config, section);
+        setup::open(&options.path, window, &camera_file, &config, section);
     });
     for panel in [&wall.arrange.bar, &wall.editor.panel] {
         let b = preferences_button.clone();

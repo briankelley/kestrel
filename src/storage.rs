@@ -57,6 +57,10 @@ impl Location {
         Ok(location)
     }
 
+    pub fn identity(&self) -> Result<String> {
+        directory_identity(&self.directory)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -224,7 +228,27 @@ impl Volume {
     }
 }
 
+// Unlike ctime, creation time is unchanged by writing the catalog or
+// moving a directory. Device numbers can be reassigned across restarts.
+fn directory_identity(directory: &File) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let info = directory.metadata()?;
+    let created = info
+        .created()
+        .context("Cannot verify creation time on this recording disk")?
+        .duration_since(std::time::UNIX_EPOCH)?;
+    let id = Sha256::new()
+        .chain_update(info.ino().to_be_bytes())
+        .chain_update(created.as_nanos().to_be_bytes())
+        .finalize();
+    Ok(format!("{id:x}"))
+}
+
 pub(crate) fn verify_uuid(directory: &File, cfg: &Config) -> Result<()> {
+    if let Some(expected) = &cfg.store_identity {
+        ensure!(&directory_identity(directory)?==expected,
+            "Recording folder was replaced. Restore the checked folder or choose a new one in Recording setup");
+    }
     if let Some(uuid) = &cfg.store_uuid {
         ensure!(valid_uuid(uuid), "Invalid recording filesystem UUID");
         let link = Path::new("/dev/disk/by-uuid").join(uuid);

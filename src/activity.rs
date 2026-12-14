@@ -282,6 +282,10 @@ impl Address {
         if let Some(store) = &config.store {
             field(store.as_os_str().as_bytes());
         }
+        if let Some(identity) = &config.store_identity {
+            field(b"checked-folder-v1");
+            field(identity.as_bytes());
+        }
         if let Some(uuid) = &config.store_uuid {
             field(uuid.as_bytes());
         }
@@ -711,9 +715,22 @@ camera = [
         cfg.camera.reverse();
         cfg.camera[0].url.push('b');
         assert_ne!(initial, Address::new(&alias, &cfg)?.addr);
-        // Identical concatenation of ID/URL bytes, different field boundaries.
-        cfg.camera[1].id.remove(0);
-        assert_ne!(initial, Address::new(&alias, &cfg)?.addr);
+        // The same unframed URL, codec and ID bytes must not alias.
+        cfg.camera[0].url = "rtsp://127.0.0.1/live".into();
+        cfg.camera[1].id = "h265bc".into();
+        let key = Address::new(&alias, &cfg)?.addr;
+        let joined = |cfg: &Config| {
+            format!(
+                "{}{}{}",
+                cfg.camera[0].url, cfg.camera[0].codec, cfg.camera[1].id
+            )
+        };
+        let before = joined(&cfg);
+        cfg.camera[0].url.push_str("h264");
+        cfg.camera[0].codec = "h265".into();
+        cfg.camera[1].id = "bc".into();
+        assert_eq!(before, joined(&cfg));
+        assert_ne!(key, Address::new(&alias, &cfg)?.addr);
         Ok(())
     }
 

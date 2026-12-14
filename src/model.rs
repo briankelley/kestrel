@@ -35,6 +35,8 @@ pub struct Config {
     pub store: Option<PathBuf>,
     /// Linux filesystem UUID. When set, the recorder requires a pre-existing store.
     pub store_uuid: Option<String>,
+    /// Directory selected by recording setup, including its creation time.
+    pub store_identity: Option<String>,
     #[serde(default)]
     pub motion_only: bool,
     pub retention_hours: Option<u32>,
@@ -97,6 +99,14 @@ impl Config {
                 "Set motion_only and choose 1 to 8760 hours for event retention"
             );
         }
+        if let Some(identity) = &self.store_identity {
+            ensure!(
+                self.store.as_ref().is_some_and(|p| p.is_absolute())
+                    && identity.len() == 64
+                    && identity.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Choose the recording folder again to verify its identity"
+            );
+        }
         if let Some(uuid) = &self.store_uuid {
             ensure!(
                 self.store.as_ref().is_some_and(|p| p.is_absolute())
@@ -153,7 +163,7 @@ impl Config {
 
     pub fn native_store(&self) -> Result<&Path> {
         let root = self.store.as_deref().context("No store")?;
-        if self.store_uuid.is_some() {
+        if self.store_uuid.is_some() || self.store_identity.is_some() {
             let directory = File::options()
                 .read(true)
                 .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NONBLOCK).bits())
@@ -176,7 +186,11 @@ impl Config {
             Ok(directory) => directory,
             // An unguarded legacy profile may name a store the recorder
             // has never created. A configured UUID must always be present.
-            Err(e) if self.store_uuid.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e)
+                if self.store_uuid.is_none()
+                    && self.store_identity.is_none()
+                    && e.kind() == std::io::ErrorKind::NotFound =>
+            {
                 return Ok(false)
             }
             Err(e) => return Err(e.into()),
