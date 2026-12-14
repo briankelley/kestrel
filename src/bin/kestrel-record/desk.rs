@@ -562,16 +562,33 @@ mod tests {
         assert_eq!(
             apply(Action::Protect {
                 id: 1,
-                protect: false
+                protect: false,
+                generation: notebook_generation(&db)?
             })?,
             Answer::Saved
         );
         db.execute_batch("CREATE TEMP TRIGGER restore AFTER DELETE ON kestrel_bookmarks
             BEGIN INSERT INTO kestrel_bookmarks VALUES (OLD.id,OLD.camera,OLD.title,OLD.start_time,OLD.end_time,OLD.protected); END;")?;
-        assert!(apply(Action::Remove { id: 1 }).is_err());
+        assert!(apply(Action::Remove {
+            id: 1,
+            generation: notebook_generation(&db)?
+        })
+        .is_err());
         db.execute_batch("DROP TRIGGER restore")?;
-        assert_eq!(apply(Action::Remove { id: 1 })?, Answer::Saved);
-        assert_eq!(apply(Action::Remove { id: 1 })?, Answer::Missing);
+        assert_eq!(
+            apply(Action::Remove {
+                id: 1,
+                generation: notebook_generation(&db)?
+            })?,
+            Answer::Saved
+        );
+        assert_eq!(
+            apply(Action::Remove {
+                id: 1,
+                generation: notebook_generation(&db)?
+            })?,
+            Answer::Missing
+        );
         Ok(())
     }
 
