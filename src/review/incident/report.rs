@@ -13,6 +13,18 @@ struct Span {
 }
 
 impl Span {
+    // Imported clips may extend past the calendar's limits even when
+    // their requested excerpts and every point in the window are valid.
+    fn recorded(start: f64, end: f64) -> Self {
+        let display = |time| utc(time).unwrap_or_else(|_| "Unavailable".to_owned());
+        Self {
+            start_unix: start,
+            end_unix: end,
+            start_utc: display(start),
+            end_utc: display(end),
+        }
+    }
+
     fn new(range: &Range<f64>) -> Result<Self> {
         Ok(Self {
             start_unix: range.start,
@@ -89,17 +101,32 @@ fn manifest<'a>(
             file: filename(i),
             bytes: p.clip.metadata().len(),
             sha256: &p.digest,
-            recorded: Span::new(&(p.clip.start..p.clip.end))?,
+            recorded: Span::recorded(p.clip.start, p.clip.end),
             excerpt: p.play.as_ref().map(Span::new).transpose()?,
         });
     }
     let playback_order = selection.chapters().into_iter().map(|c| c.index).collect();
     Ok(Manifest {
-        format:"Kestrel incident 1",
-        source:if spec.native {"Kestrel"} else {"Imported archive"},
-        window:Span::new(&spec.window)?,
-        policy:"Half-open ranges in UTC. Coverage uses available indexed clip times, not individual frame timestamps. Complete originals may extend beyond the requested window. Playback order uses zero-based clip indices and skips duplicated coverage within each camera. SHA-256 hashes describe the exported files.",
-        cameras,clips,playback_order,compilation:video.video.as_ref(),compilation_unavailable:video.unavailable,
+        format: "Kestrel incident 1",
+        source: if spec.native {
+            "Kestrel"
+        } else {
+            "Imported archive"
+        },
+        window: Span::new(&spec.window)?,
+        policy: concat!(
+            "Half-open ranges in UTC. Coverage uses available indexed clip times, ",
+            "not individual frame timestamps. Complete originals may extend beyond ",
+            "the requested window. For dates outside the UTC calendar range, ",
+            "use the recorded Unix timestamps. Playback order uses zero-based ",
+            "clip indices and skips duplicated coverage within each camera. ",
+            "SHA-256 hashes describe the exported files."
+        ),
+        cameras,
+        clips,
+        playback_order,
+        compilation: video.video.as_ref(),
+        compilation_unavailable: video.unavailable,
     })
 }
 

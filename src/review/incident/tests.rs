@@ -191,6 +191,138 @@ fn ample() -> Progress {
 }
 
 #[test]
+fn cancellation_stops_a_sealed_source_between_checksum_blocks() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let path = f.media.join("sealed.mp4");
+    fs::write(&path, vec![7; 4 * 64 * 1024])?;
+    f.add("gate", "sealed.mp4", 1., 3.)?;
+    let file = fs::File::open(&path)?;
+    let info = file.metadata()?;
+    let stamp = kestrel_wall::seal::create(&file, &info)?;
+    f.db.execute(
+        "INSERT INTO motion_clips VALUES('gate','sealed.mp4',1.,3.,1,?1,?2,?3)",
+        (info.len(), info.ino(), stamp),
+    )?;
+    let spec = f.spec(true);
+    let mut archive = spec.archive().unwrap();
+    let clip = archive.clips(&f.cfg.camera[0], 0, 4)?.pop().unwrap();
+    let state = ample();
+    let signal = state.control.clone();
+    let blocks = Arc::new(AtomicUsize::new(0));
+    let observed = blocks.clone();
+    // Let the first checksum block proceed, then emulate Cancel. The
+    // desktop callback itself never stops a read, only the job flag can.
+    let result = archive.desktop_read(
+        move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            signal.cancelled.store(true, Ordering::Relaxed);
+            false
+        },
+        |archive| Ok(source(archive, &clip, &state.control).map(drop)),
+    )?;
+    assert_eq!(result, Err(CANCELLED));
+    assert_eq!(blocks.load(Ordering::Relaxed), 1);
+    state.control.cancelled.store(false, Ordering::Relaxed);
+    f.db.execute("UPDATE motion_clips SET state=2", [])?;
+    assert_eq!(source(&archive, &clip, &state.control).unwrap_err(), SOURCE);
+    Ok(())
+}
+
+#[test]
+fn only_the_optional_movie_runs_out_of_space() -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    fn output_name(file: &fs::File, name: &str) -> bool {
+        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap()
+            .ends_with(name)
+    }
+    let f = Fixture::new()?;
+    let path = f.media.join("original.mp4");
+    sample(&path, "h265", "ball", 10)?;
+    f.add("gate", "original.mp4", 1., 3.)?;
+    let spec = f.spec(true);
+    let original = fs::read(&path)?;
+    for block in ["report", "publication", "movie"] {
+        let mut state = ample();
+        let guard = Arc::get_mut(&mut state.control).unwrap();
+        // Keep the original admissible. A small remaining allowance only
+        // during muxing must not authorize spending the recorder's reserve.
+        guard.available = Some(match block {
+            "report" => |_, output, _| {
+                if output_name(output, "incident.mp4") || output_name(output, "manifest.json") {
+                    0
+                } else {
+                    u64::MAX
+                }
+            },
+            "publication" => |_, output, files| {
+                if output_name(output, "incident.mp4") || files == 0 {
+                    0
+                } else {
+                    u64::MAX
+                }
+            },
+            _ => |_, output, _| {
+                if output_name(output, "incident.mp4") {
+                    kestrel_wall::RECORDING_RESERVE_BYTES
+                } else {
+                    u64::MAX
+                }
+            },
+        });
+        let result = spec.save(&state);
+        assert_eq!(fs::read(&path)?, original);
+        if block != "movie" {
+            assert_eq!(result, Err(super::super::SPACE));
+            assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+            continue;
+        }
+        let Status::Complete(saved) = result.unwrap() else {
+            anyhow::bail!("The original was not published")
+        };
+        assert_eq!(fs::read(saved.join("000001.mp4"))?, original);
+        assert!(!saved.join("incident.mp4").exists());
+        assert!(saved.join("index.html").is_file());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(saved.join("manifest.json"))?)?;
+        assert!(manifest["compilation"].is_null());
+        assert!(manifest["compilation_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("space"));
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_dates_outside_utc_preserve_numeric_endpoints() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let end = 253_402_300_800.;
+    let start = -62_135_596_801.;
+    f.add("gate", "future.mp4", 1., end)?;
+    f.add("garage", "past.mp4", start, 4.)?;
+    let Status::Complete(saved) = f.spec(false).save(&ample()).unwrap() else {
+        anyhow::bail!("The originals were not published")
+    };
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(saved.join("manifest.json"))?)?;
+    let first = &manifest["clips"][0];
+    let last = &manifest["clips"][1];
+    assert_eq!(first["recorded"]["start_unix"], start);
+    assert_eq!(first["recorded"]["start_utc"], "Unavailable");
+    assert_eq!(first["recorded"]["end_utc"], utc(4.).unwrap());
+    assert_eq!(first["excerpt"]["start_unix"], 1.25);
+    assert_eq!(last["recorded"]["end_unix"], end);
+    assert_eq!(last["recorded"]["end_utc"], "Unavailable");
+    assert_eq!(last["recorded"]["start_utc"], utc(1.).unwrap());
+    assert_eq!(last["excerpt"]["end_unix"], 5.25);
+    assert_eq!(last["excerpt"]["end_utc"], utc(5.25).unwrap());
+    assert_eq!(fs::read(saved.join("000001.mp4"))?, b"placeholder");
+    assert_eq!(fs::read(saved.join("000002.mp4"))?, b"placeholder");
+    Ok(())
+}
+
+#[test]
 fn clips_are_coalesced_per_camera_with_exact_half_open_boundaries() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     for (id, file, start, end) in [

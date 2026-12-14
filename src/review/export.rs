@@ -376,7 +376,7 @@ impl Request {
         if let Some(still) = self.still {
             let clip = &self.clips[0];
             still.write(
-                &source(archive, clip)?,
+                &source(archive, clip, control)?,
                 control,
                 stage,
                 &self.id,
@@ -417,7 +417,7 @@ impl Request {
                 control.space(&stage.dir, remaining, self.clips.len() - n, reserve)?;
             }
             let name = filename(n);
-            let mut input = source(archive, clip)?;
+            let mut input = source(archive, clip, control)?;
             let mut output = stage.create(&name)?;
             let bytes = clip.metadata().len();
             let digest = copy_clip(
@@ -482,7 +482,7 @@ impl Request {
         }
         for clip in &self.clips {
             control.check()?;
-            source(&current, clip)?;
+            source(&current, clip, control)?;
         }
         if !same(&self.parent()?, &stage.parent) || !stage.in_place() {
             return Err(DESTINATION);
@@ -508,8 +508,15 @@ impl Request {
     }
 }
 
-fn source(archive: &Archive, clip: &Clip) -> Result<File> {
-    let file = archive.open_clip(clip).map_err(|_| SOURCE)?;
+fn source(archive: &Archive, clip: &Clip, control: &Control) -> Result<File> {
+    // Reopening a sealed clip can hash the entire file, including during
+    // the last publication check. Let Cancel interrupt that work too.
+    let file = archive
+        .open_clip_active(clip, || control.check().is_ok())
+        .or_else(|_| {
+            control.check()?;
+            Err(SOURCE)
+        })?;
     let now = file.metadata().map_err(|_| SOURCE)?;
     let was = clip.metadata();
     if (now.ctime(), now.ctime_nsec()) != (was.ctime(), was.ctime_nsec()) {

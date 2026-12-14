@@ -378,7 +378,7 @@ impl Spec {
                 control.check()?;
                 let remaining = request.total - control.copied.load(Ordering::Relaxed);
                 control.space(&stage.dir, remaining, request.clips.len() - i, reserve)?;
-                let mut original = source(&archive, &part.clip)?;
+                let mut original = source(&archive, &part.clip, control)?;
                 let mut output = stage.create(&filename(i))?;
                 part.digest = copy_clip(
                     &mut original,
