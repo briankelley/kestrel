@@ -209,7 +209,7 @@ pub fn layout(n: usize, balanced: bool) -> Vec<(i32, i32, i32, i32)> {
 pub struct Event {
     /// Imported detections can share the same camera, label and second.
     pub id: Option<String>,
-    /// Additional position within a group with identical imported start and ID.
+    /// Distinguish repeated copies of the same imported detection.
     pub row: Option<i64>,
     pub camera: usize,
     pub label: String,
@@ -664,15 +664,25 @@ impl Archive {
             .as_ref()
             .filter(|_| desktop_filter.is_some() && matches!(listing, Listing::Imported))
             .and_then(|p| p.canonicalize().ok());
-        // Omitting LIMIT lets SQLite stream a sorted desktop result without
-        // maintaining an unbounded top-N index. The web has its own limit.
-        let cap = if limit.is_some() { "LIMIT ?1" } else { "" };
+        // Imported text can be much larger than the page itself. Stream
+        // the sort with file-backed spill instead of retaining a top-N
+        // index of arbitrary strings. Count only rows we actually decode.
+        let imported = matches!(listing, Listing::Imported);
+        let imported_page = imported && limit.is_some();
+        if imported_page {
+            archive.db.pragma_update(None, "temp_store", "FILE")?;
+        }
+        let cap = if limit.is_some() && !imported {
+            "LIMIT ?1"
+        } else {
+            ""
+        };
         let filter = match (camera, limit) {
             (None, _) => "",
             (Some(_), None) => "WHERE camera=:camera",
+            (Some(_), Some(_)) if imported => "WHERE camera COLLATE BINARY=:camera",
             (Some(_), Some(_)) => "WHERE camera=?2",
         };
-        let imported = matches!(listing, Listing::Imported);
         let (window, priority, direction) = page.sql(imported);
         let sql = match listing {
             Listing::Motion => {
@@ -700,19 +710,21 @@ impl Archive {
             format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
              FROM recordings {filter} GROUP BY camera, CAST(start_time/300 AS INTEGER)
              ORDER BY MIN(start_time) DESC {cap}"),
-            // Imported sources can be views or WITHOUT ROWID tables. Order
-            // only ties within this camera, with stable positions even when
-            // two detections have the same (possibly absent) ID. Apply the
-            // page predicate outside the window so the position survives it.
-            Listing::Imported if limit.is_some() => format!(
-                "SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,
-                    COALESCE(end_time-start_time,10),NULLIF(position,1)
-                 FROM (SELECT camera,label,start_time,end_time,id,
-                    ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY
-                        ORDER BY end_time,label COLLATE BINARY) AS position
-                    FROM event {filter})
+            // Even a view or WITHOUT ROWID source has a stable content
+            // key. Only indistinguishable duplicates need a position.
+            Listing::Imported if imported_page => format!(
+                "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
+                 FROM (SELECT camera,label,start_time,COALESCE(end_time,start_time+10) AS end_time,id,
+                    ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY,
+                        COALESCE(end_time,start_time+10),label COLLATE BINARY) AS position
+                    FROM event {filter}
+                    AND typeof(start_time) IN ('integer','real')
+                    AND typeof(end_time) IN ('integer','real','null')
+                    AND (end_time IS NULL OR end_time>=start_time)
+                    AND typeof(id) IN ('text','null') AND typeof(label)='text')
                  WHERE 1 {window} ORDER BY {priority} start_time {direction},
-                    id COLLATE BINARY {direction},position {direction} {cap}"),
+                    id COLLATE BINARY {direction},end_time {direction},
+                    label COLLATE BINARY {direction},position {direction}"),
             Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10),NULL
              FROM event {filter} ORDER BY start_time DESC, id DESC")
         };
@@ -722,7 +734,7 @@ impl Archive {
         {
             let mut stmt = archive.db.prepare(&sql)?;
             let mut args: Vec<&dyn rusqlite::ToSql> = vec![];
-            if let Some(limit) = &limit {
+            if let Some(limit) = limit.as_ref().filter(|_| !imported) {
                 args.push(limit);
             }
             if let Some(cam) = camera {
@@ -739,11 +751,29 @@ impl Archive {
                 args.push(&key.start);
                 if imported {
                     args.push(&key.id);
+                    if let Some((end, label)) = &key.details {
+                        args.push(end);
+                        args.push(label);
+                    }
                     args.push(&key.row);
                 }
             }
             let mut rows = stmt.query(args.as_slice())?;
-            while let Some(r) = rows.next()? {
+            // Charge bytes before copying a single ID or label. On
+            // exhaustion fail the request, never return a false boundary.
+            let mut metadata_left = page::MAX_IMPORTED_TEXT;
+            let mut inspected = 0;
+            while limit.is_none_or(|cap| archive.events.len() < cap) {
+                let Some(r) = rows.next()? else { break };
+                if imported_page {
+                    // SQLite text may still contain invalid UTF-8. Allow
+                    // the usual lookahead row but bound rejected rows too.
+                    ensure!(
+                        inspected <= page::MAX_CANDIDATES,
+                        "Imported event scan budget exhausted"
+                    );
+                    inspected += 1;
+                }
                 // A damaged imported row, even beyond the display cap,
                 // must not erase the rest of the catalog.
                 let (Ok(key), Ok(label), Ok(start), Ok(end), Ok(id), Ok(duration)) = (
@@ -751,7 +781,7 @@ impl Archive {
                     r.get_ref(1)?.as_str(),
                     r.get::<_, f64>(2),
                     r.get::<_, f64>(3),
-                    r.get::<_, Option<String>>(4),
+                    r.get_ref(4)?.as_str_or_null(),
                     r.get::<_, f64>(5),
                 ) else {
                     continue;
@@ -766,7 +796,12 @@ impl Archive {
                     {
                         continue;
                     }
-                    let thumbnail = thumbs.as_ref().zip(id.as_ref()).and_then(|(base, id)| {
+                    if imported_page {
+                        metadata_left = metadata_left
+                            .checked_sub(label.len() + id.map_or(0, str::len))
+                            .context("Imported event metadata exceeds page budget")?;
+                    }
+                    let thumbnail = thumbs.as_ref().zip(id).and_then(|(base, id)| {
                         let path = base
                             .join(key)
                             .join(format!("{id}.webp"))
@@ -775,7 +810,7 @@ impl Archive {
                         path.starts_with(base).then_some(path)
                     });
                     archive.events.push(Event {
-                        id,
+                        id: id.map(str::to_owned),
                         row: if imported { r.get(6)? } else { None },
                         camera,
                         label: label.to_owned(),

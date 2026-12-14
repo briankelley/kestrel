@@ -17,6 +17,9 @@ use tokio::sync::watch;
 const IDLE: Duration = Duration::from_secs(10);
 const STALE: Duration = Duration::from_secs(2);
 const STALLED: Duration = Duration::from_secs(12);
+// A healthy camera can send delta frames for an entire long GOP before
+// the decoder is allowed to start. Bound that wait independently.
+const FIRST_KEYFRAME: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(10);
 // A camera may temporarily reject its configured credentials. Back off
 // across all viewers and only reconnect if another preview is requested.
@@ -207,7 +210,7 @@ impl Previews {
                 let codec = &cfg.camera[camera].codec;
                 let hardware = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
                     && gst::ElementFactory::find("cudadownload").is_some();
-                let state = try_decoders(hardware, |hw| {
+                let state = try_decoders(hardware, &shared, |hw| {
                     run(&cfg, camera, sample.as_deref(), &shared, hw)
                 })
                 .unwrap_or_else(|_| State::Retry(Instant::now() + RETRY));
@@ -226,15 +229,87 @@ impl Previews {
     }
 }
 
+fn wanted(shared: &Weak<Mutex<Slot>>) -> bool {
+    shared.upgrade().is_some_and(|slot| {
+        slot.lock()
+            .is_ok_and(|slot| slot.requested.elapsed() < IDLE)
+    })
+}
+
 // Fall back once, after the failed pipeline has shut down. A refused login,
 // disconnected camera or idle viewer must not trigger a second connection.
-fn try_decoders(hardware: bool, mut run: impl FnMut(bool) -> Result<State>) -> Result<State> {
+fn try_decoders(
+    hardware: bool,
+    shared: &Weak<Mutex<Slot>>,
+    mut run: impl FnMut(bool) -> Result<State>,
+) -> Result<State> {
     if hardware {
         if let Ok(state) = run(true) {
             return Ok(state);
         }
     }
+    if !wanted(shared) {
+        return Ok(State::Idle);
+    }
     run(false)
+}
+
+#[derive(Default)]
+struct InputProgress {
+    last_input: Option<Instant>,
+    first_keyframe: Option<Instant>,
+}
+
+impl InputProgress {
+    fn watch(parser: &gst::Element) -> Result<Arc<Mutex<Self>>> {
+        let progress = Arc::new(Mutex::new(Self::default()));
+        let input = progress.clone();
+        // Observe compressed input even if the parser or keyframe gate
+        // discards it before the decoder can see a complete picture.
+        parser
+            .static_pad("sink")
+            .context("Missing parser input")?
+            .add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                move |_, _| {
+                    if let Ok(mut clock) = input.lock() {
+                        clock.last_input = Some(Instant::now());
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            )
+            .context("Cannot track preview input")?;
+        stream::wait_for_keyframe(parser)?;
+        let ready = progress.clone();
+        // Probes run in registration order. The gate drops every buffer
+        // before the first clean access unit.
+        parser
+            .static_pad("src")
+            .context("Missing parser output")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if let Ok(mut clock) = ready.lock() {
+                    clock.first_keyframe = Some(Instant::now());
+                }
+                gst::PadProbeReturn::Remove
+            })
+            .context("Cannot track preview startup")?;
+        Ok(progress)
+    }
+
+    fn stalled(&self, start: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_input.unwrap_or(start)) >= STALLED
+            || (self.first_keyframe.is_none()
+                && now.saturating_duration_since(start) >= FIRST_KEYFRAME)
+    }
+}
+
+fn output_stalled(outputs: &[Output; 2], ready: Option<Instant>, now: Instant) -> bool {
+    ready.is_some_and(|ready| {
+        outputs
+            .iter()
+            .filter_map(|out| out.pending)
+            .any(|since| now.saturating_duration_since(since.max(ready)) >= STALLED)
+    })
 }
 
 struct Pipeline(gst::Pipeline);
@@ -348,12 +423,15 @@ fn run(
             .context("Missing preview pipeline")?,
     );
     let source = pipe.0.by_name("source").context("Missing preview input")?;
-    if let Some(file) = sample {
+    let progress = if let Some(file) = sample {
         source.set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
+        None
     } else {
         stream::configure(&source, cfg, cam);
-        stream::wait_for_keyframe(&pipe.0.by_name("parsed").context("Missing parser")?)?;
-    }
+        Some(InputProgress::watch(
+            &pipe.0.by_name("parsed").context("Missing parser")?,
+        )?)
+    };
     on_demand(&pipe.0, shared, "pace", "src", None)?;
     for (size, side) in sizes {
         on_demand(&pipe.0, shared, &format!("scale{side}"), "sink", Some(size))?;
@@ -373,6 +451,9 @@ fn run(
         });
     }
     let bus = pipe.0.bus().context("Missing preview bus")?;
+    if !wanted(shared) {
+        return Ok(State::Idle);
+    }
     let start = Instant::now();
     let mut looped = start;
     let playing = stream::play(&pipe.0);
@@ -416,11 +497,21 @@ fn run(
         if slot.requested.elapsed() >= IDLE {
             return Ok(State::Idle);
         }
+        let now = Instant::now();
+        let ready = if let Some(progress) = &progress {
+            let input = progress
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
+            if input.stalled(start, now) {
+                // Switching decoders cannot help a missing input or keyframe.
+                return Ok(State::Retry(now + RETRY));
+            }
+            input.first_keyframe
+        } else {
+            Some(start)
+        };
         ensure!(
-            slot.outputs
-                .iter()
-                .filter_map(|output| output.pending)
-                .all(|since| since.max(start).elapsed() < STALLED),
+            !output_stalled(&slot.outputs, ready, now),
             "Preview stalled"
         );
     }
@@ -433,8 +524,11 @@ mod tests {
 
     #[test]
     fn only_hardware_failures_retry_once_in_software() -> Result<()> {
+        let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
+        let previews = Previews::new(cfg, Some(vec![]));
+        let shared = Arc::downgrade(&previews.slots[0]);
         let mut attempts = Vec::new();
-        let result = try_decoders(true, |hw| {
+        let result = try_decoders(true, &shared, |hw| {
             attempts.push(hw);
             ensure!(!hw, "Unsupported decoder");
             Ok(State::Idle)
@@ -447,19 +541,116 @@ mod tests {
             State::Retry(Instant::now()),
         ] {
             let mut value = Some(state);
-            try_decoders(true, |hw| {
+            try_decoders(true, &shared, |hw| {
                 assert!(hw);
                 Ok(value.take().unwrap())
             })?;
         }
         let mut attempts = 0;
-        assert!(try_decoders(false, |hw| {
+        assert!(try_decoders(false, &shared, |hw| {
             assert!(!hw);
             attempts += 1;
             anyhow::bail!("Software decoding failed")
         })
         .is_err());
         assert_eq!(attempts, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_hardware_failure_cannot_reconnect_without_preview_demand() -> Result<()> {
+        for gone in [false, true] {
+            let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
+            let mut previews = Some(Previews::new(cfg, Some(vec![])));
+            let shared = Arc::downgrade(&previews.as_ref().unwrap().slots[0]);
+            let result = try_decoders(true, &shared, |hardware| {
+                assert!(hardware, "software fallback after the last poll");
+                if gone {
+                    previews.take();
+                } else {
+                    shared.upgrade().unwrap().lock().unwrap().requested = Instant::now() - IDLE;
+                }
+                anyhow::bail!("late hardware error")
+            })?;
+            assert!(matches!(result, State::Idle));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_progress_distinguishes_long_groups_from_lost_input_and_stuck_output() {
+        let start = Instant::now();
+        let poll = start + Duration::from_secs(15);
+        let mut outputs = [Output::new(), Output::new()];
+        outputs[0].pending = Some(start);
+        let mut input = InputProgress::default();
+        assert!(input.stalled(start, start + STALLED));
+        input.last_input = Some(poll);
+        assert!(!input.stalled(start, poll));
+        assert!(!output_stalled(&outputs, input.first_keyframe, poll));
+        assert!(input.stalled(start, poll + STALLED));
+        input.last_input = Some(start + FIRST_KEYFRAME);
+        assert!(input.stalled(start, start + FIRST_KEYFRAME));
+        input.first_keyframe = Some(poll);
+        assert!(!input.stalled(start, start + FIRST_KEYFRAME));
+        assert!(!output_stalled(&outputs, input.first_keyframe, poll));
+        assert!(output_stalled(
+            &outputs,
+            input.first_keyframe,
+            poll + STALLED
+        ));
+        outputs[0].pending = None;
+        assert!(!output_stalled(
+            &outputs,
+            input.first_keyframe,
+            poll + STALLED
+        ));
+    }
+
+    #[test]
+    fn compressed_input_advances_before_the_first_independent_frame() -> Result<()> {
+        gst::init()?;
+        let pipe=Pipeline(gst::parse_launch(
+            "appsrc name=input format=time ! identity name=parsed ! fakesink sync=false async=false"
+        )?.downcast::<gst::Pipeline>().unwrap());
+        let progress = InputProgress::watch(&pipe.0.by_name("parsed").unwrap())?;
+        let source = pipe.0.by_name("input").unwrap();
+        pipe.0.set_state(gst::State::Playing)?;
+        let push = |delta: bool| -> Result<()> {
+            let mut frame = gst::Buffer::from_mut_slice(vec![1u8]);
+            let data = frame.get_mut().unwrap();
+            data.set_pts(gst::ClockTime::from_seconds(if delta { 1 } else { 2 }));
+            if delta {
+                data.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+            source
+                .emit_by_name::<gst::FlowReturn>("push-buffer", &[&frame])
+                .into_result()?;
+            Ok(())
+        };
+        push(true)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while progress.lock().unwrap().last_input.is_none() {
+            ensure!(Instant::now() < deadline, "No preview input");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(progress.lock().unwrap().first_keyframe.is_none());
+        push(false)?;
+        source
+            .emit_by_name::<gst::FlowReturn>("end-of-stream", &[])
+            .into_result()?;
+        let msg = pipe
+            .0
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(3),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .context("No preview EOS")?;
+        assert_eq!(msg.type_(), gst::MessageType::Eos);
+        let times = progress.lock().unwrap();
+        assert!(times.first_keyframe.is_some() && times.first_keyframe >= times.last_input);
         Ok(())
     }
 
