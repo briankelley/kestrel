@@ -95,10 +95,17 @@ impl Archive {
             "SELECT m.camera,m.start_time,m.end_time,0,0,0 FROM motion_clips m
              WHERE m.state=1 {scope} ORDER BY m.end_time DESC"
         );
+        // Keep the same valid intervals as grouped_motion_sql. Otherwise
+        // one malformed row would force a motion-only fallback for every
+        // camera, losing valid labels on unrelated clips.
         let annotated=format!("SELECT m.camera,m.start_time,m.end_time,o.person,o.vehicle,o.animal
              FROM motion_clips m LEFT JOIN kestrel_objects o
              ON m.path=o.path AND m.camera=o.camera AND m.modified=o.stamp AND m.start_time=o.start_time
-             WHERE m.state=1 {scope} ORDER BY m.end_time DESC");
+             WHERE m.state=1 {scope}
+               AND typeof(m.start_time) IN ('integer','real')
+               AND typeof(m.end_time) IN ('integer','real')
+               AND m.start_time>=0 AND m.end_time BETWEEN m.start_time AND 253402300800
+             ORDER BY m.end_time DESC");
         let mut stmt = self
             .db
             .prepare(&annotated)
@@ -469,7 +476,8 @@ mod tests {
         cfg.store = Some(dir.path().to_owned());
         let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
         db.execute_batch("CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state,path,modified);
-            INSERT INTO motion_clips VALUES('gate',100,110,1,'a','v1'),('gate',110,120,1,'b','v1'),('gate',150,160,1,'c','v2');
+            INSERT INTO motion_clips VALUES('gate',100,110,1,'a','v1'),('gate',110,120,1,'b','v1'),('gate',150,160,1,'c','v2'),
+                ('gate',-1,5,1,'negative','v1'),('gate',170,1e999,1,'infinite','v1'),('gate',180,'bad',1,'text','v1');
             CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal);
             INSERT INTO kestrel_objects VALUES('gate',100,'a','v1',83,0,0),('gate',110,'b','v1',61,77,0),('gate',150,'c','v1',0,0,98);")?;
         for (label, count) in [("person", 1), ("vehicle", 1), ("animal", 0), ("motion", 2)] {
