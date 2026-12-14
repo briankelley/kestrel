@@ -1742,14 +1742,18 @@ impl Archive {
             ClipScan::Bookmark => &self.search,
             _ => &self.db,
         };
-        let order = match scan {
-            ClipScan::Incident => "",
-            _ => "ORDER BY r.start_time,r.end_time DESC,r.path",
+        // Export charges all overlapping candidates before validation.
+        // Its manifest preserves numeric endpoints beyond the UI calendar.
+        let (bounds, order) = match scan {
+            ClipScan::Incident => ("1", ""),
+            _ => (
+                page::VALID_BOUNDS,
+                "ORDER BY r.start_time,r.end_time DESC,r.path",
+            ),
         };
         let mut query = connection.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time{hint} FROM recordings r
-             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} {filter} {order}",
-            page::VALID_BOUNDS
+             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {bounds} {filter} {order}"
         ))?;
         let mut rows = match &self.stream {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
