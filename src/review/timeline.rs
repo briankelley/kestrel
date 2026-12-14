@@ -50,8 +50,12 @@ impl Track {
 }
 
 pub(super) fn timestamp(when: f64, zone: &glib::TimeZone) -> String {
+    format_timestamp(when, "%Y-%m-%d  %H:%M:%S", zone)
+}
+
+pub(super) fn format_timestamp(when: f64, format: &str, zone: &glib::TimeZone) -> String {
     let ms = (when * 1000.).round() as i64;
-    let stamp = super::in_zone(ms.div_euclid(1000), "%Y-%m-%d  %H:%M:%S", zone);
+    let stamp = super::in_zone(ms.div_euclid(1000), format, zone);
     if stamp.is_empty() {
         return String::new();
     }
@@ -66,6 +70,13 @@ struct Pointer {
 }
 
 impl Pointer {
+    fn interrupt(&mut self) {
+        // Keep tracking the held button until release, but hide both the
+        // abandoned thumb target and its raw-pointer fallback.
+        self.seek = None;
+        self.x = None;
+    }
+
     fn update(&mut self, event: &gdk::Event, scale: &Scale) {
         use gdk::EventType::*;
         match event.event_type() {
@@ -161,6 +172,8 @@ impl Timeline {
         widget.set_overlay_pass_through(&annotations, true);
         let track = Rc::new(RefCell::new(None::<Track>));
         let pointer = Rc::new(Cell::new(Pointer::default()));
+        let seek = Rc::new(DragSeek::default());
+        let drag = seek.clone();
         let data = track.clone();
         let hover = pointer.clone();
         let slider = scale.clone();
@@ -181,6 +194,9 @@ impl Timeline {
         scale.connect_event(move |scale, event| {
             let mut next = hover.get();
             next.update(event, scale);
+            if next.dragging && drag.interrupted.get() {
+                next.interrupt();
+            }
             if hover.replace(next) != next {
                 if let Some(layer) = layer.upgrade() {
                     layer.queue_draw();
@@ -192,9 +208,10 @@ impl Timeline {
         // shift the requested seek away from the raw pointer coordinate.
         let hover = pointer.clone();
         let layer = annotations.downgrade();
+        let drag = seek.clone();
         scale.connect_change_value(move |_, _, value| {
             let mut p = hover.get();
-            if p.dragging {
+            if p.dragging && !drag.interrupted.get() {
                 p.seek = Some(value);
                 hover.set(p);
                 if let Some(layer) = layer.upgrade() {
@@ -227,7 +244,7 @@ impl Timeline {
             annotations,
             track,
             pointer,
-            seek: Rc::default(),
+            seek,
         }
     }
 
@@ -275,10 +292,14 @@ impl Timeline {
 
     pub fn cancel_seek(&self) {
         self.seek.take();
-        if self.pointer.get().dragging {
+        let mut pointer = self.pointer.get();
+        if pointer.dragging {
             // A different keyboard command or a new set of clips superseded
             // this drag. Its release must never operate on the new camera.
             self.seek.interrupted.set(true);
+            pointer.interrupt();
+            self.pointer.set(pointer);
+            self.annotations.queue_draw();
         }
     }
 
@@ -481,6 +502,17 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_drag_hides_the_stale_hover_until_release() {
+        let mut pointer = Pointer {
+            x: Some(30.),
+            dragging: true,
+            seek: Some(20.),
+        };
+        pointer.interrupt();
+        assert!(pointer.dragging && pointer.x.is_none() && pointer.seek.is_none());
+    }
 
     #[test]
     fn coverage_merges_overlapping_nested_and_touching_intervals() {

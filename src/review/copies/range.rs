@@ -9,6 +9,15 @@ use crate::{
 use gtk::{prelude::*, FileChooserDialog, Label, RadioButton};
 use std::{cell::Cell, rc::Rc};
 
+fn offset_at(when: f64, format: &str, zone: &glib::TimeZone) -> String {
+    // A displayed millisecond can round across a UTC offset transition.
+    in_zone(
+        ((when * 1000.).round() as i64).div_euclid(1000),
+        format,
+        zone,
+    )
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Choice {
     pub still: bool,
@@ -68,7 +77,7 @@ impl Choice {
         if from.is_empty() || to.is_empty() {
             return "Recording times unavailable".into();
         }
-        let offset = |t: f64| in_zone(((t * 1000.).round() as i64).div_euclid(1000), " %:z", zone);
+        let offset = |t: f64| offset_at(t, " %:z", zone);
         let a = offset(self.start);
         let b = offset(self.end);
         if a != b {
@@ -157,7 +166,7 @@ pub(super) fn attach(
         panel.add(&divider());
         if let Some(at) = at {
             let point = label(&format!("Playhead  {}", timestamp(at, &zone)), "dim");
-            let offset = in_zone(at.floor() as i64, "%Z  UTC%:z", &zone);
+            let offset = offset_at(at, "%Z  UTC%:z", &zone);
             point.set_tooltip_text(Some(&format!("When you opened Save a copy  ·  {offset}")));
             head.add(&point);
         }
@@ -277,6 +286,10 @@ mod tests {
         let before = glib::DateTime::from_utc(2025, 11, 2, 5, 59, 58.)
             .unwrap()
             .to_unix() as f64;
+        let zone = glib::TimeZone::new(Some("America/New_York"));
+        let just_before = before + 1.9999;
+        assert_eq!(timestamp(just_before, &zone), "2025-11-02  01:00:00.000");
+        assert_eq!(offset_at(just_before, "%:z", &zone), "-05:00");
         let fall = choices([(before, before + 4., 1)].into_iter(), None)[0]
             .span(&glib::TimeZone::new(Some("America/New_York")));
         assert!(fall.contains("01:59:58.000 -04:00"));
