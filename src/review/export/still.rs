@@ -67,22 +67,29 @@ impl Still {
                 control.check().is_ok()
             });
             control.check()?;
-            frame.offset = original
-                .filter(|start| (self.offset - start).abs() <= 0.5)
-                .ok_or(DECODE)?;
+            frame.offset = original.ok_or(DECODE)?;
             frame.exact = true;
         }
         let sample = frame.sample(input, control)?;
         let buffer = sample.buffer().ok_or(DECODE)?;
-        let offset = sample
+        let pts = sample
             .segment()
             .and_then(|s| s.downcast_ref::<gst::ClockTime>())
             .and_then(|s| s.to_stream_time(buffer.pts()?))
-            .ok_or(DECODE)?
-            .nseconds() as f64
-            / 1e9;
+            .ok_or(DECODE)?;
+        let offset = pts.nseconds() as f64 / 1e9;
         if (offset - frame.offset).abs() > 0.001 {
             return Err(DECODE);
+        }
+        if !self.exact {
+            // An accurate seek may rewrite the PTS. Seek to the original
+            // frame first, then prove the requested instant lies in its
+            // half-open display interval. A still at its PTS needs no span.
+            let target = gst::ClockTime::try_from_seconds_f64(self.offset).map_err(|_| DECODE)?;
+            let elapsed = target.checked_sub(pts).ok_or(DECODE)?;
+            if !elapsed.is_zero() && buffer.duration().is_none_or(|duration| elapsed >= duration) {
+                return Err(DECODE);
+            }
         }
         if !(1..=MAX_BYTES as usize).contains(&buffer.size()) {
             return Err(DECODE);
