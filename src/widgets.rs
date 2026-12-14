@@ -146,7 +146,9 @@ pub(crate) fn time_entry(name: &str) -> Entry {
     let entry = Entry::new();
     entry.set_width_chars(5);
     entry.set_max_width_chars(5);
-    entry.set_max_length(5);
+    // Keep an extra character so a malformed paste cannot be silently
+    // truncated into a valid five-character time.
+    entry.set_max_length(6);
     entry.set_tooltip_text(Some(&format!(
         "{name} in local time (HH:MM). Up and Down adjust by 15 minutes."
     )));

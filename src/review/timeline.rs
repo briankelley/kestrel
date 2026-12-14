@@ -54,12 +54,17 @@ pub(super) fn timestamp(when: f64, zone: &glib::TimeZone) -> String {
 }
 
 pub(super) fn format_timestamp(when: f64, format: &str, zone: &glib::TimeZone) -> String {
-    let ms = (when * 1000.).round() as i64;
-    let stamp = super::in_zone(ms.div_euclid(1000), format, zone);
+    let (seconds, millis) = timestamp_parts(when);
+    let stamp = super::in_zone(seconds, format, zone);
     if stamp.is_empty() {
         return String::new();
     }
-    format!("{stamp}.{:03}", ms.rem_euclid(1000))
+    format!("{stamp}.{millis:03}")
+}
+
+pub(super) fn timestamp_parts(when: f64) -> (i64, i64) {
+    let ms = (when * 1000.).round() as i64;
+    (ms.div_euclid(1000), ms.rem_euclid(1000))
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
