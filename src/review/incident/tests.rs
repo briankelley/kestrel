@@ -630,6 +630,42 @@ fn imported_timestamp_rechecks_agree_on_signed_zero_only() -> anyhow::Result<()>
 }
 
 #[test]
+fn bookmark_generation_rotated_after_verification_prevents_publication() -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    let f = Fixture::new()?;
+    f.add("gate", "clip.mp4", 1., 4.)?;
+    f.db.execute_batch(
+        "CREATE TABLE kestrel_notebook(id,generation);
+         INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+    )?;
+    let mut spec = f.spec(true);
+    spec.source = Source::Bookmark(Archive::motion_reader(&f.cfg)?.bookmark_source()?);
+    let mut state = ample();
+    Arc::get_mut(&mut state.control).unwrap().available = Some(|_, dir, files| {
+        if files == 0 {
+            let stage = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+            assert!(stage.join("manifest.json").exists());
+            let db = stage
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("media/index.db");
+            Connection::open(db)
+                .unwrap()
+                .execute_batch("UPDATE kestrel_notebook SET generation=randomblob(16)")
+                .unwrap();
+        }
+        u64::MAX
+    });
+    assert_eq!(spec.save(&state), Err(crate::review::STALE_BOOKMARK));
+    assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+    // The same selected media does not depend on bookmark generation.
+    assert!(matches!(f.spec(true).save(&state), Ok(Status::Complete(_))));
+    Ok(())
+}
+
+#[test]
 fn saved_bookmark_export_refuses_a_replacement_even_before_scan() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     f.add("gate", "clip.mp4", 1., 4.)?;

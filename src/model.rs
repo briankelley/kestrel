@@ -1349,7 +1349,7 @@ impl Archive {
             // or a day. Check publication again after potentially slow I/O.
             cache.verify(&file, &now, &clip.stamp, running)?;
         }
-        self.check_publication(clip, &now, false)?;
+        self.check_publication(clip, &now, export::Check::Open)?;
         ensure!(
             seal::unchanged(&now, &file.metadata()?),
             "Recording changed while opening"
@@ -1373,7 +1373,7 @@ impl Archive {
             )?)
     }
 
-    fn check_publication(&self, clip: &Clip, now: &Metadata, final_check: bool) -> Result<()> {
+    fn check_publication(&self, clip: &Clip, now: &Metadata, check: export::Check) -> Result<()> {
         if let Some(key) = &clip.journal {
             ensure!(
                 self.identity.native
@@ -1398,7 +1398,7 @@ impl Archive {
                             [path],
                             |r| r.get::<_, bool>(0)
                         )?)
-                    && self.recording_member(camera, path, clip, final_check)?,
+                    && self.recording_member(camera, path, clip, check)?,
                 "Recording no longer belongs to this archive camera"
             );
         }
@@ -1410,7 +1410,7 @@ impl Archive {
         camera: &str,
         path: &str,
         clip: &Clip,
-        final_check: bool,
+        check: export::Check,
     ) -> Result<bool> {
         // Native keys and browser grants require byte-exact text. A local
         // import may honor catalog aliases, including in its export cache.
@@ -1427,9 +1427,14 @@ impl Archive {
         }
         let exact = clip.exact_camera || self.exact_cameras.contains(camera);
         if let Some(batch) = &self.imported_selection {
+            if check == export::Check::WholeSelection {
+                // The caller checks this entire selection in a fresh
+                // statement after the per-file identity checks.
+                return Ok(batch.includes(camera, path, clip, exact));
+            }
             // A view (e.g. WHERE expires > unixepoch()) or a virtual table
             // can lose a recording without changing main.data_version.
-            if !final_check
+            if check == export::Check::Open
                 || self
                     .db
                     .prepare_cached(
@@ -1471,8 +1476,12 @@ impl Archive {
     /// Final export barrier after a successful verified open. Never grants
     /// access to media. Reject any content change since the original lookup.
     pub fn recheck_publication(&self, clip: &Clip) -> Result<()> {
+        self.recheck_clip(clip, export::Check::Individual)
+    }
+
+    fn recheck_clip(&self, clip: &Clip, check: export::Check) -> Result<()> {
         let (file, now) = self.open_candidate(clip)?;
-        self.check_publication(clip, &now, true)?;
+        self.check_publication(clip, &now, check)?;
         ensure!(
             seal::unchanged(&clip.identity, &file.metadata()?),
             "Recording changed during export"
@@ -2810,7 +2819,13 @@ mod tests {
             1
         );
         assert!(reader.recheck_publication(&clips[1]).is_err());
+        assert!(reader.recheck_export(&clips, || true).is_err());
         reader.recheck_publication(&clips[0])?;
+        reader.db.pragma_update(None, "cache_size", 42)?;
+        reader.recheck_export(&clips, || true)?;
+        assert!(reader.recheck_export(&clips, || false).is_err());
+        fs::write(dir.path().join("b.mp4"), b"altered")?;
+        assert!(reader.recheck_export(&clips, || true).is_err());
         Ok(())
     }
 
@@ -3044,7 +3059,7 @@ mod tests {
             );
             for clip in &clips {
                 let (_, camera, path) = clip.indexed.as_ref().unwrap();
-                assert!(reader.recording_member(camera, path, clip, false)?);
+                assert!(reader.recording_member(camera, path, clip, export::Check::Open)?);
             }
         }
         Ok(())
@@ -3097,6 +3112,14 @@ mod tests {
         let work = ticks.load(Ordering::Relaxed);
         eprintln!("48 view opens required {work} SQLite progress ticks");
         assert!(work < 180, "Unexpected full scans, {work} progress ticks");
+        ticks.store(0, Ordering::Relaxed);
+        reader.recheck_export(&clips, || true)?;
+        let work = ticks.load(Ordering::Relaxed);
+        eprintln!("48 final view checks required {work} SQLite progress ticks");
+        assert!(
+            work < 180,
+            "Repeated final view scans, {work} progress ticks"
+        );
         for clip in &clips {
             reader.recheck_publication(clip)?;
         }
