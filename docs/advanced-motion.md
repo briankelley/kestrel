@@ -25,7 +25,7 @@ Set either numeric filter to zero to disable it. The editor warns if no watched 
 
 **Motion test** reports **Too short**, **Too small** or **Light change** when a filter blocks a candidate. Use **30 s trail** and **Hold** to compare saved and draft settings against the same recent observations. This Hold button freezes the trail for editing. The recorder keeps running.
 
-For a recording, use **Next trigger** to jump between qualifying checks. Scrubbing or changing playback speed leaves the measured intervals unchanged. The preview applies the selected rule to the whole test segment so you can compare rules. Results can differ from the recorder because live preview polls can miss checks, and recorded tests start timing again at the segment boundary.
+For a recording, use **Next trigger** to jump between qualifying checks. Scrubbing or changing playback speed leaves the measured intervals unchanged. The preview applies the selected rule to the whole test segment so you can compare rules. Live tests restart the duration clock after a missed comparison. Older recorders without a per-camera sequence can show individual changes but cannot confirm a sustained run. Recorded tests start timing again at the segment boundary.
 
 ## Override regular hours
 

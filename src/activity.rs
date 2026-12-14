@@ -106,6 +106,30 @@ pub struct Server {
     cameras: usize,
 }
 
+// The numbered packet keeps its wire format. The top bit distinguishes a
+// detector-local sequence from the legacy process-wide monotonic counter.
+// A new stream, comparison reset or exhausted low word starts a new series.
+const LOCAL: u64 = 1 << 63;
+const COUNT: u64 = (1 << 24) - 1;
+
+pub fn next_comparison(previous: u64) -> u64 {
+    if previous & LOCAL != 0 && previous & COUNT != COUNT {
+        return previous + 1;
+    }
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock,
+    };
+    static SERIES: LazyLock<AtomicU64> = LazyLock::new(|| {
+        AtomicU64::new(getrandom::u64().unwrap_or_else(|_| glib::monotonic_time() as u64))
+    });
+    LOCAL | (SERIES.fetch_add(1, Ordering::Relaxed) << 24)
+}
+
+pub fn consecutive(previous: u64, current: u64) -> bool {
+    previous & LOCAL != 0 && previous & COUNT != COUNT && previous + 1 == current
+}
+
 /// One camera's draft-zone data, independent of the status channel.
 #[derive(Clone)]
 pub struct Probe {
@@ -460,6 +484,18 @@ impl ProbeServer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn comparison_series_are_local_and_break_on_restart_or_wrap() {
+        let a = next_comparison(0);
+        let b = next_comparison(0);
+        let next = next_comparison(a);
+        assert!(consecutive(a, next));
+        assert!(!consecutive(a, b));
+        assert!(!consecutive(a, next_comparison(next)));
+        assert!(!consecutive(u64::MAX, next_comparison(u64::MAX)));
+        assert!(!consecutive(42, 43));
+    }
+
     use super::*;
     use nix::sys::socket::socketpair;
     use std::{
