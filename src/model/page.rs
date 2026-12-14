@@ -17,9 +17,14 @@ pub(super) const VALID_BOUNDS: &str = "typeof(r.start_time) IN ('integer','real'
 
 // JS Date accepts a wider range than the native calendar. Imported
 // playback pages can list such clips even though Jump cannot select them.
-const IMPORTED_BOUNDS: &str = "typeof(r.start_time) IN ('integer','real')
+pub(super) const IMPORTED_BOUNDS: &str = "typeof(r.start_time) IN ('integer','real')
     AND typeof(r.end_time) IN ('integer','real') AND r.end_time>r.start_time
     AND r.start_time>=-8640000000000 AND r.end_time<=8640000000000";
+
+// Bound the original SQLite key before DISTINCT, sorting or retaining a
+// handle. Stripping an import prefix can collapse megabytes of separators.
+pub(super) const VALID_PATH: &str =
+    "typeof(r.path)='text' AND length(CAST(r.path AS BLOB)) BETWEEN 1 AND 4095";
 
 pub(super) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
@@ -147,6 +152,11 @@ impl EventPage {
         }
     }
 
+    pub(super) fn edge(&self) -> Option<(&f64, &f64, &String)> {
+        let edge = self.boundary()?.clip.as_ref()?.edge.as_ref()?;
+        Some((&edge.start, &edge.end, &edge.path))
+    }
+
     /// Apply after grouping by stream. Trimming input rows would create
     /// new native event starts. All cursor values are bound separately.
     pub(super) fn sql(&self, imported: bool) -> (String, String, &'static str) {
@@ -193,6 +203,8 @@ impl EventPage {
                         "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,legacy_position) {op}
                              (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
                     )
+                } else if self.edge().is_some() {
+                    format!("AND start_time {op} pivot")
                 } else {
                     format!("AND start_time {op} :start")
                 };
@@ -285,7 +297,7 @@ impl Archive {
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'
                 AND r.start_time<=?2 AND r.end_time>?2 {filter}
-               AND {VALID_BOUNDS}
+               AND {VALID_BOUNDS} AND {VALID_PATH}
              ORDER BY r.start_time DESC,r.end_time DESC,r.path {limit}"
         ))?;
         let mut rows = match &self.stream {
@@ -484,6 +496,11 @@ impl Archive {
             page.boundary()
                 .filter(|key| {
                     self.events.first().is_some_and(|event| {
+                        if self.identity.native {
+                            // Native groups have a unique start. Their end
+                            // can move as adjacent recordings are published.
+                            return event.exact_start == self.native_resume.unwrap_or(key.start);
+                        }
                         event.exact_start == key.start
                             && event.id == key.id
                             && event.row == key.row
@@ -524,7 +541,7 @@ impl Archive {
         // ending at the target seeks 100 ms back, so the next clip wins.
         let order = if compare {
             args.push(at.context("Missing comparison time")?.0.into());
-            "r.start_time DESC,r.end_time DESC,w.pos,r.path COLLATE BINARY".into()
+            "r.start_time DESC,r.end_time DESC,position,r.path COLLATE BINARY".into()
         } else if let Some(when) = at {
             args.push(when.0.into());
             let ties = if jump {
@@ -555,26 +572,42 @@ impl Archive {
         } else {
             IMPORTED_BOUNDS
         };
-        // Aliases resolved by an importer may produce duplicate index
-        // rows. Keep each exact byte path and interval once per window,
-        // before any candidate or clip limit is applied.
-        let distinct = if self.identity.native { "" } else { "DISTINCT" };
-        let coverage = if compare {
-            "AND r.start_time<=:at AND r.end_time>:at"
-        } else {
-            ""
-        };
-        let candidates = format!(
-            "WITH windows(pos,first,lo,hi,contains_at,display_rank) AS (VALUES {})
-             SELECT {distinct} r.path COLLATE BINARY,r.start_time,r.end_time,w.pos
-             FROM windows w JOIN recordings r ON r.camera COLLATE BINARY=? AND typeof(r.camera)='text' {lower}
-                AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
-                AND r.end_time>w.lo AND {bounds} {}",
-            spans.join(","),
-            self.clip_filter(journal && self.motion_listing),
+        let windows = format!(
+            "WITH windows(pos,first,lo,hi,contains_at,display_rank) AS (VALUES {})",
+            spans.join(",")
         );
+        let overlaps = "r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
+                        AND r.end_time>w.lo";
+        let scope = format!(
+            "r.camera COLLATE BINARY=? AND typeof(r.camera)='text'
+             AND {bounds} AND {VALID_PATH} {}",
+            self.clip_filter(journal && self.motion_listing)
+        );
+        let candidates = if compare {
+            // Compare returns one file. Resolve its first matching window
+            // without sorting or probing one copy per overlapping event.
+            format!(
+                "{windows}
+                 SELECT DISTINCT r.path COLLATE BINARY,r.start_time,r.end_time,r.position
+                 FROM (SELECT r.path,r.start_time,r.end_time,
+                       (SELECT MIN(w.pos) FROM windows w WHERE {overlaps}) AS position
+                       FROM recordings r WHERE {scope}
+                         AND r.start_time<=:at AND r.end_time>:at) r
+                 WHERE r.position IS NOT NULL"
+            )
+        } else {
+            // Aliases resolved by an importer may produce duplicate index
+            // rows. Keep each exact byte path and interval once per window,
+            // before any candidate or clip limit is applied.
+            let distinct = if self.identity.native { "" } else { "DISTINCT" };
+            format!(
+                "{windows}
+                 SELECT {distinct} r.path COLLATE BINARY,r.start_time,r.end_time,w.pos
+                 FROM windows w JOIN recordings r ON {scope} {lower} AND {overlaps}"
+            )
+        };
         let mut query = self.db.prepare_cached(&format!(
-            "{candidates} {boundary} {coverage} ORDER BY {priority}{order} LIMIT {}",
+            "{candidates} {boundary} ORDER BY {priority}{order} LIMIT {}",
             MAX_CANDIDATES + 1
         ))?;
         let mut rows = query.query(params_from_iter(&args))?;
