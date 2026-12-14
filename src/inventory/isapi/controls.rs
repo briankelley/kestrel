@@ -106,6 +106,19 @@ fn scalar<'a>(root: Node<'a, '_>, path: &str) -> Option<&'a str> {
     text.text().map(str::trim)
 }
 
+// Both discovery and submission require a literal scalar. XML decoding
+// may turn a character reference or CDATA into an otherwise valid value.
+fn patch_range(root: Node<'_, '_>, path: &str) -> Option<std::ops::Range<usize>> {
+    let old = scalar(root, path)?;
+    let range = at(root, path)?.first_child()?.range();
+    let raw = root.document().input_text().get(range.clone())?;
+    if raw.trim() != old {
+        return None;
+    }
+    let start = range.start + raw.len() - raw.trim_start().len();
+    Some(start..start + old.len())
+}
+
 #[derive(Clone)]
 pub struct Target {
     profile: PathBuf,
@@ -204,6 +217,12 @@ impl Target {
     }
 
     pub fn read(&self, section: Section) -> Result<Page> {
+        self.reported(section)?.editable()
+    }
+
+    // After a write the device may no longer offer that setting. Its
+    // current values still matter for verification and recorder timing.
+    fn reported(&self, section: Section) -> Result<Page> {
         self.check()?;
         let fingerprint = self.fingerprint()?;
         let path = section.path(self.id);
@@ -212,7 +231,11 @@ impl Target {
             &self.user,
             &self.password,
         )?;
-        let capabilities = self.get(&format!("{path}/capabilities"))?;
+        let capabilities = transport::get(
+            &format!("{}ISAPI/{path}/capabilities", self.origin),
+            &self.user,
+            &self.password,
+        )?;
         let mut page = Page::parse(section, self.id, fingerprint, source.text, capabilities)?;
         page.revision = source.revision;
         Ok(page)
@@ -253,7 +276,7 @@ impl Target {
                 UNCONFIRMED
             }
         })?;
-        let after = self.read(page.section).map_err(|_| UNCONFIRMED)?;
+        let after = self.reported(page.section).map_err(|_| UNCONFIRMED)?;
         if page.fingerprint != after.fingerprint {
             return Err(UNCONFIRMED);
         }
@@ -290,10 +313,11 @@ pub struct Page {
     fingerprint: [u8; 32],
     source: String,
     revision: Option<String>,
-    capabilities: String,
+    capabilities: Option<String>,
     codec: Option<&'static str>,
     fields: Vec<Field>,
     grid: Option<Grid>,
+    editable_grid: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -308,27 +332,34 @@ impl Page {
         id: u16,
         fingerprint: [u8; 32],
         source: String,
-        capabilities: String,
+        capabilities: Option<String>,
     ) -> Result<Self> {
         let doc = xml(&source, section.root())?;
-        let caps = xml(&capabilities, section.root())?;
         let root = doc.root_element();
-        let support = caps.root_element();
         section.verify(root, id, false)?;
-        section.verify(support, id, true)?;
         // A camera can report the current encoding without making it editable.
         let codec = if section == Section::Video {
             scalar(root, fields::CODEC).map(|name| super::codec_name(name).unwrap_or("unsupported"))
         } else {
             None
         };
-        let fields = fields::discover(section, root, support);
-        let grid = (section == Section::Motion && at(support, grid::MASK).is_some())
+        // Track the original cells even if this mask cannot be edited.
+        // Updating sensitivity must still report a firmware reset.
+        let grid = (section == Section::Motion)
             .then(|| Grid::parse(root))
             .flatten();
-        if fields.is_empty() && grid.is_none() {
-            return Err(UNSUPPORTED);
-        }
+        let (fields, editable_grid) = if let Some(text) = &capabilities {
+            let caps = xml(text, section.root())?;
+            let support = caps.root_element();
+            section.verify(support, id, true)?;
+            let fields = fields::discover(section, root, support);
+            let editable_grid = grid.is_some()
+                && at(support, grid::MASK).is_some()
+                && patch_range(root, grid::MASK).is_some();
+            (fields, editable_grid)
+        } else {
+            (Vec::new(), false)
+        };
         Ok(Self {
             section,
             id,
@@ -339,7 +370,15 @@ impl Page {
             codec,
             fields,
             grid,
+            editable_grid,
         })
+    }
+
+    fn editable(self) -> Result<Self> {
+        if self.fields.is_empty() && !self.editable_grid {
+            return Err(UNSUPPORTED);
+        }
+        Ok(self)
     }
 
     /// None means this page makes no claim about the stream encoding.
@@ -354,7 +393,7 @@ impl Page {
     pub fn draft(&self) -> Draft {
         Draft {
             values: self.fields.iter().map(|f| f.current().to_owned()).collect(),
-            grid: self.grid.clone(),
+            grid: self.grid.as_ref().filter(|_| self.editable_grid).cloned(),
         }
     }
 
@@ -369,26 +408,14 @@ impl Page {
     }
 
     fn prepare(&self, draft: &Draft) -> Result<(String, Option<&'static str>)> {
-        if draft.values.len() != self.fields.len() || draft.grid.is_some() != self.grid.is_some() {
+        if draft.values.len() != self.fields.len() || draft.grid.is_some() != self.editable_grid {
             return Err(INVALID);
         }
         let doc = xml(&self.source, self.section.root())?;
         let mut patches = Vec::new();
         let mut patch = |path: &str, new: &str| -> Result<()> {
-            let root = doc.root_element();
-            let old = scalar(root, path).ok_or(INVALID)?;
-            let range = at(root, path)
-                .and_then(|n| n.first_child())
-                .ok_or(INVALID)?
-                .range();
-            // Restrict replacement to plain scalar text. Don't rewrite a
-            // comment, entity, CDATA section, or any unrecognized XML.
-            let raw = &self.source[range.clone()];
-            if raw.trim() != old {
-                return Err(INVALID);
-            }
-            let start = range.start + raw.len() - raw.trim_start().len();
-            patches.push((start..start + old.len(), new.to_owned()));
+            let range = patch_range(doc.root_element(), path).ok_or(INVALID)?;
+            patches.push((range, new.to_owned()));
             Ok(())
         };
         for (field, new) in self.fields.iter().zip(&draft.values) {
@@ -419,10 +446,11 @@ impl Page {
     }
 
     fn readback(&self, draft: &Draft, after: &Self) -> Result<Confirmation> {
+        let read = xml(&after.source, self.section.root())?;
+        let root = read.root_element();
         // Even a codec-only edit can reset timing values in firmware.
         let timing_warning = if self.section == Section::Video {
-            let read = xml(&after.source, after.section.root())?;
-            fields::timing(read.root_element()).map_err(|_| {
+            fields::timing(root).map_err(|_| {
                 "Camera reports unsafe timing. Restore a shorter keyframe interval and verify a new recording."
             })?
         } else {
@@ -430,21 +458,19 @@ impl Page {
         };
         let mut feedback = Readback::Verified;
         for (old, new) in self.fields.iter().zip(&draft.values) {
-            let current = after.fields.iter().find(|field| field.key() == old.key());
-            if current.is_none_or(|field| field.current() != new) {
+            if !old.reported(root, new) {
                 if old.current() != new {
                     return Err(UNCONFIRMED);
                 }
                 feedback = Readback::Adjusted;
             }
         }
-        if draft.grid != after.grid {
-            if self.grid != draft.grid {
+        if self.editable_grid && self.grid != draft.grid {
+            if draft.grid != after.grid {
                 return Err(UNCONFIRMED);
             }
-            if self.grid.is_some() {
-                feedback = Readback::GridChanged;
-            }
+        } else if self.grid.is_some() && self.grid != after.grid {
+            feedback = Readback::GridChanged;
         }
         Ok(Confirmation {
             status: feedback,

@@ -21,7 +21,7 @@ const GRID_CAP: &str = r#"<MotionDetection><enabled opt="true,false"/><MotionDet
 <sensitivityLevel min="0" max="100" step="20"/><layout><gridMap/></layout></MotionDetectionLayout></MotionDetection>"#;
 
 fn parse(section: Section, xml: &str, caps: &str) -> Result<Page> {
-    Page::parse(section, 101, [0; 32], xml.to_owned(), caps.to_owned())
+    Page::parse(section, 101, [0; 32], xml.to_owned(), Some(caps.to_owned()))?.editable()
 }
 
 #[test]
@@ -119,6 +119,15 @@ fn video_validates_channel_and_paired_resolution() {
             .replace("720", "1080")
             .replace("H.264", "H.265")
     );
+    let reported = page.edit(&draft).unwrap().replace("H.265", "H265");
+    let fixed = |xml: String| Page::parse(Section::Video, 101, [0; 32], xml, None).unwrap();
+    let actual = fixed(reported.replace(">1920<", ">&#49;920<"));
+    assert_eq!(
+        page.readback(&draft, &actual).unwrap().status,
+        Readback::Verified
+    );
+    let wrong = fixed(reported.replace(">1080<", ">720<"));
+    assert_eq!(page.readback(&draft, &wrong), Err(UNCONFIRMED));
     assert!(parse(Section::Video, &video.replace(">1<", ">2<"), caps).is_err());
     let malformed = parse(Section::Video, video, &caps.replace(",1080", "")).unwrap();
     assert_eq!(malformed.draft().values, ["H.264"]);
@@ -272,6 +281,7 @@ enum Behavior {
     Replace,
     Edited,
     Reject,
+    Video(&'static str),
 }
 
 const PROFILE: &str = r#"
@@ -405,6 +415,24 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
     target.enable_legacy_http()?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     target.origin = format!("http://{}/", listener.local_addr().unwrap());
+    let (section, endpoint, original, caps, from, to) = match behavior {
+        Behavior::Video(_) => (
+            Section::Video,
+            "Streaming/channels/101",
+            VIDEO,
+            VIDEO_CAP,
+            "H.264",
+            "H.265",
+        ),
+        _ => (
+            Section::Image,
+            "Image/channels/1",
+            IMAGE,
+            CAP,
+            " 30 ",
+            " 45 ",
+        ),
+    };
     let (send, done) = mpsc::channel();
     thread::spawn(move || {
         let exchange = |request: &str, reply: &str| {
@@ -427,28 +455,37 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
             );
             respond(&listener, request, &response)
         };
-        let read = |serial: &str, image: &str| {
+        let read = |serial: &str, source: &str, controls: bool| {
             exchange(
                 "GET /ISAPI/System/deviceInfo ",
                 &format!("<DeviceInfo><serialNumber>{serial}</serialNumber></DeviceInfo>"),
             );
-            exchange("GET /ISAPI/Image/channels/1 ", image);
-            exchange("GET /ISAPI/Image/channels/1/capabilities ", CAP);
+            exchange(&format!("GET /ISAPI/{endpoint} "), source);
+            let request = format!("GET /ISAPI/{endpoint}/capabilities ");
+            if controls {
+                exchange(&request, caps);
+            } else {
+                respond(
+                    &listener,
+                    &request,
+                    "HTTP/1.1 404 Unsupported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
         };
-        read("a", IMAGE);
-        let updated = IMAGE.replace(" 30 ", " 45 ");
+        read("a", original, true);
+        let updated = original.replace(from, to);
         match behavior {
-            Behavior::Replace => read("b", IMAGE),
-            Behavior::Edited => read("a", &updated),
+            Behavior::Replace => read("b", original, true),
+            Behavior::Edited => read("a", &updated, true),
             Behavior::ReplaceLate => {
-                read("a", IMAGE);
+                read("a", original, true);
                 exchange(
                     "GET /ISAPI/System/deviceInfo ",
                     "<DeviceInfo><serialNumber>b</serialNumber></DeviceInfo>",
                 );
             }
             _ => {
-                read("a", IMAGE);
+                read("a", original, true);
                 exchange(
                     "GET /ISAPI/System/deviceInfo ",
                     "<DeviceInfo><serialNumber>a</serialNumber></DeviceInfo>",
@@ -460,25 +497,27 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
                 };
                 let reply =
                     format!("<ResponseStatus><statusCode>{code}</statusCode></ResponseStatus>");
-                let received = exchange("PUT /ISAPI/Image/channels/1 ", &reply);
+                let received = exchange(&format!("PUT /ISAPI/{endpoint} "), &reply);
                 assert_eq!(received, updated);
                 if code == 1 && !matches!(behavior, Behavior::Conditional) {
-                    read(
-                        "a",
-                        if matches!(behavior, Behavior::Accept) {
-                            &updated
-                        } else {
-                            IMAGE
-                        },
-                    );
+                    match behavior {
+                        Behavior::Accept => read("a", &updated, true),
+                        Behavior::Video(interval) => {
+                            let reported = updated
+                                .replace("H.265", "H265")
+                                .replace(">30<", &format!(">{interval}<"));
+                            read("a", &reported, false);
+                        }
+                        _ => read("a", original, true),
+                    }
                 }
             }
         }
         send.send(()).unwrap();
     });
-    let page = target.read(Section::Image).unwrap();
+    let page = target.read(section).unwrap();
     let mut draft = page.draft();
-    draft.values[0] = "45".into();
+    draft.values[0] = to.trim().into();
     let result = target.apply(&page, &draft);
     done.recv_timeout(Duration::from_secs(5)).unwrap();
     result
@@ -500,6 +539,18 @@ fn digest_put_requires_unchanged_origin_and_verified_readback() {
     for failure in [Behavior::Ignore, Behavior::Reject] {
         assert_eq!(simulate(failure).err(), Some(UNCONFIRMED));
     }
+}
+
+#[test]
+fn digest_video_readback_survives_withdrawn_capabilities_and_still_checks_timing() {
+    let (page, result) = simulate(Behavior::Video("0030")).unwrap();
+    assert!(result.verified());
+    assert_eq!(page.codec(), Some("h265"));
+    assert_eq!(page.editable().err(), Some(UNSUPPORTED));
+    assert!(simulate(Behavior::Video("5000"))
+        .err()
+        .unwrap()
+        .contains("unsafe timing"));
 }
 
 #[test]
@@ -628,4 +679,168 @@ fn timing_changes_by_firmware_are_checked_even_after_a_codec_only_edit() {
     assert_eq!(missing.status, Readback::Verified);
     assert!(!missing.verified());
     assert!(missing.timing_warning.unwrap().contains("omitted"));
+}
+
+const VIDEO: &str = r#"<StreamingChannel><id>101</id><Video><videoInputChannelID>1</videoInputChannelID><videoCodecType>H.264</videoCodecType><maxFrameRate>2000</maxFrameRate><GovLength>30</GovLength></Video></StreamingChannel>"#;
+const VIDEO_CAP: &str = r#"<StreamingChannel><Video><videoCodecType opt="H.264,H.265"/><maxFrameRate opt="500,1000,2000"/></Video></StreamingChannel>"#;
+
+#[test]
+fn discovery_only_offers_controls_with_patchable_source_text() {
+    for value in ["&#51;0", "<![CDATA[30]]>"] {
+        let encoded = IMAGE.replace(" 30 ", value);
+        assert_eq!(
+            parse(Section::Image, &encoded, CAP).err(),
+            Some(UNSUPPORTED)
+        );
+        let caps = CAP.replace("</Color>", r#"<contrastLevel opt="70,80"/></Color>"#);
+        let page = parse(Section::Image, &encoded, &caps).unwrap();
+        let mut draft = page.draft();
+        assert_eq!(draft.values, ["70"]);
+        draft.values[0] = "80".into();
+        assert_eq!(page.edit(&draft).unwrap(), encoded.replace(">70<", ">80<"));
+    }
+    let source = VIDEO.replace("</Video>", "<videoResolutionWidth>1280</videoResolutionWidth><videoResolutionHeight>720</videoResolutionHeight></Video>");
+    let caps = VIDEO_CAP.replace(
+        "</Video>",
+        r#"<videoResolutionWidth opt="1280,1920"/><videoResolutionHeight opt="720,1080"/></Video>"#,
+    );
+    for encoded in [
+        source.replace(">1280<", ">&#49;280<"),
+        source.replace(">720<", "><![CDATA[720]]><"),
+    ] {
+        let page = parse(Section::Video, &encoded, &caps).unwrap();
+        assert_eq!(page.draft().values, ["H.264", "2000"]);
+    }
+    let encoded = GRID.replace("807F4000", "&#56;07F4000");
+    let page = parse(Section::Motion, &encoded, GRID_CAP).unwrap();
+    assert!(page.draft().grid.is_none());
+    let mut draft = page.draft();
+    draft.values[1] = "60".into();
+    let edited = page.edit(&draft).unwrap();
+    let reset = parse(
+        Section::Motion,
+        &edited.replace("&#56;07F4000", "00000000"),
+        GRID_CAP,
+    )
+    .unwrap();
+    assert_eq!(
+        page.readback(&draft, &reset).unwrap().status,
+        Readback::GridChanged
+    );
+}
+
+#[test]
+fn explicit_option_lists_never_fall_back_to_a_range() {
+    let rates = (5..=133)
+        .map(|rate| (100 * rate).to_string())
+        .collect::<Vec<_>>();
+    let cap = |attributes: &str| {
+        format!(
+            r#"<StreamingChannel><Video><maxFrameRate min="500" max="13300" {attributes}/></Video></StreamingChannel>"#
+        )
+    };
+    let opts = |n: usize| cap(&format!("opt=\"{}\"", rates[..n].join(",")));
+    assert_eq!(
+        parse(Section::Video, VIDEO, &opts(129)).err(),
+        Some(UNSUPPORTED)
+    );
+    assert_eq!(
+        parse(Section::Video, VIDEO, &cap("opt=\"\"")).err(),
+        Some(UNSUPPORTED)
+    );
+    let page = parse(Section::Video, VIDEO, &opts(128)).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "501".into();
+    assert!(page.edit(&draft).is_err());
+    let range = parse(Section::Video, VIDEO, &cap("")).unwrap();
+    assert!(range.edit(&draft).is_ok());
+}
+
+#[test]
+fn reported_timing_uses_decimal_values_without_changing_draft_rules() {
+    for frames in ["0310", "4097", "4294967295", "18446744073709551615"] {
+        let source = VIDEO.replace(">30<", &format!(">{frames}<"));
+        let page = parse(Section::Video, &source, VIDEO_CAP).unwrap();
+        let mut draft = page.draft();
+        draft.values[1] = "500".into();
+        assert!(page.review(&draft).is_err(), "{frames}");
+    }
+    let caps = VIDEO_CAP.replace(
+        r#"<maxFrameRate opt="500,1000,2000"/>"#,
+        r#"<GovLength min="1" max="4096"/>"#,
+    );
+    let page = parse(Section::Video, &VIDEO.replace(">2000<", ">00500<"), &caps).unwrap();
+    let mut draft = page.draft();
+    draft.values[1] = "150".into();
+    assert!(page.review(&draft).is_err());
+    draft.values[1] = "030".into();
+    assert_eq!(page.review(&draft), Err(INVALID));
+    draft.values[1] = "50".into();
+    assert_eq!(page.review(&draft), Ok(None));
+}
+
+#[test]
+fn readback_compares_reported_fields_instead_of_the_editable_subset() {
+    let page = parse(Section::Video, VIDEO, VIDEO_CAP).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "H.265".into();
+    draft.values[1] = "1000".into();
+    let updated = page.edit(&draft).unwrap();
+    let check = |source: &str, caps: &str| {
+        let reported = Page::parse(
+            Section::Video,
+            101,
+            [0; 32],
+            source.to_owned(),
+            Some(caps.to_owned()),
+        )?;
+        page.readback(&draft, &reported)
+    };
+    for alias in ["H265", "h.265", "H.265"] {
+        let source = updated.replace("H.265", alias);
+        assert!(check(&source, VIDEO_CAP).unwrap().verified());
+        let fixed = source.replace(">1000<", ">01000<");
+        let caps = "<StreamingChannel><Video/></StreamingChannel>";
+        assert!(check(&fixed, caps).unwrap().verified());
+    }
+    for wrong in [
+        updated.replace("H.265", "H.264"),
+        updated.replace("<videoCodecType>H.265</videoCodecType>", ""),
+        updated.replace(">1000<", ">1001<"),
+    ] {
+        assert_eq!(check(&wrong, VIDEO_CAP), Err(UNCONFIRMED));
+    }
+}
+
+#[test]
+fn readback_assesses_timing_even_beyond_the_editor_bounds() {
+    let page = parse(Section::Video, VIDEO, VIDEO_CAP).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "H.265".into();
+    let updated = page.edit(&draft).unwrap();
+    let check = |fps: &str, frames: &str| {
+        let source = updated
+            .replace(">2000<", &format!(">{fps}<"))
+            .replace(">30<", &format!(">{frames}<"));
+        let after = parse(Section::Video, &source, VIDEO_CAP).unwrap();
+        page.readback(&draft, &after)
+    };
+    for (rate, frames) in [
+        ("02000", "00600"),
+        ("2000", "4097"),
+        ("30000", "9000"),
+        ("18446744073709551615", "18446744073709551615"),
+    ] {
+        assert!(check(rate, frames).unwrap_err().contains("unsafe timing"));
+    }
+    assert!(check("30000", "3001")
+        .unwrap()
+        .timing_warning
+        .unwrap()
+        .contains("10 seconds"));
+    assert_eq!(check("30000", "3000").unwrap().timing_warning, None);
+    assert_eq!(
+        check("18446744073709551615", "1").unwrap().timing_warning,
+        None
+    );
 }
