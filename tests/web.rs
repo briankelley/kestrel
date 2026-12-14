@@ -1038,24 +1038,28 @@ fn a_stream_change_hides_old_clips_even_with_a_cached_handle() -> Result<()> {
 fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     let f = Fixture::new()?;
     gst::init()?;
-    let pipe = gst::parse::launch(
-        "videotestsrc pattern=black num-buffers=12 ! video/x-raw,format=I420,width=1280,height=720,framerate=6/1 ! \
-         x264enc tune=zerolatency speed-preset=ultrafast threads=2 ! h264parse ! mp4mux ! filesink name=out",
-    )?.downcast::<gst::Pipeline>().unwrap();
+    let encode = |file: &std::path::Path, width: u32| -> Result<()> {
+        let pipe = gst::parse::launch(&format!(
+            "videotestsrc pattern=black num-buffers=12 ! video/x-raw,format=I420,width={width},height=720,framerate=6/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast threads=2 ! h264parse ! mp4mux ! filesink name=out",
+        ))?.downcast::<gst::Pipeline>().unwrap();
+        pipe.by_name("out")
+            .unwrap()
+            .set_property("location", file.to_str().unwrap());
+        pipe.set_state(gst::State::Playing)?;
+        let msg = pipe.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        pipe.set_state(gst::State::Null)?;
+        assert_eq!(
+            msg.context("Timed out encoding sample")?.type_(),
+            gst::MessageType::Eos
+        );
+        Ok(())
+    };
     let sample = f.store.join("private-a.mp4");
-    pipe.by_name("out")
-        .unwrap()
-        .set_property("location", sample.to_str().unwrap());
-    pipe.set_state(gst::State::Playing)?;
-    let msg = pipe.bus().unwrap().timed_pop_filtered(
-        gst::ClockTime::from_seconds(5),
-        &[gst::MessageType::Eos, gst::MessageType::Error],
-    );
-    pipe.set_state(gst::State::Null)?;
-    assert_eq!(
-        msg.context("Timed out encoding sample")?.type_(),
-        gst::MessageType::Eos
-    );
+    encode(&sample, 1280)?;
     // An archive-validated link can supply camera A. B is absent and C's
     // clip is too short for sample mode. Neither may force a live connection.
     std::os::unix::fs::symlink("private-a.mp4", f.store.join("alias.mp4"))?;
@@ -1078,8 +1082,14 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
             .get(&format!("/api/cameras/{id}/preview.jpg"), &missing)?
             .expect(503);
     }
-    fs::rename(&sample, f.store.join("moved.mp4"))?;
+    let moved = f.store.join("moved.mp4");
+    fs::rename(&sample, &moved)?;
     fs::write(&sample, "unrelated replacement")?;
+    // An unrelated valid square video written into the originally
+    // selected inode must never replace the 16:9 startup preview either.
+    let original = moved.metadata()?.ino();
+    encode(&moved, 720)?;
+    assert_eq!(moved.metadata()?.ino(), original);
     let list = server.get("/api/cameras", &session)?.json()?;
     assert_eq!(list["sample"], true);
     assert_eq!(list["cameras"][0]["zones"], false);

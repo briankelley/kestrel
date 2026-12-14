@@ -7,8 +7,10 @@ use crate::{accounts, model::Config};
 use roxmltree::Node;
 use sha2::{Digest, Sha256};
 use std::{
+    fs::File,
     os::{
         linux::net::SocketAddrExt,
+        unix::fs::{MetadataExt, OpenOptionsExt},
         unix::net::{SocketAddr, UnixDatagram},
     },
     path::{Path, PathBuf},
@@ -23,12 +25,13 @@ pub use grid::Grid;
 
 pub const MISSING_LOGIN: &str = "Add the top-level username and password fields to your private camera profile, then restart Kestrel.";
 
-/// The reservation failed before any camera request. The draft is safe to retry.
+/// The reservation failed before any settings write. The draft is safe to retry.
 pub const BUSY: &str =
     "Camera controls are busy. Your edits are still here. Try Apply again shortly.";
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
 const CONFIG: &str = "Camera setup changed or unavailable. Reopen Kestrel to use the latest setup.";
-const UNCONFIRMED: &str =
+/// The write may have reached the camera, with no trustworthy readback.
+pub const UNCONFIRMED: &str =
     "The camera may have changed. Reload and check its settings before trying again.";
 pub(super) const UNSUPPORTED: &str = "This camera did not report editable controls for this page.";
 
@@ -123,6 +126,44 @@ fn patch_range(root: Node<'_, '_>, path: &str) -> Option<std::ops::Range<usize>>
     }
     let start = range.start + raw.len() - raw.trim_start().len();
     Some(start..start + old.len())
+}
+
+// Camera setup replaces the profile under an exclusive lock on its parent.
+// Share that lock across independent cameras, including the final identity
+// request and PUT. Explicit unlock also releases any pre-exec duplicates.
+struct ProfileLock(File);
+
+impl ProfileLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let folder = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(path.parent().ok_or(CONFIG)?)
+            .map_err(|_| CONFIG)?;
+        folder.try_lock_shared().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => BUSY,
+            _ => CONFIG,
+        })?;
+        Ok(Self(folder))
+    }
+
+    fn current(&self, path: &Path) -> Result<()> {
+        let pinned = self.0.metadata().map_err(|_| CONFIG)?;
+        let current = path
+            .parent()
+            .ok_or(CONFIG)?
+            .symlink_metadata()
+            .map_err(|_| CONFIG)?;
+        (current.is_dir() && (pinned.dev(), pinned.ino()) == (current.dev(), current.ino()))
+            .then_some(())
+            .ok_or(CONFIG)
+    }
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Clone)]
@@ -253,6 +294,11 @@ impl Target {
             self.mode,
         )?;
         let capabilities = self.get(&format!("{path}/capabilities")).ok();
+        // Each fetch uses a separate connection. Never attach a previous
+        // device's serial to a page from its replacement.
+        if self.fingerprint()? != fingerprint {
+            return Err(CHANGED);
+        }
         let mut page = Page::parse(section, self.id, fingerprint, source.text, capabilities)?;
         page.revision = source.revision;
         Ok(page)
@@ -286,11 +332,15 @@ impl Target {
         {
             return Err(CHANGED);
         }
+        let profile = ProfileLock::acquire(&self.profile)?;
         self.check()?;
         let url = format!("{}ISAPI/{}", self.origin, page.section.path(self.id));
         if self.fingerprint()? != page.fingerprint {
             return Err(CHANGED);
         }
+        // A restore or an external editor may ignore the advisory lock.
+        self.check()?;
+        profile.current(&self.profile)?;
         if !allowed() {
             return Err("Save canceled before sending changes.");
         }
@@ -303,13 +353,12 @@ impl Target {
             self.mode,
         ) {
             Ok(()) => false,
-            // A committed write can precede an HTTP error, a lost reply,
-            // or a 412 after curl internally replayed the request. Read the
-            // same endpoint without retrying the PUT or changing transport.
-            Err(transport::Failure::Ambiguous(_)) => true,
+            // Even a valid rejection may be for curl's replay following
+            // a committed first write. Read back without issuing another PUT.
+            Err(transport::Failure::Ambiguous(_) | transport::Failure::Rejected(_)) => true,
             Err(transport::Failure::NotSent(message)) => return Err(message),
-            Err(transport::Failure::Rejected(_)) => return Err(UNCONFIRMED),
         };
+        drop(profile);
         let after = self.reported(page.section).map_err(|_| UNCONFIRMED)?;
         if page.fingerprint != after.fingerprint {
             return Err(UNCONFIRMED);
@@ -320,7 +369,7 @@ impl Target {
                 timing_warning: after.timing_warning(),
             }
         } else {
-            page.readback(draft, &after)?
+            page.readback(draft, &after).map_err(|_| UNCONFIRMED)?
         };
         Ok((after, readback))
     }

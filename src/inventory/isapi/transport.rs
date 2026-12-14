@@ -12,6 +12,7 @@ use std::{
 pub(super) const FAILED: &str = "Camera did not respond. Check its connection and web service.";
 pub(super) const MAX_XML: usize = 64 * 1024;
 const MAX_TAG: usize = 256;
+const TIMEOUT: &str = "Camera response timed out. Check the camera and try again.";
 const STALE: &str = "The camera rejected a stale revision. Reload before editing.";
 
 // The stream's security preference must never authorize an HTTP write.
@@ -207,7 +208,7 @@ fn request(
             "--max-filesize",
             &MAX_XML.to_string(),
             "--write-out",
-            "%{stderr}%{http_code}\n%header{etag}",
+            "%{stderr}%{http_code}\n%{time_appconnect}\n%header{etag}",
             "--config",
             "-",
         ])
@@ -231,29 +232,42 @@ fn request(
         let _ = curl.wait();
         return Err(Ambiguous(super::INVALID));
     }
-    let status = curl.wait().map_err(|_| Ambiguous(super::INVALID))?;
-    if !status.success() {
-        // Offer the operator legacy transport only for a connection or TLS
-        // failure. A rejected or oversized response isn't evidence for HTTP.
-        return Err(Ambiguous(match status.code() {
-            Some(6 | 7 | 28 | 35 | 52 | 56 | 60) => FAILED,
-            _ => super::INVALID,
-        }));
-    }
+    let exit = curl.wait().map_err(|_| Ambiguous(super::INVALID))?;
     let mut status = [0; 4];
     metadata
         .read_exact_at(&mut status, 0)
         .map_err(|_| Ambiguous(super::INVALID))?;
+    // The TLS setup time is emitted by curl, before any camera-provided
+    // bytes. Keep room for an overlong tag so it can never be truncated
+    // into an apparently strong revision.
+    let mut meta = [0; 32 + MAX_TAG + 1];
+    let n = metadata
+        .read_at(&mut meta, 4)
+        .map_err(|_| Ambiguous(super::INVALID))?;
+    let mut fields = meta[..n].splitn(2, |c| *c == b'\n');
+    let tls = fields.next().ok_or(Ambiguous(super::INVALID))?;
+    let tag = fields.next().ok_or(Ambiguous(super::INVALID))?;
+    if !exit.success() {
+        let connecting = &status == b"000\n"
+            && response.is_empty()
+            && std::str::from_utf8(tls)
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                == Some(0.0);
+        // Never recommend legacy transport after TLS succeeded or HTTP
+        // started, including a stalled body that ends in curl error 28.
+        return Err(Ambiguous(match exit.code() {
+            Some(6 | 7 | 28 | 35 | 52 | 56 | 60) if connecting => FAILED,
+            Some(28) => TIMEOUT,
+            _ => super::INVALID,
+        }));
+    }
     match &status {
         b"204\n" | b"200\n" => {
             if &status == b"204\n" && (body.is_none() || !response.is_empty()) {
                 return Err(Ambiguous(super::INVALID));
             }
-            let mut tag = [0; MAX_TAG + 1];
-            let n = metadata
-                .read_at(&mut tag, 4)
-                .map_err(|_| Ambiguous(super::INVALID))?;
-            let revision = std::str::from_utf8(&tag[..n])
+            let revision = std::str::from_utf8(tag)
                 .ok()
                 .filter(|tag| strong_tag(tag).is_some())
                 .map(str::to_owned);

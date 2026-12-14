@@ -4,7 +4,11 @@
 use anyhow::{ensure, Context, Result};
 use axum::{body::Bytes, http::HeaderValue};
 use gst::prelude::*;
-use kestrel_wall::{activity, model::Config, stream};
+use kestrel_wall::{
+    activity,
+    model::{Archive, Config, PlaybackFile},
+    stream,
+};
 use std::{
     fs::File,
     os::fd::AsRawFd,
@@ -181,6 +185,31 @@ pub struct Previews {
     recorder: Option<Arc<Recorder>>,
 }
 
+// An open descriptor follows in-place edits. Only retain private, sealed
+// snapshots made while the selected recording's verified version is current.
+pub(super) fn samples(archive: &Archive, cfg: &Config) -> Vec<Option<File>> {
+    let mut remaining = 256 * 1024 * 1024;
+    cfg.camera
+        .iter()
+        .map(|cam| {
+            let source = archive.sample_versioned(cam).ok()?;
+            sample(&source, &mut remaining).ok()
+        })
+        .collect()
+}
+
+fn sample(source: &PlaybackFile, remaining: &mut u64) -> Result<File> {
+    let (input, version) = source.checked_parts()?;
+    let snapshot = super::compat::snapshot_up_to(input, *remaining, || true)?;
+    source.checked_parts()?;
+    ensure!(
+        snapshot.metadata()?.len() == version.len(),
+        "Sample changed"
+    );
+    *remaining -= version.len();
+    Ok(snapshot)
+}
+
 impl Previews {
     pub fn new(
         config: Arc<Config>,
@@ -207,7 +236,7 @@ impl Previews {
                 }))
             })
             .collect();
-        // Archive::sample_file already pinned and validated these descriptors.
+        // The companion shares one immutable startup sample per camera.
         let samples = samples.map(|files| files.into_iter().map(|f| f.map(Arc::new)).collect());
         Self {
             config,
@@ -625,6 +654,35 @@ fn run(
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    fn startup_samples_preserve_verified_contents_and_share_a_hard_budget() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let index = root.path().join("index.db");
+        rusqlite::Connection::open(&index)?.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','clip.mp4',0,10);",
+        )?;
+        cfg.archive_db = Some(index);
+        cfg.recordings = Some(root.path().to_owned());
+        let path = root.path().join("clip.mp4");
+        fs::write(&path, b"selected")?;
+        let archive = Archive::imported_reader(&cfg)?;
+        let source = archive.sample_versioned(&cfg.camera[0])?;
+        let mut budget = 15;
+        let first = sample(&source, &mut budget)?;
+        assert_eq!(budget, 7);
+        assert!(sample(&source, &mut budget).is_err());
+        assert_eq!(budget, 7);
+        assert!(first.set_len(0).is_err());
+        fs::write(&path, b"replacement")?;
+        let mut fresh = 100;
+        assert!(sample(&source, &mut fresh).is_err());
+        assert_eq!(fresh, 100);
+        assert_eq!(std::io::read_to_string(first)?, "selected");
+        Ok(())
+    }
 
     fn report(first: activity::State) -> activity::Snapshot {
         let status = |state| activity::CameraStatus {

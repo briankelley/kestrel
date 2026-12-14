@@ -265,7 +265,7 @@ pub(super) fn analyze_indexed(
         "Invalid duration or clip exceeds 30 seconds"
     );
     // The camera may have changed its encoder since this clip was recorded.
-    let codec = mp4::video_codec(file)?.unwrap_or(fallback);
+    let codec = mp4::playback_codec(file).unwrap_or(fallback);
     check()?;
     // Follow the recorder's scaling and grayscale order exactly. Stretch
     // the image branch without borders, then let GTK apply the native PAR.

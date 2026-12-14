@@ -562,3 +562,164 @@ fn numeric_import_affinity_cannot_select_another_camera() -> Result<()> {
     assert_eq!(page["events"], json!([]));
     Ok(())
 }
+
+#[test]
+fn split_native_event_survives_retention_and_growth() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch("BEGIN")?;
+    for t in [50., 110., 120.] {
+        record(&f, &db, t, "a")?;
+    }
+    // The newer event leaves room for only the last of three adjacent clips.
+    for i in 0..511 {
+        record(&f, &db, 300. + f64::from(i), "a")?;
+    }
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let latest = || server.get(PATH, &cookie)?.json();
+    let turn = |data: Value| server.request(POST, &cookie, Some(&data), &[])?.json();
+    let starts = |event: &Value| {
+        event["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["start"].as_f64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = latest()?;
+    assert_eq!(starts(&first["events"][1]), [120.]);
+    record(&f, &db, 130., "a")?;
+    let older = turn(json!({"older":first["older"]}))?;
+    assert_eq!(starts(&older["events"][0]), [100., 110.]);
+    let newer = turn(json!({"newer":older["newer"]}))?;
+    assert_eq!(starts(&newer["events"][1]), [120., 130.]);
+
+    let first = latest()?;
+    db.execute(
+        "DELETE FROM recordings WHERE camera='a' AND start_time=100",
+        [],
+    )?;
+    let older = turn(json!({"older":first["older"]}))?;
+    assert_eq!(starts(&older["events"][0]), [110., 120.]);
+    assert_eq!(starts(&older["events"][1]), [50.]);
+    let newer = turn(json!({"newer":older["newer"]}))?;
+    assert_eq!(starts(&newer["events"][1]), [130.]);
+
+    // If the entire event disappears, do not apply its edge to a neighbor.
+    let first = latest()?;
+    db.execute(
+        "DELETE FROM recordings WHERE camera='a' AND start_time BETWEEN 110 AND 130",
+        [],
+    )?;
+    let older = turn(json!({"older":first["older"]}))?;
+    assert_eq!(starts(&older["events"][0]), [50.]);
+    Ok(())
+}
+
+#[test]
+fn imported_comparison_reserves_overlap_before_the_event_cap() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "UPDATE recordings SET start_time=110,end_time=120 WHERE camera='a';
+         DROP VIEW event;
+         CREATE TABLE event(camera,label,id,start_time REAL,end_time REAL);
+         INSERT INTO event VALUES('a','motion','winner',100,120);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+         INSERT INTO event SELECT 'a','motion',printf('%04d',i),109,110 FROM n;",
+    )?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let compare = || {
+        server
+            .request(
+                "POST /api/cameras/a/compare",
+                &cookie,
+                Some(&json!({"from":"b","at":110})),
+                &[],
+            )?
+            .expect(200)
+            .json()
+    };
+    let first = compare()?;
+    assert_eq!(first["clip"]["start"], 110.);
+    // Earlier clips can make all those detections eligible. The latest
+    // covering recording must still win.
+    fs::write(f.store.join("older.mp4"), b"earlier")?;
+    db.execute(
+        "INSERT INTO recordings VALUES('a','older.mp4',108,115,7)",
+        [],
+    )?;
+    assert_eq!(compare()?["clip"], first["clip"]);
+    db.execute("DELETE FROM event WHERE id='winner'", [])?;
+    assert_eq!(compare()?["clip"]["start"], 108.);
+    // These windows also share a newer missing file. Verify it once so
+    // the same detection repeated 1,024 times cannot hide the fallback.
+    db.execute(
+        "INSERT INTO recordings VALUES('a','missing.mp4',109,111,7)",
+        [],
+    )?;
+    assert_eq!(compare()?["clip"]["start"], 108.);
+    db.execute("DELETE FROM recordings WHERE path='older.mp4'", [])?;
+    assert!(compare()?["clip"].is_null());
+    db.execute("INSERT INTO event VALUES('a','point','cut',110,110)", [])?;
+    assert_eq!(compare()?["clip"], first["clip"]);
+    Ok(())
+}
+
+#[test]
+fn imported_recording_key_is_bounded_before_ranking() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera,label,id,start_time REAL,end_time REAL);
+         INSERT INTO event VALUES('a','motion','winner',100,120);
+         DELETE FROM recordings WHERE camera='a';",
+    )?;
+    // All aliases resolve to the short file once the prefix is stripped.
+    let key_path = |len| {
+        let prefix = "/media/frigate/recordings";
+        let name = "private-a.mp4";
+        format!(
+            "{prefix}{}{name}",
+            "/".repeat(len - prefix.len() - name.len())
+        )
+    };
+    for (len, start) in [(4095, 100), (4096, 101), (1024 * 1024, 102)] {
+        db.execute(
+            "INSERT INTO recordings VALUES('a',?1,?2,120,10)",
+            (key_path(len), start),
+        )?;
+    }
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let listed = server.get(PATH, &cookie)?.json()?;
+    let clips = listed["events"][0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0]["start"], 100.);
+    let compare = server
+        .request(
+            "POST /api/cameras/a/compare",
+            &cookie,
+            Some(&json!({"from":"b","at":110})),
+            &[],
+        )?
+        .expect(200)
+        .json()?;
+    assert_eq!(compare["clip"]["id"], clips[0]["id"]);
+    let id = clips[0]["id"].as_str().unwrap();
+    assert_eq!(
+        server
+            .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
+            .expect(200)
+            .body,
+        b"0123456789"
+    );
+    Ok(())
+}

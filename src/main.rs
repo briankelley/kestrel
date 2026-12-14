@@ -96,7 +96,7 @@ fn sample_files(
         .map(|cam| {
             archive
                 .sample_file(cam)
-                .and_then(video::PlaybackFile::inspect)
+                .map(video::PlaybackFile::inspect)
                 .ok()
         })
         .collect();
@@ -895,6 +895,9 @@ mod tests {
         )?;
         let archive = Archive::imported_reader(&cfg)?;
         assert!(sample_files(&archive, &cfg).is_err());
+        fs::create_dir(dir.path().join("missing.mp4"))?;
+        assert!(sample_files(&archive, &cfg).is_err());
+        fs::remove_dir(dir.path().join("missing.mp4"))?;
         fs::write(dir.path().join("missing.mp4"), "test")?;
         let samples = sample_files(&archive, &cfg)?;
         assert!(samples[0].is_some() && samples[1].is_none());

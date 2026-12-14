@@ -89,10 +89,10 @@ struct Saves {
     camera: Option<CameraSave>,
 }
 
-// One PUT and three readback calls each have a four-second transfer
+// One PUT and four readback calls each have a four-second transfer
 // timeout. Leave some margin for process startup and local checks, but a
 // stalled filesystem or transport must not hold the viewer indefinitely.
-const CAMERA_GRACE: Duration = Duration::from_secs(20);
+const CAMERA_GRACE: Duration = Duration::from_secs(24);
 
 struct CameraSave {
     available: Arc<AtomicBool>,
@@ -365,7 +365,7 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
         if saving() {
             if started.elapsed() >= Duration::from_secs(5) {
                 if SAVES.with_borrow(|state| state.camera.is_some()) {
-                    status.set_text("Exiting cancels a camera change if it hasn’t started. An active request can finish in the background for up to 20 seconds. The camera may still change later. Wait and verify its settings before editing again.");
+                    status.set_text("Exiting cancels a camera change if it hasn’t started. An active request can finish in the background for up to 24 seconds. The camera may still change later. Wait and verify its settings before editing again.");
                     exit.set_label("Exit viewer");
                 } else {
                     status.set_text("Still saving settings. Exiting now may lose your changes.");
