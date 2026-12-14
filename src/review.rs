@@ -1802,6 +1802,7 @@ mod tests {
     #[test]
     fn recordings_refresh_tracks_its_camera_and_five_minute_bucket() {
         let event = |start: i64, camera| Event {
+            row: None,
             id: None,
             camera,
             label: "footage".into(),
