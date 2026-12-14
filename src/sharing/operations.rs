@@ -5,9 +5,13 @@ use kestrel_wall::{
     model::Config,
 };
 use std::{
-    fs::File,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    fs::{File, Metadata},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -28,8 +32,8 @@ const READ: &str = "Cannot read the accounts. Check profile files and their perm
 
 #[derive(Clone)]
 pub(super) enum Receipt {
-    Created(PathBuf, Change, Option<Account>),
-    Updated(PathBuf, Change, Option<Account>),
+    Created(Option<PathBuf>, Change, Option<Account>),
+    Updated(Option<PathBuf>, Change, Option<Account>),
     Revoked(Change, Account),
 }
 
@@ -67,6 +71,14 @@ impl Outcome {
             Receipt::Revoked(change, _) => ("Access revoked.", change),
         };
         let mut message = message.to_owned();
+        let missing_key = matches!(
+            self.receipt.as_ref()?,
+            Receipt::Created(None, ..) | Receipt::Updated(None, ..)
+        );
+        if missing_key {
+            message
+                .push_str(" Could not confirm the new key location. Check the private key folder.");
+        }
         let sync_failed = change.sync_failed();
         if change.cleanup_pending() {
             message.push_str(" An old account file remains. Check the private account folder before another change.");
@@ -77,7 +89,7 @@ impl Outcome {
         if self.users.is_err() {
             message.push_str(" Account refresh failed.");
         }
-        if !sync_failed {
+        if !sync_failed && !missing_key {
             message.push_str(match self.receipt.as_ref()? {
                 Receipt::Created(..) => " A running web companion picks up new keys automatically.",
                 Receipt::Updated(..) => {
@@ -88,7 +100,7 @@ impl Outcome {
         }
         Some((
             message,
-            sync_failed || change.cleanup_pending() || self.users.is_err(),
+            missing_key || sync_failed || change.cleanup_pending() || self.users.is_err(),
         ))
     }
 }
@@ -102,6 +114,7 @@ pub(super) fn valid(name: &str) -> bool {
 
 struct KeyOutput {
     directory: File,
+    saved: OnceLock<(File, Metadata)>,
     path: PathBuf,
 }
 
@@ -112,21 +125,43 @@ impl KeyOutput {
     }
 
     fn confirmation(
-        &self,
+        self: &Arc<Self>,
         config: &Path,
         original: &Config,
     ) -> impl FnOnce() -> bool + Send + 'static {
         let config = config.to_owned();
         let original = original.clone();
-        let path = self.path.clone();
-        let directory = self.directory.try_clone();
+        let output = self.clone();
         move || {
-            let Ok(directory) = directory else {
-                return false;
-            };
             active_config(&config, &original).is_ok_and(|cfg| cfg == original)
-                && Self { directory, path }.active()
+                && output.active()
+                && output.capture()
         }
+    }
+
+    // Pin only the identity. Never read or return any key material to GTK.
+    fn capture(&self) -> bool {
+        use nix::fcntl::OFlag;
+        let Ok(path) = self.pinned() else {
+            return false;
+        };
+        let Ok(file) = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_PATH | OFlag::O_NOFOLLOW).bits())
+            .open(path)
+        else {
+            return false;
+        };
+        let Ok(info) = file.metadata() else {
+            return false;
+        };
+        info.is_file() && self.saved.set((file, info)).is_ok()
+    }
+
+    fn confirmed_path(&self) -> Option<PathBuf> {
+        let (_pin, saved) = self.saved.get()?;
+        let now = self.path.symlink_metadata().ok()?;
+        (self.active() && kestrel_wall::seal::unchanged(saved, &now)).then(|| self.path.clone())
     }
 
     fn active(&self) -> bool {
@@ -169,7 +204,7 @@ fn planned_path(root: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<KeyOutput> {
+fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<Arc<KeyOutput>> {
     const PRIVATE: &str = "Cannot create a private key folder beside this configuration.";
     if !valid(account) {
         return Err("Choose a short account name with letters, digits, dashes or underscores.");
@@ -194,10 +229,11 @@ fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<KeyOutput> {
     // An earlier, revoked key may still exist. Do not overwrite or open it.
     let mut id = [0; 8];
     getrandom::fill(&mut id).map_err(|_| PRIVATE)?;
-    Ok(KeyOutput {
+    Ok(Arc::new(KeyOutput {
         directory,
+        saved: OnceLock::new(),
         path: folder.join(format!("{account}-{:016x}.key", u64::from_le_bytes(id))),
-    })
+    }))
 }
 
 const RELOAD: &str = "Camera configuration changed or unavailable. Reopen the viewer.";
@@ -264,6 +300,7 @@ pub(super) fn perform(
     // A missing or edited configuration prevents granting access, but it
     // should never trap a selected account. Read it only after revocation.
     let disk = || active_config(config, cfg);
+    let mut saved = None;
     let receipt = match action {
         Action::Refresh => {
             let _slot = reload.try_acquire().map_err(|_| BUSY)?;
@@ -285,14 +322,18 @@ pub(super) fn perform(
                 output.confirmation(config, &disk),
             )
             .map_err(|error|publication_error(&error,&output.path,"Could not create the account. Refresh and check the key folder before retrying."))?;
-            Receipt::Created(output.path, change, published)
+            let location = output.confirmed_path();
+            saved = Some(output);
+            Receipt::Created(location, change, published)
         }
         Action::Update { account, rights } => {
             let disk = disk()?;
             let output = key_path(config, &disk, &account.username)?;
             let (change, published) = accounts::update_checked_if_current(&disk, &dir, &account, &output.pinned()?, &rights, output.confirmation(config, &disk))
                 .map_err(|error| publication_error(&error,&output.path,"Could not save permissions. Refresh and check the account and key folder before retrying."))?;
-            Receipt::Updated(output.path, change, published)
+            let location = output.confirmed_path();
+            saved = Some(output);
+            Receipt::Updated(location, change, published)
         }
         Action::Revoke(expected) => {
             let change = accounts::revoke_config_checked(config, &expected).map_err(|_| {
@@ -313,13 +354,21 @@ pub(super) fn perform(
         });
     };
     // A different viewer may have changed streams since publication.
-    Ok(match disk() {
+    let mut result = match disk() {
         Ok(disk) => Outcome::reload(&disk, &dir, receipt),
         Err(error) => Outcome {
             users: Err(error),
             receipt,
         },
-    })
+    };
+    // The reload can outlast a local restore. Do not repeat a stale path
+    // in the later receipt or offer to open an unrelated directory.
+    if let (Some(output), Some(Receipt::Created(path, ..) | Receipt::Updated(path, ..))) =
+        (saved, &mut result.receipt)
+    {
+        *path = output.confirmed_path();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -516,6 +565,60 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_key_is_never_reported_as_the_approved_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let output = key_path(&path, &cfg, "viewer").unwrap();
+        fs::write(&output.path, "sample").unwrap();
+        assert!(output.confirmation(&path, &cfg)());
+        assert_eq!(output.confirmed_path().as_ref(), Some(&output.path));
+        fs::rename(&output.path, temp.path().join("prior")).unwrap();
+        fs::write(&output.path, "sample").unwrap();
+        assert!(output.confirmed_path().is_none());
+    }
+
+    #[test]
+    fn a_moved_key_folder_does_not_turn_a_committed_change_into_a_retry() {
+        for update in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (path, cfg) = example(temp.path());
+            let issue = Action::Issue {
+                name: "viewer".into(),
+                rights: ["door".into(), String::new(), String::new()],
+            };
+            let action = if update {
+                let account = run(&path, &cfg, issue).unwrap().users.unwrap().remove(0);
+                Action::Update {
+                    account,
+                    rights: [String::new(), "door".into(), String::new()],
+                }
+            } else {
+                issue
+            };
+            let folder = temp.path().join("example.toml.web-keys");
+            let moved = temp.path().join("moved");
+            let result = run_with_receipt(&path, &cfg, action, |_| {
+                fs::rename(&folder, &moved).unwrap();
+                accounts::prepare_sidecar(&folder).unwrap();
+            })
+            .unwrap();
+            let (message, warning) = result.notice().unwrap();
+            assert!(warning && message.contains("key location") && !message.contains("retry"));
+            assert!(message.contains(if update { "saved" } else { "created" }));
+            assert!(matches!(
+                result.receipt,
+                Some(Receipt::Created(None, ..) | Receipt::Updated(None, ..))
+            ));
+            assert_eq!(result.users.unwrap().len(), 1);
+            assert_eq!(
+                moved.read_dir().unwrap().count(),
+                if update { 2 } else { 1 }
+            );
+            assert_eq!(folder.read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn folder_replacement_and_camera_changes_prevent_publication() {
         let temp = tempfile::tempdir().unwrap();
         let (path, cfg) = example(temp.path());
@@ -585,7 +688,7 @@ mod tests {
             rights: ["door".into(), String::new(), String::new()],
         };
         let created = run(&path, &cfg, grant()).unwrap();
-        let Some(Receipt::Created(key, Change::Durable, _)) = created.receipt else {
+        let Some(Receipt::Created(Some(key), Change::Durable, _)) = created.receipt else {
             panic!("Expected a saved key");
         };
         assert_eq!(key.metadata().unwrap().mode() & 0o777, 0o600);
@@ -601,7 +704,7 @@ mod tests {
             .users
             .unwrap()
             .is_empty());
-        let Some(Receipt::Created(second, _, _)) = run(&path, &cfg, grant()).unwrap().receipt
+        let Some(Receipt::Created(Some(second), _, _)) = run(&path, &cfg, grant()).unwrap().receipt
         else {
             panic!("Expected another saved key");
         };
@@ -622,7 +725,7 @@ mod tests {
             },
         )
         .unwrap();
-        let Some(Receipt::Created(first, _, _)) = issued.receipt else {
+        let Some(Receipt::Created(Some(first), _, _)) = issued.receipt else {
             panic!()
         };
         let old = issued.users.unwrap().remove(0);
@@ -632,7 +735,7 @@ mod tests {
         };
         let saved = run(&path, &cfg, update()).unwrap();
         assert!(saved.notice().unwrap().0.contains("new key"));
-        let Some(Receipt::Updated(key, Change::Durable, _)) = saved.receipt else {
+        let Some(Receipt::Updated(Some(key), Change::Durable, _)) = saved.receipt else {
             panic!()
         };
         assert!(key != first && first.exists() && key.exists());
@@ -714,7 +817,9 @@ mod tests {
         assert!(stale.users.is_err());
         let (notice, warning) = stale.notice().unwrap();
         assert!(warning && notice.contains("created") && notice.contains("refresh failed"));
-        assert!(matches!(stale.receipt, Some(Receipt::Created(path, _, _)) if path.is_file()));
+        assert!(
+            matches!(stale.receipt, Some(Receipt::Created(Some(path), _, _)) if path.is_file())
+        );
         fs::remove_file(&corrupt).unwrap();
         accounts::revoke_checked(&dir, &account).unwrap();
         fs::write(&corrupt, b"invalid").unwrap();
