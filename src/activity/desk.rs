@@ -129,6 +129,16 @@ pub enum Confirmation {
     Pending(Pending),
 }
 
+/// The connection failed before the recorder could receive any edit.
+#[derive(Debug)]
+pub struct NotSent;
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not connect to the recorder. Change not sent.")
+    }
+}
+
 impl Pending {
     /// A single nonblocking receive. Never wait on storage or the recorder.
     pub fn poll(&self) -> Option<Result<Answer>> {
@@ -146,7 +156,7 @@ pub fn confirm(cfg: &Config, action: &Action) -> Result<Confirmation> {
 }
 
 fn request(cfg: &Config, action: &Action, wait: Duration) -> Result<Confirmation> {
-    let client = Endpoint::client(cfg)?;
+    let client = Endpoint::client(cfg).context(NotSent)?;
     let packet = serde_json::to_vec(action)?;
     ensure!(packet.len() <= MAX_PACKET, "Edit too long");
     let written = send(client.as_raw_fd(), &packet, MsgFlags::MSG_NOSIGNAL)?;
@@ -289,12 +299,14 @@ mod tests {
     #[test]
     fn a_timeout_preserves_the_same_edit_until_reply_or_cancellation() -> Result<()> {
         let (_temp, cfg) = fixture()?;
+        let edit = Action::Classify {
+            camera: 0,
+            threshold: Some(55),
+        };
+        let failed = confirm(&cfg, &edit).err().context("No listener")?;
+        assert!(failed.is::<NotSent>());
         for cancelled in [false, true] {
             let mut desk = Desk::listen(&cfg)?;
-            let edit = Action::Classify {
-                camera: 0,
-                threshold: Some(55),
-            };
             let Confirmation::Pending(pending) = request(&cfg, &edit, Duration::from_millis(10))?
             else {
                 anyhow::bail!("Unprocessed change appeared complete");
@@ -310,7 +322,7 @@ mod tests {
             drop(desk);
             let reply = pending.poll().context("Lost completion")?;
             if cancelled {
-                assert!(reply.is_err());
+                assert!(!reply.unwrap_err().is::<NotSent>());
             } else {
                 assert_eq!(reply?, Answer::Saved);
             }

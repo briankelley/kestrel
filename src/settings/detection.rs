@@ -16,8 +16,15 @@ pub(super) struct Session {
     current: RefCell<Weak<Panel>>,
     // Rejections have no row in the catalog. Preserve them across page
     // remaps until this camera's next Apply succeeds or replaces the result.
-    warnings: RefCell<HashMap<u32, &'static str>>,
-    rejected: RefCell<std::collections::HashSet<u32>>,
+    warnings: RefCell<HashMap<u32, Warning>>,
+}
+
+struct Warning {
+    message: String,
+    // A rejection or failed connection settles only that attempt. A
+    // previous write with a lost reply still needs a confirmed retry.
+    uncertain: bool,
+    rejected: bool,
 }
 
 impl Session {
@@ -36,18 +43,33 @@ impl Session {
 
     fn complete(&self, active: u32, reply: anyhow::Result<Answer>) -> Outcome {
         self.applying.set(false);
-        if matches!(&reply,Ok(answer) if *answer!=Answer::Saved) {
-            self.rejected.borrow_mut().insert(active);
-        } else {
-            self.rejected.borrow_mut().remove(&active);
-        }
+        let previous = self
+            .warnings
+            .borrow()
+            .get(&active)
+            .is_some_and(|w| w.uncertain);
+        let rejected = matches!(&reply, Ok(answer) if *answer != Answer::Saved);
+        let not_sent = matches!(&reply, Err(error) if error.is::<desk::NotSent>());
+        let uncertain = previous || (reply.is_err() && !not_sent);
         let warning = match reply {
             Ok(Answer::Saved) => None,
-            Ok(answer) => Some(answer.message()),
-            Err(_) => Some("Recorder did not confirm the change."),
+            Ok(answer) => Some(answer.message().to_owned()),
+            Err(_) if not_sent => Some(desk::NotSent.to_string()),
+            Err(_) => Some("Recorder did not confirm the change.".to_owned()),
         };
-        if let Some(message) = warning {
-            self.warnings.borrow_mut().insert(active, message);
+        let saved = warning.is_none();
+        if let Some(mut message) = warning {
+            if previous && (rejected || not_sent) {
+                message.push_str(" An earlier change is still unconfirmed.");
+            }
+            self.warnings.borrow_mut().insert(
+                active,
+                Warning {
+                    message,
+                    uncertain,
+                    rejected,
+                },
+            );
         } else {
             self.warnings.borrow_mut().remove(&active);
         }
@@ -57,9 +79,11 @@ impl Session {
             // particular request. Reopening the panel cannot bypass the fence.
             panel.load();
         }
-        if warning.is_none() {
+        if saved {
             Outcome::Saved
-        } else if self.rejected.borrow().contains(&active)
+        } else if not_sent {
+            Outcome::NotSent
+        } else if !uncertain
             && panel.is_some_and(|p| p.message.is_mapped() && p.camera.active() == Some(active))
         {
             Outcome::WarningShown
@@ -146,13 +170,14 @@ impl Panel {
         if let Some(active) = self.camera.active() {
             if self.message.is_mapped()
                 && !self.session.applying.get()
-                && self.session.rejected.borrow().contains(&active)
                 && self
                     .session
                     .warnings
                     .borrow()
                     .get(&active)
-                    .is_some_and(|message| self.message.text().starts_with(message))
+                    .is_some_and(|w| {
+                        w.rejected && !w.uncertain && self.message.text().starts_with(&w.message)
+                    })
             {
                 desktop_io::saw_rejection(active);
             }
@@ -171,7 +196,12 @@ impl Panel {
         let Some(active) = self.camera.active() else {
             return;
         };
-        let warning = self.session.warnings.borrow().get(&active).copied();
+        let warning = self
+            .session
+            .warnings
+            .borrow()
+            .get(&active)
+            .map(|w| w.message.clone());
         let i = active as usize;
         self.enabled.set_active(false);
         self.threshold.set_value(45.);
@@ -181,7 +211,7 @@ impl Panel {
             return;
         }
         self.message
-            .set_text(warning.unwrap_or("Checking recorder…"));
+            .set_text(warning.as_deref().unwrap_or("Checking recorder…"));
         self.acknowledge();
         let cfg = (*self.config).clone();
         let ui = Rc::downgrade(self);
@@ -326,23 +356,21 @@ impl Panel {
 #[test]
 fn rejected_apply_is_retained_per_camera_until_a_confirmed_retry() {
     let session = Session::default();
+    let message = |camera| {
+        session
+            .warnings
+            .borrow()
+            .get(&camera)
+            .map(|w| w.message.clone())
+    };
     session.complete(0, Ok(Answer::Unavailable));
     session.complete(1, Ok(Answer::Failed));
-    assert_eq!(
-        session.warnings.borrow().get(&0),
-        Some(&Answer::Unavailable.message())
-    );
+    assert_eq!(message(0).as_deref(), Some(Answer::Unavailable.message()));
     session.complete(0, Ok(Answer::Invalid));
-    assert_eq!(
-        session.warnings.borrow().get(&0),
-        Some(&Answer::Invalid.message())
-    );
+    assert_eq!(message(0).as_deref(), Some(Answer::Invalid.message()));
     session.complete(0, Ok(Answer::Saved));
-    assert_eq!(session.warnings.borrow().get(&0), None);
-    assert_eq!(
-        session.warnings.borrow().get(&1),
-        Some(&Answer::Failed.message())
-    );
+    assert_eq!(message(0), None);
+    assert_eq!(message(1).as_deref(), Some(Answer::Failed.message()));
 }
 
 #[test]
@@ -479,6 +507,60 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     });
     assert!(!desktop_io::unconfirmed());
     assert!(!ui.message.text().contains(Answer::Unavailable.message()));
+
+    // A committed edit's reply is lost. A second, rejected threshold
+    // must not acknowledge the first edit even when its panel is mapped.
+    ui.enabled.set_active(true);
+    ui.threshold.set_value(55.);
+    ui.save.emit_clicked();
+    spin(&mut || !desktop_io::saving());
+    assert!(!ui.save.is_sensitive() && desktop_io::unconfirmed());
+    db.execute(
+        "INSERT INTO kestrel_classifiers VALUES ('gate',?1,55,'Ready',NULL)",
+        [kestrel_wall::model::stream_identity(&cfg.camera[0])],
+    )?;
+    drop(desk);
+    spin(&mut || ui.save.is_sensitive());
+    assert_eq!(ui.threshold.value_as_int(), 55);
+    assert!(ui.message.text().contains("did not confirm"));
+    assert!(desktop_io::unconfirmed());
+    let mut desk = desk::Desk::listen(&cfg)?;
+    ui.threshold.set_value(65.);
+    ui.save.emit_clicked();
+    spin(&mut || {
+        desk.next_edit(|action| {
+            assert_eq!(
+                action,
+                Action::Classify {
+                    camera: 0,
+                    threshold: Some(65)
+                }
+            );
+            Answer::Unavailable
+        });
+        ui.save.is_sensitive()
+    });
+    assert!(ui.message.text().contains(Answer::Unavailable.message()));
+    assert!(ui.message.text().contains("earlier change"));
+    assert!(desktop_io::unconfirmed());
+    dialog.close();
+    drop(ui);
+    let (dialog, ui) = open();
+    assert!(desktop_io::unconfirmed());
+    ui.save.emit_clicked();
+    spin(&mut || {
+        desk.next_edit(|_| Answer::Saved);
+        ui.save.is_sensitive()
+    });
+    assert!(!desktop_io::unconfirmed());
+
+    // Archive reads still work with no recorder. The attempted Apply
+    // cannot reach a writer, so the viewer should never warn about it.
+    drop(desk);
+    ui.save.emit_clicked();
+    spin(&mut || !desktop_io::saving() && ui.save.is_sensitive());
+    assert!(ui.message.text().contains("not sent"));
+    assert!(!desktop_io::unconfirmed());
     dialog.close();
     Ok(())
 }

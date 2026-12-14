@@ -171,11 +171,12 @@ impl Target {
         self.mode == transport::WriteMode::LegacyHttp
     }
 
+    pub fn https_failed(&self, error: &str) -> bool {
+        !self.legacy_http() && error == transport::FAILED
+    }
+
     pub fn offer_legacy_http(&self, error: &str) -> bool {
-        self.allow_legacy
-            && error == transport::FAILED
-            && self.camera.url.starts_with("rtsp://")
-            && !self.legacy_http()
+        self.allow_legacy && self.https_failed(error) && self.camera.url.starts_with("rtsp://")
     }
 
     /// Only after a separate operator confirmation for this editor. HTTP
