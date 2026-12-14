@@ -82,15 +82,24 @@ fn is_default_profile(path: &std::path::Path, default: &std::path::Path) -> std:
 }
 
 fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<std::fs::File>>> {
+    let mut failed = false;
     let clips: Vec<_> = cfg
         .camera
         .iter()
-        .map(|cam| archive.sample_file(cam).ok())
+        .map(|cam| match archive.sample_file_if_indexed(cam) {
+            Ok(file) => file,
+            Err(_) => {
+                failed = true;
+                None
+            }
+        })
         .collect();
-    anyhow::ensure!(
-        clips.iter().any(Option::is_some),
-        "No verified sample recordings could be opened. Check the archive and camera IDs."
-    );
+    if clips.iter().all(Option::is_none) {
+        if failed {
+            anyhow::bail!("Could not read or verify indexed sample recordings. Check media storage and file access.");
+        }
+        anyhow::bail!("No sample recordings matched. Check the archive and camera IDs.");
+    }
     Ok(clips)
 }
 
@@ -171,6 +180,7 @@ fn main() -> anyhow::Result<()> {
     top.add(&tabs);
     let bottom = row(13);
     let full = button("expand", "Full screen", "Full screen  (F11)");
+    full.set_can_focus(true);
     let screen = Rc::new(Screen {
         window: window.clone(),
         top: top.clone(),
@@ -370,6 +380,7 @@ fn main() -> anyhow::Result<()> {
             }
             match k {
                 key::Escape => wa.finish_arrange(false),
+                key::Return | key::KP_Enter if full.has_focus() => full.emit_clicked(),
                 key::Return | key::KP_Enter => wa.finish_arrange(true),
                 key::z | key::Z if ctrl => wa.undo_arrange(),
                 key::F11 => toggle(),
@@ -592,7 +603,15 @@ mod tests {
               INSERT INTO recordings VALUES ('gate','missing.mp4',1,12);",
         )?;
         let archive = Archive::imported_reader(&cfg)?;
-        assert!(sample_files(&archive, &cfg).is_err());
+        let missing = sample_files(&archive, &cfg).unwrap_err().to_string();
+        assert!(missing.contains("indexed") && !missing.contains("missing.mp4"));
+        db.execute("UPDATE recordings SET camera='unknown'", [])?;
+        let unmatched = sample_files(&archive, &cfg).unwrap_err().to_string();
+        assert!(unmatched.contains("camera IDs") && unmatched != missing);
+        db.execute_batch(
+            "UPDATE recordings SET camera='gate';
+            INSERT INTO recordings VALUES ('garage','absent.mp4',1,12);",
+        )?;
         fs::write(dir.path().join("missing.mp4"), "test")?;
         let samples = sample_files(&archive, &cfg)?;
         assert!(samples[0].is_some() && samples[1].is_none());

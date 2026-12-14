@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Optional Linux viewer smoke test. Run from the repository root with
 
-    cargo build --locked --bin kestrel
+    cargo build --locked --target-dir target --bin kestrel
     /usr/bin/python3 tools/check_viewer.py
 
 Use the distro GTK/GStreamer packages for Kestrel, python3-gi, pkg-config,
@@ -28,7 +28,7 @@ def fixture():
     plugins = Path.cwd() / "plugins"
     plugins.mkdir()
     for name in ("coreelements", "gtk", "isomp4", "libav", "videoparsersbad",
-                 "videoconvertscale", "videotestsrc", "videorate", "jpeg", "x264"):
+                 "videoconvertscale", "videotestsrc", "videobox", "videorate", "jpeg", "x264"):
         library = distro / f"libgst{name}.so"
         (plugins / library.name).symlink_to(library.resolve(strict=True))
     os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"] = str(plugins)
@@ -60,12 +60,23 @@ codec = "h264"
             clip = media / f"{color}.mp4"
             # The center of the test bars is green. Dragging left at 2×
             # should bring the red band into the center of the paused frame.
-            pattern = "smpte" if color == "green" else color
+            source = ["videotestsrc", "num-buffers=100", f"pattern={color}"]
+            parts = []
+            if color == "green":
+                # Only frames 10..24 carry a white stripe at the top. The
+                # center and side bands remain available for panning checks.
+                source = ["concat", "name=bars"]
+                for frames, stripe in ((10, 0), (15, 44), (75, 0)):
+                    parts.extend([
+                        "videotestsrc", "pattern=smpte", f"num-buffers={frames}",
+                        "!", f"video/x-raw,width=320,height={180-stripe},format=I420,framerate=10/1",
+                        "!", "videobox", f"top={-stripe}", "fill=white", "!", "bars.",
+                    ])
             subprocess.run([
-                "gst-launch-1.0", "-q", "videotestsrc", "num-buffers=100", f"pattern={pattern}",
+                "gst-launch-1.0", "-q", *source,
                 "!", "video/x-raw,width=320,height=180,format=I420,framerate=10/1",
                 "!", "x264enc", "speed-preset=ultrafast", "tune=zerolatency", "threads=1",
-                "!", "h264parse", "!", "mp4mux", "!", "filesink", f"location={clip}",
+                "!", "h264parse", "!", "mp4mux", "!", "filesink", f"location={clip}", *parts,
             ], check=True, timeout=15)
             db.execute("INSERT INTO recordings VALUES (?, ?, ?, ?)",
                        (camera, clip.name, start, start + 10))
@@ -140,18 +151,8 @@ def exercise(viewer):
     send("key", "Escape")
     wait("return to wall", lambda: band(1080, 1))
 
-    # Only a click from the desktop enters the temporary camera fullscreen
-    # mode. Its exit used to silently throw away the live zone draft.
     def footer():
         return next(pixels(420, 896, 1, 1))[2] == bytes((21, 25, 31))
-
-    send("mousemove", 360, 400, "click", 1)
-    wait("full-screen blue camera", lambda: band(1080, 2) and not footer())
-    # Use the picture that's already playing. Waiting for the controls to
-    # paint first can hide a missed Enter before the next wall refresh.
-    send("key", "--delay", 1, "z", "Return")
-    wait("zone tools", lambda: band(500, 2) and
-         next(pixels(1400, 450, 1, 1))[2] == bytes((21, 25, 31)))
 
     def watch_edges():
         # Two green vertical strokes cross the otherwise solid blue image.
@@ -159,18 +160,51 @@ def exercise(viewer):
                  if g > 195 and g > b and r < 100]
         return marks and max(marks) - min(marks) > 200
 
-    wait("new Watch rectangle", watch_edges)
-    send("key", "F11")
-    wait("visible footer with draft intact", lambda: footer() and watch_edges())
-    send("key", "Escape", "Escape", "Escape")
-    wait("wall after cancelling draft", lambda: band(360, 2) and band(1080, 1))
+    # Clicking tile 2 must transfer keyboard focus. Right wraps to
+    # tile 1, and Space then swaps them instead of deselecting tile 2.
+    send("key", "m")
+    send("mousemove", 1080, 400, "click", 1, "key", "Right", "space")
+    wait("mouse and keyboard tile swap", lambda: band(360, 1) and band(1080, 2))
+    # Move focus away and back to the visible header button. Return must
+    # exit fullscreen while preserving the uncommitted arrangement.
+    send("mousemove", 1280, 28, "click", 1)
+    wait("full-screen arrangement", lambda: not footer())
+    send("key", "Tab", "shift+Tab", "Return")
+    wait("keyboard exit during Arrange", footer)
+    send("key", "Escape")
+    wait("cancel the arrangement", lambda: band(360, 2) and band(1080, 1))
+
+    # Only a click from the desktop enters the temporary camera fullscreen
+    # mode. Its exit used to silently throw away the live zone draft.
+    for exit_method in ("F11", "button"):
+        send("mousemove", 360, 400, "click", 1)
+        wait("full-screen blue camera", lambda: band(1080, 2) and not footer())
+        # Use the picture that's already playing. Waiting for the controls to
+        # paint first can hide a missed Enter before the next wall refresh.
+        send("key", "--delay", 1, "z", "Return")
+        wait("zone tools", lambda: band(500, 2) and
+             next(pixels(1400, 450, 1, 1))[2] == bytes((21, 25, 31)))
+
+        wait("new Watch rectangle", watch_edges)
+        if exit_method == "F11":
+            send("key", "F11")
+        else:
+            send("mousemove", 1260, 21, "click", 1)
+        wait(f"draft intact after {exit_method}", lambda: footer() and watch_edges())
+        send("key", "Escape", "Escape", "Escape")
+        wait("wall after cancelling draft", lambda: band(360, 2) and band(1080, 1))
+
     send("key", "r")
     y = wait("recording gap", gap)
     wait("first red recording", lambda: frame(0))
     # Selecting the target immediately, before an asynchronous scan has
     # time to finish, should pin exactly the same instant on that camera.
     send("key", "space", "c", "2")
-    wait("another camera at this time", lambda: frame(1))
+
+    def marked():
+        return min(next(pixels(x, 200, 1, 1))[2]) > 220
+
+    wait("alternate camera at the pinned instant", lambda: frame(1) and marked())
     send("mousemove", x, 400, "click", "--repeat", 4, "--delay", 30, 4)
     send("mousemove", 1170, 400, "mousedown", 1, "mousemove", 625, 400, "mouseup", 1)
     wait("pan to red band", lambda: frame(0))
@@ -180,8 +214,8 @@ def exercise(viewer):
     send("key", "Escape")
     wait("original camera after comparison", lambda: frame(0))
 
-    # The lower populated hour is the alternate camera. Locate its
-    # interior visually so the check is independent of the local UTC offset.
+    # The alternate camera spans 07:59:59 to 08:00:09 UTC. Its first
+    # cell opens the unmarked frame at zero, unlike the comparison above.
     title = "Kestrel · Day view"
     send("key", "d")
     dialog = wait("day view", lambda: window(title))
@@ -191,12 +225,12 @@ def exercise(viewer):
         # Both rows contain less than one minute of indexed footage.
         starts = [x for x, _, rgb in pixels(170, 20 + 134, 700, 1)
                   if rgb == bytes((40, 98, 95))]
-        return 170 + starts[-1] - 10 if len(starts) >= 20 else None
+        return 170 + starts[0] + 10 if len(starts) >= 40 else None
 
     target = wait("second camera's recording", alternate_hour)
     send("mousemove", target, 20 + 134, "click", 1)
     wait("day selection", lambda: not window(title))
-    wait("first clip on the alternate camera", lambda: frame(1))
+    wait("unmarked start of the alternate clip", lambda: frame(1) and not marked())
     send("windowfocus", main, "key", "Escape")
     wait("original selection after day view", lambda: frame(0))
 
@@ -211,7 +245,16 @@ def exercise(viewer):
 
     wait("full red frame in the clip editor", red_preview)
     send("mousemove", 300, 300, "mousedown", 1, "mousemove", 550, 450, "mouseup", 1)
-    send("key", "ctrl+z", "period", "ctrl+s", "Escape")
+    send("key", "ctrl+z", "period")
+    send("key", "ctrl+s")
+    # Keep checking through dispatch and repaint. The first visible
+    # result alone could have preceded delivery of the shortcut.
+    until = time.monotonic() + 0.25
+    while time.monotonic() < until:
+        if window(title) != dialog:
+            raise AssertionError("Ctrl+S closed the practice editor")
+        time.sleep(0.05)
+    send("key", "Escape")
     wait("close practice", lambda: not window(title))
     if list(Path.cwd().glob("*.motion-zones")):
         raise AssertionError("Practice changed camera settings")
@@ -285,7 +328,10 @@ def check():
             log.seek(0)
             sys.stderr.write(log.read())
             raise
-    print("Verified live keyboard pan, full-screen zone editing, sample playback, paused zoom and pan, camera comparison, day view, recorded zone test, time search, timeline hover, frame stepping across gaps, and 4x playback.")
+    print("Verified live keyboard pan, tile focus, keyboard and mouse fullscreen exits, "
+          "zone drafts, sample playback, paused zoom and pan, pinned camera comparison, "
+          "day view, read-only zone practice, time search, timeline hover, "
+          "frame stepping across gaps, and 4x playback.")
 
 
 if __name__ == "__main__":
@@ -296,7 +342,7 @@ if __name__ == "__main__":
         env = dict(PATH=f"{Path(server).parent}:/usr/bin:/bin", HOME=tmp, TMPDIR=tmp,
                    XDG_RUNTIME_DIR=tmp, GDK_BACKEND="x11", GTK_THEME="Adwaita",
                    GIO_USE_VFS="local", GIO_USE_VOLUME_MONITOR="unix", GTK_USE_PORTAL="0",
-                   NO_AT_BRIDGE="1", GSETTINGS_BACKEND="memory", LANG="C.UTF-8",
+                   NO_AT_BRIDGE="1", GSETTINGS_BACKEND="memory", LANG="C.UTF-8", TZ="UTC",
                    DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
         subprocess.run([
             "xvfb-run", "-a", "-n", "100", "-s", "-screen 0 1440x900x24 -nolisten tcp",

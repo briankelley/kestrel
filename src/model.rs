@@ -1591,10 +1591,13 @@ impl Archive {
         Ok(Some(clip))
     }
     pub fn sample_file(&self, cam: &Camera) -> Result<File> {
-        self.open_clip(&self.sample_clip(cam)?)
+        self.sample_file_if_indexed(cam)?.context("Sample missing")
     }
-    fn sample_clip(&self, cam: &Camera) -> Result<Clip> {
-        let t: i64 = self.db.query_row(
+
+    /// Returns None only when the camera has no eligible index row.
+    /// Propagate errors opening or verifying an indexed recording.
+    pub fn sample_file_if_indexed(&self, cam: &Camera) -> Result<Option<File>> {
+        let t: Option<i64> = self.db.query_row(
             &format!(
                 "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
              WHERE camera=? AND end_time-start_time>8 AND {}",
@@ -1603,10 +1606,13 @@ impl Archive {
             [&cam.id],
             |r| r.get(0),
         )?;
-        self.clips(cam, t, t.saturating_add(2))?
+        let Some(t) = t else { return Ok(None) };
+        let clip = self
+            .clips(cam, t, t.saturating_add(2))?
             .into_iter()
             .rfind(|clip| clip.end - clip.start > 8.)
-            .context("Sample missing")
+            .context("Sample missing")?;
+        self.open_clip(&clip).map(Some)
     }
 }
 
