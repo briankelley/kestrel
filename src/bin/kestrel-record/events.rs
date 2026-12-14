@@ -578,6 +578,7 @@ fn local_name<'a>(root: &Path, path: &'a str) -> Result<Option<&'a str>> {
                 .any(|part| matches!(part, "" | "." | ".."))
             && name.starts_with("motion-")
             && name.ends_with(".mp4")
+            && name.len() <= 255
             && name.len() > "motion-.mp4".len(),
         "Invalid motion journal path"
     );
@@ -735,7 +736,24 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
             Ok(Identity::Changed)
         }
     };
-    let identity = identify(&target)?;
+    // A restored name may exceed this filesystem's limit, even when
+    // just the extra byte in the .part extension puts it over the edge.
+    let restored = |p: &Path| -> Result<Option<Identity>> {
+        match identify(p) {
+            Err(error)
+                if live.is_none()
+                    && error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.raw_os_error() == Some(nix::libc::ENAMETOOLONG)) =>
+            {
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    };
+    let Some(identity) = restored(&target)? else {
+        return Ok(Outcome::Held);
+    };
     // Publication atomically inserts the index row and sets state 1. Any
     // existing row in state 0 belongs to a different operation. To expire a
     // file, require a matching row. If both are gone, just clear the journal.
@@ -749,8 +767,11 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
     }
     if state == 0 {
         let stage = target.with_extension("part");
+        let Some(staged) = restored(&stage)? else {
+            return Ok(Outcome::Held);
+        };
         if identity == Identity::Missing {
-            if identify(&stage)? != Identity::Owned
+            if staged != Identity::Owned
                 || !move_exclusive(&stage, &target)?
                 || identify(&target)? != Identity::Owned
             {
@@ -759,7 +780,6 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
         } else {
             // Old writers could leave both hard links after a crash. A
             // replacement .part is unrelated to the already verified target.
-            let staged = identify(&stage)?;
             if staged != Identity::Changed {
                 retire(&stage, staged, true, identify, verify)?;
             }
@@ -877,6 +897,9 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
     let mut reserve = |path: &Path, expected: Option<u64>, indexed: u64| -> Result<()> {
         let m = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if expected.is_some() && e.raw_os_error() == Some(nix::libc::ENAMETOOLONG) => {
+                return Ok(())
+            }
             result => result?,
         };
         if m.is_file()
@@ -948,7 +971,7 @@ impl Retention {
     /// Held rows are never progress towards the free-space requirement.
     #[cfg(test)]
     pub fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<Batch> {
-        self.expire_until(db, store, cutoff, || false)
+        self.expire_until(db, store, cutoff, |_| false)
     }
 
     pub fn expire_until(
@@ -956,7 +979,7 @@ impl Retention {
         db: &Connection,
         store: &Store,
         cutoff: f64,
-        stopped: impl Fn() -> bool,
+        stopped: impl Fn(usize) -> bool,
     ) -> Result<Batch> {
         const BATCH: usize = 32;
         let version = db.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))?;
@@ -978,7 +1001,7 @@ impl Retention {
             let mut rows = query.query((from, cutoff))?;
             while batch.len() < BATCH {
                 let Some(row) = rows.next()? else { break };
-                if stopped() {
+                if stopped(0) {
                     return Ok(Batch {
                         processed: 0,
                         removed_bytes: 0,
@@ -999,7 +1022,7 @@ impl Retention {
         let mut removed_bytes = 0_u64;
         let mut processed = 0;
         for (path, expected) in &batch {
-            if stopped() {
+            if stopped(processed) {
                 return Ok(Batch {
                     processed,
                     removed_bytes,
@@ -2103,6 +2126,48 @@ mod tests {
     }
 
     #[test]
+    fn unusable_motion_names_hold_only_the_affected_entries() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..4 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        // Legacy pending claims, including a valid final name whose
+        // corresponding .part basename would still exceed NAME_MAX.
+        db.execute_batch(
+            "DELETE FROM recordings WHERE start_time<2;
+                          UPDATE motion_clips SET state=0 WHERE start_time<2",
+        )?;
+        for (n, len) in [255, 256, 257].into_iter().enumerate() {
+            let path = store.root.join(format!(
+                "motion-{}.mp4",
+                "a".repeat(len - "motion-.mp4".len())
+            ));
+            db.execute(
+                "UPDATE motion_clips SET path=?1 WHERE start_time=?2",
+                (path.to_str().unwrap(), n),
+            )?;
+            db.execute(
+                "UPDATE recordings SET path=?1 WHERE start_time=?2",
+                (path.to_str().unwrap(), n),
+            )?;
+        }
+        prepare(&db, &cfg, &store, 100)?;
+        assert_eq!(expire(&db, &store, 100.)?, 1);
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_clips", [], |r| r
+                .get::<_, usize>(0))?,
+            3
+        );
+        for i in 0..3 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_required_fields_are_held_without_blocking_neighbors() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
         for i in 0..6 {
@@ -2139,7 +2204,7 @@ mod tests {
         }
         let first = store.media.join("motion-clip-0.mp4");
         let mut sweep = Retention::default();
-        let batch = sweep.expire_until(&db, &store, 10., || !first.exists())?;
+        let batch = sweep.expire_until(&db, &store, 10., |_| !first.exists())?;
         assert_eq!((batch.processed, batch.removed_bytes), (1, 6));
         assert_eq!(
             db.query_one("SELECT COUNT(*) FROM motion_clips WHERE state=1", [], |r| r

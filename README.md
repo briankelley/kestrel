@@ -225,7 +225,7 @@ Motion mode requires a private runtime directory on tmpfs with enough space for 
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
-Automatic deletion is opt-in. To expire eligible motion clips after three days, set `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+Automatic deletion is opt-in. To expire eligible motion clips after three days, set both `motion_only = true` and `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
 
 Turning off automatic deletion stops new claims. Kestrel finishes an interrupted motion deletion only when the recording still matches the clip version and cutoff saved in `kestrel_motion_expiry`. It holds corrected entries, malformed rows and older deletion requests without that evidence for inspection. Indexed clips still count toward the budget.
 
