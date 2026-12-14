@@ -104,6 +104,9 @@ impl Archive {
             let Some(clip) = self.checked_media(camera, journal, false, row, false)? else {
                 return Ok(None);
             };
+            if clip.metadata().len() == 0 {
+                return Ok(None);
+            }
             let file = self.open_clip_active(&clip, &active);
             ensure!(active(), "Bookmark lookup canceled");
             Ok(file.ok().map(|file| (clip, file)))

@@ -148,6 +148,8 @@ struct Spec {
     native: bool,
     window: Range<f64>,
     destination: PathBuf,
+    #[cfg(test)]
+    fail_create: Option<(&'static str, Errno)>,
 }
 
 // Whole clips stay intact. The optional presentation range skips shared
@@ -248,6 +250,8 @@ impl Spec {
             native,
             window,
             destination,
+            #[cfg(test)]
+            fail_create: None,
         })
     }
 
@@ -398,14 +402,20 @@ impl Spec {
         }
         let request = Arc::new(request);
         let reserve = Reserve::new(&request, &parent)?;
+        // Only the manifest and HTML report are required beyond the
+        // originals. The optional movie checks its own writes.
         control.space(
             &parent,
             request.total,
-            request.clips.len() + 3,
+            request.clips.len() + 2,
             reserve.minimum,
         )?;
         control.check()?;
         let mut stage = Stage::new(parent)?;
+        #[cfg(test)]
+        {
+            stage.fail_create = self.fail_create;
+        }
         let outcome = (|| {
             state.bytes.store(request.total, Ordering::Relaxed);
             let mut buffer = vec![0u8; 256 << 10];
@@ -444,7 +454,7 @@ impl Spec {
                 control.check()?;
                 let result = report::write(&mut stage, self, &selection, &video, control, &reserve)
                     .and_then(|()| {
-                        stage.dir.sync_all().map_err(|_| WRITE)?;
+                        stage.dir.sync_all().map_err(super::write_error)?;
                         self.verify(&archive, &selection, state)?;
                         request.publish(control, &archive, &mut stage, &folder)
                     });

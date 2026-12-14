@@ -649,3 +649,72 @@ fn a_completed_movie_yields_space_to_both_required_reports() -> anyhow::Result<(
     assert!(fs::read_to_string(dir.join("index.html"))?.contains("compilation_unavailable"));
     Ok(())
 }
+
+#[test]
+fn preflight_reserves_entries_only_for_originals_and_required_reports() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "source.mp4", 1., 3.)?;
+    let mut state = ample();
+    Arc::get_mut(&mut state.control).unwrap().available = Some(|_, file, files| {
+        if files >= 3 {
+            let fragment = nix::sys::statvfs::fstatvfs(file).unwrap().fragment_size();
+            kestrel_wall::RECORDING_RESERVE_BYTES
+                + (16 << 20)
+                + 3 * (fragment + 512)
+                + b"placeholder".len() as u64
+        } else {
+            u64::MAX
+        }
+    });
+    let Status::Complete(dir) = f.spec(true).save(&state).unwrap() else {
+        anyhow::bail!("Originals and reports should fit")
+    };
+    assert_eq!(fs::read(dir.join("000001.mp4"))?, b"placeholder");
+    assert!(dir.join("manifest.json").is_file());
+    assert!(dir.join("index.html").is_file());
+    assert!(!dir.join("incident.mp4").exists());
+    Ok(())
+}
+
+#[test]
+fn report_creation_retries_only_capacity_errors_without_the_movie() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    sample(&f.media.join("source.mp4"), "h264", "ball", 10)?;
+    f.add("gate", "source.mp4", 1., 3.)?;
+    for (file, error) in [
+        ("index.html", Errno::EACCES),
+        ("manifest.json", Errno::EEXIST),
+        ("index.html", Errno::ENOSPC),
+        ("manifest.json", Errno::EDQUOT),
+        ("incident.mp4", Errno::ENOSPC),
+    ] {
+        let mut spec = f.spec(true);
+        let dir = tempfile::tempdir_in(&f.output)?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        spec.destination = dir.path().to_owned();
+        spec.fail_create = Some((file, error));
+        let outcome = spec.save(&ample());
+        if !matches!(error, Errno::ENOSPC | Errno::EDQUOT) {
+            assert_eq!(outcome, Err(WRITE));
+            assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+            continue;
+        }
+        let Status::Complete(saved) = outcome.unwrap() else {
+            anyhow::bail!("The required files should still fit")
+        };
+        assert_eq!(
+            fs::read(saved.join("000001.mp4"))?,
+            fs::read(f.media.join("source.mp4"))?
+        );
+        assert!(!saved.join("incident.mp4").exists());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(saved.join("manifest.json"))?)?;
+        assert!(manifest["compilation"].is_null());
+        assert!(manifest["compilation_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("space"));
+        assert!(fs::read_to_string(saved.join("index.html"))?.contains("compilation_unavailable"));
+    }
+    Ok(())
+}

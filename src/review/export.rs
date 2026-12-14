@@ -603,7 +603,7 @@ impl Control {
             .available
             .map_or(available, |read| read(self, dir, files));
         // Allow for the index, the last partial block of each file and some
-        // headroom. Quota and write failures still abort the entire copy.
+        // headroom. Each actual write must still handle capacity failures.
         let overhead = (16 << 20) + files as u64 * (stats.fragment_size() + 512);
         if bytes
             .checked_add(overhead)
@@ -613,6 +613,15 @@ impl Control {
             return Err(SPACE);
         }
         Ok(())
+    }
+}
+
+// A successful space probe cannot reserve an inode, disk blocks or quota.
+// Only capacity errors can be retried by omitting an optional incident movie.
+fn write_error(error: impl Into<std::io::Error>) -> &'static str {
+    match error.into().kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => SPACE,
+        _ => WRITE,
     }
 }
 
@@ -633,6 +642,8 @@ struct Stage {
     name: String,
     dir: File,
     created: Vec<(String, u64, u64)>,
+    #[cfg(test)]
+    fail_create: Option<(&'static str, Errno)>,
     finished: bool,
 }
 
@@ -681,6 +692,8 @@ impl Stage {
             name,
             dir,
             created: Vec::new(),
+            #[cfg(test)]
+            fail_create: None,
             finished: false,
         };
         Self::private(&stage.dir, 0o700)?;
@@ -698,8 +711,15 @@ impl Stage {
     fn create(&mut self, name: &str) -> Result<File> {
         let flags =
             OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-        let fd =
-            openat(&self.dir, name, flags, Mode::S_IRUSR | Mode::S_IWUSR).map_err(|_| WRITE)?;
+        let create = || openat(&self.dir, name, flags, Mode::S_IRUSR | Mode::S_IWUSR);
+        #[cfg(test)]
+        let mut create = || {
+            if let Some((_, error)) = self.fail_create.take_if(|(file, _)| *file == name) {
+                return Err(error);
+            }
+            create()
+        };
+        let fd = create().map_err(write_error)?;
         let file = File::from(fd);
         let info = file.metadata().map_err(|_| WRITE)?;
         self.created.push((name.to_owned(), info.dev(), info.ino()));
@@ -726,7 +746,7 @@ impl Stage {
         )
         .map_err(|error| match error {
             Errno::EEXIST => EXISTS,
-            _ => WRITE,
+            other => write_error(other),
         })?;
         self.finished = true;
         Ok(())

@@ -1,5 +1,6 @@
 //! Only validated camera IDs, generated local names, timestamps, summaries
 //! and checksums belong in the portable bundle. No private paths or URLs.
+use super::super::write_error;
 use super::{filename, reel, utc, Control, Result, Selection, Spec, Stage, WRITE};
 use serde::Serialize;
 use std::{io::Write, ops::Range};
@@ -144,11 +145,11 @@ fn write_parts(
             control.check()?;
             control.space(&target, left, 1, reserve.current(&target)?)?;
             control.check()?;
-            target.write_all(block).map_err(|_| WRITE)?;
+            target.write_all(block).map_err(write_error)?;
             left -= block.len() as u64;
         }
     }
-    target.sync_all().map_err(|_| WRITE)
+    target.sync_all().map_err(write_error)
 }
 
 pub(super) fn write(

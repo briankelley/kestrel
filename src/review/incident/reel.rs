@@ -1,6 +1,6 @@
 //! One software decoder and one bounded encoder. No external processes,
 //! source addresses, audio tracks or network-capable demuxers are involved.
-use super::super::{Control, SPACE};
+use super::super::{write_error, Control, SPACE};
 use super::{filename, utc, Camera, Chapter, Progress, Result, Stage, WRITE};
 use gst::prelude::*;
 use nix::{
@@ -22,6 +22,7 @@ use std::{
 const FILE: &str = "incident.mp4";
 const UNAVAILABLE: &str = "The video encoder or caption plugin is unavailable.";
 const RENDER: &str = "The video encoder or muxer could not finish the optional review video.";
+const MOVIE_WRITE: &str = "The optional review video could not be written.";
 const DECODE: &str = "A clip could not be decoded within its recorded time range.";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -50,6 +51,19 @@ pub(super) struct Presentation {
     pub unavailable: Option<&'static str>,
 }
 
+impl Presentation {
+    fn unavailable(reason: &'static str) -> Self {
+        Self {
+            video: None,
+            unavailable: Some(if reason == SPACE {
+                "Not enough free space for the optional review video."
+            } else {
+                reason
+            }),
+        }
+    }
+}
+
 fn staged(stage: &Stage, index: usize) -> Result<File> {
     let (name, dev, ino) = stage.created.get(index).ok_or(WRITE)?;
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
@@ -70,13 +84,19 @@ pub(super) fn compile(
     reserve: super::Reserve,
 ) -> Result<Presentation> {
     state.control.check()?;
-    let mut file = stage.create(FILE)?;
+    let mut file = match stage.create(FILE) {
+        Err(SPACE) => return Ok(Presentation::unavailable(SPACE)),
+        other => other?,
+    };
     let index = stage.created.len() - 1;
-    let result = render(stage, cameras, chapters, state, &file, reserve);
+    let result = render(stage, cameras, chapters, state, &file, reserve).and_then(|rendered| {
+        state.control.check()?;
+        file.sync_all().map_err(write_error)?;
+        Ok(rendered)
+    });
     state.control.check()?;
     match result {
         Ok((frames, duration_seconds, cuts)) => {
-            file.sync_all().map_err(|_| WRITE)?;
             file = staged(stage, index)?;
             let bytes = file.metadata().map_err(|_| WRITE)?.len();
             if bytes == 0 {
@@ -109,7 +129,9 @@ pub(super) fn compile(
                 unavailable: None,
             })
         }
-        Err(reason @ (DECODE | UNAVAILABLE | SPACE | RENDER)) => omit(stage, index, reason),
+        Err(reason @ (DECODE | UNAVAILABLE | SPACE | RENDER | MOVIE_WRITE)) => {
+            omit(stage, index, reason)
+        }
         Err(error) => Err(error),
     }
 }
@@ -138,26 +160,28 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
         unlinkat(&stage.dir, name.as_str(), UnlinkatFlags::NoRemoveDir).map_err(|_| WRITE)?;
         stage.created.pop();
     }
-    Ok(Presentation {
-        video: None,
-        unavailable: Some(if reason == SPACE {
-            "Not enough free space for the optional review video."
-        } else {
-            reason
-        }),
-    })
+    Ok(Presentation::unavailable(reason))
 }
 
 fn renderer_error(message: &gst::MessageRef) -> &'static str {
-    // Only known upstream elements can fail independently of the
-    // destination. Filesink and unclassified I/O errors stay fatal.
-    if message
-        .src()
-        .is_some_and(|source| matches!(source.name().as_str(), "encoder" | "parser" | "muxer"))
-    {
-        RENDER
-    } else {
-        WRITE
+    // A filesink write can lose a race with another writer after the
+    // space probe. Only this known optional output may fail independently.
+    // Never relax open, permission, identity or unclassified I/O failures.
+    let Some(source) = message.src() else {
+        return WRITE;
+    };
+    match source.name().as_str() {
+        "encoder" | "parser" | "muxer" => RENDER,
+        "output" => match message.view() {
+            gst::MessageView::Error(e) if e.error().matches(gst::ResourceError::NoSpaceLeft) => {
+                SPACE
+            }
+            gst::MessageView::Error(e) if e.error().matches(gst::ResourceError::Write) => {
+                MOVIE_WRITE
+            }
+            _ => WRITE,
+        },
+        _ => WRITE,
     }
 }
 
@@ -500,6 +524,20 @@ mod tests {
             .src(&source)
             .build();
             writer.bus.post(problem)?;
+            assert_eq!(writer.check(), Err(error));
+        }
+        let sink = writer.pipe.node("output").unwrap();
+        for (kind, error) in [
+            (gst::ResourceError::NoSpaceLeft, SPACE),
+            (gst::ResourceError::Write, MOVIE_WRITE),
+            (gst::ResourceError::OpenWrite, WRITE),
+            (gst::ResourceError::NotAuthorized, WRITE),
+        ] {
+            writer.bus.post(
+                gst::message::Error::builder(kind, "synthetic filesink error")
+                    .src(&sink)
+                    .build(),
+            )?;
             assert_eq!(writer.check(), Err(error));
         }
         drop(writer);

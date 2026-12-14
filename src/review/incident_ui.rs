@@ -72,8 +72,11 @@ fn candidates(text: &str, zone: &TimeZone) -> Result<Vec<f64>, &'static str> {
     Ok(times)
 }
 
-fn same_endpoint(input: &str, selected: f64, exact: f64, zone: &TimeZone) -> bool {
-    input.trim() == local(exact, zone) && selected.floor() == exact.floor()
+fn same_endpoint(selected: f64, exact: f64, zone: &TimeZone) -> bool {
+    // The displayed fraction may round the recording's actual boundary.
+    // Compare instants after parsing, keeping the chosen UTC occurrence.
+    selected.floor() == exact.floor()
+        && candidates(&local(exact, zone), zone).is_ok_and(|times| times.contains(&selected))
 }
 
 struct Endpoint {
@@ -142,7 +145,7 @@ impl Endpoint {
                 let number = if i == 0 { "First" } else { "Second" };
                 self.occurrence
                     .append_text(&format!("{number} · UTC{offset}"));
-                if same_endpoint(&input, *at, exact, &self.zone) {
+                if same_endpoint(*at, exact, &self.zone) {
                     selected = i as u32 + 1;
                 }
             }
@@ -166,7 +169,7 @@ impl Endpoint {
         // Preserve sub-microsecond endpoints supplied by the recording.
         // Rounding one outward could pull in an adjacent full clip.
         let exact = self.exact.get();
-        Ok(if same_endpoint(&input, at, exact, &self.zone) {
+        Ok(if same_endpoint(at, exact, &self.zone) {
             exact
         } else {
             at
@@ -715,20 +718,22 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_preserves_exact_endpoints_but_changing_the_hour_does_not() {
+    fn equivalent_fractions_preserve_exact_endpoints_but_clock_changes_do_not() {
         let zone = TimeZone::new(Some("America/New_York"));
         let input = " 2025-11-02 01:30:00.125  ";
         let options = candidates(input, &zone).unwrap();
         let exact = options[0] + 0.000_000_24;
         assert_ne!(options[0], exact);
-        assert!(same_endpoint(input, options[0], exact, &zone));
-        assert!(!same_endpoint(input, options[1], exact, &zone));
-        assert!(!same_endpoint(
-            "2025-11-02 01:30:00.126",
-            options[0] + 0.001,
-            exact,
-            &zone
-        ));
+        assert!(same_endpoint(options[0], exact, &zone));
+        for suffix in ["0", "00", "000"] {
+            let equivalent = format!("{}{suffix}", input.trim());
+            let times = candidates(&equivalent, &zone).unwrap();
+            assert!(same_endpoint(times[0], exact, &zone));
+            assert!(!same_endpoint(times[1], exact, &zone));
+        }
+        assert!(!same_endpoint(options[1], exact, &zone));
+        let changed = candidates("2025-11-02 01:30:00.126", &zone).unwrap();
+        assert!(!same_endpoint(changed[0], exact, &zone));
     }
 
     #[test]
@@ -795,5 +800,12 @@ mod tests {
         assert_eq!(entry.read(), Ok(times[1]));
         entry.set(times[0]);
         assert_eq!(entry.read(), Ok(times[0]));
+        let exact = times[0] + 0.125_000_24;
+        entry.set(exact);
+        entry.entry.set_text(&format!("{stamp}.1250"));
+        entry.update_occurrences();
+        assert_eq!(entry.read(), Ok(exact));
+        entry.occurrence.set_active(Some(2));
+        assert_eq!(entry.read(), Ok(times[1] + 0.125));
     }
 }

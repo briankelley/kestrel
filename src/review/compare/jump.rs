@@ -711,6 +711,12 @@ mod tests {
             panic!("The first clip is available");
         };
         assert_eq!((point.at, point.offset), (100.875, 0.625));
+        fs::write(dir.path().join("outer.mp4"), [])?;
+        let Answer::Open(point, file) = lookup(109.)? else {
+            panic!("An empty clip should not hide the nested clip");
+        };
+        assert_eq!((point.at, point.offset), (101., 0.));
+        assert!(file.file().metadata()?.len() > 0);
         fs::remove_file(dir.path().join("outer.mp4"))?;
         let Answer::Open(point, _) = lookup(109.)? else {
             panic!("The nested clip is still in the bookmark");
