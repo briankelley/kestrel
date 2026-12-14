@@ -37,6 +37,49 @@ const INVALID_FRAME: gst::BufferFlags = gst::BufferFlags::CORRUPTED.union(gst::B
 const MAX_WAITING: usize = 4;
 const WRITER_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Keep the validated pair with the camera, across capture reconnects.
+// A malformed replacement must not freeze the schedule on the last rule.
+#[derive(Default)]
+pub(super) struct Rules {
+    profile: zones::Profile,
+    minute: Option<u16>,
+    pub(super) invalid: bool,
+}
+
+impl Rules {
+    pub(super) fn active(&self) -> &Settings {
+        self.minute
+            .map_or(&self.profile.day, |minute| self.profile.at(minute))
+    }
+
+    pub(super) fn reload(
+        &mut self,
+        path: &Path,
+        camera: &str,
+        minute: Option<u16>,
+        motion: Option<&Motion>,
+    ) {
+        // If the clock is temporarily unavailable, keep the last local
+        // minute. Use the day rule until the first successful clock read.
+        self.minute = minute.or(self.minute);
+        match zones::load_profile(path) {
+            Ok(profile) => {
+                self.profile = profile;
+                self.invalid = false;
+            }
+            Err(_) => {
+                if !self.invalid {
+                    eprintln!("{camera}: invalid motion settings, keeping previous rules");
+                }
+                self.invalid = true;
+            }
+        }
+        if let Some(motion) = motion {
+            motion.configure(self.active());
+        }
+    }
+}
+
 struct Detector {
     previous: Vec<u8>,
     changes: Sample,
@@ -71,12 +114,12 @@ impl Default for Detector {
 }
 
 impl Detector {
-    fn configure(&mut self, settings: Settings) {
-        if settings == self.settings {
+    fn configure(&mut self, settings: &Settings) {
+        if settings == &self.settings {
             return;
         }
-        self.mask = CompiledMask::new(&settings);
-        self.settings = settings;
+        self.mask = CompiledMask::new(settings);
+        self.settings.clone_from(settings);
         self.reset_comparisons();
     }
 
@@ -322,7 +365,7 @@ impl Motion {
     ) -> Result<Self> {
         let buffers = Buffers::attach(writer, stem)?;
         let mut d = Detector::default();
-        d.configure(settings.clone());
+        d.configure(settings);
         let detector = Arc::new(Mutex::new(d));
         Detector::attach(sink, detector.clone())?;
         Ok(Self {
@@ -332,9 +375,9 @@ impl Motion {
         })
     }
 
-    pub fn configure(&self, settings: &Settings) {
+    fn configure(&self, settings: &Settings) {
         if let Ok(mut d) = self.detector.lock() {
-            d.configure(settings.clone());
+            d.configure(settings);
         }
     }
 
@@ -630,6 +673,184 @@ mod tests {
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(5.)]);
     }
 
+    fn scheduled_fixture() -> Result<(tempfile::TempDir, PathBuf, zones::Profile)> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture.toml");
+        let half = |x, sensitivity| Settings {
+            sensitivity,
+            zones: vec![zones::Zone {
+                x,
+                y: 0.,
+                w: 0.5,
+                h: 1.,
+                exclude: false,
+            }],
+        };
+        let profile = zones::Profile {
+            day: half(0., 50),
+            night: Some(zones::Night {
+                start: 18 * 60,
+                end: 6 * 60,
+                settings: half(0.5, 100),
+            }),
+        };
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &profile)?,
+            zones::SaveOutcome::Saved
+        );
+        Ok((dir, path, profile))
+    }
+
+    #[test]
+    fn scheduled_masks_and_thresholds_change_without_dropping_queued_motion() -> Result<()> {
+        let (_dir, path, _) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let mut motion = synthetic();
+        motion.waiting.push_back(pending(5.)?);
+        let observe = |time, left, right| {
+            let mut frame = [0; PIXELS];
+            frame[..left].fill(255);
+            let x = zones::WIDTH / 2;
+            frame[x..x + right].fill(255);
+            motion.detector.lock().unwrap().observe(&frame, secs(time));
+        };
+
+        // Day requires 35 pixels on the left. Ignore the right half.
+        rules.reload(&path, "fixture", Some(18 * 60 - 1), Some(&motion));
+        observe(0., 0, 0);
+        observe(1., 0, 35);
+        observe(2., 0, 0);
+        observe(3., 34, 0);
+        observe(4., 0, 0);
+        assert!(motion.detector.lock().unwrap().hits.is_empty());
+        observe(5., 35, 0);
+        observe(6., 0, 0);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.)]);
+        let last = motion.last_motion();
+
+        // Night requires just one pixel on the right. The first frame
+        // starts a fresh comparison, even if both sides have changed.
+        rules.reload(&path, "fixture", Some(18 * 60), Some(&motion));
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.last_motion(), last);
+        observe(7., 35, 1);
+        observe(8., 0, 0);
+        assert!(motion.sample().is_none());
+        observe(9., 35, 0);
+        observe(10., 0, 0);
+        observe(11., 0, 1);
+        rules.reload(&path, "fixture", Some(0), Some(&motion));
+        observe(12., 0, 0);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.), secs(12.)]);
+
+        rules.reload(&path, "fixture", Some(6 * 60), Some(&motion));
+        assert!(motion.sample().is_none());
+        assert!(motion.pending());
+        let mut marks = None;
+        motion.flush_to(false, |segment, _| {
+            marks = segment.triggers.unwrap().packed();
+            Ok(None)
+        })?;
+        assert_eq!(marks, Some([1000u32, 7000].map(u32::to_le_bytes).concat()));
+        assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_edits_keep_the_last_complete_schedule_through_reconnects() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let night = &profile.night.as_ref().unwrap().settings;
+        rules.reload(&path, "fixture", None, None);
+        assert_eq!(rules.active(), &profile.day);
+
+        let saved = std::fs::read_to_string(&path)?;
+        let mut edited: toml::Value = toml::from_str(&saved)?;
+        edited["settings"]["sensitivity"] = 80.into();
+        edited["night"]["settings"]["sensitivity"] = 101.into();
+        std::fs::write(&path, toml::to_string(&edited)?)?;
+        let mut cold = Rules::default();
+        cold.reload(&path, "fixture", Some(0), None);
+        assert!(cold.invalid);
+        assert_eq!(cold.active(), &Settings::default());
+
+        let motion = synthetic();
+        for (time, expected) in [
+            (Some(18 * 60 - 1), &profile.day),
+            (Some(18 * 60), night),
+            (None, night),
+            (Some(6 * 60 - 1), night),
+            (Some(6 * 60), &profile.day),
+        ] {
+            // Select the right rule even when reconnecting, then check
+            // that the running detector also follows the retained pair.
+            rules.reload(&path, "fixture", time, None);
+            assert!(rules.invalid);
+            assert_eq!(rules.active(), expected);
+            rules.reload(&path, "fixture", time, Some(&motion));
+            assert_eq!(&motion.detector.lock().unwrap().settings, expected);
+        }
+        std::fs::write(&path, saved)?;
+        rules.reload(&path, "fixture", Some(0), None);
+        assert!(!rules.invalid);
+        assert_eq!(rules.active(), night);
+        Ok(())
+    }
+
+    #[test]
+    fn only_changes_to_the_effective_rule_restart_comparisons() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let motion = synthetic();
+        let mut refresh = |minute| rules.reload(&path, "fixture", Some(minute), Some(&motion));
+        let observe = |time, value| {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[value; PIXELS], secs(time));
+        };
+        refresh(12 * 60);
+        observe(0., 0);
+        observe(1., 255);
+        let mut edited = profile.clone();
+        edited.night.as_mut().unwrap().settings.sensitivity = 65;
+        assert_eq!(
+            zones::save_profile_checked(&path, &profile, &edited)?,
+            zones::SaveOutcome::Saved
+        );
+        refresh(12 * 60);
+        observe(2., 0);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
+        let sample = motion.numbered_sample().unwrap();
+        refresh(12 * 60);
+        assert_eq!(motion.numbered_sample(), Some(sample));
+
+        // Move the start time across the current minute while running.
+        let mut moved = edited.clone();
+        moved.night.as_mut().unwrap().start = 11 * 60;
+        assert_eq!(
+            zones::save_profile_checked(&path, &edited, &moved)?,
+            zones::SaveOutcome::Saved
+        );
+        refresh(12 * 60);
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.detector.lock().unwrap().settings.sensitivity, 65);
+        observe(3., 255);
+        observe(4., 0);
+        assert!(motion.sample().is_none());
+        observe(5., 255);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.), secs(5.)]);
+        let single: zones::Profile = moved.night.as_ref().unwrap().settings.clone().into();
+        assert_eq!(
+            zones::save_profile_checked(&path, &moved, &single)?,
+            zones::SaveOutcome::Saved
+        );
+        refresh(6 * 60);
+        assert!(motion.sample().is_some());
+        Ok(())
+    }
+
     #[test]
     fn same_picture_only_advances_the_number_on_a_new_comparison() {
         let sample = |m: &Motion, start: usize| {
@@ -753,7 +974,7 @@ mod tests {
             },
         ] {
             let mut detector = Detector::default();
-            detector.configure(settings.clone());
+            detector.configure(&settings);
             let watched = settings.mask();
             let active = watched.iter().filter(|&&on| on).count();
             let threshold = settings.threshold().min(active.div_ceil(4).max(1));
@@ -1186,7 +1407,7 @@ mod tests {
             h: 0.5,
             exclude: false,
         };
-        d.configure(Settings {
+        d.configure(&Settings {
             zones: vec![
                 top.clone(),
                 zones::Zone {
@@ -1208,7 +1429,7 @@ mod tests {
         d.observe(&frame, secs(3.));
         frame[80..160].fill(0);
         d.observe(&frame, secs(4.));
-        d.configure(Settings::default());
+        d.configure(&Settings::default());
         assert_eq!(d.hits, [secs(4.)]);
         assert_eq!(d.comparisons, 0);
     }

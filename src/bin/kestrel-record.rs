@@ -3,6 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{
     activity::{Address, CameraStatus, Snapshot, State as CameraState},
+    hours,
     model::{Camera, Config},
     mp4, stream,
     zones::{self, Settings},
@@ -26,6 +27,7 @@ mod store;
 #[path = "kestrel-record/timing.rs"]
 mod timing;
 use std::{
+    cell::LazyCell,
     collections::HashMap,
     path::PathBuf,
     sync::{
@@ -640,8 +642,7 @@ struct Source {
     retry: Instant,
     mux_retry: Duration,
     denied: bool,
-    settings: Settings,
-    invalid_settings: bool,
+    rules: motion::Rules,
     last_motion: Option<u64>,
 }
 
@@ -669,28 +670,7 @@ impl Source {
         CameraStatus {
             state,
             last_motion: self.last_motion,
-            invalid_zones: self.invalid_settings,
-        }
-    }
-
-    fn reload(&mut self) {
-        match zones::load(&self.zone_path) {
-            Ok(settings) => {
-                if let Some(m) = self.feed.as_ref().and_then(|f| f.motion.as_ref()) {
-                    m.configure(&settings);
-                }
-                self.settings = settings;
-                self.invalid_settings = false;
-            }
-            Err(_) => {
-                if !self.invalid_settings {
-                    eprintln!(
-                        "{}: invalid motion zones, keeping previous settings",
-                        self.cam.id
-                    );
-                }
-                self.invalid_settings = true;
-            }
+            invalid_zones: self.rules.invalid,
         }
     }
 }
@@ -746,8 +726,7 @@ fn main() -> Result<()> {
             retry: Instant::now(),
             mux_retry: RETRY,
             denied: false,
-            settings: Settings::default(),
-            invalid_settings: false,
+            rules: motion::Rules::default(),
             last_motion: None,
         })
         .collect::<Vec<_>>();
@@ -795,6 +774,9 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // Poll the clock only on a motion refresh or reconnect. Cameras
+        // on this tick must agree even if the minute changes in the loop.
+        let minute = LazyCell::new(hours::local_minute);
         for s in &mut sources {
             if s.feed.is_none() {
                 match Session::reap(&mut s.session) {
@@ -815,12 +797,17 @@ fn main() -> Result<()> {
             let connecting =
                 s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
             if cfg.motion_only && (refresh || connecting) {
-                s.reload();
+                s.rules.reload(
+                    &s.zone_path,
+                    &s.cam.id,
+                    *minute,
+                    s.feed.as_ref().and_then(|f| f.motion.as_ref()),
+                );
             }
             if connecting {
                 let session = Session::new(&store, &lock);
                 s.session = Some(session.clone());
-                match Capture::connect(&cfg, &s.cam, session, &s.settings) {
+                match Capture::connect(&cfg, &s.cam, session, s.rules.active()) {
                     Ok(feed) => s.feed = Some(feed),
                     Err(error) => {
                         reason =
