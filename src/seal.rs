@@ -164,6 +164,13 @@ pub fn create(file: &File, info: &Metadata) -> Result<String> {
 }
 
 fn create_while(file: &File, info: &Metadata, active: impl Fn() -> bool) -> Result<String> {
+    let hash = sha256_while(file, info, active)?;
+    Ok(format!("{}{SEPARATOR}{hash}", modified(info)))
+}
+
+/// Hash the bounded contents at a pinned descriptor without moving its
+/// cursor. Recheck identity, size and change timestamps after reading.
+pub fn sha256_while(file: &File, info: &Metadata, active: impl Fn() -> bool) -> Result<String> {
     ensure!(info.is_file() && info.len() > 0, "Invalid recording file");
     // Leave the caller's file position unchanged.
     let hash = digest(info.len(), |offset, block| {
@@ -176,7 +183,7 @@ fn create_while(file: &File, info: &Metadata, active: impl Fn() -> bool) -> Resu
         unchanged(info, &file.metadata()?),
         "Recording changed while hashing"
     );
-    Ok(format!("{}{SEPARATOR}{hash}", modified(info)))
+    Ok(hash)
 }
 
 pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
