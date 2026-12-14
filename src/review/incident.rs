@@ -13,7 +13,9 @@ use super::{
     copy_clip, filename, source, utc, Archive, Clip, Config, Control, Permit, Request, Result,
     Stage, BUSY, CANCELLED, DESTINATION, EXISTS, SOURCE, WRITE,
 };
-use crate::model::{ArchiveIdentity, BookmarkSource, Camera};
+use crate::model::{
+    ArchiveIdentity, BookmarkSource, Camera, IncidentMetadataLimit, INCIDENT_METADATA_BYTES,
+};
 use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
 use std::{
     collections::{HashMap, HashSet},
@@ -33,7 +35,6 @@ const EMPTY: &str = "No available recordings overlap that window on those camera
 const MANY: &str =
     "Too many recordings or too much path data. Choose a shorter window or fewer cameras.";
 const MAX_ROWS: usize = 100_000;
-const MAX_PATH_BYTES: usize = 32 << 20;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Source {
@@ -301,7 +302,7 @@ impl Spec {
         // Count even unusable rows so a malformed import cannot exhaust the
         // worker with coincident entries. Never silently truncate a result.
         let mut rows = 0;
-        let mut remaining = Some(MAX_PATH_BYTES);
+        let mut remaining = Some(INCIDENT_METADATA_BYTES);
         let control = state.control.clone();
         let mut seen = HashMap::new();
         let mut conflict = false;
@@ -362,10 +363,13 @@ impl Spec {
             },
         );
         state.control.check()?;
-        if rows > MAX_ROWS || remaining.is_none() {
-            return Err(MANY);
-        }
-        scanned.map_err(|_| SOURCE)?;
+        scanned.map_err(|error| {
+            if error.is::<IncidentMetadataLimit>() {
+                MANY
+            } else {
+                SOURCE
+            }
+        })?;
         if conflict {
             return Err(
                 "The archive assigns one file to different cameras or times. Check the index.",

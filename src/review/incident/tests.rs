@@ -449,6 +449,23 @@ fn unavailable_preview_leaves_originals_and_a_complete_private_report() -> anyho
 }
 
 #[test]
+fn oversized_incident_value_reports_the_metadata_limit() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.db.execute_batch(
+        "ALTER TABLE recordings RENAME TO unused;
+         CREATE VIEW recordings AS SELECT 'gate' AS camera, zeroblob(16777217) AS path,
+           1.0 AS start_time,4.0 AS end_time;",
+    )?;
+    let spec = f.spec(false);
+    assert!(matches!(
+        spec.scan(&mut spec.archive().unwrap(), &ample()),
+        Err(MANY)
+    ));
+    assert_eq!(fs::read_dir(f.output)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn redundant_legacy_separators_cannot_exhaust_the_selection() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     fs::write(f.media.join("name.mp4"), b"clip")?;
