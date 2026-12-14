@@ -198,6 +198,8 @@ pub fn layout(n: usize, balanced: bool) -> Vec<(i32, i32, i32, i32)> {
 pub struct Event {
     /// Imported detections can share the same camera, label and second.
     pub id: Option<String>,
+    /// Additional position within a group with identical imported start and ID.
+    pub row: Option<i64>,
     pub camera: usize,
     pub label: String,
     pub thumbnail: Option<PathBuf>,
@@ -319,19 +321,23 @@ enum Scope<'a> {
 /// One browser-local time converted to an absolute instant by the caller.
 /// Bound the search window independently of the length of a motion event.
 #[derive(Clone, Copy)]
-pub struct Moment(i64);
+pub struct Moment(f64);
 
 impl Moment {
-    const RADIUS: i64 = 1800;
+    const RADIUS: f64 = 1800.;
 
     pub fn new(seconds: i64) -> Option<Self> {
-        (0..=253_402_300_799)
+        Self::precise(seconds as f64)
+    }
+
+    pub fn precise(seconds: f64) -> Option<Self> {
+        (0.0..253_402_300_800.0)
             .contains(&seconds)
             .then_some(Self(seconds))
     }
 
     pub fn distance(self, clip: &Clip) -> f64 {
-        let when = self.0 as f64;
+        let when = self.0;
         (clip.start - when).max(when - clip.end).max(0.)
     }
 }
@@ -623,8 +629,21 @@ impl Archive {
             format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
              FROM recordings {filter} GROUP BY camera, CAST(start_time/300 AS INTEGER)
              ORDER BY MIN(start_time) DESC {cap}"),
-            Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10)
-             FROM event {filter} {window} ORDER BY {priority} start_time {direction}, id {direction} {cap}")
+            // Imported sources can be views or WITHOUT ROWID tables. Order
+            // only ties within this camera, with stable positions even when
+            // two detections have the same (possibly absent) ID. Apply the
+            // page predicate outside the window so the position survives it.
+            Listing::Imported if limit.is_some() => format!(
+                "SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,
+                    COALESCE(end_time-start_time,10),NULLIF(position,1)
+                 FROM (SELECT camera,label,start_time,end_time,id,
+                    ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY
+                        ORDER BY end_time,label COLLATE BINARY) AS position
+                    FROM event {filter})
+                 WHERE 1 {window} ORDER BY {priority} start_time {direction},
+                    id COLLATE BINARY {direction},position {direction} {cap}"),
+            Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10),NULL
+             FROM event {filter} ORDER BY start_time DESC, id DESC")
         };
         let mut scan = desktop_filter
             .map(|filter| desktop::Scan::new(filter, glib::TimeZone::local()))
@@ -649,6 +668,7 @@ impl Archive {
                 args.push(&key.start);
                 if imported {
                     args.push(&key.id);
+                    args.push(&key.row);
                 }
             }
             let mut rows = stmt.query(args.as_slice())?;
@@ -675,6 +695,7 @@ impl Archive {
                     });
                     archive.events.push(Event {
                         id,
+                        row: if imported { r.get(6)? } else { None },
                         camera,
                         label: label.to_owned(),
                         exact_start: start,
@@ -909,13 +930,25 @@ impl Archive {
     /// Thumbnail and frame lookups can stop between checksum blocks even
     /// while working outside a desktop query.
     pub fn open_clip_active(&self, clip: &Clip, active: impl Fn() -> bool) -> Result<File> {
+        self.open_clip_cached(clip, &self.playback_cache, active)
+    }
+
+    /// Share only verified checksums between successive short-lived readers.
+    /// Each open still pins the archive and verifies the current publication.
+    pub fn open_clip_cached(
+        &self,
+        clip: &Clip,
+        cache: &PlaybackCache,
+        active: impl Fn() -> bool,
+    ) -> Result<File> {
         let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
+        ensure!(running(), "Playback canceled");
         let (file, now) = self.open_candidate(clip)?;
         if let Some((key, stamp)) = &clip.journal {
             ensure!(self.identity.native, "Native archive required");
             // Only hash the requested file, never every match in an event
             // or a day. Check publication again after potentially slow I/O.
-            self.playback_cache.verify(&file, &now, stamp, running)?;
+            cache.verify(&file, &now, stamp, running)?;
             ensure!(
                 self.published(key, clip, &now, stamp)?,
                 "Motion clip is no longer published"

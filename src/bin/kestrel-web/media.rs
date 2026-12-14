@@ -30,6 +30,7 @@ pub(super) use quota::{Lease, Quota};
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
 pub(super) const INLINE_ID: usize = 4096;
+const SEARCH_EVENTS: usize = 1024;
 // More than enough for every possible burst in a 30-second recording.
 // Even a pathological page adds less than 400 KiB of integer pairs.
 const MAX_INTERVALS: usize = 32;
@@ -38,6 +39,7 @@ const MAX_INTERVALS: usize = 32;
 #[derive(Default)]
 pub struct Catalog {
     salt: OnceLock<[u8; 32]>,
+    checksums: kestrel_wall::seal::PlaybackCache,
     handles: Mutex<Handles>,
 }
 
@@ -145,28 +147,59 @@ impl Conversions {
         }
     }
 
-    pub fn compatible(
-        &self,
-        cam: &Camera,
-        id: &str,
-        source: File,
-        deadline: Instant,
-    ) -> Result<Option<File>> {
-        // Called only after access and file identity are checked, even on
-        // cache hits. Serialize fallbacks off the HTTP runtime. A browser can
-        // then seek with byte ranges without repeating a costly conversion.
+    fn key(cam: &Camera, source: &File) -> Result<String> {
         let m = source.metadata()?;
-        let key = format!(
-            "{}-{}-{id}-{}-{}-{}-{}-{}",
+        Ok(format!(
+            "{}-{}-{}-{}-{}-{}-{}-{}-{}-{}-{}",
             cam.id,
             stream_identity(cam),
+            cam.codec,
+            cam.force_square_pixels,
             m.dev(),
             m.ino(),
             m.len(),
             m.mtime(),
-            m.mtime_nsec()
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        ))
+    }
+
+    pub fn compatible(
+        &self,
+        cam: &Camera,
+        source: File,
+        deadline: Instant,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<File>> {
+        // The caller has already verified this session's private handle.
+        // Share only an identical source and conversion profile. Never give
+        // the decoder a handle that can block on the archive's filesystem.
+        let key = Self::key(cam, &source)?;
+        if let Some(hit) = self.lookup(&key)? {
+            return Ok(Some(hit));
+        }
+        let input = super::compat::snapshot(&source, active)?;
+        anyhow::ensure!(
+            Self::key(cam, &source)? == key,
+            "Recording changed during conversion"
         );
-        self.cached_or_convert(key, || super::compat::convert(&source, cam, deadline))
+        self.cached_or_convert(key, || super::compat::convert(&input, cam, deadline))
+    }
+
+    fn lookup(&self, key: &str) -> Result<Option<File>> {
+        let mut cache = self
+            .compatible
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Unavailable"))?;
+        let Some(i) = cache.iter().position(|v| v.key == key) else {
+            return Ok(None);
+        };
+        let mut hit = cache.remove(i).context("Missing entry")?;
+        hit.accessed = Instant::now();
+        let output = File::open(format!("/proc/self/fd/{}", hit.file.as_raw_fd()))?;
+        cache.push_front(hit);
+        Ok(Some(output))
     }
 
     // A conversion can take seconds. Keep cached seeks and original clips
@@ -176,35 +209,29 @@ impl Conversions {
         key: String,
         convert: impl FnOnce() -> Result<File>,
     ) -> Result<Option<File>> {
+        if let Some(hit) = self.lookup(&key)? {
+            return Ok(Some(hit));
+        }
+        let _guard = match self.converter.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(_) => anyhow::bail!("Conversion unavailable"),
+        };
+        if let Some(hit) = self.lookup(&key)? {
+            return Ok(Some(hit));
+        }
+        let file = convert()?;
+        // Reopen instead of sharing offsets between simultaneous range reads.
+        let output = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
         let mut cache = self
             .compatible
             .lock()
             .map_err(|_| anyhow::anyhow!("Unavailable"))?;
-        let entry = if let Some(i) = cache.iter().position(|v| v.key == key) {
-            let mut hit = cache.remove(i).context("Missing entry")?;
-            hit.accessed = Instant::now();
-            hit
-        } else {
-            let _guard = match self.converter.try_lock() {
-                Ok(guard) => guard,
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
-                Err(_) => anyhow::bail!("Conversion unavailable"),
-            };
-            drop(cache);
-            let file = convert()?;
-            cache = self
-                .compatible
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Unavailable"))?;
-            Conversion {
-                key,
-                file,
-                accessed: Instant::now(),
-            }
-        };
-        // Reopen instead of sharing offsets between simultaneous range reads.
-        let output = File::open(format!("/proc/self/fd/{}", entry.file.as_raw_fd()))?;
-        cache.push_front(entry);
+        cache.push_front(Conversion {
+            key,
+            file,
+            accessed: Instant::now(),
+        });
         cache.truncate(3);
         Ok(Some(output))
     }
@@ -266,10 +293,14 @@ impl Page {
         anyhow::ensure!(active(), "Search canceled");
         let cam = cfg.camera.get(camera).context("Missing camera")?;
         let at = page.moment();
-        let mut archive = Archive::camera_event_page(cfg, !sample, camera, MAX_EVENTS + 1, page)?;
-        // One metadata row of lookahead, never an extra clip or file open.
-        let mut more = archive.events.len() > MAX_EVENTS;
-        archive.events.truncate(MAX_EVENTS);
+        let budget = if at.is_some() {
+            SEARCH_EVENTS
+        } else {
+            MAX_EVENTS
+        };
+        let mut archive = Archive::camera_event_page(cfg, !sample, camera, budget + 1, page)?;
+        let mut more = archive.events.len() > budget;
+        archive.events.truncate(budget);
         // Rank on the index, then verify in priority order so a dense
         // hour does not require opening every file to build one page.
         let selected = if sample {
@@ -277,6 +308,11 @@ impl Page {
         } else {
             archive.marked_page_clips(cam, camera, at, MAX_CLIPS, active)?
         };
+        anyhow::ensure!(
+            at.is_none() || !more || !selected.is_empty(),
+            "Too many unavailable recordings in this search"
+        );
+        let limited = more || selected.len() == MAX_CLIPS || archive.events.len() > MAX_EVENTS;
         // Untimed pages fill in request order. Don't skip an event that
         // wasn't examined because the preceding ones hit the clip limit.
         if at.is_none() && selected.len() == MAX_CLIPS {
@@ -313,12 +349,17 @@ impl Page {
                 ));
             }
         }
+        // A proximity ranking can omit a playable middle event. When
+        // bounded, scan both directions from the same selected event so
+        // every omitted start remains reachable, even across overlaps.
+        let pivot = events.first().map(|e| e.0);
         // Jump ranks by proximity and Newer scans forwards. Both still
         // display newest first, including ties within one second.
         events.sort_by(|(a, _), (b, _)| {
             b.exact_start
                 .total_cmp(&a.exact_start)
                 .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| b.row.cmp(&a.row))
         });
         // Advance over unavailable recordings, even across a whole page.
         let first = archive.events.first().map(EventKey::from);
@@ -329,6 +370,10 @@ impl Page {
             EventPage::Newer(_) => (first, last),
             // A Jump into a gap can explicitly browse either side. Never
             // start playback outside the requested half-hour automatically.
+            EventPage::Near(at) if limited => (
+                Some(pivot.map_or_else(|| EventKey::from(*at), EventKey::from)),
+                Some(pivot.map_or_else(|| EventKey::from(*at), EventKey::from)),
+            ),
             EventPage::Near(at) => (
                 Some(
                     events
@@ -418,7 +463,8 @@ impl Catalog {
         // catalog, so a canceled read cannot displace a playing clip.
         let (watch, waiting) = tokio::sync::oneshot::channel::<()>();
         let result = super::open_before(deadline, move || {
-            build(&|| !watch.is_closed()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            build(&|| !watch.is_closed() && Instant::now() < deadline)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         })
         .await?;
         drop(waiting);
@@ -443,7 +489,7 @@ impl Catalog {
         at: f64,
         permit: Lease,
     ) -> Result<Value, StatusCode> {
-        let anchor = Moment::new(at.floor() as i64).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let anchor = Moment::precise(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let found = Self::read_before(deadline, move |active| {
             let _permit = permit;
@@ -452,12 +498,18 @@ impl Catalog {
                 // Imports can have recordings without events. Only compare
                 // clips the ordinary timed event page could have returned.
                 let at_time = Some(anchor);
-                Archive::camera_events_near(&cfg, false, camera, MAX_EVENTS, at_time)?
+                let mut archive =
+                    Archive::camera_events_near(&cfg, false, camera, SEARCH_EVENTS + 1, at_time)?;
+                let more = archive.events.len() > SEARCH_EVENTS;
+                archive.events.truncate(SEARCH_EVENTS);
+                let best = archive
                     .page_clips(cam, camera, at_time, MAX_CLIPS, active)?
                     .into_iter()
                     .map(|(_, clip)| clip)
                     .filter(|clip| clip.start <= at && at < clip.end)
-                    .max_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)))
+                    .max_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+                anyhow::ensure!(!more || best.is_some(), "Too many comparison candidates");
+                best
             } else {
                 Archive::stream_reader(&cfg, camera)?.clip_at(cam, at, active)?
             };
@@ -492,12 +544,18 @@ impl Catalog {
             .map_err(|_| anyhow::anyhow!("Archive unavailable"))
     }
 
-    pub fn file(
+    #[cfg(test)]
+    fn file(&self, cfg: &Config, camera: usize, sample: bool, id: &str) -> Result<(File, String)> {
+        self.file_active(cfg, camera, sample, id, || true)
+    }
+
+    pub fn file_active(
         &self,
         cfg: &Config,
         camera: usize,
         sample: bool,
         id: &str,
+        active: impl Fn() -> bool,
     ) -> Result<(File, String)> {
         let clip = self
             .handles
@@ -510,7 +568,7 @@ impl Catalog {
         } else {
             Archive::stream_reader(cfg, camera)?
         };
-        let file = archive.open_clip(&clip)?;
+        let file = archive.open_clip_cached(&clip, &self.checksums, active)?;
         let millis = (clip.start * 1000.).round() as i64;
         let when =
             glib::DateTime::from_unix_utc(millis.div_euclid(1000))?.format("%Y%m%dT%H%M%S")?;
@@ -820,6 +878,38 @@ mod tests {
     }
 
     #[test]
+    fn converter_uses_a_verified_source_snapshot_without_holding_the_slot_during_reads(
+    ) -> Result<()> {
+        let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        let cam = &mut cfg.camera[0];
+        let source = tempfile::tempfile()?;
+        source.set_len(131072)?;
+        let key = Conversions::key(cam, &source)?;
+        assert_eq!(key, Conversions::key(cam, &source.try_clone()?)?);
+        cam.force_square_pixels = !cam.force_square_pixels;
+        assert_ne!(key, Conversions::key(cam, &source)?);
+        let conversions = Conversions::default();
+        let calls = std::cell::Cell::new(0);
+        let canceled = conversions.compatible(
+            cam,
+            source.try_clone()?,
+            Instant::now() + Duration::from_secs(5),
+            || {
+                assert!(conversions.converter.try_lock().is_ok());
+                calls.set(calls.get() + 1);
+                calls.get() < 2
+            },
+        );
+        assert!(canceled.is_err());
+        assert_eq!(calls.get(), 2);
+        let snapshot = crate::compat::snapshot(&source, || true)?;
+        assert_eq!(snapshot.metadata()?.len(), 131072);
+        assert!(snapshot.set_len(0).is_err());
+        assert!(conversions.compatible.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn one_slow_conversion_does_not_hold_cached_seeks_or_queue_other_readers() -> Result<()> {
         use std::io::{Read, Write};
         let catalog = Conversions::default();
@@ -907,6 +997,30 @@ mod tests {
                 usize::from(sample)
             );
         }
+        let path = root.join("quiet.mp4");
+        std::fs::write(&path, vec![5; 3 * 65536])?;
+        let file = File::open(&path)?;
+        let info = file.metadata()?;
+        let stamp = kestrel_wall::seal::create(&file, &info)?;
+        db.execute(
+            "UPDATE motion_clips SET bytes=?1,modified=?2 WHERE camera='gate'",
+            (info.len(), stamp),
+        )?;
+        let listing = catalog.list(&cfg, 0, false, None)?;
+        let handle = listing["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let blocks = std::cell::Cell::new(0);
+        let check = || {
+            blocks.set(blocks.get() + 1);
+            blocks.get() <= 2
+        };
+        assert!(catalog.file_active(&cfg, 0, false, handle, check).is_err());
+        blocks.set(0);
+        assert!(catalog.file_active(&cfg, 0, false, handle, check).is_err());
+        catalog.file(&cfg, 0, false, handle)?;
+        blocks.set(0);
+        catalog.file_active(&cfg, 0, false, handle, check)?;
+        db.execute("UPDATE motion_clips SET state=2 WHERE camera='gate'", [])?;
+        assert!(catalog.file(&cfg, 0, false, handle).is_err());
         Ok(())
     }
 
@@ -989,6 +1103,99 @@ mod tests {
             .unwrap()
             .iter()
             .all(|e| e["clips"][0].get("motion").is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imported_pages_reach_ties_and_search_past_missing_candidates() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(root.to_owned());
+        cfg.archive_db = Some(root.join("index.db"));
+        let db = rusqlite::Connection::open(root.join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path TEXT PRIMARY KEY,start_time REAL,end_time REAL);
+             CREATE TABLE event(id,camera,label,start_time REAL,end_time REAL);
+             INSERT INTO recordings VALUES ('gate','only.mp4',110.4,110.6);
+             INSERT INTO event VALUES(NULL,'gate','one',110.4,110.6);
+             INSERT INTO event VALUES(NULL,'gate','two',110.4,110.6);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<49)
+             INSERT INTO event SELECT 'missing','gate','none',200+i,201+i FROM n;",
+        )?;
+        std::fs::write(root.join("only.mp4"), b"sample")?;
+        let catalog = Catalog::default();
+        let first = catalog.list(&cfg, 0, true, None)?;
+        assert_eq!(first["events"].as_array().unwrap().len(), 1);
+        let key = serde_json::from_value(first["older"].clone())?;
+        let other = Page::build(&cfg, 0, true, &EventPage::Older(key), &|| true)?;
+        assert_eq!(other.events.len(), 1);
+        let back = Page::build(
+            &cfg,
+            0,
+            true,
+            &EventPage::Newer(serde_json::from_value(other.newer)?),
+            &|| true,
+        )?;
+        assert_eq!(back.events.len(), 1);
+        db.execute(
+            "INSERT INTO event VALUES('missing','gate','none',250,251)",
+            [],
+        )?;
+        let timed = catalog.list(&cfg, 0, true, Moment::new(240))?;
+        assert_eq!(timed["events"].as_array().unwrap().len(), 2);
+        db.execute(
+            "UPDATE event SET start_time=110,end_time=110.1 WHERE id='missing'",
+            [],
+        )?;
+        let lease = solo().acquire("reader").unwrap();
+        let row = catalog
+            .comparison(Arc::new(cfg), 0, true, 110.5, lease)
+            .await
+            .unwrap();
+        assert_eq!(row["start"], 110.4);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_from_a_full_jump_reaches_intermediate_detections() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(root.to_owned());
+        cfg.archive_db = Some(root.join("index.db"));
+        let db = rusqlite::Connection::open(root.join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path TEXT PRIMARY KEY,start_time REAL,end_time REAL);
+             CREATE TABLE event(id,camera,label,start_time REAL,end_time REAL);
+             INSERT INTO event VALUES('old','gate','first',50,300);
+             INSERT INTO event VALUES('middle','gate','gap',100,101);
+             INSERT INTO event VALUES('new','gate','last',150,300);
+             INSERT INTO recordings VALUES ('gate','mid.mp4',100,101);",
+        )?;
+        std::fs::write(root.join("mid.mp4"), b"middle")?;
+        for i in 0..MAX_CLIPS / 2 {
+            let path = format!("{i}.mp4");
+            std::fs::write(root.join(&path), b"clip")?;
+            db.execute("INSERT INTO recordings VALUES('gate',?1,200,201)", [path])?;
+        }
+        let page = Page::build(
+            &cfg,
+            0,
+            true,
+            &EventPage::Near(Moment::new(200).unwrap()),
+            &|| true,
+        )?;
+        assert_eq!(page.events.len(), 2);
+        let mut reached = false;
+        for cursor in [
+            EventPage::Older(serde_json::from_value(page.older)?),
+            EventPage::Newer(serde_json::from_value(page.newer)?),
+        ] {
+            let next = Page::build(&cfg, 0, true, &cursor, &|| true)?;
+            reached |= next.events.iter().any(|e| e.row["id"] == "middle");
+        }
+        assert!(reached);
         Ok(())
     }
 

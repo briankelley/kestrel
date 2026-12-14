@@ -114,6 +114,7 @@ impl Archive {
             let start = span.start as i64;
             scan.overview.seek.push((target > start).then_some(target));
             self.events.push(Event {
+                row: None,
                 id: None,
                 camera,
                 label: "motion".to_owned(),

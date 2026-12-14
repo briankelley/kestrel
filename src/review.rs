@@ -1732,6 +1732,7 @@ mod tests {
     #[test]
     fn imported_detections_in_the_same_second_retain_their_own_selection() {
         let first = Event {
+            row: None,
             id: Some("guest".into()),
             camera: 1,
             label: "person".into(),
@@ -1781,6 +1782,7 @@ mod tests {
     #[test]
     fn refreshing_retains_the_same_event_across_page_boundaries() {
         let selected = Event {
+            row: None,
             id: None,
             camera: 2,
             label: "motion".into(),
