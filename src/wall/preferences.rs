@@ -78,7 +78,7 @@ impl Store {
         // Lock the directory only for the comparison and rename. The file
         // itself changes inode on each save. Another viewer may also be open.
         let dir = File::open(parent)?;
-        fs2::FileExt::lock_exclusive(&dir)?;
+        let _guard = crate::desktop_io::DirectoryLock::acquire(&dir)?;
         ensure!(read(&self.path)? == self.previous, "Preferences changed");
         if self.previous.is_some() {
             file.persist(&self.path)?;
@@ -360,7 +360,8 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("view.toml");
         let lock = File::open(temp.path())?;
-        fs2::FileExt::lock_exclusive(&lock)?;
+        let guard = crate::desktop_io::DirectoryLock::acquire(&lock)?;
+        let _inherited = lock.try_clone()?;
         let (store, _) = Store::open(path.clone())?;
         let mut prefs = Preferences::writer(store, settings())?;
         let mut view = settings();
@@ -372,6 +373,7 @@ mod tests {
             Err(mpsc::TryRecvError::Empty)
         ));
         assert!(!path.exists());
+        drop(guard);
         drop(lock);
         assert!(finished.recv_timeout(Duration::from_secs(3))?);
         assert!(Store::open(path.clone())?.1 == Some(view.clone()));
