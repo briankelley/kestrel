@@ -1959,7 +1959,6 @@ mod tests {
         let first = Event {
             row: None,
             id: Some("guest".into()),
-            row: None,
             camera: 1,
             label: "person".into(),
             start: 100,
