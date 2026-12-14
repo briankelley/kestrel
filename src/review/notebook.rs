@@ -1,7 +1,7 @@
 //! A snapshot of playback at the moment the user opened Bookmarks.
 //! Recorder edits bind IDs to the catalog that supplied the list. Reopening a bookmark rechecks the archive.
 use super::*;
-use crate::desktop_io::{self, Outcome};
+use crate::desktop_io::{self, Outcome, Setting};
 use gtk::{CheckButton, Entry, Window};
 use kestrel_wall::activity::desk::{self, Action, Answer as Reply};
 use std::path::PathBuf;
@@ -45,6 +45,9 @@ struct Notebook {
     window: glib::WeakRef<Window>,
     body: BoxUi,
     status: Label,
+    generation: Cell<Option<[u8; 16]>>,
+    add: Button,
+    pin: CheckButton,
     entries: RefCell<Vec<Bookmark>>,
     chosen: ComboBoxText,
     detail: Label,
@@ -52,6 +55,15 @@ struct Notebook {
     protect: Button,
     remove: Button,
     export: Button,
+}
+
+const WAITING: &str = "Waiting for the recorder to finish the bookmark change…";
+const UPDATE: &str = "Update the recorder to add or edit bookmarks.";
+
+// The request belongs to the viewer. Closing a dialog drops its widgets,
+// but a new dialog must wait for the same writer before reading the list.
+thread_local! {
+    static EDIT: RefCell<Option<Weak<Notebook>>> = const { RefCell::new(None) };
 }
 
 // A queued archive refresh may outlive the dialog. Set the actual
@@ -71,6 +83,38 @@ fn show_result(status: Option<&Label>, message: &str, saved: bool) -> Outcome {
 }
 
 impl Notebook {
+    fn new(cfg: Arc<Config>, profile: PathBuf, dialog: &Window) -> Rc<Self> {
+        Rc::new(Self {
+            cfg,
+            profile,
+            window: dialog.downgrade(),
+            body: col(14),
+            status: caption("Loading bookmarks…", "dim"),
+            generation: Cell::new(None),
+            add: control("bookmark", "Add bookmark", "Save the selected interval"),
+            pin: CheckButton::with_label("Protect clips from cleanup"),
+            entries: RefCell::new(Vec::new()),
+            chosen: ComboBoxText::new(),
+            detail: caption("", "dim"),
+            play: control(
+                "play",
+                "Review",
+                "Open the first available recording in this bookmark",
+            ),
+            protect: control(
+                "bookmark",
+                "Protect",
+                "Keep these recordings through cleanup",
+            ),
+            remove: control("clear", "Remove…", "Remove an unprotected bookmark"),
+            export: control(
+                "save",
+                "Export incident…",
+                "Compile this interval across cameras",
+            ),
+        })
+    }
+
     fn current(&self) -> Option<Bookmark> {
         self.entries
             .borrow()
@@ -88,8 +132,11 @@ impl Notebook {
         let protected = selection.as_ref().is_some_and(|b| b.protected);
         self.protect
             .set_label(if protected { "Release…" } else { "Protect" });
-        self.protect.set_sensitive(protected || available);
-        self.remove.set_sensitive(selection.is_some() && !protected);
+        let editable = self.generation.get().is_some();
+        self.protect
+            .set_sensitive(editable && (protected || available));
+        self.remove
+            .set_sensitive(editable && selection.is_some() && !protected);
         let text = match selection {
             None => "No saved bookmarks".to_string(),
             Some(b) => {
@@ -111,17 +158,30 @@ impl Notebook {
 
     fn refresh(self: &Rc<Self>, keep: Option<i64>, message: &'static str) {
         self.body.set_sensitive(false);
+        if EDIT.with_borrow_mut(|edit| {
+            if edit.is_none() {
+                return false;
+            }
+            *edit = Some(Rc::downgrade(self));
+            true
+        }) {
+            self.status.set_text(WAITING);
+            self.status.set_tooltip_text(Some(WAITING));
+            return;
+        }
         let cfg = self.cfg.clone();
         let weak = Rc::downgrade(self);
         desktop_io::read(
-            move || Archive::motion_reader(&cfg)?.bookmarks(&cfg.camera),
+            move || Archive::motion_reader(&cfg)?.bookmark_snapshot(&cfg.camera),
             move |res| {
                 let Some(ui) = weak.upgrade() else { return };
                 ui.chosen.remove_all();
                 ui.entries.borrow_mut().clear();
+                ui.generation.set(None);
                 let mut index = 0;
                 match res {
-                    Ok(items) => {
+                    Ok((generation, items)) => {
+                        ui.generation.set(generation);
                         for (i, mark) in items.iter().enumerate() {
                             let name = mark
                                 .camera
@@ -139,6 +199,11 @@ impl Notebook {
                             }
                         }
                         ui.entries.replace(items);
+                        let message = if generation.is_some() {
+                            message
+                        } else {
+                            UPDATE
+                        };
                         ui.status.set_text(message);
                         ui.status.set_tooltip_text(Some(message));
                     }
@@ -151,6 +216,8 @@ impl Notebook {
                 if !ui.entries.borrow().is_empty() {
                     ui.chosen.set_active(Some(index as u32));
                 }
+                ui.add.set_sensitive(ui.generation.get().is_some());
+                ui.pin.set_sensitive(ui.generation.get().is_some());
                 ui.body.set_sensitive(true);
                 ui.show_mark();
             },
@@ -158,6 +225,9 @@ impl Notebook {
     }
 
     fn change(self: &Rc<Self>, action: Action) {
+        if !self.body.is_sensitive() || EDIT.with_borrow(Option::is_some) {
+            return;
+        }
         let (keep, success) = match action {
             Action::Bookmark { protect: true, .. } => (
                 None,
@@ -177,31 +247,56 @@ impl Notebook {
         self.status.set_text("Saving…");
         self.status.set_tooltip_text(None);
         self.body.set_sensitive(false);
-        let weak = Rc::downgrade(self);
-        desktop_io::save(
-            move || desk::change(&cfg, &action),
-            move |result| {
-                let saved = matches!(result, Ok(Reply::Saved));
-                let keep = if matches!(result, Ok(Reply::Changed)) {
-                    None
-                } else {
-                    keep
-                };
-                let ui = weak.upgrade();
-                let message = if saved {
-                    success
-                } else {
-                    result
-                        .map(Reply::message)
-                        .unwrap_or("Recorder did not confirm. Check the list before trying again.")
-                };
-                let outcome = show_result(ui.as_ref().map(|window| &window.status), message, saved);
-                if let Some(window) = ui {
-                    window.refresh(keep, message);
+        EDIT.set(Some(Rc::downgrade(self)));
+        desktop_io::save_for(
+            Setting::Bookmarks,
+            move || desk::confirm(&cfg, &action),
+            move |result| match result {
+                Ok(desk::Confirmation::Pending(request)) => {
+                    // A timeout leaves the transaction outstanding. Poll the
+                    // same socket without blocking GTK or retrying the edit.
+                    glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+                        let Some(reply) = request.poll() else {
+                            return glib::ControlFlow::Continue;
+                        };
+                        desktop_io::settled(
+                            Setting::Bookmarks,
+                            Self::complete(reply, keep, success),
+                        );
+                        glib::ControlFlow::Break
+                    });
+                    let ui = EDIT.with_borrow(|edit| edit.as_ref().and_then(Weak::upgrade));
+                    show_result(ui.as_ref().map(|ui| &ui.status), WAITING, false)
                 }
-                outcome
+                Ok(desk::Confirmation::Done(reply)) => Self::complete(Ok(reply), keep, success),
+                Err(error) => Self::complete(Err(error), keep, success),
             },
         );
+    }
+
+    fn complete(
+        result: anyhow::Result<Reply>,
+        keep: Option<i64>,
+        success: &'static str,
+    ) -> Outcome {
+        let ui = EDIT.take().and_then(|weak| weak.upgrade());
+        let saved = matches!(result, Ok(Reply::Saved));
+        let keep = if matches!(result, Ok(Reply::Changed)) {
+            None
+        } else {
+            keep
+        };
+        let message = match result {
+            Ok(Reply::Saved) => success,
+            Ok(Reply::Invalid) => "Check the bookmark and make sure the recorder is up to date.",
+            Ok(answer) => answer.message(),
+            Err(_) => "Recorder did not confirm. Check the list before trying again.",
+        };
+        let outcome = show_result(ui.as_ref().map(|window| &window.status), message, saved);
+        if let Some(window) = ui {
+            window.refresh(keep, message);
+        }
+        outcome
     }
 
     fn confirm(self: &Rc<Self>, mark: &Bookmark, remove: bool) {
@@ -305,10 +400,9 @@ impl Notebook {
             local(first.start as i64, "%b %-d %H:%M:%S")
         ));
         let buttons = row(10);
-        let protect = CheckButton::with_label("Protect clips from cleanup");
         if native {
             group.add(&title);
-            buttons.add(&protect);
+            buttons.add(&self.pin);
         } else {
             group.add(&caption(
                 "Bookmarks and protection are available for Kestrel recordings.",
@@ -327,26 +421,29 @@ impl Notebook {
             }
         });
         if native {
-            let save = control("bookmark", "Add bookmark", "Save the selected interval");
-            class(&save, "primary");
+            class(&self.add, "primary");
             let weak = Rc::downgrade(self);
-            save.connect_clicked(move |_| {
+            self.add.connect_clicked(move |_| {
                 if let (Some(ui), Some(s)) = (weak.upgrade(), selected()) {
+                    let Some(generation) = ui.generation.get() else {
+                        return;
+                    };
                     if title.text().trim().is_empty() {
                         ui.status.set_text("Enter a bookmark name.");
                         title.grab_focus();
                         return;
                     }
                     ui.change(Action::Bookmark {
+                        generation,
                         camera: s.camera,
                         start: s.start,
                         end: s.end,
                         title: title.text().to_string(),
-                        protect: protect.is_active(),
+                        protect: ui.pin.is_active(),
                     });
                 }
             });
-            buttons.add(&save);
+            buttons.add(&self.add);
         }
         group.add(&buttons);
     }
@@ -436,32 +533,7 @@ impl Review {
                 glib::Propagation::Proceed
             }
         });
-        let ui = Rc::new(Notebook {
-            cfg: Arc::new((*self.cfg).clone()),
-            profile,
-            window: dialog.downgrade(),
-            body: col(14),
-            status: caption("Loading bookmarks…", "dim"),
-            entries: RefCell::new(Vec::new()),
-            chosen: ComboBoxText::new(),
-            detail: caption("", "dim"),
-            play: control(
-                "play",
-                "Review",
-                "Open the first available recording in this bookmark",
-            ),
-            protect: control(
-                "bookmark",
-                "Protect",
-                "Keep these recordings through cleanup",
-            ),
-            remove: control("clear", "Remove…", "Remove an unprotected bookmark"),
-            export: control(
-                "save",
-                "Export incident…",
-                "Compile this interval across cameras",
-            ),
-        });
+        let ui = Notebook::new(Arc::new((*self.cfg).clone()), profile, &dialog);
         layout.pack_start(&ui.body, true, true, 0);
         layout.add(&ui.status);
         dialog.add(&layout);
@@ -521,4 +593,99 @@ impl Review {
         dialog.show_all();
         dialog.present();
     }
+}
+
+#[test]
+#[ignore = "requires a disposable GTK display"]
+fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    gtk::init().unwrap();
+    let temp = tempfile::tempdir()?;
+    let mut cfg = Config::parse(
+        "[[camera]]\nid='gate'\nname='Gate'\nurl='rtsp://127.0.0.1/1'\ncodec='h264'",
+    )?;
+    cfg.store = Some(temp.path().to_owned());
+    let cfg = Arc::new(cfg);
+    let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+    db.execute_batch(
+        "CREATE TABLE recordings(camera,start_time,end_time,path);
+         INSERT INTO recordings VALUES('gate',1,2,'clip');
+         CREATE TABLE kestrel_protected(path,bookmark_id);
+         CREATE TABLE kestrel_bookmarks(id,camera,title,start_time,end_time,protected);
+         CREATE TABLE kestrel_notebook(id,generation);
+         INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+    )?;
+    let mut desk = desk::Desk::listen(&cfg)?;
+    let spin = |done: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !done() {
+            assert!(Instant::now() < end);
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let open = || {
+        let dialog = Window::new(gtk::WindowType::Toplevel);
+        let ui = Notebook::new(cfg.clone(), PathBuf::new(), &dialog);
+        ui.selection(
+            true,
+            vec![(
+                "Clip",
+                Span {
+                    camera: 0,
+                    start: 1.,
+                    end: 2.,
+                },
+            )],
+        );
+        let layout = col(10);
+        layout.add(&ui.body);
+        layout.add(&ui.status);
+        dialog.add(&layout);
+        dialog.show_all();
+        ui.refresh(None, "Loaded");
+        (dialog, ui)
+    };
+    let (dialog, ui) = open();
+    spin(&|| ui.body.is_sensitive());
+    assert!(ui.add.is_sensitive());
+    ui.pin.set_active(true);
+    ui.add.emit_clicked();
+    // Leave the request on the socket until the client has timed out.
+    spin(&|| !desktop_io::saving());
+    assert!(ui.status.text().contains("Waiting"), "{}", ui.status.text());
+    assert!(!ui.body.is_sensitive());
+    dialog.close();
+    drop(ui);
+    let (dialog, ui) = open();
+    assert!(ui.status.text().contains("Waiting"));
+    assert!(!ui.body.is_sensitive());
+    ui.add.emit_clicked();
+    assert!(!desktop_io::saving());
+    desk.next_edit(|request| {
+        assert!(
+            matches!(request,Action::Bookmark{generation,protect:true,..} if generation == [0;16])
+        );
+        db.execute_batch(
+            "INSERT INTO kestrel_bookmarks VALUES(1,'gate','Gate',1,2,1);
+                          INSERT INTO kestrel_protected VALUES('clip',1);",
+        )
+        .unwrap();
+        Reply::Saved
+    });
+    spin(&|| ui.body.is_sensitive());
+    assert_eq!(ui.entries.borrow().len(), 1);
+    assert_eq!(ui.current().unwrap().pinned, 1);
+    assert!(ui.status.text().contains("Bookmark saved"));
+    assert!(!desktop_io::unconfirmed());
+    desk.next_edit(|_| panic!("Duplicate edit"));
+    db.execute_batch("DROP TABLE kestrel_notebook")?;
+    ui.refresh(None, "Loaded");
+    spin(&|| ui.body.is_sensitive());
+    assert_eq!(ui.status.text(), UPDATE);
+    assert!(!ui.add.is_sensitive() && !ui.pin.is_sensitive());
+    assert!(!ui.protect.is_sensitive() && !ui.remove.is_sensitive());
+    assert!(ui.play.is_sensitive() && ui.export.is_sensitive());
+    dialog.close();
+    Ok(())
 }

@@ -14,6 +14,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub enum Action {
     Bookmark {
+        generation: [u8; 16],
         camera: usize,
         start: f64,
         end: f64,
@@ -128,7 +129,7 @@ fn name(cfg: &Config) -> Result<String> {
 
 /// A timeout is not a cancellation. The recorder owns this connection
 /// through the end of the write transaction. A reply or close is a fence
-/// after which the viewer can safely reload the classifier policy.
+/// after which the viewer can safely reload the affected settings or bookmarks.
 pub struct Pending(OwnedFd);
 pub enum Confirmation {
     Done(Answer),
@@ -295,30 +296,42 @@ mod tests {
     #[test]
     fn a_timeout_preserves_the_same_edit_until_reply_or_cancellation() -> Result<()> {
         let (_temp, cfg) = fixture()?;
-        for cancelled in [false, true] {
-            let mut desk = Desk::listen(&cfg)?;
-            let edit = Action::Classify {
+        for edit in [
+            Action::Classify {
                 camera: 0,
                 threshold: Some(55),
-            };
-            let Confirmation::Pending(pending) = request(&cfg, &edit, Duration::from_millis(10))?
-            else {
-                anyhow::bail!("Unprocessed change appeared complete");
-            };
-            assert!(pending.poll().is_none());
-            if !cancelled {
-                desk.next_edit(|action| {
-                    assert_eq!(action, edit);
-                    assert!(pending.poll().is_none());
-                    Answer::Saved
-                });
-            }
-            drop(desk);
-            let reply = pending.poll().context("Lost completion")?;
-            if cancelled {
-                assert!(reply.is_err());
-            } else {
-                assert_eq!(reply?, Answer::Saved);
+            },
+            Action::Bookmark {
+                generation: [7; 16],
+                camera: 0,
+                start: 1.,
+                end: 2.,
+                title: "Door".into(),
+                protect: true,
+            },
+        ] {
+            for cancelled in [false, true] {
+                let mut desk = Desk::listen(&cfg)?;
+                let Confirmation::Pending(pending) =
+                    request(&cfg, &edit, Duration::from_millis(10))?
+                else {
+                    anyhow::bail!("Unprocessed change appeared complete");
+                };
+                assert!(pending.poll().is_none());
+                if !cancelled {
+                    desk.next_edit(|action| {
+                        assert_eq!(action, edit);
+                        assert!(pending.poll().is_none());
+                        Answer::Saved
+                    });
+                }
+                drop(desk);
+                let reply = pending.poll().context("Lost completion")?;
+                if cancelled {
+                    assert!(reply.is_err());
+                } else {
+                    assert_eq!(reply?, Answer::Saved);
+                }
             }
         }
         Ok(())
@@ -327,12 +340,42 @@ mod tests {
     #[test]
     fn unbound_bookmark_edits_are_rejected() {
         for request in [
+            r#"{"Bookmark":{"camera":0,"start":1,"end":2,"title":"Door","protect":true}}"#,
             r#"{"Protect":{"id":1,"protect":false}}"#,
             r#"{"Remove":{"id":1}}"#,
             r#"{"Protect":{"id":1,"protect":true,"generation":[0]}}"#,
         ] {
             assert!(serde_json::from_str::<Action>(request).is_err());
         }
+    }
+
+    #[test]
+    fn an_older_recorder_cannot_create_a_hold_it_cannot_release() -> Result<()> {
+        // The first desktop protocol rejected unknown fields. Even if the
+        // store still has a generation after a downgrade, the request fails.
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        enum Legacy {
+            Bookmark {
+                camera: usize,
+                start: f64,
+                end: f64,
+                title: String,
+                protect: bool,
+            },
+        }
+        let edit = Action::Bookmark {
+            generation: [7; 16],
+            camera: 0,
+            start: 1.,
+            end: 2.,
+            title: "Door".into(),
+            protect: true,
+        };
+        let packet = serde_json::to_vec(&edit)?;
+        assert_eq!(serde_json::from_slice::<Action>(&packet)?, edit);
+        assert!(serde_json::from_slice::<Legacy>(&packet).is_err());
+        Ok(())
     }
 
     #[test]
