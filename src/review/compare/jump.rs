@@ -64,11 +64,11 @@ fn find(
     db: &Archive,
     cam: &Camera,
     camera: usize,
-    requested: i64,
+    requested: impl Into<f64>,
     chosen: Option<Nearby>,
     active: &dyn Fn() -> bool,
 ) -> Result<Answer> {
-    let at = requested as f64;
+    let at = requested.into();
     let (at, clip) = if let Some(nearby) = chosen {
         (nearby.at, nearby.clip)
     } else if let Some(clip) = db.clip_at(cam, at, active)? {
@@ -388,6 +388,15 @@ impl Search {
     }
 
     fn submit(self: &Rc<Self>, neighbor: Option<usize>, alert: Option<u8>) {
+        self.submit_at(neighbor, alert, None);
+    }
+
+    fn submit_at(
+        self: &Rc<Self>,
+        neighbor: Option<usize>,
+        alert: Option<u8>,
+        bookmark: Option<f64>,
+    ) {
         if !self.go.is_sensitive() {
             return;
         }
@@ -397,6 +406,7 @@ impl Search {
         let (Some(camera), Some(at)) = (self.camera.active(), self.target()) else {
             return;
         };
+        let at = bookmark.unwrap_or(at as f64);
         let camera = camera as usize;
         let cam = lookup_camera(&review.cfg.camera[camera]);
         let db = review.archive.borrow();
@@ -520,7 +530,11 @@ impl Review {
         }
     }
 
-    pub(in crate::review) fn jump_to_alert(&self, camera: usize, at: i64) {
+    pub(in crate::review) fn jump_to_recording(&self, camera: usize, target: Target) {
+        let at = match target {
+            Target::Alert(at) => at,
+            Target::Bookmark(at) => at.floor() as i64,
+        };
         let Some(dialog) = self.time_search() else {
             return;
         };
@@ -538,6 +552,10 @@ impl Review {
         dialog.clock.grab_focus();
         dialog.clock.select_region(0, -1);
         if dialog.target() == Some(at) {
+            if let Target::Bookmark(exact) = target {
+                dialog.submit_at(None, None, Some(exact));
+                return;
+            }
             // Recheck only an alert that could still be waiting on the
             // original MP4. Typing, manual search or closing cancels retries.
             let recent = DateTime::now_utc().is_ok_and(|t| (0..45).contains(&(t.to_unix() - at)));
@@ -647,6 +665,11 @@ mod tests {
             };
             assert_eq!(point.at, 102.);
             assert_eq!(point.offset, 1.75);
+            let Answer::Open(first, _) = find(&archive, camera, 0, 100.25, None, &|| true)? else {
+                panic!("A fractional bookmark should open at the start of the clip");
+            };
+            assert_eq!(first.at, 100.25);
+            assert_eq!(first.offset, 0.);
             assert_eq!(file.metadata()?.len(), "outer".len() as u64);
             assert!(find(&archive, camera, 0, 102, None, &|| false).is_err());
         }

@@ -1,5 +1,7 @@
 # Incident exports
 
+Open **Bookmarks** from **Events** or **Recordings**. Choose **Export incident** for the current selection or a saved bookmark.
+
 Choose one or more cameras, a start and end within a 24-hour span, and a local folder. Kestrel finds the recordings that overlap the window and creates a private folder named for the start time in UTC. It can use the Kestrel recorder or an imported archive. The recorder can continue running while you export.
 
 **The numbered files are complete originals.** The first and last clips can include footage before or after the selected window. Original metadata and any other tracks in those files are preserved. Review the contents before sharing any part of an incident.

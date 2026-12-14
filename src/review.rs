@@ -18,7 +18,8 @@ mod compare;
 mod copies;
 mod export;
 mod frames;
-pub(crate) mod incident_ui;
+mod incident_ui;
+mod notebook;
 mod preview;
 mod reader;
 mod replay;
@@ -118,11 +119,17 @@ fn retained_clip(clips: &[Clip], current: &Clip, offset: f64) -> Option<usize> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub enum Target {
+    Alert(i64),
+    Bookmark(f64),
+}
+
 #[derive(Clone, Default)]
 enum OnLoad {
     #[default]
     Play,
-    Alert(i64),
+    Jump(Target),
     Results,
 }
 
@@ -869,9 +876,9 @@ impl Review {
         self.archive.replace(archive);
         self.update_days(filters.day.as_deref());
         self.populate_with_selection(selected, matches!(filters.on_load, OnLoad::Play), preserve);
-        if let (OnLoad::Alert(at), Some(camera)) = (filters.on_load, filters.camera) {
+        if let (OnLoad::Jump(at), Some(camera)) = (filters.on_load, filters.camera) {
             if scan.use_native && self.archive.borrow().is_some() {
-                self.jump_to_alert(camera, at);
+                self.jump_to_recording(camera, at);
             }
         }
     }
@@ -1091,7 +1098,7 @@ impl Review {
         self.copies
             .choose(self.cfg.clone(), native, p.camera, p.clips.clone(), point);
     }
-    pub fn enter(&self, camera: Option<usize>, from_recorder: bool, alert: Option<i64>) {
+    pub fn enter(&self, camera: Option<usize>, from_recorder: bool, alert: Option<Target>) {
         if from_recorder && self.open.get() {
             self.leave();
         }
@@ -1107,7 +1114,7 @@ impl Review {
             }
             Filters {
                 camera,
-                on_load: alert.map_or(OnLoad::Play, OnLoad::Alert),
+                on_load: alert.map_or(OnLoad::Play, OnLoad::Jump),
                 native: if from_recorder {
                     Some(true)
                 } else {
@@ -1696,7 +1703,7 @@ mod tests {
                 Filters {
                     camera: Some(3),
                     native: Some(true),
-                    on_load: OnLoad::Alert(789),
+                    on_load: OnLoad::Jump(Target::Alert(789)),
                     ..Filters::default()
                 },
                 false,
@@ -1707,7 +1714,7 @@ mod tests {
             ..Filters::default()
         };
         let (retry, preserve) = Filters::request(failed(), true, widgets);
-        assert!(!preserve && matches!(retry.on_load, OnLoad::Alert(789)));
+        assert!(!preserve && matches!(retry.on_load, OnLoad::Jump(Target::Alert(789))));
         assert_eq!(
             (retry.camera, retry.native, retry.hour),
             (Some(3), Some(true), None)

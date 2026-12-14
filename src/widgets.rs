@@ -50,6 +50,7 @@ pub fn icon(name: &str, size: i32) -> Image {
             "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2a16 16 0 0 1 0 20 16 16 0 0 1 0-20"
         }
         "swap" => "M3 7h17m-5-5 5 5-5 5M21 17H4m5-5-5 5 5 5",
+        "bookmark" => "M6 3h12v18l-6-4-6 4z",
         "save" => "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
         "clear" => "M3 6h18M6 6l1 15h10l1-15M9 6V3h6v3M10 10v7M14 10v7",
         "check" => "M4 12l5 5L20 6",
@@ -97,6 +98,7 @@ pub fn icon(name: &str, size: i32) -> Image {
         "right" => "go-next",
         "undo" => "edit-undo",
         "clear" => "edit-delete",
+        "bookmark" => "M6 3h12v18l-6-4-6 4z",
         "save" => "document-save",
         "minus" => "list-remove",
         "plus" => "list-add",

@@ -189,6 +189,14 @@ fn main() -> anyhow::Result<()> {
     top.add(&wall.layout_button);
     top.add(&wall.arrange.button);
     let replay = review::Replay::new(&window, (!samples).then(|| path.clone()));
+    let bookmarks = button(
+        "bookmark",
+        "Bookmarks",
+        "Bookmark, protect or export an incident  (B)",
+    );
+    bookmarks.set_no_show_all(true);
+    bookmarks.set_can_focus(true);
+    top.add(&bookmarks);
     top.add(&replay.button);
     let motion = !samples && cfg.store.is_some() && cfg.any_motion();
     let monitor = {
@@ -325,10 +333,12 @@ fn main() -> anyhow::Result<()> {
         let live = live.clone();
         let events = events.clone();
         let test = replay.button.clone();
+        let marks = bookmarks.clone();
         Rc::new(
-            move |page: &str, from_recorder: Option<(usize, Option<i64>)>| {
+            move |page: &str, from_recorder: Option<(usize, Option<review::Target>)>| {
                 let show_events = page != "live";
                 test.set_visible(show_events);
+                marks.set_visible(show_events && !samples);
                 test.set_sensitive(false);
                 active(&recordings, page == "recordings");
                 active(&events, page == "review");
@@ -350,7 +360,11 @@ fn main() -> anyhow::Result<()> {
                         );
                     } else {
                         review.leave();
-                        library.enter(camera, from_recorder.is_some(), None);
+                        library.enter(
+                            camera,
+                            from_recorder.is_some(),
+                            from_recorder.and_then(|(_, at)| at),
+                        );
                     }
                     wall.nav.hide();
                     wall.layout_button.hide();
@@ -375,7 +389,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 "recordings"
             };
-            open(page, Some((i, at)));
+            open(page, Some((i, at.map(review::Target::Alert))));
         });
     }
     {
@@ -387,7 +401,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
     let latest = navigate.clone();
-    footer.connect(move |i, t| latest("review", Some((i, Some(t)))));
+    footer.connect(move |i, t| latest("review", Some((i, Some(review::Target::Alert(t))))));
     let config = cfg.clone();
     let camera_file = path.clone();
     let guide = shortcuts::Shortcuts::new(&window);
@@ -434,6 +448,27 @@ fn main() -> anyhow::Result<()> {
     bottom.add(&preferences_button);
     bottom.add(&guide.button);
     root.pack_end(&bottom, false, false, 0);
+    {
+        let open = navigate.clone();
+        let archive = library.clone();
+        let events = review.clone();
+        let parent = window.downgrade();
+        let profile = path.clone();
+        bookmarks.connect_clicked(move |_| {
+            let Some(parent) = parent.upgrade() else {
+                return;
+            };
+            let active = if archive.open.get() {
+                &archive
+            } else {
+                &events
+            };
+            let open = open.clone();
+            active.notebook(&parent, profile.clone(), move |i, at| {
+                open("recordings", Some((i, Some(review::Target::Bookmark(at)))));
+            });
+        });
+    }
     let set_page = Rc::new(move |page: &str| navigate(page, None));
     let set = set_page.clone();
     live.connect_clicked(move |_| set("live"));
@@ -535,6 +570,7 @@ fn main() -> anyhow::Result<()> {
             key::h | key::H => wa.toggle_labels(),
             key::z | key::Z if !rev.open.get() => wa.edit(wa.focus.get().unwrap_or(0)),
             key::z | key::Z if rev.open.get() && !ctrl => trial.open(rev),
+            key::b | key::B if bookmarks.is_visible() && !ctrl => bookmarks.emit_clicked(),
             key::F5 if rev.open.get() => rev.refresh(),
             key::c | key::C if rev.open.get() && !ctrl => rev.toggle_compare(),
             key::t | key::T if rev.open.get() && !ctrl => rev.jump_to_time(),

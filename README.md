@@ -70,6 +70,7 @@ Zoom follows the pointer in both the grid and full screen. Drag a magnified pict
 | D | See indexed video for the day across all cameras |
 | T | Jump to a date and time in the current archive |
 | F5 | Refresh Events or Recordings |
+| B | Open bookmarks, protection and incident export during playback |
 | Ctrl+S | Save a copy of the selected result, or save zones in the editor |
 | Left / Right | Change focused camera or seek ten seconds |
 | Comma / period | Pause and step back or forward one recorded frame |
@@ -78,7 +79,7 @@ Zoom follows the pointer in both the grid and full screen. Drag a magnified pict
 | `[` / `]` / Backspace | Slow down, speed up or return to normal playback |
 | Scroll on a recording | Zoom into the video, even while paused. Click the zoom level to reset |
 | F11, Esc | Toggle full screen, exit full screen or go back |
-| Ctrl+, | Open wall settings |
+| Ctrl+, | Open Settings |
 | F1 or ? | Open the keyboard shortcut guide |
 | Ctrl+Q | Close the viewer |
 
@@ -154,6 +155,14 @@ Choose **Jump to time** or press **T** to look up a recording for a camera on a 
 During playback, choose **Compare** or press **C**. Kestrel pins that recording time and shows which other cameras have footage. Select a camera, press **1–9** or **0** for the tenth camera, or use **↑** and **↓** to skip gaps. Comparisons use recording timestamps. Stream delays and differences between camera clocks can affect alignment.
 
 Kestrel checks the same archive even if the other camera had no event of its own. The second camera opens paused. Its **Nearby clips** include whole segments touching the 30 seconds on either side of the pinned moment, stopping at gaps longer than one second. **Save a copy** saves the displayed selection. Press **F5** to check for new footage, or **C** or **Results** to return to the original selection at the pinned time.
+
+### Bookmark and protect recordings
+
+In **Recordings** or **Events**, open a result and choose **Bookmarks** or press **B**. Choose the whole event, recording window or playing clip, give it a name, and choose **Add bookmark**. Check **Protect clips from cleanup** to keep the full overlapping clips. A plain bookmark is a pointer and can outlive the footage.
+
+Choose a saved bookmark and **Review** to open the first remaining recording in that range. **Protect** adds a hold. **Release** removes that bookmark’s hold, so overdue clips can expire immediately unless another bookmark still protects them. **Remove** deletes only the bookmark. The recorder must be running to make these changes. Imported archives support export only.
+
+Choose **Export incident** beside playback or a saved bookmark to [create a multi-camera incident](docs/incident.md) with a chronological video, offline review page, checksums, and complete original clips. Edge clips can extend beyond the selected time. Save a copy on another disk for long-term safekeeping.
 
 ### Keep a recording
 
