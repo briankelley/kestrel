@@ -7,9 +7,18 @@ data="${XDG_DATA_HOME:-$HOME/.local/share}"
 desktop="$data/applications/kestrel.desktop"
 cargo build --release --locked --target-dir target
 install -d "$bin" "$data/applications"
-for program in kestrel kestrel-record kestrel-web; do
-    install -m 755 "target/release/$program" "$bin/$program.new"
-    mv -f "$bin/$program.new" "$bin/$program"
+programs=(kestrel kestrel-record kestrel-web)
+stage=$(mktemp -d "$bin/.kestrel.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+for program in "${programs[@]}"; do
+    if [[ -d "$bin/$program" ]]; then
+        printf 'Cannot install over directory %s\n' "$bin/$program" >&2
+        exit 1
+    fi
+    install -m 755 "target/release/$program" "$stage/$program"
+done
+for program in "${programs[@]}"; do
+    mv -fT "$stage/$program" "$bin/$program"
 done
 install -Dm644 packaging/kestrel.svg "$data/icons/hicolor/scalable/apps/kestrel.svg"
 cat > "$desktop" <<ENTRY
