@@ -102,6 +102,11 @@ impl Archive {
         let annotated=format!("SELECT m.camera,m.start_time,m.end_time,o.person,o.vehicle,o.animal
              FROM motion_clips m LEFT JOIN kestrel_objects o
              ON m.path=o.path AND m.camera=o.camera AND m.modified=o.stamp AND m.start_time=o.start_time
+               AND m.end_time=o.end_time AND m.bytes=o.bytes AND m.inode=o.inode
+               AND EXISTS (SELECT 1 FROM recordings r JOIN motion_origins x ON r.path=x.path
+                           WHERE r.path=m.path AND r.camera=m.camera AND r.start_time=m.start_time
+                             AND r.end_time=m.end_time AND r.bytes=m.bytes
+                             AND x.source=o.source AND x.kestrel_trigger_ms=o.trigger_ms)
              WHERE m.state=1 {scope}
                AND typeof(m.start_time) IN ('integer','real')
                AND typeof(m.end_time) IN ('integer','real')
@@ -555,8 +560,14 @@ mod tests {
         db.execute_batch("CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state,path,modified);
             INSERT INTO motion_clips VALUES('gate',100,110,1,'a','v1'),('gate',110,120,1,'b','v1'),('gate',150,160,1,'c','v2'),
                 ('gate',-1,5,1,'negative','v1'),('gate',170,1e999,1,'infinite','v1'),('gate',180,'bad',1,'text','v1');
-            CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal);
-            INSERT INTO kestrel_objects VALUES('gate',100,'a','v1',83,0,0),('gate',110,'b','v1',61,77,0),('gate',150,'c','v1',0,0,98);")?;
+            ALTER TABLE motion_clips ADD COLUMN bytes DEFAULT 4;
+            ALTER TABLE motion_clips ADD COLUMN inode DEFAULT 10;
+            CREATE TABLE recordings AS SELECT path,camera,start_time,end_time,bytes FROM motion_clips;
+            CREATE TABLE motion_origins AS SELECT path,'stream' source,x'00000000' kestrel_trigger_ms FROM motion_clips;
+            CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms);
+            INSERT INTO kestrel_objects VALUES('gate',100,'a','v1',83,0,0,110,4,10,'stream',x'00000000'),
+                ('gate',110,'b','v1',61,77,0,120,4,10,'stream',x'00000000'),
+                ('gate',150,'c','v1',0,0,98,160,4,10,'stream',x'00000000');")?;
         for (label, count) in [("person", 1), ("vehicle", 1), ("animal", 0), ("motion", 2)] {
             let archive = Archive::desktop_filtered(
                 &cfg,
@@ -581,6 +592,59 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn object_labels_cannot_outlive_the_publication_they_describe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch("CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state,path,modified,bytes,inode);
+            INSERT INTO motion_clips VALUES('gate',1,2,1,'a','v1',10,44);
+            CREATE TABLE motion_origins(path,source,kestrel_trigger_ms);
+            INSERT INTO motion_origins VALUES('a','stream',x'00000000');
+            CREATE TABLE recordings(path,camera,start_time,end_time,bytes);
+            INSERT INTO recordings VALUES('a','gate',1,2,10);
+            CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms);
+            INSERT INTO kestrel_objects VALUES('gate',1,'a','v1',83,0,0,2,10,44,'stream',x'00000000');")?;
+        let events = |label: &str| -> Result<_> {
+            Ok(Archive::desktop_filtered(
+                &cfg,
+                true,
+                false,
+                None,
+                &DesktopFilter {
+                    label: Some(label.into()),
+                    ..DesktopFilter::default()
+                },
+            )?
+            .events
+            .len())
+        };
+        assert_eq!(events("person")?, 1);
+        for change in [
+            "UPDATE recordings SET end_time=3",
+            "UPDATE recordings SET end_time=3; UPDATE motion_clips SET end_time=3",
+            "UPDATE recordings SET bytes=12; UPDATE motion_clips SET bytes=12",
+            "UPDATE motion_clips SET inode=45",
+            "UPDATE motion_origins SET source='replacement'",
+            "UPDATE motion_origins SET kestrel_trigger_ms=x'01000000'",
+            "UPDATE kestrel_objects SET end_time=NULL",
+        ] {
+            db.execute_batch("BEGIN")?;
+            db.execute_batch(change)?;
+            db.execute_batch("COMMIT")?;
+            assert_eq!(events("person")?, 0, "{change}");
+            assert_eq!(events("motion")?, 1, "{change}");
+            db.execute_batch(
+                "UPDATE recordings SET bytes=10,end_time=2;
+              UPDATE motion_clips SET bytes=10,inode=44,end_time=2;
+              UPDATE motion_origins SET source='stream',kestrel_trigger_ms=x'00000000';
+              UPDATE kestrel_objects SET end_time=2;",
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn desktop_journal_matches_the_sql_view_across_cameras_filters_and_limit() -> Result<()> {
         let dir = tempfile::tempdir()?;

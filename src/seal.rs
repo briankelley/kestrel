@@ -162,6 +162,22 @@ pub fn copy(src: &mut impl Read, mut out: &File, size: u64) -> Result<String> {
     Ok(format!("{}{SEPARATOR}{hash}", modified(&info)))
 }
 
+/// Verify exactly the bytes handed to a slow reader so the archive file can
+/// close before decoding. The destination is private and initially empty.
+pub fn verified_copy(src: &File, info: &Metadata, stamp: &str, mut out: &File) -> Result<()> {
+    let hash = digest(info.len(), |offset, block| {
+        src.read_exact_at(block, offset)?;
+        out.write_all(block)
+    })?;
+    ensure!(
+        out.metadata()?.len() == info.len()
+            && unchanged(info, &src.metadata()?)
+            && format!("{}{SEPARATOR}{hash}", modified(info)) == stamp,
+        "Recording changed during copy"
+    );
+    Ok(())
+}
+
 pub fn create(file: &File, info: &Metadata) -> Result<String> {
     create_while(file, info, || true)
 }

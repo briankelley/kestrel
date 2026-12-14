@@ -53,6 +53,8 @@ pub struct Monitor {
     report: Report,
 }
 
+const REPORT_LIFETIME: Duration = Duration::from_secs(3);
+
 struct Report {
     received: Instant,
     snapshot: Option<Snapshot>,
@@ -67,7 +69,7 @@ impl Report {
         }
         // A pending send can wait behind a full queue while GTK is busy.
         // Never restart the freshness period when the UI eventually reads it.
-        if now.saturating_duration_since(self.received) >= Duration::from_secs(3) {
+        if now.saturating_duration_since(self.received) >= REPORT_LIFETIME {
             self.snapshot = None;
             return true;
         }

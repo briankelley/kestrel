@@ -94,11 +94,21 @@ impl Fixture {
         Ok(())
     }
 
+    fn source(&self, native: bool) -> Source {
+        let archive = if native {
+            Archive::motion_reader(&self.cfg)
+        } else {
+            Archive::imported_reader(&self.cfg)
+        }
+        .unwrap();
+        Source::Current(archive.identity())
+    }
+
     fn spec(&self, native: bool) -> Spec {
         Spec::new(
             &self.cfg,
             &self.camera_file,
-            Source::Current(native),
+            self.source(native),
             vec![1, 0],
             1.25..5.25,
             self.output.clone(),
@@ -537,6 +547,89 @@ fn cancellation_and_exhausted_space_clean_partial_originals() -> anyhow::Result<
 }
 
 #[test]
+fn only_chosen_cameras_reach_the_incident_even_on_retry() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "first.mp4", 1., 4.)?;
+    let spec = Spec::new(
+        &f.cfg,
+        &f.camera_file,
+        f.source(false),
+        vec![1],
+        1.25..5.25,
+        f.output.clone(),
+    )
+    .unwrap();
+    assert_eq!(spec.config.camera.len(), f.cfg.camera.len());
+    assert!(spec
+        .config
+        .camera
+        .iter()
+        .all(|c| c.url.is_empty() && c.name.is_empty()));
+    assert_eq!(spec.save(&ample()), Err(EMPTY));
+    f.add("garage", "other.mp4", 1., 4.)?;
+    fs::write(f.media.join("other.mp4"), b"selected")?;
+    let Status::Complete(dir) = spec.save(&ample()).unwrap() else {
+        anyhow::bail!("Missing export");
+    };
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    assert_eq!(report["cameras"].as_array().unwrap().len(), 1);
+    assert_eq!(report["cameras"][0]["id"], "garage");
+    assert_eq!(report["clips"].as_array().unwrap().len(), 1);
+    assert_eq!(report["clips"][0]["camera"], "garage");
+    assert_eq!(fs::read(dir.join("000001.mp4"))?, b"selected");
+    Ok(())
+}
+
+#[test]
+fn a_playing_selection_cannot_export_from_a_replacement_before_first_scan() -> anyhow::Result<()> {
+    for native in [true, false] {
+        let f = Fixture::new()?;
+        f.add("gate", "clip.mp4", 1., 4.)?;
+        let spec = f.spec(native);
+        let index = f.media.join("index.db");
+        let old = f.media.join("old.db");
+        fs::rename(&index, &old)?;
+        fs::copy(old, &index)?;
+        assert_eq!(spec.save(&ample()), Err(SOURCE));
+        assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+        assert!(matches!(
+            f.spec(native).save(&ample()),
+            Ok(Status::Complete(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_timestamp_rechecks_agree_on_signed_zero_only() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "starts.mp4", -0.0, 2.)?;
+    f.add("gate", "ends.mp4", -1., -0.0)?;
+    let mut spec = f.spec(false);
+    spec.window = -1.0..2.0;
+    let state = ample();
+    let mut archive = spec.archive().unwrap();
+    let selected = spec.scan(&mut archive, &state).unwrap();
+    assert_eq!(selected.parts.len(), 2);
+    assert!(selected.parts[0].clip.end.is_sign_negative());
+    assert!(selected.parts[1].clip.start.is_sign_negative());
+    f.db.execute_batch(
+        "UPDATE recordings SET start_time=0.0 WHERE start_time=0;
+         UPDATE recordings SET end_time=0.0 WHERE end_time=0;",
+    )?;
+    spec.verify(&archive, &selected, &state).unwrap();
+    for part in &selected.parts {
+        archive.recheck_publication(&part.clip)?;
+    }
+    f.db.execute(
+        "UPDATE recordings SET end_time=? WHERE end_time=2",
+        [2.0_f64.next_up()],
+    )?;
+    assert_eq!(spec.verify(&archive, &selected, &state), Err(SOURCE));
+    Ok(())
+}
+
+#[test]
 fn saved_bookmark_export_refuses_a_replacement_even_before_scan() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     f.add("gate", "clip.mp4", 1., 4.)?;
@@ -593,7 +686,7 @@ fn invalid_and_empty_windows_and_archive_destinations_do_not_publish() -> anyhow
         assert!(Spec::new(
             &f.cfg,
             &f.camera_file,
-            Source::Current(true),
+            f.source(true),
             indices,
             window,
             f.output.clone()

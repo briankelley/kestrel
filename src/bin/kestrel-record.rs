@@ -323,11 +323,17 @@ impl State {
         ))
     }
 
-    fn lost_finalization(self, shutting_down: bool) -> bool {
-        match self {
-            Self::TimedOut { unfinished } => unfinished || shutting_down,
-            _ => false,
-        }
+    fn finalization_error(self, stop: &AtomicBool) -> Option<anyhow::Error> {
+        // Paused feeds can reconnect. Missing EOS alone is fatal only
+        // on actual shutdown, but unfinished fragments always matter.
+        let Self::TimedOut { unfinished } = self else {
+            return None;
+        };
+        (unfinished || stop.load(Ordering::Relaxed)).then(|| {
+            anyhow::anyhow!(
+                "Video finalization timed out. Check the store for unfinished segments."
+            )
+        })
     }
 }
 
@@ -1097,7 +1103,8 @@ fn main() -> Result<()> {
                     "One or more segments lack usable timestamps. Check the store for unfinished files."
                 ));
             }
-            if state.lost_finalization(paused || stop.load(Ordering::Relaxed)) {
+            let failure = state.finalization_error(&stop);
+            if matches!(state, State::TimedOut { .. }) && (paused || failure.is_some()) {
                 eprintln!(
                     "{}: video finalization timed out (received video {}, EOS {}, open fragments {}, awaiting index {}, buffered motion {})",
                     s.cam.id,
@@ -1107,11 +1114,9 @@ fn main() -> Result<()> {
                     f.finalizing.len()+usize::from(f.waiting.is_some()),
                     f.motion.as_ref().is_some_and(motion::Motion::pending)
                 );
-                reason.get_or_insert_with(|| {
-                    anyhow::anyhow!(
-                        "Video finalization timed out. Check the store for unfinished segments."
-                    )
-                });
+            }
+            if let Some(error) = failure {
+                reason.get_or_insert(error);
             }
             if matches!(state, State::TimedOut { .. }) {
                 s.deferred.extend(f.defer_closes());
@@ -1422,18 +1427,23 @@ mod tests {
     }
 
     #[test]
-    fn timeout_is_not_a_clean_shutdown() {
+    fn recoverable_pause_does_not_poison_a_later_clean_shutdown() {
+        let stop = AtomicBool::new(false);
+        let no_ack = State::drain_status(false, false, true);
+        let reason = no_ack.finalization_error(&stop);
+        stop.store(true, Ordering::Relaxed);
+        assert!(shutdown_result(reason, Ok(())).is_ok());
+        assert!(no_ack.finalization_error(&stop).is_some());
         for eos in [false, true] {
             let timeout = State::drain_status(eos, true, true);
-            assert!(timeout.lost_finalization(true));
-            assert!(timeout.lost_finalization(false));
+            assert!(timeout.finalization_error(&stop).is_some());
+            assert!(timeout
+                .finalization_error(&AtomicBool::new(false))
+                .is_some());
             assert_eq!(State::drain_status(eos, true, false), State::Running);
         }
-        let no_ack = State::drain_status(false, false, true);
-        assert!(no_ack.lost_finalization(true));
-        assert!(!no_ack.lost_finalization(false));
         assert_eq!(State::drain_status(true, false, true), State::Closed);
-        assert!(!State::Closed.lost_finalization(true));
+        assert!(State::Closed.finalization_error(&stop).is_none());
     }
 
     #[test]

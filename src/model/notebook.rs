@@ -12,6 +12,18 @@ pub struct BookmarkSource {
     generation: Option<[u8; 16]>,
 }
 
+impl ArchiveIdentity {
+    pub fn is_native(self) -> bool {
+        self.native
+    }
+}
+
+impl BookmarkSource {
+    pub fn generation(self) -> Option<[u8; 16]> {
+        self.generation
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Bookmark {
     archive: ArchiveIdentity,
@@ -24,6 +36,7 @@ pub struct Bookmark {
     pub end: f64,
     pub title: String,
     pub protected: bool,
+    /// Matching index rows. Only opening the media verifies availability.
     pub clips: usize,
 }
 
@@ -110,13 +123,16 @@ impl Archive {
         &self,
         cameras: &[Camera],
     ) -> Result<(Option<[u8; 16]>, Vec<Bookmark>)> {
+        let (source, items) = self.bound_bookmarks(cameras)?;
+        Ok((source.generation, items))
+    }
+
+    /// Return both catalog identity and recorder generation, even for an empty list.
+    pub fn bound_bookmarks(&self, cameras: &[Camera]) -> Result<(BookmarkSource, Vec<Bookmark>)> {
         // Keep the generation and the rows in one snapshot. Older catalogs
         // remain readable but cannot supply a bound protection or removal.
         let snapshot = self.db.unchecked_transaction()?;
-        let BookmarkSource {
-            archive,
-            generation,
-        } = self.bookmark_source()?;
+        let source = self.bookmark_source()?;
         let mut statement = snapshot.prepare(
             "SELECT id,camera,start_time,end_time,substr(title,1,120),protected,
             (SELECT COUNT(*) FROM recordings r WHERE r.camera=b.camera AND
@@ -130,9 +146,9 @@ impl Archive {
             let name = r.get_ref(1)?.as_str()?;
             let camera = cameras.iter().position(|c| c.id == name);
             list.push(Bookmark {
-                archive,
+                archive: source.archive,
                 id: r.get(0)?,
-                generation,
+                generation: source.generation,
                 camera,
                 start: r.get(2)?,
                 end: r.get(3)?,
@@ -143,7 +159,7 @@ impl Archive {
                 camera_id: name.to_owned(),
             });
         }
-        Ok((generation, list))
+        Ok((source, list))
     }
 
     /// Resolve the saved interval at playback time. Retention can remove a
@@ -155,6 +171,18 @@ impl Archive {
         window: Range<f64>,
         active: impl Fn() -> bool,
     ) -> Result<Option<(Clip, File)>> {
+        self.select_bookmark(camera, window, active, |clip, file| Ok(Some((clip, file))))
+    }
+
+    /// Check each opened overlap against the caller's live context while
+    /// preserving the original candidate cursor. None advances to the next.
+    pub fn select_bookmark<T>(
+        &self,
+        camera: &Camera,
+        window: Range<f64>,
+        active: impl Fn() -> bool,
+        mut select: impl FnMut(Clip, File) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         ensure!(
             self.identity.native && self.stream.is_none(),
             "Native desktop required"
@@ -178,7 +206,10 @@ impl Archive {
                 }
                 let file = self.open_clip_active(&clip, &active);
                 ensure!(active(), "Bookmark lookup canceled");
-                Ok(file.ok().map(|file| (clip, file)))
+                match file {
+                    Ok(file) => select(clip, file),
+                    Err(_) => Ok(None),
+                }
             },
         )
     }
@@ -223,6 +254,10 @@ mod tests {
             (None, 1, true)
         );
         assert_eq!((first(&items[3])?, items[3].clips), (Some(11.25), 1));
+        std::fs::remove_file(dir.path().join("a.mp4"))?;
+        let missing = archive.bookmarks(&cfg.camera)?.remove(3);
+        assert_eq!(missing.clips, 1);
+        assert_eq!(first(&missing)?, None);
         db.execute("DELETE FROM recordings WHERE path='a.mp4'", [])?;
         assert_eq!(first(&items[3])?, None);
         let camera = &cfg.camera[0];

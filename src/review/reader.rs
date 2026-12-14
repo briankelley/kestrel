@@ -1,6 +1,6 @@
 //! Keep clip queries, filesystem access and publication checks off GTK and
 //! independent of the thumbnail decoder. A slow archive must not block Leave.
-use crate::model::{Archive, ArchiveIdentity, Camera, Clip, Event, Overview};
+use crate::model::{Archive, ArchiveIdentity, BookmarkSource, Camera, Clip, Event, Overview};
 use crate::video::PlaybackFile;
 use anyhow::Result;
 use std::{
@@ -12,7 +12,8 @@ use tokio::sync::oneshot;
 pub(super) struct Index {
     pub events: Vec<Event>,
     pub overview: Overview,
-    identity: ArchiveIdentity,
+    pub identity: ArchiveIdentity,
+    pub bookmark: Option<BookmarkSource>,
     // Retain the original directory and catalog while private readers
     // reopen and verify their identities, preventing inode reuse.
     _pin: Archive,
@@ -24,6 +25,9 @@ impl Index {
             events: std::mem::take(&mut archive.events),
             overview: std::mem::take(&mut archive.overview),
             identity: archive.identity(),
+            // Native scans build this index on the reader worker. A failed
+            // notebook read must not stop playback or grant fresh edits.
+            bookmark: archive.bookmark_source().ok(),
             _pin: archive,
         }
     }

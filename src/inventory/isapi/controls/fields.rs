@@ -74,12 +74,12 @@ impl Field {
     // Compare device values, irrespective of which controls the returned
     // capabilities would permit us to edit next.
     pub(super) fn reported(&self, root: Node<'_, '_>, expected: &str) -> bool {
+        let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         let matches = |key, value: &str| {
             scalar(root, key).is_some_and(|actual| {
                 actual == value
-                    || (integer(value).is_some()
-                        && !actual.is_empty()
-                        && actual.bytes().all(|b| b.is_ascii_digit())
+                    || (decimal(value)
+                        && decimal(actual)
                         && actual.trim_start_matches('0') == value.trim_start_matches('0'))
             })
         };

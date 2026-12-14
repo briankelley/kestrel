@@ -89,7 +89,7 @@ fn manifest<'a>(
             gaps.push(Span::new(&(point..spec.window.end))?);
         }
         cameras.push(Camera {
-            id: &spec.config.camera[index].id,
+            id: &spec.selected[index].id,
             coverage,
             gaps,
         });
@@ -98,7 +98,7 @@ fn manifest<'a>(
     for (i, p) in selection.parts.iter().enumerate() {
         control.check()?;
         clips.push(Original {
-            camera: &spec.config.camera[p.camera].id,
+            camera: &spec.selected[p.camera].id,
             file: filename(i),
             bytes: p.clip.metadata().len(),
             sha256: &p.digest,

@@ -74,17 +74,25 @@ fn find_bookmark(
         return Ok(Answer::StaleBookmark);
     }
     let start = window.start;
-    let Some((clip, file)) = db.open_bookmark(cam, window, active)? else {
-        return Ok(Answer::EmptyBookmark);
-    };
-    let at = start.max(clip.start);
-    let clips = db.comparison_clips_for(cam, at, &clip, active)?;
-    let point = Point::other(camera, at, &clip, clips)?;
+    let found = db.select_bookmark(cam, window, active, |clip, file| {
+        let at = start.max(clip.start);
+        let clips = db.comparison_clips_for(cam, at, &clip, active)?;
+        ensure!(active(), "Bookmark lookup canceled");
+        if db.bookmark_source()? != source {
+            return Ok(Some(Answer::StaleBookmark));
+        }
+        // Retention can remove a verified candidate before comparison.
+        // Only a lost target advances this same ordered bookmark scan.
+        let Some(point) = Point::matching(camera, at, &clip, clips) else {
+            return Ok(None);
+        };
+        Ok(Some(Answer::Open(point, PlaybackFile::inspect(file)?)))
+    })?;
     ensure!(active(), "Bookmark lookup canceled");
     if db.bookmark_source()? != source {
         return Ok(Answer::StaleBookmark);
     }
-    Ok(Answer::Open(point, PlaybackFile::inspect(file)?))
+    Ok(found.unwrap_or(Answer::EmptyBookmark))
 }
 
 fn find(
@@ -146,6 +154,7 @@ pub(super) struct Search {
     go: Button,
     neighbors: [Button; 2],
     choices: RefCell<Vec<Option<Nearby>>>,
+    bookmark: Cell<Option<(f64, f64, BookmarkSource)>>,
     reader: Reader,
     retry: Cell<Option<glib::SourceId>>,
     resume: Cell<bool>,
@@ -250,6 +259,7 @@ impl Search {
             go,
             neighbors,
             choices: RefCell::default(),
+            bookmark: Cell::default(),
             reader: Reader::default(),
             retry: Cell::default(),
             resume: Cell::new(false),
@@ -399,6 +409,7 @@ impl Search {
     pub fn hide(&self) {
         self.cancel_lookup();
         self.choices.take();
+        self.bookmark.take();
         self.window.hide();
     }
 
@@ -416,6 +427,7 @@ impl Search {
     }
 
     fn reset(&self) {
+        self.bookmark.take();
         self.cancel_lookup();
         self.choices.take();
         for button in &self.neighbors {
@@ -455,15 +467,9 @@ impl Search {
     }
 
     fn submit(self: &Rc<Self>, neighbor: Option<usize>, alert: Option<u8>) {
-        self.submit_at(neighbor, alert, None);
-    }
-
-    fn submit_at(
-        self: &Rc<Self>,
-        neighbor: Option<usize>,
-        alert: Option<u8>,
-        bookmark: Option<(std::ops::Range<f64>, BookmarkSource)>,
-    ) {
+        // An unchanged retry keeps the original interval and source. Field
+        // edits and explicitly opening Jump clear the bookmark via reset.
+        let bookmark = self.bookmark.get();
         if !self.go.is_sensitive() {
             return;
         }
@@ -486,6 +492,7 @@ impl Search {
             None
         };
         self.reset();
+        self.bookmark.set(bookmark);
         self.go.set_sensitive(false);
         self.note.set_text("Checking recordings…");
         let weak = Rc::downgrade(self);
@@ -494,7 +501,9 @@ impl Search {
             &review.cfg,
             std::time::Duration::from_secs(10),
             move |db, active| match bookmark {
-                Some((window, source)) => find_bookmark(db, &cam, camera, window, source, active),
+                Some((start, end, source)) => {
+                    find_bookmark(db, &cam, camera, start..end, source, active)
+                }
                 None => find(db, &cam, camera, at as f64, chosen, active),
             },
             move |result| {
@@ -514,7 +523,10 @@ impl Search {
                     review.open_moment(point, file);
                 }
             }
-            Some(Answer::StaleBookmark) => self.note.set_text(STALE_BOOKMARK),
+            Some(Answer::StaleBookmark) => {
+                self.go.set_sensitive(false);
+                self.note.set_text(STALE_BOOKMARK);
+            }
             Some(Answer::EmptyBookmark) => self
                 .note
                 .set_text("No recordings remain available in this bookmark."),
@@ -628,7 +640,8 @@ impl Review {
         dialog.clock.select_region(0, -1);
         if dialog.target() == Some(at) {
             if let Target::Bookmark { start, end, source } = target {
-                dialog.submit_at(None, None, Some((start..end, source)));
+                dialog.bookmark.set(Some((start, end, source)));
+                dialog.submit(None, None);
                 return;
             }
             // Recheck only an alert that could still be waiting on the
@@ -826,6 +839,124 @@ mod tests {
             panic!("A partial second is still inside the bookmark");
         };
         assert_eq!((point.at, point.offset), (108.5, 0.));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_bookmark_retry_keeps_exact_interval_until_the_search_changes() -> Result<()> {
+        gtk::init()?;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = fixture(dir.path())?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE kestrel_notebook(id,generation);
+                           INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+        )?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let source = archive.bookmark_source()?;
+        let window = Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&window, dir.path().join("profile.toml"));
+        let review = Review::new(Rc::new(cfg), Some(archive), true, copies);
+        window.add(&review.view);
+        window.show_all();
+        review.open.set(true);
+        // At second 100 an ordinary time search offers the clip at 100.25.
+        // This bookmark ends before it, so retry must stay empty.
+        review.jump_to_recording(
+            0,
+            Target::Bookmark {
+                start: 100.01,
+                end: 100.20,
+                source,
+            },
+        );
+        let dialog = review.time_search().unwrap();
+        let done = || {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while dialog.note.text().starts_with("Checking") {
+                assert!(std::time::Instant::now() < end);
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        done();
+        assert!(
+            dialog.note.text().contains("this bookmark"),
+            "{}",
+            dialog.note.text()
+        );
+        dialog.go.emit_clicked();
+        done();
+        assert!(dialog.note.text().contains("this bookmark"));
+        db.execute_batch("UPDATE kestrel_notebook SET generation=randomblob(16)")?;
+        dialog.go.emit_clicked();
+        done();
+        assert_eq!(dialog.note.text(), STALE_BOOKMARK);
+        assert!(!dialog.go.is_sensitive());
+        dialog.clock.emit_activate();
+        assert_eq!(dialog.note.text(), STALE_BOOKMARK);
+        dialog.clock.set_text("11:33:30");
+        assert!(dialog.go.is_sensitive() && dialog.bookmark.get().is_none());
+        dialog.cancel();
+        window.close();
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_tries_the_next_overlap_if_retention_wins_after_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = fixture(dir.path())?;
+        cfg.store = Some(dir.path().to_owned());
+        let writer = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        writer.execute_batch("PRAGMA journal_mode=WAL")?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let source = archive.bookmark_source()?;
+        let polls = Cell::new(0);
+        let answer = find_bookmark(&archive, &cfg.camera[0], 0, 100.875..102., source, &|| {
+            polls.set(polls.get() + 1);
+            // The first candidate has passed the publication check. Retire it
+            // before the separate comparison query sees its row.
+            if polls.get() == 4 {
+                writer
+                    .execute("DELETE FROM recordings WHERE path='outer.mp4'", [])
+                    .unwrap();
+            }
+            true
+        })?;
+        let Answer::Open(point, file) = answer else {
+            anyhow::bail!("The nested recording is still available");
+        };
+        assert_eq!((point.at, point.offset), (101., 0.));
+        assert_eq!(file.file().metadata()?.len(), 6);
+        assert!(
+            find_bookmark(&archive, &cfg.camera[0], 0, 100.875..102., source, &|| {
+                false
+            })
+            .is_err()
+        );
+
+        // A generation change at the same point is terminal. The next
+        // surviving clip must not make a stale bookmark actionable.
+        writer.execute_batch(
+            "INSERT INTO recordings VALUES ('gate','outer.mp4',100.25,102.125);
+            CREATE TABLE kestrel_notebook(id,generation);",
+        )?;
+        polls.set(0);
+        let changed = find_bookmark(&archive, &cfg.camera[0], 0, 100.875..102., source, &|| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 4 {
+                writer
+                    .execute_batch(
+                        "DELETE FROM recordings WHERE path='outer.mp4';
+                    INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+                    )
+                    .unwrap();
+            }
+            true
+        })?;
+        assert!(matches!(changed, Answer::StaleBookmark));
         Ok(())
     }
 

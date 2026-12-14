@@ -13,7 +13,7 @@ use super::{
     copy_clip, filename, source, utc, Archive, Clip, Config, Control, Permit, Request, Result,
     Stage, BUSY, CANCELLED, DESTINATION, EXISTS, SOURCE, WRITE,
 };
-use crate::model::{BookmarkSource, Camera};
+use crate::model::{ArchiveIdentity, BookmarkSource, Camera};
 use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,13 +37,16 @@ const MAX_PATH_BYTES: usize = 32 << 20;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Source {
-    Current(bool),
+    Current(ArchiveIdentity),
     Bookmark(BookmarkSource),
 }
 
 impl Source {
     fn native(self) -> bool {
-        !matches!(self, Self::Current(false))
+        match self {
+            Self::Current(identity) => identity.is_native(),
+            Self::Bookmark(_) => true,
+        }
     }
 }
 
@@ -179,7 +182,10 @@ impl Drop for Job {
 }
 
 struct Spec {
+    // Preserve all camera IDs for resolving imported catalog ownership.
+    // Only selected cameras can contribute to coverage, labels and output.
     config: Config,
+    selected: Vec<Camera>,
     config_path: PathBuf,
     source: Source,
     window: Range<f64>,
@@ -227,9 +233,20 @@ impl Spec {
         if cameras.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(CAMERAS);
         }
+        let profile: Vec<_> = cfg
+            .camera
+            .iter()
+            .map(|c| Camera {
+                id: c.id.clone(),
+                codec: c.codec.clone(),
+                force_square_pixels: c.force_square_pixels,
+                name: String::new(),
+                url: String::new(),
+            })
+            .collect();
         let mut selected = Vec::with_capacity(cameras.len());
         for index in cameras {
-            let c = cfg.camera.get(index).ok_or(CAMERAS)?;
+            let c = profile.get(index).ok_or(CAMERAS)?;
             // Only IDs and decoding hints enter the worker. The desktop and
             // HTML use the same restricted identifier alphabet.
             if c.id.is_empty()
@@ -241,16 +258,10 @@ impl Spec {
             {
                 return Err(CAMERAS);
             }
-            selected.push(Camera {
-                id: c.id.clone(),
-                codec: c.codec.clone(),
-                force_square_pixels: c.force_square_pixels,
-                name: String::new(),
-                url: String::new(),
-            });
+            selected.push(c.clone());
         }
         let config = Config {
-            camera: selected,
+            camera: profile,
             username: String::new(),
             password: String::new(),
             recording: Default::default(),
@@ -258,6 +269,7 @@ impl Spec {
         };
         Ok(Self {
             config,
+            selected,
             config_path: path.to_owned(),
             source,
             window,
@@ -268,25 +280,24 @@ impl Spec {
     }
 
     fn archive(&self) -> Result<Archive> {
-        let archive = if self.source.native() {
-            Archive::motion_reader(&self.config)
-        } else {
-            Archive::imported_reader(&self.config)
-        }
-        .map_err(|_| SOURCE)?;
-        // The first reader must match the saved list, not just subsequent
-        // verification passes. Keep this binding even after editing the span.
-        if let Source::Bookmark(expected) = self.source {
-            if archive.bookmark_source().map_err(|_| SOURCE)? != expected {
-                return Err(crate::review::STALE_BOOKMARK);
+        // Bind the first read as well as later rechecks, even if the user
+        // edited the range or switched cameras in the folder chooser.
+        let expected = match self.source {
+            Source::Current(identity) => {
+                return identity.reopen_desktop(&self.config).map_err(|_| SOURCE)
             }
+            Source::Bookmark(expected) => expected,
+        };
+        let archive = Archive::motion_reader(&self.config).map_err(|_| SOURCE)?;
+        if archive.bookmark_source().map_err(|_| SOURCE)? != expected {
+            return Err(crate::review::STALE_BOOKMARK);
         }
         Ok(archive)
     }
 
     fn scan(&self, archive: &mut Archive, state: &Progress) -> Result<Selection> {
         let mut parts: Vec<Part> = vec![];
-        let mut coverage = vec![Vec::<Range<f64>>::new(); self.config.camera.len()];
+        let mut coverage = vec![Vec::<Range<f64>>::new(); self.selected.len()];
         // Count even unusable rows so a malformed import cannot exhaust the
         // worker with coincident entries. Never silently truncate a result.
         let mut rows = 0;
@@ -297,7 +308,7 @@ impl Spec {
         let scanned = archive.desktop_read(
             move || control.check().is_err(),
             |archive| {
-                for (index, camera) in self.config.camera.iter().enumerate() {
+                for (index, camera) in self.selected.iter().enumerate() {
                     state.control.check().map_err(anyhow::Error::msg)?;
                     let spans = &mut coverage[index];
                     archive.visit_recordings_bounded(
@@ -398,11 +409,15 @@ impl Spec {
         control.check()?;
         let mut archive = self.archive()?;
         let mut selection = self.scan(&mut archive, state)?;
-        let request = Request::new(
+        let mut request = Request::new(
             &self.config,
             &self.config_path,
             self.source.native(),
-            0,
+            self.config
+                .camera
+                .iter()
+                .position(|c| c.id == self.selected[0].id)
+                .ok_or(CAMERAS)?,
             selection
                 .parts
                 .iter()
@@ -410,6 +425,9 @@ impl Spec {
                 .collect(),
             self.destination.clone(),
         )?;
+        // Ordinary single-camera copies omit the camera list. Incident
+        // publication must resolve ownership with the same full set as scan.
+        request.config.camera.clone_from(&self.config.camera);
         let parent = request.parent()?;
         let folder = format!(
             "Kestrel-incident-{}",
@@ -464,8 +482,7 @@ impl Spec {
             let chapters = selection.chapters();
             state.clips.store(chapters.len(), Ordering::Relaxed);
             let originals = stage.created.len();
-            let mut video =
-                reel::compile(&mut stage, &self.config.camera, &chapters, state, reserve)?;
+            let mut video = reel::compile(&mut stage, &self.selected, &chapters, state, reserve)?;
             state.done.store(chapters.len(), Ordering::Relaxed);
             let published = loop {
                 control.check()?;
@@ -503,12 +520,14 @@ impl Spec {
 impl Part {
     fn key(&self) -> (usize, u64, u64, u64, u64) {
         let info = self.clip.metadata();
+        // Match SQLite membership, including the two encodings of zero.
+        let bits = |t: f64| if t == 0. { 0 } else { t.to_bits() };
         (
             self.camera,
             info.dev(),
             info.ino(),
-            self.clip.start.to_bits(),
-            self.clip.end.to_bits(),
+            bits(self.clip.start),
+            bits(self.clip.end),
         )
     }
 }

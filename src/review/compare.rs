@@ -63,18 +63,19 @@ impl Point {
         ((self.clips[self.index].start - start) + self.offset).max(0.)
     }
 
-    fn other(camera: usize, at: f64, wanted: &Clip, mut clips: Vec<Clip>) -> Result<Self> {
+    fn other(camera: usize, at: f64, wanted: &Clip, clips: Vec<Clip>) -> Result<Self> {
+        Self::matching(camera, at, wanted, clips).context("Comparison clip no longer available")
+    }
+
+    fn matching(camera: usize, at: f64, wanted: &Clip, mut clips: Vec<Clip>) -> Option<Self> {
         // A result may have expired or been replaced since discovery. Never
         // use the nearest clip or fall through to the first one after a gap.
-        let index = clips
-            .iter()
-            .position(|clip| {
-                clip.same_recording(wanted)
-                    && clip.end == wanted.end
-                    && clip.start <= at
-                    && at < clip.end
-            })
-            .context("Comparison clip no longer available")?;
+        let index = clips.iter().position(|clip| {
+            clip.same_recording(wanted)
+                && clip.end == wanted.end
+                && clip.start <= at
+                && at < clip.end
+        })?;
         // Apply the recorder's one-second grouping tolerance on both sides
         // of the chosen frame. Smaller gaps are still marked on the timeline.
         let mut first = 0;
@@ -92,7 +93,7 @@ impl Point {
         }
         clips.truncate(limit);
         clips.drain(..first);
-        Ok(Self {
+        Some(Self {
             camera,
             at,
             offset: at - wanted.start,
