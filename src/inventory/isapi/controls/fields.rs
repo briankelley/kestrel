@@ -1,7 +1,7 @@
 //! Only offer recognized scalar controls that are present in the settings
 //! and have usable, bounded options in the corresponding capabilities.
 use super::{at, patch_range, scalar, Node, Result, Section, INVALID};
-use crate::inventory::isapi::codec_name;
+use crate::inventory::isapi::{codec_name, motion_enabled};
 
 const WIDTH: &str = "Video/videoResolutionWidth";
 const HEIGHT: &str = "Video/videoResolutionHeight";
@@ -47,6 +47,10 @@ impl Field {
         self.key == CODEC
     }
 
+    pub fn frame_rate(&self) -> bool {
+        self.key == FPS
+    }
+
     pub fn display(&self, text: &str) -> String {
         match text {
             "true" | "open" => "On".into(),
@@ -72,6 +76,12 @@ impl Field {
             })
         };
         match self.key {
+            "enabled" => {
+                matches(self.key, expected)
+                    || motion_enabled(expected).is_some_and(|wanted| {
+                        scalar(root, self.key).and_then(motion_enabled) == Some(wanted)
+                    })
+            }
             CODEC => codec_name(expected)
                 .is_some_and(|name| scalar(root, CODEC).and_then(codec_name) == Some(name)),
             WIDTH => expected
