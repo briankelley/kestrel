@@ -4,10 +4,12 @@ use super::Wall;
 use crate::monitor::{AlertHours, Monitor, Notifications};
 use anyhow::{ensure, Context, Result};
 use std::{
+    cell::RefCell,
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
@@ -92,6 +94,26 @@ impl Store {
 }
 
 impl ViewSettings {
+    // A click made during the read wins over the corresponding saved
+    // value. Other settings can still be restored independently.
+    fn preserve_changes(&mut self, before: &Self, now: &Self) {
+        if before.labels != now.labels {
+            self.labels = now.labels;
+        }
+        if before.balanced != now.balanced {
+            self.balanced = now.balanced;
+        }
+        if before.alerts != now.alerts {
+            self.alerts.clone_from(&now.alerts);
+        }
+        if before.alert_hours != now.alert_hours {
+            self.alert_hours = now.alert_hours;
+        }
+        if before.order != now.order {
+            self.order.clone_from(&now.order);
+        }
+    }
+
     fn apply(&self, wall: &Wall, monitor: Option<&Monitor>) {
         wall.restore_order(&self.order);
         if let Some(m) = monitor {
@@ -193,19 +215,44 @@ fn write_pending(
 impl Preferences {
     pub fn restore(
         path: PathBuf,
-        wall: &Wall,
-        monitor: Option<&Monitor>,
+        wall: Rc<Wall>,
+        monitor: Option<Rc<RefCell<Monitor>>>,
         samples: bool,
-    ) -> Result<Option<Self>> {
-        let (store, previous) = Store::open(path)?;
-        if let Some(view) = &previous {
-            view.apply(wall, monitor);
-        }
-        if samples {
-            return Ok(None);
-        }
-        let last = ViewSettings::capture(wall, monitor, previous.as_ref());
-        Ok(Some(Self::writer(store, last)?))
+        done: impl FnOnce(Result<Option<Self>>) + 'static,
+    ) {
+        let before =
+            ViewSettings::capture(&wall, monitor.as_ref().map(|m| m.borrow()).as_deref(), None);
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let task = gtk::gio::spawn_blocking(move || Store::open(path));
+            let opened = glib::future_with_timeout(Duration::from_secs(5), task).await;
+            if crate::desktop_io::closing() {
+                return;
+            }
+            let apply = || -> Result<Option<Self>> {
+                let (store, previous) = opened
+                    .context("View settings timed out")?
+                    .map_err(|_| anyhow::anyhow!("Cannot open view settings"))??;
+                let status = monitor.as_ref().map(|m| m.borrow());
+                let now = ViewSettings::capture(&wall, status.as_deref(), None);
+                if let Some(mut view) = previous.clone() {
+                    view.preserve_changes(&before, &now);
+                    if wall.arranging() {
+                        view.order.clone_from(&now.order);
+                    }
+                    view.apply(&wall, status.as_deref());
+                }
+                if samples {
+                    return Ok(None);
+                }
+                let last = if before == now {
+                    ViewSettings::capture(&wall, status.as_deref(), previous.as_ref())
+                } else {
+                    previous.unwrap_or(before)
+                };
+                Ok(Some(Self::writer(store, last)?))
+            };
+            done(apply());
+        });
     }
 
     fn writer(mut store: Store, last: ViewSettings) -> Result<Self> {
@@ -340,6 +387,20 @@ mod tests {
 
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
+    }
+
+    #[test]
+    fn delayed_view_read_preserves_new_choices_and_restores_untouched_fields() {
+        let before = settings();
+        let mut now = before.clone();
+        now.labels = !before.labels;
+        now.order.reverse();
+        let mut saved = before.clone();
+        saved.balanced = !before.balanced;
+        saved.preserve_changes(&before, &now);
+        assert_eq!(saved.labels, now.labels);
+        assert_eq!(saved.order, now.order);
+        assert_ne!(saved.balanced, before.balanced);
     }
 
     #[test]

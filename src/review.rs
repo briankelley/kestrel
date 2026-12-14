@@ -70,22 +70,69 @@ fn stamp(t: f64) -> String {
     }
 }
 
+// A stalled file read, decoder teardown or settings publication must not
+// keep an archive reader busy after its deadline. Each stage brings its
+// own bounded permit and retains it until the worker really exits.
+fn isolated<T: Send + 'static>(
+    name: &'static str,
+    slot: impl Send + 'static,
+    active: &dyn Fn() -> bool,
+    run: impl FnOnce(&dyn Fn() -> bool) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    use std::sync::mpsc;
+    anyhow::ensure!(active(), "Read cancelled");
+    let (send, result) = mpsc::sync_channel(1);
+    let interest = Arc::new(());
+    let current = Arc::downgrade(&interest);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let value = run(&|| current.strong_count() > 0);
+            drop(slot);
+            let _ = send.send(value);
+        })?;
+    while active() {
+        match result.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(value) => {
+                anyhow::ensure!(active(), "Read cancelled");
+                return value;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Read interrupted"),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+    }
+    anyhow::bail!("Read cancelled")
+}
+
 /// A growing event keeps its place even when its end time changes.
 fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> Option<usize> {
-    visible.iter().position(|&id| {
+    let mut found = None;
+    let mut ambiguous = false;
+    for (position, &id) in visible.iter().enumerate() {
         let event = &events[id];
-        event.camera == selected.camera
-            && match (&event.id, &selected.id) {
-                (Some(id), Some(wanted)) => id == wanted,
-                // The first segment in a five-minute recording bucket may expire.
-                (None, None) if selected.label == "footage" => {
-                    event.label == selected.label
-                        && event.start.div_euclid(300) == selected.start.div_euclid(300)
-                }
-                (None, None) => event.start == selected.start && event.label == selected.label,
-                _ => false,
+        if event.camera != selected.camera
+            || event.id != selected.id
+            || event.label != selected.label
+            || event.row != selected.row
+        {
+            continue;
+        }
+        // The first segment in a five-minute recording bucket may expire.
+        if selected.id.is_none() && selected.label == "footage" {
+            if event.start.div_euclid(300) == selected.start.div_euclid(300) {
+                return Some(position);
             }
-    })
+        } else if event.exact_start == selected.exact_start {
+            // A repeated imported ID can identify multiple detections. Use
+            // the end only to break otherwise identical ties. A unique row
+            // may grow, but never guess between multiple changed candidates.
+            if event.exact_end == selected.exact_end {
+                return Some(position);
+            }
+            ambiguous |= found.replace(position).is_some();
+        }
+    }
+    found.filter(|_| !ambiguous)
 }
 
 // Retention may trim the leading clips off a native motion run. Its
@@ -295,8 +342,11 @@ pub struct Review {
     refresh: Button,
     scanning: RefCell<Option<glib::JoinHandle<()>>>,
     deferred_decoder: Cell<bool>,
+    refresh_after_window: Cell<bool>,
     retry: RefCell<Option<(Filters, bool)>>,
     scan_gate: Arc<tokio::sync::Semaphore>,
+    import_gate: Arc<tokio::sync::Semaphore>,
+    native_unavailable: Cell<bool>,
     preview_gate: Arc<tokio::sync::Semaphore>,
     grid_filters: RefCell<Option<Filters>>,
     context: Cell<Option<usize>>,
@@ -526,8 +576,11 @@ impl Review {
             refresh,
             scanning: RefCell::new(None),
             deferred_decoder: Cell::new(false),
+            refresh_after_window: Cell::new(false),
             retry: RefCell::default(),
             scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            import_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            native_unavailable: Cell::new(false),
             preview_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             grid_filters: RefCell::new(None),
             context: Cell::new(None),
@@ -746,6 +799,15 @@ impl Review {
         }
     }
     fn load_library(&self, preserve: bool) {
+        // A committed Full event seek owns the reader. Reconcile only after
+        // its window replaces the old clip list. Repeated F5s coalesce.
+        if preserve
+            && self.clip_list.get() == ClipList::Opening
+            && self.event_bar.current().is_some()
+        {
+            self.refresh_after_window.set(true);
+            return;
+        }
         let (filters, keep) = Filters::request(self.retry.take(), preserve, || self.filters());
         self.scan(filters, keep);
     }
@@ -768,6 +830,14 @@ impl Review {
         if self.scanning.borrow().is_some() || !self.open.get() {
             return;
         }
+        // A speculative slider value has not issued a read yet. Discard it
+        // even when the ensuing scan fails and the old feed stays visible.
+        self.event_bar.cancel_seek();
+        if self.event_bar.current().is_some() {
+            if let Some(at) = self.motion_position() {
+                self.event_bar.position(at);
+            }
+        }
         self.retry.take();
         self.updating.set(true);
         self.which
@@ -780,7 +850,11 @@ impl Review {
         }
         self.hours.set_active(Some(filters.hour.unwrap_or(0)));
         self.updating.set(false);
-        let gate = self.scan_gate.clone();
+        let gate = if filters.native == Some(false) {
+            self.import_gate.clone()
+        } else {
+            self.scan_gate.clone()
+        };
         let weak = self.weak.clone();
         let cfg = self.cfg.clone();
         let footage = self.footage;
@@ -863,10 +937,15 @@ impl Review {
         };
         self.updating.set(true);
         self.source.remove_all();
+        // An explicit import skips the native disk. Keep its last status.
+        if filters.native != Some(false) || !scan.imported {
+            self.native_unavailable
+                .set(scan.native_unavailable || (scan.use_native && archive.is_none()));
+        }
         if scan.native || scan.use_native {
             self.source.append(
                 Some("native"),
-                if scan.native_unavailable || (scan.use_native && archive.is_none()) {
+                if self.native_unavailable.get() {
                     "Kestrel unavailable"
                 } else if self.footage {
                     "Kestrel"
@@ -1176,6 +1255,7 @@ impl Review {
         self.parked.take();
     }
     fn reset_playback(&self) {
+        self.refresh_after_window.set(false);
         self.deferred_decoder.set(false);
         self.reader.cancel();
         self.clip_list.set(ClipList::Unavailable);
@@ -1221,6 +1301,7 @@ impl Review {
             self.name.set_text("Opening recording…");
         }
         let event = a.events[n].clone();
+        let filter = self.filters().query();
         let mut matching_time = a.overview.seek.get(n).copied().flatten();
         if refresh && self.native_motion() {
             if let Some(at) = self.motion_position() {
@@ -1237,15 +1318,17 @@ impl Review {
             &self.cfg,
             std::time::Duration::from_secs(10),
             move |archive, _| {
-                Selection::read(
-                    archive,
-                    &cam,
-                    event,
-                    footage,
-                    native,
-                    refresh,
-                    matching_time,
-                )
+                let bounds = if refresh && native && !footage {
+                    // A native refresh is centered on the operator's current
+                    // position, even after manually leaving a filtered hour.
+                    matching_time.map(|at| at..i64::MAX)
+                } else if filter.hour.is_some() || filter.day.is_some() {
+                    let at = matching_time.unwrap_or(event.start);
+                    Some(filter.playback_range(at, glib::TimeZone::local())?)
+                } else {
+                    None
+                };
+                Selection::read(archive, &cam, event, footage, native, refresh, bounds)
             },
             move |result| {
                 if let Some(review) = weak.upgrade() {
@@ -1286,6 +1369,8 @@ impl Review {
                 self.refresh
                     .set_tooltip_text(Some("Refresh failed. Keeping previous playback."));
                 self.resume_pending_seek();
+            } else if self.filters().query().hour.is_some() {
+                self.blank("Recording unavailable for the selected hour");
             } else {
                 self.blank("Recording unavailable");
             }
@@ -1297,6 +1382,10 @@ impl Review {
             }
             self.blank(if refresh && self.native_motion() {
                 "Recording expired. Choose another result."
+            } else if self.filters().query().hour.is_some() {
+                "No recording for the selected hour"
+            } else if self.filters().query().day.is_some() {
+                "No recording for the selected date"
             } else {
                 "Recording unavailable"
             });
@@ -1691,28 +1780,36 @@ impl Review {
             move |archive, _| Selection::window(archive, &cam, event, at, backwards, advancing),
             move |result| {
                 let Some(review) = weak.upgrade() else { return };
-                let Some(Selection {
-                    event,
-                    clips,
-                    index,
-                    offset,
-                    file,
-                }) = result
-                else {
+                let refresh = review.refresh_after_window.take();
+                if let Some(selection) = result {
+                    review.install_window(selection);
+                } else {
                     review.blank("Event window unavailable. Refresh and try again.");
-                    return;
-                };
-                review.describe(&event, &clips);
-                let at = clips[index].start + offset;
-                review.scale.set_value(at - clips[0].start);
-                review.event_bar.position(at);
-                review.scale.set_sensitive(true);
-                review.play.set_sensitive(true);
-                review.clip_list.set(ClipList::Ready);
-                review.player.borrow_mut().clips = Arc::new(clips);
-                review.start_clip(index, offset, file);
+                }
+                if refresh {
+                    review.refresh();
+                }
             },
         );
+    }
+
+    fn install_window(&self, selection: Selection) {
+        let Selection {
+            event,
+            clips,
+            index,
+            offset,
+            file,
+        } = selection;
+        self.describe(&event, &clips);
+        let at = clips[index].start + offset;
+        self.scale.set_value(at - clips[0].start);
+        self.event_bar.position(at);
+        self.scale.set_sensitive(true);
+        self.play.set_sensitive(true);
+        self.clip_list.set(ClipList::Ready);
+        self.player.borrow_mut().clips = Arc::new(clips);
+        self.start_clip(index, offset, file);
     }
 
     fn scrub(&self, value: f64, backwards: bool) {
@@ -1985,6 +2082,26 @@ mod tests {
         second.end += 10;
         assert_eq!(refreshed_position(&events, &[0, 1], &second), Some(1));
         assert_eq!(refreshed_position(&events, &[0], &second), None);
+        let mut repeated = vec![second.clone(); 4];
+        repeated[0].exact_start = 200.;
+        repeated[0].start = 200;
+        repeated[1].exact_start = 100.5;
+        repeated[2].label = "car".into();
+        repeated[3].exact_end += 1.;
+        assert_eq!(
+            refreshed_position(&repeated, &[0, 1, 2, 3], &second),
+            Some(3)
+        );
+        repeated.push(second.clone());
+        assert_eq!(
+            refreshed_position(&repeated, &[0, 1, 2, 3, 4], &second),
+            Some(4)
+        );
+        repeated[4].exact_end += 5.;
+        assert_eq!(
+            refreshed_position(&repeated, &[0, 1, 2, 3, 4], &second),
+            None
+        );
     }
 
     #[test]
@@ -2046,7 +2163,10 @@ mod tests {
            CREATE TABLE motion_events(camera,start_time,end_time);
            INSERT INTO motion_events VALUES('gate',0,7200);",
         )?;
-        std::fs::write(temp.path().join("a.mp4"), b"fixture")?;
+        std::io::copy(
+            &mut frames::fixture()?,
+            &mut std::fs::File::create(temp.path().join("a.mp4"))?,
+        )?;
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         let copies = Copies::new(&window, temp.path().join("test.toml"));
         let review = Review::new(Rc::new(cfg), None, false, copies);
@@ -2065,15 +2185,55 @@ mod tests {
                 .scale
                 .emit_by_name::<bool>("change-value", &[&gtk::ScrollType::Jump, &when]);
         };
+        // The generated segment's last PTS is 1.96. Period verifies and
+        // installs the next window without resuming playback or rounding.
+        review.scrub(591.96, false);
+        db.execute(
+            "UPDATE recordings SET path='missing.mp4' WHERE start_time>=600",
+            [],
+        )?;
+        let previous = review.player.borrow().seek;
+        review.step_frame(false);
+        wait(&|| !review.frames.pending())?;
+        assert_eq!(review.player.borrow().seek, previous);
+        assert_eq!(review.event_bar.scale.value(), 591.96);
+        assert!(review.player.borrow().paused);
+        db.execute(
+            "UPDATE recordings SET path='a.mp4' WHERE start_time>=600",
+            [],
+        )?;
+        review.step_frame(false);
+        wait(&|| review.frames.cursor() == Some(0.))?;
+        assert!(review.player.borrow().paused);
+        assert_eq!(review.event_bar.scale.value(), 600.);
+        assert_eq!(review.player.borrow().seek, Some(0.));
+        review.shift_window(review.event_bar.current().unwrap(), 105., false, false);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
+        // Before debounce, F5 discards an uncommitted slider position.
+        review.scrub(105., false);
         seek(800.);
-        seek(3690.);
+        review.refresh();
+        assert_eq!(review.event_bar.scale.value(), 105.);
+        wait(&|| review.scanning.borrow().is_none() && review.clip_list.get() == ClipList::Ready)?;
+        ctx.block_on(glib::timeout_future(Duration::from_millis(150)));
+        assert_eq!(review.event_bar.scale.value(), 105.);
+        // Once the timer has issued the window read, let that seek finish
+        // before Refresh reconciles the newly committed position.
+        review.shift_window(review.event_bar.current().unwrap(), 3690., false, false);
+        review.refresh();
+        assert!(review.scanning.borrow().is_none());
+        wait(&|| review.scanning.borrow().is_none() && review.clip_list.get() == ClipList::Ready)?;
+        assert_eq!(review.event_bar.scale.value(), 3690.);
+        seek(800.);
+        seek(3680.);
         wait(&|| {
             let p = review.player.borrow();
             p.clips
                 .get(p.active)
-                .is_some_and(|clip| clip.start == 3690.)
+                .is_some_and(|clip| clip.start == 3680.)
         })?;
         assert!(review.player.borrow().paused);
+        review.jump(10.);
         review.refresh();
         wait(&|| review.scanning.borrow().is_none() && review.clip_list.get() == ClipList::Ready)?;
         assert_eq!(review.event_bar.scale.value(), 3690.);

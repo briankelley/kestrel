@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, SyncSender, TrySendError},
-        Arc, OnceLock,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -39,14 +39,14 @@ pub(super) struct Scan {
 struct Request {
     event: Event,
     reply: oneshot::Sender<Thumbnail>,
-    first: Arc<OnceLock<Thumbnail>>,
+    poster: Arc<Mutex<Option<Thumbnail>>>,
     slot: OwnedSemaphorePermit,
     deadline: Instant,
 }
 
 struct Delivery {
     reply: Receiver<Thumbnail>,
-    first: Arc<OnceLock<Thumbnail>>,
+    poster: Arc<Mutex<Option<Thumbnail>>>,
     deadline: Instant,
 }
 
@@ -56,8 +56,13 @@ impl Delivery {
             Ok(image) => Ok(image),
             Err(TryRecvError::Empty) if now < self.deadline => Err(TryRecvError::Empty),
             // The optional motion seek or decoder teardown may still be
-            // blocked. Use pixels already copied out of the first sample.
-            Err(_) => self.first.get().cloned().ok_or(TryRecvError::Closed),
+            // blocked. Use the best pixels already copied out of the decoder.
+            Err(_) => self
+                .poster
+                .lock()
+                .ok()
+                .and_then(|mut image| image.take())
+                .ok_or(TryRecvError::Closed),
         }
     }
 }
@@ -69,19 +74,19 @@ impl Request {
     fn reserve(event: &Event, gate: &Arc<Semaphore>) -> Option<(Self, Delivery)> {
         let slot = gate.clone().try_acquire_owned().ok()?;
         let (reply, result) = oneshot::channel();
-        let first = Arc::new(OnceLock::new());
+        let first = Arc::new(Mutex::new(None));
         let deadline = Instant::now() + Duration::from_secs(2);
         Some((
             Self {
                 event: event.clone(),
                 reply,
                 slot,
-                first: first.clone(),
+                poster: first.clone(),
                 deadline,
             },
             Delivery {
                 reply: result,
-                first,
+                poster: first,
                 deadline,
             },
         ))
@@ -180,7 +185,11 @@ impl Scan {
         let _ = std::thread::Builder::new()
             .name("archive".into())
             .spawn(move || {
-                let state = if cfg.store.is_none() {
+                let imported = cfg.archive_db.is_some() && cfg.recordings.is_some();
+                let state = if selected == Some(false) && imported {
+                    // Choosing Frigate must not touch an offline recording disk.
+                    Ok(cfg.store.is_some())
+                } else if cfg.store.is_none() {
                     Ok(false)
                 } else if footage {
                     cfg.has_recording_index()
@@ -191,7 +200,6 @@ impl Scan {
                 // never evidence that this store has no motion events.
                 let native_unavailable = state.is_err();
                 let native = state.unwrap_or(true);
-                let imported = cfg.archive_db.is_some() && cfg.recordings.is_some();
                 // A recorder jump explicitly asks for this machine's clips.
                 // A missing native mount must not silently switch the source.
                 let mut use_native =
@@ -284,8 +292,12 @@ impl Scan {
                                                 active,
                                                 |(file, burst)| {
                                                     decode_to_row(
-                                                        &file, cam, burst, active, deadline,
-                                                        &job.first,
+                                                        &file,
+                                                        cam,
+                                                        burst,
+                                                        active,
+                                                        deadline,
+                                                        &job.poster,
                                                     )
                                                 },
                                             )
@@ -324,7 +336,7 @@ fn decode_to_row(
     burst: Option<[u32; 2]>,
     active: impl Fn() -> bool,
     deadline: Instant,
-    first_frame: &OnceLock<Thumbnail>,
+    poster: &Mutex<Option<Thumbnail>>,
 ) -> Option<Thumbnail> {
     let working = || active() && Instant::now() < deadline;
     if !working() {
@@ -386,7 +398,7 @@ fn decode_to_row(
     let rgb = (|| {
         pipeline.set_state(gst::State::Paused).ok()?;
         let first = pixels(&preroll()?)?;
-        let _ = first_frame.set(first.clone());
+        *poster.lock().ok()? = Some(first.clone());
         let motion = burst.and_then(|times| motion_sample(&pipeline, times, seek));
         if !active() {
             return None;
@@ -399,6 +411,13 @@ fn decode_to_row(
                 .unwrap_or(first),
         )
     })();
+    // Teardown can outlive the row. Prefer the selected motion picture
+    // as soon as it is ready, retaining the first frame for a stalled seek.
+    if let Some(chosen) = rgb.as_ref().filter(|_| working()) {
+        if let Ok(mut image) = poster.lock() {
+            *image = Some(chosen.clone());
+        }
+    }
     let _ = pipeline.set_state(gst::State::Null);
     rgb
 }
@@ -753,7 +772,7 @@ mod tests {
         assert!(failed.native_unavailable && failed.use_native && failed.imported);
         assert!(failed.archive.is_none());
         let explicit = scan(&cfg, Some(false))?;
-        assert!(explicit.native_unavailable && !explicit.use_native);
+        assert!(explicit.native && !explicit.native_unavailable && !explicit.use_native);
         assert_eq!(explicit.archive.unwrap().events[0].label, "person");
         Ok(())
     }
@@ -812,7 +831,7 @@ mod tests {
         active: impl Fn() -> bool,
         deadline: Instant,
     ) -> Option<Thumbnail> {
-        decode_to_row(file, cam, burst, active, deadline, &OnceLock::new())
+        decode_to_row(file, cam, burst, active, deadline, &Mutex::new(None))
     }
 
     fn deadline() -> Instant {
@@ -842,7 +861,7 @@ mod tests {
             Some([80, 120]),
             || true,
             job.deadline,
-            &job.first,
+            &job.poster,
         );
         assert!(decoded.is_some());
         // Keep the sender and decoder slot occupied, as if teardown stalled.
@@ -1001,6 +1020,20 @@ mod tests {
                     cam.codec
                 );
             }
+            let pending = Mutex::new(None);
+            let _ = decode_to_row(
+                &file,
+                cam,
+                Some([1600, 1800]),
+                || true,
+                deadline(),
+                &pending,
+            );
+            // Read the fallback independently of the worker reply, as if
+            // the final transition to Null still held the worker.
+            let image = pending.into_inner().unwrap().unwrap();
+            let i = (HEIGHT / 2 * STRIDE + STRIDE / 2) as usize;
+            assert!(image.pixels[i] > 220 && image.pixels[i + 1] < 16);
             let (red, green) = center(Some([2200, 3200]));
             assert!(red < 16 && green > 220);
             assert!(decode(&file, cam, Some([1600, 1800]), || false, deadline()).is_none());

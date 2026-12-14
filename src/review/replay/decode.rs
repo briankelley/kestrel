@@ -7,7 +7,7 @@ use kestrel_wall::{changes::Sample, mp4, stream, zones};
 use std::{
     fs::File,
     os::fd::AsRawFd,
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -32,6 +32,8 @@ struct Batch {
     bytes: usize,
     previous: Vec<u8>,
     interval: Option<f64>,
+    cadence: Option<f64>,
+    variable: bool,
     changes: Sample,
     comparisons: u8,
     end: f64,
@@ -91,16 +93,38 @@ impl Batch {
         Ok(())
     }
 
+    fn reset_comparisons(&mut self) {
+        self.previous.clear();
+        self.changes = Sample::default();
+        self.comparisons = 0;
+        self.cadence = None;
+        self.variable = false;
+    }
+
     fn observe_time(&mut self, time: f64) {
-        // Use the same one-second allowance beyond the negotiated
-        // period as the recorder. A timestamp jump may have no GAP flag.
-        if self.samples.last().is_some_and(|(last, _)| {
-            time < *last || time - *last > self.interval.unwrap_or(2.) + 1. + 1e-9
-        }) {
-            self.previous.clear();
-            self.changes = Sample::default();
-            self.comparisons = 0;
+        // Mirror the recorder's drop-only sampler. The caps are a ceiling,
+        // so learn the source cadence before treating a long gap as a pause.
+        let Some(&(last, _)) = self.samples.last().filter(|_| !self.previous.is_empty()) else {
+            return;
+        };
+        let gap = time - last;
+        let tolerance = 1. + 1e-9;
+        if gap < 0. || gap > 30. + tolerance {
+            self.reset_comparisons();
+            return;
         }
+        let limit = self.interval.unwrap_or_default().max(2.) + tolerance;
+        let steady = self
+            .cadence
+            .is_some_and(|prior| (gap - prior).abs() <= tolerance);
+        let variable = gap > limit
+            && self.cadence.is_some_and(|prior| prior > limit)
+            && (self.variable || (!steady && self.comparisons < 2));
+        if gap > limit && !steady && !variable {
+            self.reset_comparisons();
+        }
+        self.variable = variable;
+        self.cadence = Some(gap.min(30.));
     }
 
     fn record(&mut self, branch: &str, pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Result<()> {
@@ -135,8 +159,7 @@ impl Batch {
                 // videorate can clear DISCONT. Neither branch has a queue,
                 // so earlier observations are complete before this reset.
                 if buf.flags().contains(gst::BufferFlags::DISCONT) {
-                    self.previous.clear();
-                    self.comparisons = 0;
+                    self.reset_comparisons();
                 }
                 self.end = time
                     + buf
@@ -201,29 +224,8 @@ pub(super) fn isolated<T: Send + 'static>(
     active: &dyn Fn() -> bool,
     run: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    ensure!(active(), "Replay cancelled");
     let slot = DECODERS.try_acquire().context("Replay decoders busy")?;
-    let (send, result) = mpsc::sync_channel(1);
-    let interest = Arc::new(());
-    let current = Arc::downgrade(&interest);
-    std::thread::Builder::new()
-        .name("replay-decoder".into())
-        .spawn(move || {
-            let value = run(&|| current.strong_count() > 0);
-            drop(slot);
-            let _ = send.send(value);
-        })?;
-    while active() {
-        match result.recv_timeout(Duration::from_millis(20)) {
-            Ok(value) => {
-                ensure!(active(), "Replay cancelled");
-                return value;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Replay interrupted"),
-            Err(mpsc::RecvTimeoutError::Timeout) => (),
-        }
-    }
-    bail!("Replay cancelled")
+    super::super::isolated("replay-decoder", slot, active, run)
 }
 
 pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> Result<Vec<Frame>> {
@@ -332,11 +334,12 @@ pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> R
 mod tests {
     use super::*;
     use kestrel_wall::zones::Settings;
-    use std::cell::Cell;
+    use std::{cell::Cell, sync::mpsc};
 
     #[test]
     fn timestamp_gaps_break_comparisons_but_allow_slow_video() {
         for (interval, next, reset) in [
+            (0.333, 3., false),
             (0.333, 5., true),
             (3., 5., false),
             (3., 5.1, true),
@@ -367,6 +370,27 @@ mod tests {
             }
         )
         .is_err());
+        // Both settings publications are stuck. They cannot consume either
+        // decoder or the next practice replay's archive worker.
+        let mut blocked = Vec::new();
+        for _ in 0..2 {
+            let (running, started) = mpsc::sync_channel(1);
+            let (release, wait) = mpsc::sync_channel(1);
+            assert!(
+                super::super::settings(&|| started.try_recv().is_err(), move |_| {
+                    running.send(())?;
+                    wait.recv_timeout(Duration::from_secs(5))?;
+                    Ok(())
+                })
+                .is_err()
+            );
+            blocked.push(release);
+        }
+        assert!(super::super::settings(&|| true, |_| Ok(())).is_err());
+        assert_eq!(isolated(&|| true, |_| Ok(18))?, 18);
+        for release in blocked {
+            release.send(())?;
+        }
         let mut stalled = Vec::new();
         for _ in 0..2 {
             let (running, started) = mpsc::sync_channel(1);
@@ -404,6 +428,10 @@ mod tests {
     }
 
     fn fixture(codec: &str, pattern: &str, count: u32, fps: u32) -> Result<File> {
+        fixture_rate(codec, pattern, count, fps, 1)
+    }
+
+    fn fixture_rate(codec: &str, pattern: &str, count: u32, fps: u32, period: u32) -> Result<File> {
         gst::init()?;
         let file = tempfile::tempfile_in("/dev/shm")?;
         let encoder = if codec == "h264" {
@@ -413,7 +441,7 @@ mod tests {
         };
         let pipeline = gst::parse_launch(&format!(
             "videotestsrc num-buffers={count} pattern={pattern} ! \
-             video/x-raw,width=320,height=240,framerate={fps}/1,pixel-aspect-ratio=4/3,format=I420 ! \
+             video/x-raw,width=320,height=240,framerate={fps}/{period},pixel-aspect-ratio=4/3,format=I420 ! \
              {encoder} tune=zerolatency speed-preset=ultrafast key-int-max=6 ! \
              {codec}parse ! mp4mux ! filesink name=fixture"
         ))?
@@ -463,6 +491,40 @@ mod tests {
                 .sample
                 .is_some_and(|s| s.score(&Settings::default()).triggered)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn slow_replay_learns_cadence_then_breaks_on_a_real_pause() -> Result<()> {
+        for seconds in [2, 5] {
+            let input = fixture_rate("h264", "ball", 5, 1, seconds)?;
+            let frames = analyze(&input, &camera("h264"), &|| true)?;
+            assert_eq!(frames.len(), 5);
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.offset, i as f64 * f64::from(seconds));
+                // Some negotiated caps retain their true slow rate and
+                // need no extra baseline. Both paths must establish a pair.
+                if i != 2 || seconds == 2 {
+                    assert_eq!(frame.sample.is_some(), i >= 2);
+                }
+            }
+        }
+        let mut batch = Batch {
+            interval: Some(1. / 3.),
+            ..Default::default()
+        };
+        for (at, expected) in [(0., 0), (5., 0), (10., 1), (15., 2)] {
+            batch.observe_time(at);
+            if !batch.previous.is_empty() {
+                batch.comparisons += 1;
+            }
+            batch.previous = vec![1];
+            batch.samples.push((at, None));
+            assert_eq!(batch.comparisons, expected);
+        }
+        batch.observe_time(24.);
+        assert!(batch.previous.is_empty());
+        assert_eq!(batch.comparisons, 0);
         Ok(())
     }
 

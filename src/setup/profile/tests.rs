@@ -364,3 +364,25 @@ fn a_restore_during_the_final_profile_sync_prevents_confirmation() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn first_open_requires_the_saved_name_inode_and_contents() -> Result<()> {
+    for replace in [true, false] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("new.toml");
+        let profile = Profile::read(&path)?;
+        assert!(profile.save(&[simple()], &Login::default())? == Saved::Done);
+        let (_, opened) = profile.confirmed_live(&path)?;
+        assert_eq!(opened.camera[0].name, "Driveway · 1");
+        if replace {
+            let other = root.path().join("other");
+            fs::copy(&path, &other)?;
+            fs::rename(other, &path)?;
+        } else {
+            let original = fs::read_to_string(&path)?;
+            fs::write(&path, original.replace("Driveway", "Elsewhere"))?;
+        }
+        assert!(profile.confirmed_live(&path).is_err());
+    }
+    Ok(())
+}
