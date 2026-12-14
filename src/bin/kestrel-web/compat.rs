@@ -104,7 +104,7 @@ pub fn convert(
         hardware_decode,
         hardware_encode,
         deadline,
-        active,
+        &active,
         |decode, encoder| {
             let file = transcode(
                 input,
@@ -113,6 +113,7 @@ pub fn convert(
                 decode,
                 encoder,
                 deadline,
+                &active,
             )
             .ok()?;
             let out = movie_seconds(&file)?;
@@ -151,6 +152,7 @@ fn transcode(
     hardware_decode: bool,
     encoder: &'static str,
     deadline: Instant,
+    active: impl Fn() -> bool,
 ) -> Result<File> {
     let decoder = if hardware_decode {
         format!("nv{codec}dec")
@@ -185,7 +187,7 @@ fn transcode(
     let sink = pipeline.by_name("output").context("Missing sink")?;
     sink.set_property("fd", output.as_raw_fd());
     limit_output(&sink, &pipeline)?;
-    play(&pipeline, deadline)?;
+    play(&pipeline, deadline, active)?;
     ensure!(
         (1..=MAX_OUTPUT as u64).contains(&output.metadata()?.len()),
         "Invalid output size"
@@ -239,17 +241,21 @@ fn limit_output(sink: &gst::Element, pipeline: &gst::Pipeline) -> Result<()> {
     Ok(())
 }
 
-fn play(pipeline: &gst::Pipeline, deadline: Instant) -> Result<()> {
+fn play(pipeline: &gst::Pipeline, deadline: Instant, active: impl Fn() -> bool) -> Result<()> {
     let bus = pipeline.bus().context("Missing bus")?;
     let result = (|| {
-        kestrel_wall::stream::play(pipeline)?;
+        kestrel_wall::stream::play_if(pipeline, || active() && Instant::now() < deadline)
+            .context("Conversion expired")??;
         loop {
+            ensure!(active(), "Conversion expired");
             let wait = deadline
                 .checked_duration_since(Instant::now())
-                .context("Conversion timed out")?;
-            let msg = bus
-                .timed_pop(gst::ClockTime::from_nseconds(wait.as_nanos() as u64))
-                .context("Conversion timed out")?;
+                .context("Conversion timed out")?
+                .min(Duration::from_millis(100));
+            let Some(msg) = bus.timed_pop(gst::ClockTime::from_nseconds(wait.as_nanos() as u64))
+            else {
+                continue;
+            };
             match msg.view() {
                 gst::MessageView::Error(_) => bail!("Cannot convert this clip"),
                 gst::MessageView::Eos(_) => return Ok(()),
@@ -285,7 +291,7 @@ mod tests {
             .by_name("output")
             .unwrap()
             .set_property("fd", movie.as_raw_fd());
-        play(&pipeline, Instant::now() + TIMEOUT)?;
+        play(&pipeline, Instant::now() + TIMEOUT, || true)?;
         Ok(movie)
     }
 
@@ -382,6 +388,7 @@ mod tests {
             false,
             SOFTWARE,
             Instant::now() + TIMEOUT,
+            || true,
         )?;
         check_output(&mut movie, true)?;
         let cam = Camera {
@@ -406,6 +413,27 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_conversion_stops_even_when_the_bus_is_silent() -> Result<()> {
+        gst::init()?;
+        let pipe = gst::parse_launch("appsrc ! fakesink")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        // Never supply a buffer or EOS. Suppress startup messages too, so
+        // cancellation depends on polling during the blocked conversion.
+        pipe.bus()
+            .unwrap()
+            .set_sync_handler(|_, _| gst::BusSyncReply::Drop);
+        let checks = std::cell::Cell::new(0);
+        let result = play(&pipe, Instant::now() + Duration::from_secs(3), || {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
+        });
+        assert_eq!(pipe.current_state(), gst::State::Null);
+        assert_eq!(result.unwrap_err().to_string(), "Conversion expired");
+        Ok(())
+    }
+
+    #[test]
     fn output_limit_and_timeout_stop_the_pipeline() -> Result<()> {
         gst::init()?;
         let output = anonymous_file()?;
@@ -417,14 +445,14 @@ mod tests {
         let sink = pipeline.by_name("output").unwrap();
         sink.set_property("fd", output.as_raw_fd());
         limit_output(&sink, &pipeline)?;
-        assert!(play(&pipeline, Instant::now() + TIMEOUT).is_err());
+        assert!(play(&pipeline, Instant::now() + TIMEOUT, || true).is_err());
         assert_eq!(pipeline.current_state(), gst::State::Null);
         assert_eq!(output.metadata()?.len(), MAX_OUTPUT as u64);
 
         let live = gst::parse_launch("videotestsrc is-live=true ! fakesink")?
             .downcast::<gst::Pipeline>()
             .unwrap();
-        assert!(play(&live, Instant::now() + Duration::from_millis(20)).is_err());
+        assert!(play(&live, Instant::now() + Duration::from_millis(20), || true).is_err());
         assert_eq!(live.current_state(), gst::State::Null);
         Ok(())
     }
