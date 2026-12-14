@@ -8,7 +8,7 @@ use crate::{
 };
 use gtk::{gdk, prelude::*, Button, Label, ResponseType, Window};
 use kestrel_wall::inventory::isapi::controls::{
-    Draft, Field, Limits, Page, Readback, Section, Target, BUSY,
+    Draft, Field, Limits, Page, Readback, Section, Target, BUSY, MISSING_LOGIN,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -300,6 +300,13 @@ impl Panel {
                             .is_ok_and(|t| t.offer_legacy_http(message))
                         {
                             panel.offer_http();
+                        } else if panel
+                            .target
+                            .borrow()
+                            .as_ref()
+                            .is_ok_and(|t| !t.legacy_http())
+                        {
+                            panel.form.add(&copy("Check the camera’s HTTPS service and trust its certificate on this desktop before reloading.", "zone-copy"));
                         }
                         panel.form.show_all();
                         panel.message(
@@ -395,6 +402,21 @@ impl Panel {
         }
     }
 
+    // The streaming thread can invalidate the painted geometry between
+    // timer ticks. Never start or commit a gesture against a stale overlay.
+    fn grid_ready(&self) -> bool {
+        if self.busy.get() {
+            self.mask.cancel_drag();
+            return false;
+        }
+        let aspect = self.feed.try_borrow_mut().ok().and_then(|mut feed| {
+            let feed = feed.as_mut()?;
+            feed.check();
+            feed.editing_aspect()
+        });
+        self.mask.accept_preview(aspect)
+    }
+
     fn tick(&self) {
         let mut feed = self.feed.borrow_mut();
         let Some(feed) = feed.as_mut() else { return };
@@ -431,16 +453,11 @@ impl Panel {
             ));
         }
         if self.section.get() == Section::Motion {
-            if self.mask.grid.borrow().is_some() {
+            if let Some(grid) = page.reported_grid() {
                 self.form
                     .add(&gtk::Separator::new(gtk::Orientation::Horizontal));
                 self.form.add(&self.mask.tools);
-            } else if let Some(grid) = page.reported_grid() {
-                self.form.add(&copy(
-                    "Reported grid · read only. Green cells are watched.",
-                    "dim",
-                ));
-                self.form.add(&mask::reported(grid));
+                self.form.add(&self.mask.reported(grid));
             } else {
                 self.form.add(&copy(
                     "This camera did not report a supported motion grid.",
@@ -739,6 +756,8 @@ impl Panel {
                             .is_ok_and(Target::legacy_http);
                         let codec = codec && panel.encoding.get() == Encoding::Restart;
                         let text = match (readback.status, codec) {
+                            (Readback::Unconfirmed, true) => "The camera may have changed. Check the refreshed encoding and Camera setup before restarting the viewer and recorder.",
+                            (Readback::Unconfirmed, false) => "The save is unconfirmed. The camera may have changed. Check these refreshed settings before trying again.",
                             (Readback::Mismatch, _) => "The requested values did not match. Check the reported settings.",
                             (Readback::Verified | Readback::Adjusted, true) if legacy => "HTTP reported the new encoding. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Verified, false) if legacy => "HTTP readback matches. Camera identity is unverified.",
@@ -795,7 +814,7 @@ impl Panel {
 pub(crate) fn request(parent: &Window, config_path: &Path, cfg: &Rc<Config>, index: usize) {
     let path = config_path.to_owned();
     ask_login(parent, cfg.clone(), index, move |window, cfg, i| {
-        show_confirmed(window, &path, cfg, i);
+        open_editor(window, cfg, i, Target::for_settings(&path, cfg, i));
     });
 }
 
@@ -812,6 +831,19 @@ fn ask_login(
     else {
         return;
     };
+    if cfg.username.is_empty() || cfg.password.is_empty() {
+        let dialog = gtk::MessageDialog::new(
+            Some(parent),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Info,
+            gtk::ButtonsType::Close,
+            MISSING_LOGIN,
+        );
+        dialog.set_title("Kestrel · Camera login needed");
+        dialog.connect_response(|dialog, _| dialog.close());
+        dialog.show_all();
+        return;
+    }
     // Bind the approval to the immutable profile and camera that supplied
     // the visible HTTPS origin. Reopening controls asks again.
     Panel::question(
@@ -827,6 +859,10 @@ fn ask_login(
 
 // The Devices card already obtained consent in its inline confirmation.
 pub(super) fn show_confirmed(parent: &Window, config_path: &Path, cfg: &Config, index: usize) {
+    open_editor(parent, cfg, index, Target::new(config_path, cfg, index));
+}
+
+fn open_editor(parent: &Window, cfg: &Config, index: usize, target: Result<Target, &'static str>) {
     let Some(camera) = cfg.camera.get(index) else {
         return;
     };
@@ -935,7 +971,7 @@ pub(super) fn show_confirmed(parent: &Window, config_path: &Path, cfg: &Config, 
     window.add(&body);
     let panel = Rc::new(Panel {
         window: window.downgrade(),
-        target: RefCell::new(Target::new(config_path, cfg, index)),
+        target: RefCell::new(target),
         legacy,
         config: cfg.clone(),
         index,
@@ -1064,6 +1100,23 @@ mod tests {
         let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
         cfg.camera[0].url = "rtsp://192.168.1.2:8554/Streaming/Channels/101?token=hidden".into();
         cfg.camera[1].url = "rtsp://192.168.1.3/unrecognized".into();
+        cfg.username.clear();
+        cfg.password.clear();
+        ask_login(&parent, Rc::new(cfg.clone()), 0, |_, _, _| {
+            panic!("Missing login authorized")
+        });
+        let notice = Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::MessageDialog>().ok())
+            .find(|d| d.is_mapped() && d.transient_for().as_ref() == Some(&parent))
+            .unwrap();
+        assert!(notice.widget_for_response(ResponseType::Accept).is_none());
+        notice.response(ResponseType::Close);
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
+        cfg.username = "viewer".into();
+        cfg.password = "fixture".into();
         let cfg = Rc::new(cfg);
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;

@@ -260,6 +260,10 @@ impl Wall {
         if !self.arranging() {
             return;
         }
+        if apply {
+            self.edited
+                .update(|e| super::preferences::WallEdits { order: true, ..e });
+        }
         self.arrange.order.borrow_mut().finish(apply);
         self.arrange.bar.hide();
         for tile in &*self.tiles.borrow() {

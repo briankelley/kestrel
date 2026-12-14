@@ -42,12 +42,21 @@ struct StorageCache {
     detached: AtomicBool,
     paused: AtomicBool,
     buffer_low: AtomicUsize,
+    #[cfg(test)]
+    available: Option<u64>,
 }
 
 impl StorageCache {
+    fn available_space(&self, root: &Path) -> Result<u64> {
+        #[cfg(test)]
+        if let Some(bytes) = self.available {
+            return Ok(bytes);
+        }
+        fs2::available_space(root).context("Cannot read recording disk free space")
+    }
+
     fn check(&self, root: &Path, used_bytes: u64, budget_bytes: u64) -> Result<Storage> {
-        let available_bytes =
-            fs2::available_space(root).context("Cannot read recording disk free space")?;
+        let available_bytes = self.available_space(root)?;
         let sample = Storage {
             used_bytes,
             budget_bytes,
@@ -446,10 +455,41 @@ impl Closed {
         stamp: Option<Duration>,
         frame_ns: u64,
     ) -> Result<Self> {
-        let stage = continuous::Stage::open(store, camera, path)?;
-        let movie = stage
-            .duration()
-            .context("Cannot read a closed recording fragment. Check storage.")?;
+        let inspected = continuous::Stage::open(store, camera, path).and_then(|stage| {
+            let movie = stage.duration()?;
+            Ok((stage, movie))
+        });
+        Self::from_read(store, camera, fragment, stamp, frame_ns, inspected)
+    }
+
+    fn from_read(
+        store: &Store,
+        camera: &str,
+        fragment: Fragment,
+        stamp: Option<Duration>,
+        frame_ns: u64,
+        inspected: Result<(continuous::Stage, Option<Duration>)>,
+    ) -> Result<Self> {
+        let (stage, movie) = match inspected {
+            Ok(pair) => pair,
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::UnexpectedEof
+                    ) || e.raw_os_error() == Some(nix::libc::EIO)
+                }) =>
+            {
+                // A read failure is not an absent duration. Preserve the
+                // original without guessing its timing. Drain this camera
+                // only if the shared directory and writer lock still match.
+                // Receipt, sync and catalog failures remain fatal.
+                store.check_directory()?;
+                eprintln!("{camera}: cannot read a closed continuous fragment ({error}). Preserving the unindexed file. Check the recording disk.");
+                return Ok(Self { receipt: None });
+            }
+            Err(error) => return Err(error),
+        };
         let receipt = if let Some((_, wall, length)) = fragment.span(stamp, movie, frame_ns) {
             Some(Box::new(continuous::handoff::Receipt::persist(
                 stage,
@@ -693,14 +733,16 @@ impl Publisher {
         // Keep the same authenticated listener through recovery and normal
         // operation. No camera can start until recovery and accounting finish.
         if !stop.load(Ordering::Relaxed) {
-            budget.reserved_bytes = events::replay(&db, &store, || {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(false);
-                }
-                store.verify_catalog(&cfg, &db)?;
-                control.tick(&db, &store, &cfg);
-                Ok(true)
-            })?;
+            budget.reserved_bytes = events::replay(
+                &db,
+                &store,
+                || stop.load(Ordering::Relaxed),
+                || {
+                    store.verify_catalog(&cfg, &db)?;
+                    control.tick(&db, &store, &cfg);
+                    Ok(())
+                },
+            )?;
             // Never compete with journal recovery for index build space.
             if !stop.load(Ordering::Relaxed) {
                 super::store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
@@ -1361,6 +1403,8 @@ mod tests {
                     .verified_clip_at(camera, 5.5, || true)?
                     .context("Restored hold cannot play")?;
                 assert_eq!(reader.open_clip(&clip)?.metadata()?.len(), 5);
+                assert!(reader.verified_clip_at(camera, 6.5, || true)?.is_none());
+                assert!(reader.verified_clip_at(camera, 7.5, || true)?.is_none());
             }
             for (n, file, retired, original) in &clips {
                 match n {
@@ -1397,6 +1441,36 @@ mod tests {
                 2
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn enrolled_continuous_playback_rechecks_the_seal_and_journal() -> Result<()> {
+        use kestrel_wall::model::Archive;
+        use std::fs;
+        let (_temp, cfg, store, db) = accounting_store()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let stage = store.media.join("continuous-gate-1-00000001.part");
+        fs::write(&stage, b"video")?;
+        continuous::Stage::open(&store, "gate", &stage)?.publish(&db, &store, 8., 9.)?;
+        let file = stage.with_extension("mp4");
+        let time = file.metadata()?.modified()?;
+        let reader = Archive::motion_reader(&cfg)?;
+        let lookup = || reader.verified_clip_at(&cfg.camera[0], 8.5, || true);
+        let clip = lookup()?.context("Original continuous clip unavailable")?;
+        for data in [b"other", b"video"] {
+            fs::write(&file, data)?;
+            File::open(&file)?.set_modified(time)?;
+            assert_eq!(lookup()?.is_some(), data == b"video");
+            assert_eq!(reader.open_clip(&clip).is_ok(), data == b"video");
+        }
+        db.execute("UPDATE kestrel_continuous_clips SET modified='invalid'", [])?;
+        assert!(reader.open_clip(&clip).is_err());
+        assert!(lookup()?.is_none());
+        db.execute("DELETE FROM kestrel_continuous_clips", [])?;
+        assert!(reader.open_clip(&clip).is_err());
+        // A new lookup of an unenrolled legacy recording still works.
+        assert!(lookup()?.is_some());
         Ok(())
     }
 
@@ -1445,33 +1519,43 @@ mod tests {
 
     #[test]
     fn suppressed_pin_keeps_publication_pending_until_recovery() -> Result<()> {
-        let (_temp, cfg, store, db) = accounting_store()?;
-        super::super::desk::tables(&db)?;
-        db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(1,'gate','Foo',5,8,1);
-            CREATE TEMP TRIGGER skip_pin BEFORE INSERT ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END")?;
-        assert!(insert(&mut Budget::default(), &db, &cfg, &store, 6).is_err());
-        let path = store.media.join("continuous-gate-1-00000001.part");
-        std::fs::write(&path, b"video")?;
-        assert!(continuous::Stage::open(&store, "gate", &path)?
-            .publish(&db, &store, 5., 7.)
-            .is_err());
-        let count = || -> Result<(usize, usize)> {
-            Ok(db.query_row(
-                "SELECT (SELECT COUNT(*) FROM recordings WHERE camera='gate'),
+        for trigger in [
+            "BEFORE INSERT ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER INSERT ON kestrel_protected BEGIN
+                DELETE FROM kestrel_protected WHERE bookmark_id=NEW.bookmark_id;
+                UPDATE kestrel_bookmarks SET protected=0 WHERE id=NEW.bookmark_id;
+             END",
+        ] {
+            let (_temp, cfg, store, db) = accounting_store()?;
+            super::super::desk::tables(&db)?;
+            db.execute_batch(&format!(
+                "INSERT INTO kestrel_bookmarks VALUES(1,'gate','Foo',5,8,1);
+            CREATE TEMP TRIGGER skip_pin {trigger}"
+            ))?;
+            assert!(insert(&mut Budget::default(), &db, &cfg, &store, 6).is_err());
+            let path = store.media.join("continuous-gate-1-00000001.part");
+            std::fs::write(&path, b"video")?;
+            assert!(continuous::Stage::open(&store, "gate", &path)?
+                .publish(&db, &store, 5., 7.)
+                .is_err());
+            let count = || -> Result<(usize, usize)> {
+                Ok(db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM recordings WHERE camera='gate'),
                 (SELECT COUNT(*) FROM kestrel_protected)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        };
-        assert_eq!(count()?, (0, 0));
-        db.execute_batch("DROP TRIGGER skip_pin")?;
-        events::prepare(&db, &cfg, &store, 100)?;
-        assert_eq!(count()?, (2, 2));
-        assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"video");
-        assert_eq!(
-            std::fs::read(store.media.join("motion-segment-6.mp4"))?,
-            vec![1; 6]
-        );
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            };
+            assert_eq!(count()?, (0, 0));
+            db.execute_batch("DROP TRIGGER skip_pin")?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            assert_eq!(count()?, (2, 2));
+            assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"video");
+            assert_eq!(
+                std::fs::read(store.media.join("motion-segment-6.mp4"))?,
+                vec![1; 6]
+            );
+        }
         Ok(())
     }
 
@@ -1633,33 +1717,38 @@ mod tests {
         )?);
         let mut control = super::super::desk::Control::new(&db, &cfg);
         let mut turns = 0;
-        events::replay(&db, &store, || {
-            turns += 1;
-            if turns == 2 {
-                // Deliver a real authenticated request after the first page
-                // and before the last, while the recording is still pinned.
-                assert!(file.exists());
-                let client = cfg.clone();
-                let reply = thread::spawn(move || {
-                    change(
-                        &client,
-                        &Action::Protect {
-                            id: 1,
-                            generation,
-                            protect: false,
-                        },
-                    )
-                });
-                let until = Instant::now() + Duration::from_secs(3);
-                while !reply.is_finished() {
-                    assert!(Instant::now() < until);
-                    control.tick(&db, &store, &cfg);
-                    thread::sleep(Duration::from_millis(1));
+        events::replay(
+            &db,
+            &store,
+            || false,
+            || {
+                turns += 1;
+                if turns == 2 {
+                    // Deliver a real authenticated request after the first page
+                    // and before the last, while the recording is still pinned.
+                    assert!(file.exists());
+                    let client = cfg.clone();
+                    let reply = thread::spawn(move || {
+                        change(
+                            &client,
+                            &Action::Protect {
+                                id: 1,
+                                generation,
+                                protect: false,
+                            },
+                        )
+                    });
+                    let until = Instant::now() + Duration::from_secs(3);
+                    while !reply.is_finished() {
+                        assert!(Instant::now() < until);
+                        control.tick(&db, &store, &cfg);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(reply.join().unwrap()?, Answer::Saved);
                 }
-                assert_eq!(reply.join().unwrap()?, Answer::Saved);
-            }
-            Ok(true)
-        })?;
+                Ok(())
+            },
+        )?;
         assert!(turns >= 6);
         assert!(!file.exists());
         assert_eq!(
@@ -1801,7 +1890,7 @@ mod tests {
         let pages: u64 = db.query_one("PRAGMA page_count", [], |r| r.get(0))?;
         db.execute_batch(&format!("PRAGMA max_page_count={}", pages + 2))?;
         events::prepare_index(&db, &cfg, &store)?;
-        events::replay(&db, &store, || Ok(true))?;
+        events::replay(&db, &store, || false, || Ok(()))?;
         super::super::store::prepare_camera_time(&db, u64::MAX)?;
         let installed = || {
             db.query_one(
@@ -2326,7 +2415,10 @@ mod tests {
             pending,
             worker,
             failures: Arc::default(),
-            storage: Arc::default(),
+            storage: Arc::new(StorageCache {
+                available: Some(RESERVE),
+                ..Default::default()
+            }),
             clips: Arc::default(),
             maintenance: Arc::default(),
         };
@@ -2666,6 +2758,61 @@ mod tests {
             (1., 9.)
         );
         assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"queued");
+        Ok(())
+    }
+
+    #[test]
+    fn closed_fragment_read_failure_is_local_for_live_and_deferred_inputs() -> Result<()> {
+        use continuous::handoff::{Deferred, Handoffs};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp, _cfg, store, db) = accounting_store()?;
+        let part = store.media.join("continuous-b-1-00000000.part");
+        std::fs::write(&part, b"unreadable")?;
+        let fragment = || Fragment {
+            timing: Some((Duration::ZERO, 10.)),
+            opened: Instant::now(),
+        };
+        let stamp = Some(Duration::from_secs(1));
+        let failed_read = || {
+            Closed::from_read(
+                &store,
+                "b",
+                fragment(),
+                stamp,
+                0,
+                Err(std::io::Error::from_raw_os_error(nix::libc::EIO).into()),
+            )
+        };
+        let mut budget = Budget::default();
+        let closed = failed_read()?;
+        assert_eq!(
+            closed.finalize("b", &db, &store, &mut budget)?,
+            Finalized::Untimed
+        );
+        if !nix::unistd::Uid::effective().is_root() {
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o200))?;
+            let closed = Closed::prepare(&store, "b", &part, fragment(), stamp, 0);
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
+            assert!(closed?.receipt.is_none());
+        }
+
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        let mut deferred = Deferred::new(Arc::new(Handoffs::default()), Some(failed_read()?));
+        assert!(!deferred.flush(&output, "b")?);
+        assert!(deferred.flush(&output, "b")?);
+        assert!(jobs.try_recv().is_err());
+        release.send(())?;
+        output.finish()?;
+        index_continuous(&db, &store, &mut budget, 12)?;
+        continuous::recover(&db, &store)?;
+        assert_eq!(indexed_bytes(&db)?, 62);
+        assert_eq!(std::fs::read(&part)?, b"unreadable");
+        assert!(!part.with_extension("mp4").exists());
+
+        std::fs::rename(&store.root, temp.path().join("detached"))?;
+        assert!(failed_read().is_err());
         Ok(())
     }
 

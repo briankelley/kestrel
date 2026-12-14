@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_SAMPLES: usize = 32_768;
+pub(super) const MAX_SAMPLES: usize = 32_768;
 
 // Bound even a GStreamer state change blocked indefinitely on disk.
 // Repeating a step on the same stuck inode cannot consume a second slot.
@@ -26,19 +26,22 @@ impl Drop for Permit {
 }
 
 pub(super) fn read(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
-    index(file, active, demux)
+    index(file, active, None)
 }
 
-fn index(
-    file: &File,
-    active: &dyn Fn() -> bool,
-    run: impl FnOnce(&File, &dyn Fn() -> bool) -> Result<Vec<f64>> + Send + 'static,
-) -> Result<Vec<f64>> {
+// For a still we need a small region around one point, even in a long
+// import. Demux from the preceding keyframe to retain original PTS values.
+pub(super) fn around(file: &File, offset: f64, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
+    let target = gst::ClockTime::try_from_seconds_f64(offset)?;
+    index(file, active, Some(target.nseconds()))
+}
+
+fn index(file: &File, active: &dyn Fn() -> bool, target: Option<u64>) -> Result<Vec<f64>> {
     let started = Instant::now();
     ensure!(active(), "Cancelled");
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && (1..=512 << 20).contains(&meta.len()),
+        meta.is_file() && meta.len() > 0 && (target.is_some() || meta.len() <= 512 << 20),
         "Invalid segment"
     );
     let key = (meta.dev(), meta.ino());
@@ -55,16 +58,19 @@ fn index(
         "frame-index",
         slot,
         &|| active() && started.elapsed() < Duration::from_secs(3),
-        move |active| run(&file, active),
+        move |active| {
+            super::worker::lookup(&file, target, &|| {
+                active() && started.elapsed() < Duration::from_millis(2900)
+            })
+        },
     )
 }
 
-fn demux(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
+pub(super) fn demux(file: &File, target: Option<u64>) -> Result<Vec<u64>> {
     let started = Instant::now();
-    ensure!(active(), "Cancelled");
     let pipeline = gst::parse_launch(
         "filesrc name=input ! qtdemux name=m m.video_0 ! \
-         fakesink name=packets enable-last-sample=false sync=false async=false",
+         fakesink name=packets enable-last-sample=false sync=false",
     )?
     .downcast::<gst::Pipeline>()
     .ok()
@@ -74,29 +80,54 @@ fn demux(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
         .context("Missing source")?
         .set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
     let bus = pipeline.bus().context("Missing bus")?;
-    let times = Arc::new(Mutex::new(Vec::new()));
-    let output = times.clone();
-    pipeline
-        .by_name("packets")
-        .and_then(|s| s.static_pad("sink"))
-        .context("Missing sink")?
-        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-            if let Some(time) = presentation_time(pad, info) {
-                if let Ok(mut stamps) = output.lock() {
-                    if stamps.len() <= MAX_SAMPLES {
-                        stamps.push(time);
+    let result = (|| {
+        if target.is_some() {
+            pipeline.set_state(gst::State::Paused)?;
+            let ready = bus.timed_pop_filtered(
+                gst::ClockTime::from_seconds(2),
+                &[gst::MessageType::Error, gst::MessageType::AsyncDone],
+            );
+            ensure!(
+                ready.is_some_and(|m| m.type_() == gst::MessageType::AsyncDone),
+                "Cannot preroll recording"
+            );
+        }
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let output = times.clone();
+        pipeline
+            .by_name("packets")
+            .and_then(|s| s.static_pad("sink"))
+            .context("Missing sink")?
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                if let Some(time) = presentation_time(pad, info) {
+                    if let Ok(mut stamps) = output.lock() {
+                        if stamps.len() <= MAX_SAMPLES {
+                            stamps.push(time);
+                        }
                     }
                 }
-            }
-            gst::PadProbeReturn::Ok
-        })
-        .context("Cannot observe video timestamps")?;
-    let stamps = || {
-        times
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Cannot index video"))
-    };
-    let result: Result<()> = (|| {
+                gst::PadProbeReturn::Ok
+            })
+            .context("Cannot observe video timestamps")?;
+        let stamps = || {
+            times
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Cannot index video"))
+        };
+        if let Some(ns) = target {
+            let end = ns
+                .checked_add(500_000_000)
+                .filter(|&n| n < u64::MAX)
+                .context("Invalid seek")?;
+            pipeline.seek(
+                1.,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
+                gst::SeekType::Set,
+                gst::ClockTime::from_nseconds(ns.saturating_sub(500_000_000)),
+                gst::SeekType::Set,
+                gst::ClockTime::from_nseconds(end),
+            )?;
+        }
         pipeline.set_state(gst::State::Playing)?;
         loop {
             let message = bus.timed_pop_filtered(
@@ -104,7 +135,7 @@ fn demux(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
                 &[gst::MessageType::Error, gst::MessageType::Eos],
             );
             ensure!(
-                active() && started.elapsed() < Duration::from_secs(3),
+                started.elapsed() < Duration::from_secs(3),
                 "Frame lookup interrupted"
             );
             ensure!(stamps()?.len() <= MAX_SAMPLES, "Too many samples");
@@ -116,17 +147,15 @@ fn demux(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
                 break;
             }
         }
-        Ok(())
+        let mut stamps = std::mem::take(&mut *stamps()?);
+        // A B frame can arrive after a reference frame with a later PTS.
+        stamps.sort_unstable();
+        stamps.dedup();
+        ensure!(!stamps.is_empty(), "Missing presentation times");
+        Ok(stamps)
     })();
-    let stopped = pipeline.set_state(gst::State::Null);
-    result?;
-    stopped?;
-    let mut stamps = std::mem::take(&mut *stamps()?);
-    // A B frame can arrive after a reference frame with a later PTS.
-    stamps.sort_unstable();
-    stamps.dedup();
-    ensure!(!stamps.is_empty(), "Missing presentation times");
-    Ok(stamps.into_iter().map(|ns| ns as f64 / 1e9).collect())
+    pipeline.set_state(gst::State::Null)?;
+    result
 }
 
 fn presentation_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<u64> {
@@ -175,6 +204,72 @@ pub(in crate::review) fn fixture() -> Result<File> {
 mod tests {
     use super::*;
     #[test]
+    fn stalled_demux_teardown_cannot_exhaust_private_readers() -> Result<()> {
+        // Own the entire pool without blocking unrelated parallel tests.
+        const ISOLATED: &str = "KESTREL_TEST_INDEX_POOL";
+        if std::env::var_os(ISOLATED).is_none() {
+            let done = std::process::Command::new("/proc/self/exe")
+                .env_clear()
+                .env(ISOLATED, "1")
+                .arg("stalled_demux_teardown_cannot_exhaust_private_readers")
+                .output()?;
+            ensure!(
+                done.status.success(),
+                "{}",
+                String::from_utf8_lossy(&done.stdout)
+            );
+            return Ok(());
+        }
+        let healthy = fixture()?;
+        let files = (0..4).map(|_| fixture()).collect::<Result<Vec<_>>>()?;
+        let mut tasks = Vec::new();
+        let started = Instant::now();
+        for file in &files {
+            let input = file.try_clone()?;
+            tasks.push(std::thread::spawn(move || {
+                index(&input, &|| true, Some(u64::MAX))
+            }));
+        }
+        for file in &files {
+            // The helper holds an independent lock only once its streaming
+            // thread is wedged. Its eventual release proves process exit.
+            loop {
+                match file.try_lock() {
+                    Err(std::fs::TryLockError::WouldBlock) => break,
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+                    Ok(()) => file.unlock()?,
+                }
+                ensure!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "Stall not reached"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                read(file, &|| true).unwrap_err().to_string(),
+                "Frame lookup busy"
+            );
+        }
+        assert_eq!(
+            read(&healthy, &|| true).unwrap_err().to_string(),
+            "Frame lookup busy"
+        );
+        for task in tasks {
+            assert!(task.join().unwrap().is_err());
+        }
+        assert!(INDEXING.lock().unwrap().is_empty());
+        for file in &files {
+            file.try_lock()?;
+            file.unlock()?;
+        }
+        assert_eq!(read(&healthy, &|| true)?.len(), 50);
+        assert_eq!(
+            super::super::covering_frame(&healthy, 1.025, &|| true),
+            Some(1.)
+        );
+        Ok(())
+    }
+    #[test]
     fn orders_reordered_frames_in_the_playback_clock() -> Result<()> {
         let file = fixture()?;
         assert!(read(&file, &|| false).is_err());
@@ -185,57 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn stalled_demux_teardown_cannot_exhaust_private_readers_with_repeated_steps() -> Result<()> {
-        use std::sync::mpsc;
-        let healthy = fixture()?;
-        let mut blocked = Vec::new();
-        for _ in 0..2 {
-            let file = fixture()?;
-            let (running, started) = mpsc::sync_channel(1);
-            let (release, wait) = mpsc::sync_channel(1);
-            let (stopped, done) = mpsc::sync_channel(1);
-            let active = || started.try_recv().is_err();
-            let result = index(&file, &active, move |file, active| {
-                // Hold a streaming thread in a pad probe while NULL waits.
-                let pipeline =
-                    gst::parse_launch("filesrc name=src ! fakesink name=out sync=false")?
-                        .downcast::<gst::Pipeline>()
-                        .unwrap();
-                pipeline
-                    .by_name("src")
-                    .unwrap()
-                    .set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
-                let (signal, entered) = mpsc::sync_channel(1);
-                let wait = Mutex::new(wait);
-                pipeline
-                    .by_name("out")
-                    .unwrap()
-                    .static_pad("sink")
-                    .unwrap()
-                    .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                        let _ = signal.send(());
-                        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
-                        gst::PadProbeReturn::Remove
-                    })
-                    .context("No blocking probe")?;
-                pipeline.set_state(gst::State::Playing)?;
-                entered.recv_timeout(Duration::from_secs(2))?;
-                running.send(())?;
-                pipeline.set_state(gst::State::Null)?;
-                stopped.send(active())?;
-                Ok(vec![])
-            });
-            assert!(result.is_err());
+    fn targeted_lookup_preserves_reordered_pts() -> Result<()> {
+        let file = fixture()?;
+        for i in [0, 5, 24, 25, 41, 49] {
+            let original = i as f64 / 25.;
+            let at = original + 0.025;
             assert_eq!(
-                read(&file, &|| true).unwrap_err().to_string(),
-                "Frame lookup busy"
+                super::super::covering_frame(&file, at, &|| true),
+                Some(original)
             );
-            blocked.push((release, done));
-        }
-        assert_eq!(read(&healthy, &|| true)?.len(), 50);
-        for (release, done) in blocked {
-            release.send(())?;
-            assert!(!done.recv_timeout(Duration::from_secs(2))?);
         }
         Ok(())
     }

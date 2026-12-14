@@ -105,16 +105,15 @@ impl Still {
         let digest = format!("{:x}", Sha256::digest(jpeg));
         stage.seal_media("frame.jpg", &out, jpeg.len() as u64, &digest, control)?;
         control.copied.store(jpeg.len() as u64, Ordering::Relaxed);
-        let mut index = stage.create("index.txt")?;
+        let mut index = super::IndexFile::new(stage)?;
         if reserve != 0 {
-            control.space(&index, 0, 1, reserve)?;
+            control.space(&index.file, 0, 1, reserve)?;
         }
         writeln!(index,
             "Kestrel still image\nCamera ID  {camera}\nAll times in UTC\n\nframe.jpg\nTime  {}\nRecording start  {}\nBytes  {}\nSHA-256  {digest}",
             timestamp(start + offset)?, utc(start)?, jpeg.len(),
         ).map_err(|_| WRITE)?;
-        index.sync_all().map_err(|_| WRITE)?;
-        stage.seal("index.txt", &index)
+        index.finish(stage, control)
     }
 
     fn sample(self, input: &File, control: &Control) -> Result<gst::Sample> {

@@ -22,7 +22,7 @@ Green cells mark the area the camera watches. Wait for the live preview, choose 
 
 A preview requires an available stream connection. If the camera refuses another connection, close an unused viewer and choose **Reload**. Drawing stays disabled without a live picture. Some firmware uses regions or proprietary layouts that cannot be edited as a grid.
 
-If the camera reports a grid but withholds editing, the controls show a read-only map of the watched cells. You can inspect the layout even without a live picture.
+If the camera reports a grid but withholds editing or the live picture is unavailable, a read-only map shows the last layout reported by the camera. Unsaved edits stay separate. If the picture changes shape or disappears during a drag, wait for the live grid and draw the rectangle again.
 
 ## Apply and verify
 
@@ -34,7 +34,7 @@ Kestrel checks the serial number just before sending the page and includes an HT
 
 Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. Kestrel can verify a value even if the camera no longer offers it for editing. For example, a camera may report H265 after you select H.265.
 
-**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. Kestrel does not roll back camera changes. After a timeout or a failed verification, choose **Reload** and check the values before trying again.
+**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. On a stale or missing reply Kestrel tries to read the same camera again. A refreshed page shows what the camera now reports, and the save stays unconfirmed. Check those settings and any recording warning before trying again. If the page is unavailable, choose **Reload**. Kestrel does not roll back camera changes.
 
 **Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
 
@@ -54,6 +54,8 @@ When the camera reports an unsafe interval after a save, check the refreshed Vid
 
 Use a supported ISAPI stream such as `/Streaming/Channels/101` on a private IPv4 address. The configured stream login must have access to the camera settings. Kestrel needs `/usr/bin/curl`, HTTP Digest support, a device serial number and a usable settings document. Editing also requires a matching capability document. Camera controls start with certificate-verified HTTPS on port 443 for all reads, changes and readback. The preview uses the configured RTSP or RTSPS stream. Allowing plain RTSP in the profile does not authorize HTTP settings access.
 
-**Legacy cameras only.** If the HTTPS connection fails for a camera with a plain RTSP stream, check the certificate and camera service first. On an isolated camera network, **Use legacy HTTP…** lets you explicitly allow HTTP on port 80 for this editor. HTTP Digest does not authenticate the camera or protect the contents. Others on the network could read or alter settings and fake a successful save. Kestrel keeps a warning visible and requires **Apply over HTTP** for each write. Closing the editor clears the exception. There is no automatic fallback or HTTP option for RTSPS cameras.
+Controls opened from **Settings** require verified HTTPS for every request. Check the camera’s HTTPS service and the desktop certificate trust store if a connection fails. For missing credentials, edit the top-level `username` and `password` fields of the private camera profile and restart Kestrel.
+
+**Legacy cameras in Devices only.** If the HTTPS connection fails for a camera with a plain RTSP stream, check the certificate and camera service first. On an isolated camera network, **Use legacy HTTP…** lets you explicitly allow HTTP on port 80 for this editor. HTTP Digest does not authenticate the camera or protect the contents. Others on the network could read or alter settings and fake a successful save. Kestrel keeps a warning visible and requires **Apply over HTTP** for each write. Closing the editor clears the exception. There is no automatic fallback or HTTP option for RTSPS cameras.
 
 Camera settings and credentials stay out of command arguments. The editor keeps the documents and grid in memory. It follows no redirects and supplies no camera settings to the browser. The [ISAPI motion layout](https://vcentri.com/load/131/teach/1_01bcb27c9c5b05dc9d2d8e5ff801cf9b9b4e965a.pdf#page=170) uses a hexadecimal bitmap with byte-aligned rows. Kestrel preserves padding bits when editing it.

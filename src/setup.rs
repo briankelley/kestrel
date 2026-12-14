@@ -661,6 +661,50 @@ pub(crate) fn note(parent: Option<&Window>, message: &str) {
     dialog.close();
 }
 
+// An explicit filename can be usable even when the default profile is
+// unreachable. Limit only the alias probe, never the requested file read.
+pub(super) fn check_alias(
+    limit: std::time::Duration,
+    compare: impl FnOnce() -> anyhow::Result<bool> + Send + 'static,
+) -> Option<bool> {
+    let dialog = Dialog::new();
+    dialog.set_title("Kestrel · Opening profile");
+    dialog.content_area().set_border_width(16);
+    dialog
+        .content_area()
+        .add(&text("Checking for an existing wall…", "zone-copy"));
+    dialog.add_button("Cancel  ·  Esc", ResponseType::Cancel);
+    dialog.add_button("Open independently", ResponseType::No);
+    let weak = dialog.downgrade();
+    let task = desktop_io::read(compare, move |result| {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.response(if result.unwrap_or(false) {
+                ResponseType::Yes
+            } else {
+                ResponseType::No
+            });
+        }
+    });
+    let weak = dialog.downgrade();
+    let timer = glib::MainContext::ref_thread_default().spawn_local(async move {
+        glib::timeout_future(limit).await;
+        if let Some(dialog) = weak.upgrade() {
+            dialog.response(ResponseType::No);
+        }
+    });
+    dialog.show_all();
+    let response = dialog.run();
+    task.abort();
+    timer.abort();
+    dialog.hide();
+    dialog.close();
+    match response {
+        ResponseType::Yes => Some(true),
+        ResponseType::No => Some(false),
+        _ => None,
+    }
+}
+
 fn opening<T: Send + 'static>(
     parent: Option<&Window>,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,

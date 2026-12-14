@@ -103,9 +103,12 @@ impl Alerts {
         let weak = Rc::downgrade(&alerts);
         alerts.pause.connect_clicked(move |_| {
             if let Some(a) = weak.upgrade() {
-                a.history.borrow_mut().toggle(Instant::now(), now());
-                if a.tick(now()) {
-                    a.desktop.tick(now(), true);
+                let wall = super::wall_time();
+                a.history
+                    .borrow_mut()
+                    .toggle(Instant::now(), wall.as_secs());
+                if a.tick(wall) {
+                    a.desktop.tick(wall.as_secs(), true);
                 }
             }
         });
@@ -226,8 +229,8 @@ impl Alerts {
             .schedule_changed(previous, current, now);
     }
 
-    pub fn tick(self: &Rc<Self>, now: u64) -> bool {
-        let remaining = self.history.borrow_mut().remaining(Instant::now(), now);
+    pub fn tick(self: &Rc<Self>, now: std::time::Duration) -> bool {
+        let remaining = self.history.borrow_mut().remaining_at(Instant::now(), now);
         let paused = !remaining.is_zero();
         if self.view.is_mapped() {
             let text = if paused {

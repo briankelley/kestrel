@@ -33,6 +33,7 @@ pub(super) struct Trail {
     counts: Vec<u8>,
     held: bool,
     last_id: Option<u64>,
+    resumed_at: Option<Instant>,
 }
 
 impl Trail {
@@ -46,6 +47,7 @@ impl Trail {
             counts: vec![0; WIDTH * HEIGHT],
             held: false,
             last_id: None,
+            resumed_at: None,
         }
     }
 
@@ -85,6 +87,7 @@ impl Trail {
     pub fn toggle(&mut self) {
         if self.held {
             self.held = false;
+            self.resumed_at = Some(Instant::now());
             self.reset();
         } else if !self.recent.is_empty() {
             self.held = true;
@@ -124,7 +127,13 @@ impl Trail {
         running: Option<Duration>,
         sample: Option<Sample>,
     ) {
-        if self.held {
+        // The worker stamps a poll before reading the socket. A queued or
+        // in-flight reply may still update Latest, but cannot seed the new
+        // trail, even if the recorder repeats its number after Resume.
+        if self.held || self.resumed_at.is_some_and(|resume| at < resume) {
+            if id.is_some() && sample.is_some() {
+                self.last_id = id;
+            }
             return;
         }
         // Once numbered checks arrive a v1 fallback updates Latest only.

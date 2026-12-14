@@ -1,8 +1,6 @@
 //! Only files published with a sealed identity in this table can expire.
 //! Older recording rows alone never grant authority to delete a file.
-use super::{
-    events, inspect, seal, target, Connection, Identity, Store, Transaction, TransactionBehavior,
-};
+use super::{events, seal, target, Connection, Identity, Store, Transaction, TransactionBehavior};
 use anyhow::{ensure, Context, Result};
 use rusqlite::OptionalExtension;
 use std::{cell::Cell, os::unix::fs::MetadataExt, path::Path};
@@ -202,9 +200,14 @@ impl Claim {
         repairing: bool,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<bool>> {
-        let result = self.finish_with(db, store, repairing, &stopped, |path, info, stamp| {
-            seal::verify_while(path, info, stamp, || !stopped())
-        });
+        let result = self.finish_with(
+            db,
+            store,
+            repairing,
+            &stopped,
+            |p| std::fs::symlink_metadata(p),
+            |path, info, stamp| seal::verify_while(path, info, stamp, || !stopped()),
+        );
         match result {
             Err(error) if error.is::<Stopped>() => Ok(None),
             other => other.map(Some),
@@ -217,6 +220,7 @@ impl Claim {
         store: &Store,
         repairing: bool,
         stopped: impl Fn() -> bool,
+        metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
         checksum: impl Fn(&Path, &std::fs::Metadata, &str) -> Result<bool>,
     ) -> Result<bool> {
         use events::Identity::{Changed, Missing, Owned};
@@ -238,14 +242,23 @@ impl Claim {
             return Ok(false);
         }
         let protected = events::protected(&tx, &self.path)?;
-        if protected && (inspect(&file)?.is_some() || !events::active_hold(&tx, &self.path)?) {
+        let inspect = |p: &Path| events::clip_info(metadata(p), store, &tx);
+        if protected
+            && (!events::active_hold(&tx, &self.path)?
+                || !matches!(inspect(&file)?, events::ClipInfo::Missing))
+        {
             return Ok(false);
         }
         let parent = store.media.metadata()?;
         let inaccessible = Cell::new(false);
         let identify = |p: &Path| {
-            let Some(info) = inspect(p)? else {
-                return Ok(Missing);
+            let info = match inspect(p)? {
+                events::ClipInfo::Present(info) => info,
+                events::ClipInfo::Missing => return Ok(Missing),
+                events::ClipInfo::Unreadable => {
+                    inaccessible.set(true);
+                    return Ok(Changed);
+                }
             };
             if !self.identity.matches(&info, &parent) {
                 return Ok(Changed);
@@ -496,15 +509,17 @@ impl Sweep {
 pub(crate) fn recover_expiry(
     db: &Connection,
     store: &Store,
-    mut service: impl FnMut() -> Result<bool>,
+    stopped: impl Fn() -> bool,
+    mut service: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     init(db)?;
     let mut sweep = Sweep::default();
     loop {
-        if !service()? {
+        if stopped() {
             return Ok(());
         }
-        sweep.retry(db, store, |_| false)?;
+        service()?;
+        sweep.retry(db, store, |_| stopped())?;
         if sweep.pending.is_none() {
             break;
         }
@@ -621,6 +636,7 @@ mod tests {
                 &store,
                 false,
                 || false,
+                |p| fs::symlink_metadata(p),
                 |path, info, stamp| {
                     let step = calls.replace(calls.get() + 1);
                     if step == fail_at {
@@ -638,6 +654,32 @@ mod tests {
                 2
             );
         }
+        for fail_at in 0..=2 {
+            let calls = Cell::new(0);
+            assert!(!claim.finish_with(
+                &db,
+                &store,
+                false,
+                || false,
+                |path| {
+                    if calls.replace(calls.get() + 1) == fail_at {
+                        Err(io::Error::from_raw_os_error(nix::libc::EIO))
+                    } else {
+                        fs::symlink_metadata(path)
+                    }
+                },
+                seal::verify,
+            )?);
+            assert_eq!(fs::read(&original)?, b"video");
+            assert_eq!(
+                db.query_one(
+                    "SELECT state FROM kestrel_continuous_clips JOIN recordings USING(path)",
+                    [],
+                    |r| r.get::<_, u8>(0)
+                )?,
+                2
+            );
+        }
         let neighbor = publish(1)?;
         assert_eq!(expire(&db, &store, "gate", 10.)?.removed_bytes, 5);
         assert!(!neighbor.exists() && original.exists());
@@ -647,6 +689,7 @@ mod tests {
                 &store,
                 false,
                 || false,
+                |p| fs::symlink_metadata(p),
                 |_, _, _| {
                     fs::rename(&store.root, temp.path().join("previous"))?;
                     failed()
