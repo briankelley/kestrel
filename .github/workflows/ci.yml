@@ -33,7 +33,7 @@ jobs:
         run: |
           # Some hosted runners exhaust the whole job downloading from
           # the Azure mirror. Keep the image's suites, keys and signatures.
-          for list in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+          for list in /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
             if [ -f "$list" ]; then
               sudo sed -Ei 's|https?://azure\.archive\.ubuntu\.com/ubuntu\b|https://archive.ubuntu.com/ubuntu|g' "$list"
             fi
