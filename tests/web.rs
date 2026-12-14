@@ -822,8 +822,10 @@ fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
     let lock = fs::File::open(file.parent().unwrap())?;
     lock.try_lock()?;
     put(40, &current)?.expect(409);
-    assert_eq!(zones::load(&file)?, native);
+    assert!(zones::load(&file).is_err());
+    server.get(path, &cookie)?.expect(409);
     drop(lock);
+    assert_eq!(zones::load(&file)?, native);
     put(40, &current)?.expect(204);
     assert_eq!(zones::load(&file)?.sensitivity, 40);
 
