@@ -941,7 +941,7 @@ mod tests {
         for end in 1..=35 {
             let path = store.root.join(format!("motion-{end}.mp4"));
             db.execute(
-                "INSERT INTO motion_clips VALUES(?1,'sample',0,?2,1,1,'missing',1)",
+                "INSERT INTO motion_clips VALUES(?1,'sample',0,?2,1,1,'0-0:sha256:'||lower(hex(zeroblob(32))),1)",
                 (path.to_str().unwrap(), end),
             )?;
             db.execute(

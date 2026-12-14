@@ -19,6 +19,8 @@ mod motion;
 #[path = "kestrel-record/publish.rs"]
 mod publish;
 use publish::{Closed, Finalized, Output};
+#[path = "kestrel-record/seal.rs"]
+mod seal;
 #[path = "kestrel-record/store.rs"]
 mod store;
 #[path = "kestrel-record/timing.rs"]
