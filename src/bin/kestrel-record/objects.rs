@@ -1,0 +1,328 @@
+//! Sample published motion *after* the recording commit. GPU work never
+//! gates retention, alerts, or publication. A later result must still match
+//! the original sealed clip and the same camera's current classifier policy.
+use super::{motion::Segment, Camera, Config, Store};
+use anyhow::{ensure, Context, Result};
+use kestrel_wall::model::stream_identity;
+use rusqlite::{Connection, OptionalExtension};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+const FRAME: usize = 320 * 320 * 3;
+struct Service {
+    program: PathBuf,
+    assets: PathBuf,
+}
+impl Service {
+    fn local() -> Result<Self> {
+        let program = std::env::current_exe()?.with_file_name("kestrel-objects");
+        let assets = glib::user_data_dir().join("kestrel/objects");
+        Ok(Self { program, assets })
+    }
+    fn installed(&self) -> bool {
+        self.assets.is_absolute()
+            && self.program.is_file()
+            && [
+                "libonnxruntime.so",
+                "libonnxruntime_providers_cuda.so",
+                "model.onnx",
+            ]
+            .iter()
+            .all(|p| self.assets.join(p).is_file())
+            && Path::new("/usr/bin/ffmpeg").is_file()
+    }
+    fn start(&self) -> Result<Worker> {
+        ensure!(self.installed(), "GPU worker unavailable");
+        let (input, output) = UnixStream::pair()?;
+        input.set_read_timeout(Some(Duration::from_secs(12)))?;
+        input.set_write_timeout(Some(Duration::from_secs(4)))?;
+        let child = Command::new(&self.program)
+            .env_clear()
+            .env("LD_LIBRARY_PATH", &self.assets)
+            .env("CUDA_CACHE_DISABLE", "1")
+            .arg(&self.assets)
+            .stdin(Stdio::from(OwnedFd::from(output.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(output)))
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut worker = Worker { child, pipe: input };
+        let mut ready = [0; 4];
+        worker.pipe.read_exact(&mut ready)?;
+        ensure!(ready == *b"KOB1", "Unrecognized object worker");
+        Ok(worker)
+    }
+}
+struct Worker {
+    child: Child,
+    pipe: UnixStream,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn frame(clip: &File, ms: u32) -> Result<Vec<u8>> {
+    let mut rgb = tempfile::tempfile()?;
+    let mut child=Command::new("/usr/bin/ffmpeg")
+        .env_clear().args(["-nostdin","-loglevel","error","-threads","1","-filter_threads","1",
+        "-protocol_whitelist","file","-ss",&format!("{:.3}",f64::from(ms)/1000.),"-f","mp4",
+        "-i","/proc/self/fd/0","-an","-sn","-frames:v","1","-vf",
+        "scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x727272",
+        "-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"])
+        .stdin(Stdio::from(clip.try_clone()?)).stdout(Stdio::from(rgb.try_clone()?))
+        .stderr(Stdio::null()).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(result) = child.try_wait()? {
+            ensure!(result.success(), "Video frame unavailable");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Video decoder timed out");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    rgb.rewind()?;
+    let mut bytes = vec![0; FRAME];
+    rgb.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+struct Job {
+    path: String,
+    camera: String,
+    stamp: String,
+    frames: Vec<u32>,
+    clip: File,
+    threshold: u8,
+    generation: u64,
+}
+impl Job {
+    fn analyze(&self, worker: &mut Worker) -> Result<[u8; 3]> {
+        let mut best = [0; 3];
+        let mut sampled = false;
+        for &ms in &self.frames {
+            // A container may end just before its reported final mark.
+            let Ok(rgb) = frame(&self.clip, ms) else {
+                continue;
+            };
+            worker.pipe.write_all(&rgb)?;
+            let mut score = [0; 3];
+            worker.pipe.read_exact(&mut score)?;
+            for (seen, v) in best.iter_mut().zip(score) {
+                ensure!(v <= 100, "Invalid score");
+                if v >= self.threshold {
+                    *seen = (*seen).max(v);
+                }
+            }
+            sampled = true;
+        }
+        ensure!(sampled, "No frames");
+        Ok(best)
+    }
+}
+
+fn samples(packed: &[u8]) -> Vec<u32> {
+    let times = packed.as_chunks::<4>().0;
+    if times.is_empty() {
+        return vec![];
+    }
+    let mut result = vec![];
+    for i in [0, times.len() / 2, times.len() - 1] {
+        let ms = u32::from_le_bytes(times[i]);
+        if result.last().is_none_or(|t| ms.saturating_sub(*t) >= 500) {
+            result.push(ms);
+        }
+    }
+    result
+}
+
+type Reply = (Job, Option<[u8; 3]>);
+struct Queue {
+    tx: SyncSender<Job>,
+    rx: Receiver<Reply>,
+}
+impl Queue {
+    fn start() -> Result<Self> {
+        let service = Service::local()?;
+        let (tx, jobs) = mpsc::sync_channel::<Job>(3);
+        let (results, rx) = mpsc::sync_channel(2);
+        thread::Builder::new()
+            .name("classify-motion".into())
+            .spawn(move || {
+                let mut worker = None;
+                let mut retry = Instant::now();
+                loop {
+                    let job = match jobs.recv_timeout(Duration::from_secs(120)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            worker = None;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if worker.is_none() && Instant::now() >= retry {
+                        worker = service.start().ok();
+                    }
+                    let scores = worker.as_mut().and_then(|w| job.analyze(w).ok());
+                    if scores.is_none() && Instant::now() >= retry {
+                        worker = None;
+                        retry = Instant::now() + Duration::from_secs(20);
+                    }
+                    if results.send((job, scores)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { tx, rx })
+    }
+}
+
+pub(super) struct Objects {
+    enabled: HashMap<String, u8>,
+    generation: u64,
+    queue: Option<Queue>,
+}
+
+impl Objects {
+    pub fn new(db: &Connection, cfg: &Config) -> Self {
+        let mut s = Self {
+            enabled: HashMap::new(),
+            queue: None,
+            generation: 0,
+        };
+        s.reload(db, cfg);
+        s
+    }
+
+    pub fn available(&self) -> bool {
+        Service::local().is_ok_and(|s| s.installed())
+    }
+
+    pub fn reload(&mut self, db: &Connection, cfg: &Config) {
+        self.enabled.clear();
+        self.generation = self.generation.wrapping_add(1);
+        for cam in &cfg.camera {
+            let threshold=db.query_row("SELECT threshold FROM kestrel_classifiers WHERE camera=?1 AND source=?2 AND threshold BETWEEN 10 AND 99",
+                (&cam.id,stream_identity(cam)),|r|r.get::<_,u8>(0));
+            if let Ok(threshold) = threshold {
+                self.enabled.insert(cam.id.clone(), threshold);
+            }
+        }
+        if self.enabled.is_empty() {
+            self.queue = None;
+        }
+    }
+
+    pub fn submit(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        camera: &Camera,
+        segment: &Segment,
+        file: File,
+    ) {
+        let Some(&threshold) = self.enabled.get(&camera.id) else {
+            return;
+        };
+        let send = || -> Result<()> {
+            let stem = segment
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .context("Fragment name")?;
+            let path = store
+                .root
+                .join(format!("motion-{stem}.mp4"))
+                .to_str()
+                .context("Path")?
+                .to_owned();
+            let sample:Option<(String,Vec<u8>)>=db.query_row(
+                "SELECT m.modified,o.kestrel_trigger_ms FROM motion_clips m JOIN motion_origins o USING(path)
+                 WHERE m.path=?1 AND m.state=1 AND length(o.kestrel_trigger_ms) BETWEEN 4 AND 8192",
+                [&path],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let Some((stamp, packed)) = sample else {
+                return Ok(());
+            };
+            // Bound the amount of temporary video retained after publication.
+            ensure!(
+                file.metadata()?.len() <= 32 * 1024 * 1024,
+                "Fragment too large"
+            );
+            if self.queue.is_none() {
+                self.queue = Some(Queue::start()?);
+            }
+            let queue = self.queue.as_ref().context("No GPU queue")?;
+            queue
+                .tx
+                .try_send(Job {
+                    path,
+                    stamp,
+                    frames: samples(&packed),
+                    clip: file,
+                    camera: camera.id.clone(),
+                    threshold,
+                    generation: self.generation,
+                })
+                .map_err(|_| anyhow::anyhow!("GPU queue full"))?;
+            Ok(())
+        };
+        if send().is_err() {
+            let _=db.execute("UPDATE kestrel_classifiers SET status='Skipped a clip · busy or too large' WHERE camera=?1",[&camera.id]);
+        }
+    }
+
+    pub fn receive(&mut self, db: &Connection, store: &Store, cfg: &Config) {
+        let Some(queue) = &self.queue else { return };
+        while let Ok((job, score)) = queue.rx.try_recv() {
+            if job.generation != self.generation || store.verify_catalog(cfg, db).is_err() {
+                continue;
+            }
+            let status = if let Some([person, vehicle, animal]) = score {
+                let inserted=db.execute("INSERT OR REPLACE INTO kestrel_objects(path,camera,stamp,start_time,person,vehicle,animal)
+                    SELECT m.path,m.camera,m.modified,m.start_time,?4,?5,?6 FROM motion_clips m JOIN recordings r USING(path,camera,start_time,end_time,bytes)
+                    WHERE m.state=1 AND m.path=?1 AND m.camera=?2 AND m.modified=?3",
+                    (&job.path,&job.camera,&job.stamp,person,vehicle,animal));
+                match inserted {
+                    Ok(0) => continue,
+                    Ok(_) => "GPU active",
+                    Err(_) => "Could not save labels",
+                }
+            } else {
+                "Check GPU, model and decoder"
+            };
+            let _ = db.execute(
+                "UPDATE kestrel_classifiers SET status=?2,last_seen=?3 WHERE camera=?1",
+                (&job.camera, status, super::now()),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn choose_up_to_three_distinct_trigger_frames() {
+        let bytes = |a: &[u32]| a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        assert!(samples(&[]).is_empty());
+        assert_eq!(samples(&bytes(&[15, 90, 93])), vec![15]);
+        assert_eq!(
+            samples(&bytes(&[1, 10, 1200, 2000, 4000])),
+            vec![1, 1200, 4000]
+        );
+    }
+}

@@ -837,3 +837,7 @@ camera = [
         Ok(())
     }
 }
+
+/// Desktop edits have a distinct endpoint. The telemetry and web paths
+/// stay read-only and never deserialize commands.
+pub mod desk;

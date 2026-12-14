@@ -378,7 +378,16 @@ impl Publisher {
                 // until the last accepted save and closing SQLite both finish.
                 let _lock = lock;
                 let index = db;
-                for job in jobs {
+                let mut control = super::desk::Control::new(&index, &cfg);
+                loop {
+                    if !stop.load(Ordering::Relaxed) && control.tick(&index, &store, &cfg) {
+                        budget.retention = events::Retention::default();
+                    }
+                    let job = match jobs.recv_timeout(Duration::from_millis(150)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     let maintenance = matches!(job, Job::Maintain(_));
                     let result = match job {
                         Job::Continuous {
@@ -405,6 +414,11 @@ impl Publisher {
                             slot: _slot,
                         } => budget
                             .publish(&index, &store, &camera, &segment, &mut file)
+                            .map(|()| {
+                                control
+                                    .objects
+                                    .submit(&index, &store, &camera, &segment, file)
+                            })
                             .with_context(|| format!("{}: cannot publish motion clip", camera.id)),
                         Job::Maintain(_slot) => {
                             maintain(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
