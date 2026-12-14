@@ -396,6 +396,26 @@ fn dense_pages_stop_after_the_nearest_verified_candidates() -> anyhow::Result<()
 }
 
 #[test]
+fn nontext_paths_do_not_hide_playable_candidates() -> anyhow::Result<()> {
+    let (_temp, cfg) = fixture();
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DELETE FROM event; DELETE FROM recordings;
+         INSERT INTO event VALUES ('e','gate','person',0,3600);
+         WITH RECURSIVE times(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM times WHERE n<1024)
+         INSERT INTO recordings SELECT 'gate',NULL,n,3600 FROM times;
+         INSERT INTO recordings VALUES('gate',X'00',1200,3600),('gate','second.mp4',0,3600);",
+    )?;
+    for at in [None, Moment::new(1800)] {
+        let page = Archive::camera_events_near(&cfg, false, 0, 50, at)?;
+        let clips = page.page_clips(&cfg.camera[0], 0, at, 512, || true)?;
+        assert_eq!(clips.len(), 1);
+        assert!(clips[0].1.path.ends_with("second.mp4"));
+    }
+    Ok(())
+}
+
+#[test]
 fn missing_candidates_cannot_publish_a_false_page_boundary_or_gap() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
     let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;

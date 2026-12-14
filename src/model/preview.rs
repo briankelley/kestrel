@@ -1,6 +1,6 @@
 //! A poster lookup is separate from the event list. Only a visible row
 //! needs to check recordings or consult the optional motion annotations.
-use super::{Archive, Camera, Clip, Event};
+use super::{Archive, Camera, Clip, ClipScan, Event};
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
 
@@ -98,7 +98,13 @@ impl Archive {
                     ranked.truncate(remaining);
                 }
             };
-            self.visit_clips(cam, event.exact_start..until, true, motion, &active, select)?;
+            let scan = ClipScan {
+                range: event.exact_start..until,
+                grouped: true,
+                motion,
+                max_rows: None,
+            };
+            self.visit_clips(cam, scan, &active, select)?;
             ensure!(active(), "Preview canceled");
             let mut expired = false;
             for (rank, clip) in ranked {
@@ -122,7 +128,9 @@ impl Archive {
                     None
                 };
                 remaining -= 1;
-                if let Some(value) = decode((file, burst)) {
+                let decoded = decode((file, burst));
+                ensure!(active(), "Preview canceled");
+                if let Some(value) = decoded {
                     return Ok(Some(value));
                 }
             }
@@ -140,6 +148,36 @@ mod tests {
     use crate::model::{stream_identity, Config, MARKED_ORIGINS};
     use rusqlite::Connection;
     use std::{fs, io, os::unix::fs::MetadataExt};
+
+    #[test]
+    fn preview_deadline_during_decode_cancels_success_and_miss() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time);
+            INSERT INTO recordings VALUES('gate','one.mp4',1,2)",
+        )?;
+        fs::write(dir.path().join("one.mp4"), b"clip")?;
+        let archive = Archive::footage(&cfg, true)?;
+        for decoded in [Some(()), None] {
+            let active = std::cell::Cell::new(true);
+            let result = archive.try_preview(
+                cam,
+                &archive.events[0],
+                || active.get(),
+                |_| {
+                    assert!(active.replace(false));
+                    decoded
+                },
+            );
+            assert!(!active.get());
+            assert_eq!(result.unwrap_err().to_string(), "Preview canceled");
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_alternative_refills_without_reopening_the_first_clip() -> Result<()> {

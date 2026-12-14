@@ -301,7 +301,7 @@ impl Archive {
             "WITH windows(pos,first,lo,hi) AS (VALUES {})
              SELECT r.path,r.start_time,r.end_time,w.pos
              FROM windows w JOIN recordings r ON r.camera=? {lower}
-                AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
+                AND typeof(r.path)='text' AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
                 AND r.end_time>w.lo AND {VALID_BOUNDS} {}
              ORDER BY {order} LIMIT {}",
             spans.join(","),
