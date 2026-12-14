@@ -289,11 +289,6 @@ fn load_with(
         .context("Motion settings are busy. Try again shortly.")?;
     let mut _lock = DirectoryLock(&dir);
     let target = pinned(&dir, path)?;
-    let guarded = || {
-        target
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 2)
-    };
     let current = || -> Result<()> {
         if !active_directory(path, &dir) {
             return Err(io::Error::new(
@@ -304,14 +299,14 @@ fn load_with(
         }
         Ok(())
     };
-    let recovering = guarded();
+    let recovering = guarded(&target);
     if recovering {
         // Another loader can finish recovery while we change locks.
         drop(_lock);
         dir.try_lock()
             .context("Motion settings are busy. Try again shortly.")?;
         _lock = DirectoryLock(&dir);
-        if guarded() {
+        if guarded(&target) {
             private(&dir)?;
             recover(&dir, &target, current)?;
         }
@@ -326,6 +321,12 @@ fn load_with(
     } else {
         Ok(settings.unwrap_or_default())
     }
+}
+
+fn guarded(target: &Path) -> bool {
+    target
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.nlink() == 2)
 }
 
 fn same_file(path: &Path, file: &File) -> bool {
@@ -623,6 +624,17 @@ fn save_with_sync(
     }
     let _lock = DirectoryLock(&dir);
     let target = pinned(&dir, path)?;
+    // A prior exchange can leave its guarded draft in place. Restore the
+    // verified baseline under the same exclusive lock before comparing it.
+    if guarded(&target) {
+        recover(&dir, &target, || {
+            ensure!(
+                active_directory(path, &dir),
+                "Motion settings directory changed"
+            );
+            Ok(())
+        })?;
+    }
     let mut tmp = stage(&target)?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -1096,6 +1108,34 @@ mod tests {
             save_checked(&path, &original, &Settings::default())?,
             SaveOutcome::Saved
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_save_recovers_the_guarded_pair_before_comparing_the_baseline() -> Result<()> {
+        for stale in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("gate.toml");
+            let (original, checked, previous, pending) = interrupt(&path)?;
+            let mut baseline = original.clone();
+            if stale {
+                baseline.sensitivity += 1;
+            }
+            let draft = Settings {
+                sensitivity: 91,
+                ..original.clone()
+            };
+            let outcome = save_checked(&path, &baseline, &draft)?;
+            assert!(!pending.exists() && !previous.exists());
+            if stale {
+                assert_eq!(outcome, SaveOutcome::Conflict);
+                assert!(same_file(&path, &checked));
+                assert_eq!(load(&path)?, original);
+            } else {
+                assert_eq!(outcome, SaveOutcome::Saved);
+                assert_eq!(load(&path)?, draft);
+            }
+        }
         Ok(())
     }
 
