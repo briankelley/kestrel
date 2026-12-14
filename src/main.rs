@@ -481,7 +481,11 @@ fn main() -> anyhow::Result<()> {
                 key::Escape if wa.editor.escape() => (),
                 key::Escape => wa.finish_edit(false),
                 key::s | key::S if ctrl => wa.finish_edit(true),
-                key::z | key::Z if ctrl => wa.editor.undo(),
+                key::z | key::Z
+                    if ctrl && !win.focused_widget().is_some_and(|w| w.is::<gtk::Entry>()) =>
+                {
+                    wa.editor.undo()
+                }
                 key::F11 => toggle(),
                 _ => return glib::Propagation::Proceed,
             }

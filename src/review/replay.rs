@@ -105,10 +105,11 @@ impl Replay {
                     if let Some(parent) = w.transient_for() {parent.close();}
                 }
                 (key::s|key::S,_) if ctrl => r.close(true),
+                _ if w.focused_widget().is_some_and(|f| f.is::<gtk::Entry>()) => return glib::Propagation::Proceed,
                 (key::z|key::Z,Some(s)) if ctrl => s.editor.undo(),
                 (key::comma,Some(s)) => s.step(-1),
                 (key::period,Some(s)) => s.step(1),
-                (key::space,Some(s)) if !w.focused_widget().is_some_and(|f| f.is::<Button>()) => s.toggle(),
+                (key::space,Some(s)) if !w.focused_widget().is_some_and(|f| f.is::<gtk::ToggleButton>() || f.is::<Button>()) => s.toggle(),
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -207,7 +208,11 @@ impl Replay {
                 // Practice sessions never load real settings. Imported
                 // footage may show an entirely different camera.
                 let draft = config.filter(|p| matched && Config::resolve(p).ok().as_ref()==Some(p))
-                    .map(|p| Draft::load(zones::camera_path_resolved(&p, &cam)));
+                    .map(|p| {
+                        let minute = glib::DateTime::from_unix_local((start + offset).floor() as i64)
+                            .ok().map(|t| (t.hour() * 60 + t.minute()) as u16);
+                        Draft::load_at(zones::camera_path_resolved(&p, &cam), minute)
+                    });
                 Ok((frames, cam.name, draft))
             })
         }, move |result| {

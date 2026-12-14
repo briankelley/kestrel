@@ -93,6 +93,11 @@ impl Settings {
         mask
     }
 
+    /// Even a tiny watch zone can trigger. Round a quarter of its area up.
+    pub fn effective_threshold(&self, watched: usize) -> usize {
+        self.threshold().min(watched.div_ceil(4).max(1))
+    }
+
     /// Changed pixels needed in a sample. Preserve the original 35 at 50.
     pub fn threshold(&self) -> usize {
         let remaining = usize::from(100u8.saturating_sub(self.sensitivity));
