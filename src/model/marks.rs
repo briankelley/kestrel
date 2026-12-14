@@ -46,6 +46,17 @@ pub(super) fn available(db: &Connection) -> bool {
     .unwrap_or(false)
 }
 
+pub(super) fn selection() -> String {
+    // SQLite length(TEXT) stops at the first NUL. Only a BLOB length
+    // bounds the bytes delivered by the subquery to the playback reader.
+    format!(
+        "(SELECT o.kestrel_trigger_ms FROM motion_origins o WHERE o.path=m.path
+          AND (?7 IS NULL OR o.source=?7) AND typeof(o.kestrel_trigger_ms)='blob'
+          AND length(o.kestrel_trigger_ms)<={})",
+        MAX_MARKS * 4
+    )
+}
+
 pub(super) fn read(data: ValueRef<'_>, duration: f64) -> Box<[u32]> {
     let ValueRef::Blob(bytes) = data else {
         return Box::default();
@@ -76,6 +87,28 @@ mod tests {
             [[0, 1500], [2501, 3000], [u32::MAX; 2]]
         );
         assert!(intervals(&times, 2).is_empty());
+    }
+
+    #[test]
+    fn only_bounded_blobs_are_selected_from_the_journal() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(MARKED_ORIGINS)?;
+        let query = format!("SELECT typeof({}) FROM (SELECT 'a' AS path) m", selection());
+        for (value, kind) in [
+            ("CAST(zeroblob(1048577) AS TEXT)", "null"),
+            ("zeroblob(8193)", "null"),
+            ("X'64000000'", "blob"),
+        ] {
+            db.execute(
+                &format!("INSERT OR REPLACE INTO motion_origins VALUES('a','gate',{value})"),
+                [],
+            )?;
+            let returned = db.query_row(&query, [Option::<i64>::None; 7], |row| {
+                row.get::<_, String>(0)
+            })?;
+            assert_eq!(returned, kind);
+        }
+        Ok(())
     }
 
     #[test]

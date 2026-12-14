@@ -452,7 +452,7 @@ fn grouped_motion_sql(filter: &str) -> String {
             FROM motion_clips m WHERE state=1 {filter}
               AND typeof(start_time) IN ('integer','real')
               AND typeof(end_time) IN ('integer','real')
-              AND start_time>=0 AND end_time BETWEEN start_time AND 253402300800
+              AND start_time>=0 AND end_time>start_time AND end_time<=253402300800
          ), numbered AS (
             SELECT *, SUM(new_event) OVER
                 (PARTITION BY camera ORDER BY start_time RANGE UNBOUNDED PRECEDING) AS batch FROM cuts
@@ -1033,11 +1033,7 @@ impl Archive {
             "?7 IS NULL"
         };
         let offsets = if with_marks && marks::available(&self.db) {
-            format!(
-                "(SELECT o.kestrel_trigger_ms FROM motion_origins o WHERE o.path=m.path
-                  AND (?7 IS NULL OR o.source=?7) AND length(o.kestrel_trigger_ms)<={})",
-                MAX_MARKS * 4
-            )
+            marks::selection()
         } else {
             "NULL".into()
         };
@@ -1222,6 +1218,62 @@ impl Archive {
         };
         self.query_clips(cam, from, end, grouped, self.motion_listing)
     }
+    /// An unfiltered initial selection may skip lost footage. Manual seeks,
+    /// filtered opens and refreshes must stay in their requested window.
+    pub fn initial_motion_window(&self, cam: &Camera, event: &Event) -> Result<Vec<Clip>> {
+        let mut clips = self.motion_window(cam, event, event.exact_start)?;
+        let active = || !self.canceled.as_ref().is_some_and(|cancel| cancel());
+        for (index, clip) in clips.iter().enumerate() {
+            ensure!(active(), "Archive scan canceled");
+            if self.open_clip(clip).is_ok() {
+                clips.drain(..index);
+                return Ok(clips);
+            }
+        }
+        clips.clear();
+        ensure!(active(), "Archive scan canceled");
+        let from = event.exact_start + Self::WINDOW_SECONDS;
+        if from >= event.exact_end {
+            return Ok(clips);
+        }
+
+        // Use one bounded forward search, even when the event spans days.
+        // Start the next window at the first verified candidate. Subsequent
+        // clips still need their own verification when playback reaches them.
+        let Some(journal) = self.clip_journal(cam)? else {
+            return Ok(clips);
+        };
+        let mut query = self.search.prepare_cached(&format!(
+            "SELECT r.path,r.start_time,r.end_time FROM recordings r
+             WHERE r.camera=?1 AND r.start_time>=?2 AND r.start_time<?3
+               AND r.end_time<=?3 AND {} {}
+             ORDER BY r.start_time,r.end_time DESC,r.path LIMIT {}",
+            page::VALID_BOUNDS,
+            self.clip_filter(journal),
+            Self::WINDOW_ROWS
+        ))?;
+        let mut rows = query.query((&cam.id, from, event.exact_end))?;
+        let mut until = event.exact_end;
+        while let Some(row) = rows.next()? {
+            ensure!(active(), "Archive scan canceled");
+            if row.get::<_, f64>(1)? >= until {
+                break;
+            }
+            let Some(clip) = self.checked_clip(cam, journal, true, row)? else {
+                continue;
+            };
+            if clips.is_empty() {
+                if self.open_clip(&clip).is_err() {
+                    continue;
+                }
+                until = clip.start + Self::WINDOW_SECONDS;
+            }
+            clips.push(clip);
+        }
+        ensure!(active(), "Archive scan canceled");
+        Ok(clips)
+    }
+
     /// Keep the original motion event bounds available for navigation.
     /// Only open files around the requested time. Bound file probes even
     /// on an irregular journal full of overlapping or unreadable rows.
@@ -1241,7 +1293,8 @@ impl Archive {
         let inspected = std::cell::Cell::new(0);
         let active = || {
             inspected.set(inspected.get() + 1);
-            inspected.get() <= 512 && !self.canceled.as_ref().is_some_and(|cancel| cancel())
+            inspected.get() <= Self::WINDOW_ROWS
+                && !self.canceled.as_ref().is_some_and(|cancel| cancel())
         };
         let mut clips = Vec::new();
         self.visit_clips(cam, lo..hi, lo == start, true, active, |clip| {
@@ -1253,6 +1306,7 @@ impl Archive {
     }
 
     pub const WINDOW_SECONDS: f64 = 600.;
+    const WINDOW_ROWS: usize = 512;
 
     pub fn event_near(&self, cam: &Camera, event: &Event, at: Moment) -> Result<Vec<Clip>> {
         let mut clips = Vec::new();
@@ -1640,6 +1694,38 @@ mod tests {
     }
 
     #[test]
+    fn malformed_bounds_do_not_spend_the_playback_page_budget() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES ('a','gate','person',10,30);
+             CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','ok.mp4',10,30),('gate','bad',13,12),
+                ('gate','bad',14,14),('gate','bad',15,1e999);
+             WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<1024)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',11,'unknown' FROM many;",
+        )?;
+        fs::write(temp.path().join("ok.mp4"), b"ok")?;
+        let reader = Archive::open(&cfg)?;
+        let read = |at| reader.page_clips(&cfg.camera[0], 0, at, 1, || true);
+        for at in [None, Moment::new(20)] {
+            let page = read(at)?;
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].1.start, 10.);
+        }
+        db.execute(
+            "UPDATE recordings SET end_time=30 WHERE path='missing.mp4'",
+            [],
+        )?;
+        assert!(matches!(read(None), Err(e) if e.to_string().contains("Too many unavailable")));
+        Ok(())
+    }
+
+    #[test]
     fn imported_points_respect_both_limits_of_the_search_hour() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -1915,6 +2001,34 @@ mod tests {
             [(0, 0, 40)]
         );
         assert_eq!(web()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_recordings_cannot_bridge_motion_events() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path,camera,start_time REAL,end_time REAL,state);
+             INSERT INTO motion_clips VALUES
+              ('a','gate',100,110,1),('gap','gate',111,111,1),
+              ('b','gate',112,122,1),('empty','gate',150,150,1);
+             CREATE TABLE recordings AS SELECT * FROM motion_clips;
+             CREATE TABLE motion_origins(path,source);",
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,? FROM motion_clips",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        for reader in [
+            Archive::motion(&cfg)?,
+            Archive::camera_events(&cfg, true, 0, 5)?,
+        ] {
+            let bounds: Vec<_> = reader.events.iter().map(|e| (e.start, e.end)).collect();
+            assert_eq!(bounds, [(112, 122), (100, 110)]);
+        }
         Ok(())
     }
 
