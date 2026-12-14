@@ -1,6 +1,6 @@
 //! A bounded playback page, ranked across authorized events before file I/O.
 use super::{Archive, Camera, Clip, Event, Moment};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params_from_iter, types::Value};
 use std::time::{Duration, Instant};
 
@@ -41,13 +41,26 @@ pub(super) fn limit_query_work(db: &mut rusqlite::Connection, end: Instant) -> R
 /// A private index boundary, never decoded from a browser request.
 #[derive(Clone)]
 pub struct ClipKey {
+    // A ranked Jump can omit either end. A key without an edge includes
+    // the pivot event from the beginning of the chosen browse direction.
+    edge: Option<ClipEdge>,
+}
+
+impl ClipKey {
+    fn after(edge: ClipEdge) -> Self {
+        Self { edge: Some(edge) }
+    }
+}
+
+#[derive(Clone)]
+struct ClipEdge {
     start: f64,
     end: f64,
     path: String,
     inclusive: bool,
 }
 
-impl ClipKey {
+impl ClipEdge {
     fn from_clip(clip: &Clip) -> Result<Self> {
         let path = clip
             .journal
@@ -190,6 +203,17 @@ impl EventPage {
 }
 
 impl Event {
+    /// Newest first, including all ties that distinguish imported events.
+    pub fn browse_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .exact_start
+            .total_cmp(&self.exact_start)
+            .then_with(|| other.id.cmp(&self.id))
+            .then_with(|| other.exact_end.total_cmp(&self.exact_end))
+            .then_with(|| other.label.cmp(&self.label))
+            .then_with(|| other.row.cmp(&self.row))
+    }
+
     pub(super) fn window(&self, at: Option<Moment>) -> Option<std::ops::Range<f64>> {
         let (left, right) = match at {
             Some(at) => (at.0 - Moment::RADIUS, at.0 + Moment::RADIUS),
@@ -205,6 +229,7 @@ impl Event {
 enum PageDetail<'a> {
     Ordinary,
     Marked,
+    Comparison,
     Follow(&'a Clip),
     Timeline(&'a EventPage),
 }
@@ -251,6 +276,7 @@ impl Archive {
             return Ok(None);
         };
         let filter = self.clip_filter(false);
+        let camera = self.camera_match(cam);
         let limit = if self.stream.is_some() {
             format!("LIMIT {}", MAX_CANDIDATES + 1)
         } else {
@@ -258,7 +284,8 @@ impl Archive {
         };
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND r.start_time<=?2 AND r.end_time>?2 {filter}
+             WHERE {camera}
+                AND r.start_time<=?2 AND r.end_time>?2 {filter}
                AND {VALID_BOUNDS}
              ORDER BY r.start_time DESC,r.end_time DESC,r.path {limit}"
         ))?;
@@ -329,25 +356,51 @@ impl Archive {
         target: &Clip,
         active: impl Fn() -> bool,
     ) -> Result<Vec<(usize, Clip)>> {
+        self.jump_clips(cam, camera, at, limit, Some(target), active)
+            .map(|page| page.clips)
+    }
+
+    /// Rank a browser Jump or exact Follow, retaining an untimed route
+    /// back into the pivot event if the ranked page had to split it.
+    pub fn jump_clips(
+        &self,
+        cam: &Camera,
+        camera: usize,
+        at: Moment,
+        limit: usize,
+        target: Option<&Clip>,
+        active: impl Fn() -> bool,
+    ) -> Result<Timeline> {
         ensure!(
             !self.identity.native || (self.stream.is_some() && self.motion_listing),
             "Scoped motion archive required"
         );
-        if !(target.start <= at.0 && at.0 < target.end)
-            || self.open_clip_active(target, &active).is_err()
-        {
-            ensure!(active(), "Archive scan canceled");
-            return Ok(Vec::new());
-        }
-        self.read_page(
-            cam,
-            camera,
-            Some(at),
-            limit,
-            active,
-            PageDetail::Follow(target),
-        )
-        .map(|page| page.clips)
+        let detail = if let Some(target) = target {
+            if !(target.start <= at.0 && at.0 < target.end)
+                || self.open_clip_active(target, &active).is_err()
+            {
+                ensure!(active(), "Archive scan canceled");
+                return Ok(Timeline::default());
+            }
+            PageDetail::Follow(target)
+        } else {
+            PageDetail::Marked
+        };
+        self.read_page(cam, camera, Some(at), limit, active, detail)
+    }
+
+    /// Imported comparisons must overlap a listed event as well as the
+    /// playhead. Walk covering clips newest first until one opens.
+    pub fn imported_comparison(
+        &self,
+        cam: &Camera,
+        camera: usize,
+        at: Moment,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<Clip>> {
+        ensure!(!self.identity.native, "Imported archive required");
+        let mut page = self.read_page(cam, camera, Some(at), 1, active, PageDetail::Comparison)?;
+        Ok(page.clips.pop().map(|(_, clip)| clip))
     }
 
     /// Browse in index order, continuing a split event before advancing
@@ -388,7 +441,15 @@ impl Archive {
         };
         let mut args = Vec::<Value>::new();
         let mut spans = Vec::new();
-        for (index, event) in self.events.iter().enumerate() {
+        let compare = matches!(detail, PageDetail::Comparison);
+        let jump = at.is_some()
+            && (self.motion_listing || matches!(detail, PageDetail::Marked))
+            && !matches!(detail, PageDetail::Follow(_));
+        let mut ordered = self.events.iter().enumerate().collect::<Vec<_>>();
+        if jump {
+            ordered.sort_by(|(_, a), (_, b)| a.browse_order(b));
+        }
+        for (rank, (index, event)) in ordered.into_iter().enumerate() {
             if event.camera != camera {
                 continue;
             }
@@ -399,13 +460,14 @@ impl Archive {
             // the rounding used for a fractional native trigger.
             let contains =
                 at.is_some_and(|when| event.start as f64 <= when.0 && when.0 < event.end as f64);
-            spans.push("(?,?,?,?,?)");
+            spans.push("(?,?,?,?,?,?)");
             args.extend([
                 Value::Integer(index as i64),
                 Value::Real(event.exact_start),
                 Value::Real(window.start),
                 Value::Real(window.end),
                 Value::Integer(i64::from(contains)),
+                Value::Integer(rank as i64),
             ]);
         }
         if spans.is_empty() || limit == 0 {
@@ -415,6 +477,7 @@ impl Archive {
         if let Some(stream) = &self.stream {
             args.push(stream.source.clone().into());
         }
+        let window_args = args.len();
         let forwards = matches!(detail, PageDetail::Timeline(EventPage::Newer(_)));
         // If the boundary event was removed, the first remaining event
         // must still start at its own edge, without a foreign clip filter.
@@ -430,7 +493,7 @@ impl Archive {
                             })
                     })
                 })
-                .and_then(|key| key.clip.as_ref())
+                .and_then(|key| key.clip.as_ref()?.edge.as_ref())
         } else {
             None
         };
@@ -451,7 +514,7 @@ impl Archive {
         // Use the original index key, not the resolved filesystem path.
         // Imported rows can reference the same file for different spans.
         let priority = if let PageDetail::Follow(clip) = detail {
-            let key = ClipKey::from_clip(clip)?;
+            let key = ClipEdge::from_clip(clip)?;
             args.extend([key.path.into(), key.start.into(), key.end.into()]);
             "(r.path COLLATE BINARY=? AND r.start_time=? AND r.end_time=?) DESC,"
         } else {
@@ -460,11 +523,13 @@ impl Archive {
         // Match nearestClip in the browser. Prefer an event containing the
         // playhead only on a distance tie, then follow display order. A clip
         // ending at the target seeks 100 ms back, so the next clip wins.
-        let jump = self.motion_listing && at.is_some() && !matches!(detail, PageDetail::Follow(_));
-        let order = if let Some(when) = at {
+        let order = if compare {
+            args.push(at.context("Missing comparison time")?.0.into());
+            "r.start_time DESC,r.end_time DESC,w.pos,r.path COLLATE BINARY".into()
+        } else if let Some(when) = at {
             args.push(when.0.into());
             let ties = if jump {
-                "w.contains_at DESC,w.first DESC,r.start_time,r.path"
+                "w.contains_at DESC,w.display_rank,r.start_time,r.path COLLATE BINARY"
             } else {
                 "r.end_time<=:at,r.start_time DESC,w.pos,r.path"
             };
@@ -491,23 +556,37 @@ impl Archive {
         } else {
             IMPORTED_BOUNDS
         };
-        let mut query = self.db.prepare_cached(&format!(
-            "WITH windows(pos,first,lo,hi,contains_at) AS (VALUES {})
-             SELECT r.path,r.start_time,r.end_time,w.pos
-             FROM windows w JOIN recordings r ON r.camera=? {lower}
+        // Aliases resolved by an importer may produce duplicate index
+        // rows. Keep each exact byte path and interval once per window,
+        // before any candidate or clip limit is applied.
+        let distinct = if self.identity.native { "" } else { "DISTINCT" };
+        let coverage = if compare {
+            "AND r.start_time<=:at AND r.end_time>:at"
+        } else {
+            ""
+        };
+        let candidates = format!(
+            "WITH windows(pos,first,lo,hi,contains_at,display_rank) AS (VALUES {})
+             SELECT {distinct} r.path COLLATE BINARY,r.start_time,r.end_time,w.pos
+             FROM windows w JOIN recordings r ON r.camera COLLATE BINARY=? AND typeof(r.camera)='text' {lower}
                 AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
-                AND r.end_time>w.lo AND {bounds} {} {boundary}
-             ORDER BY {priority}{order} LIMIT {}",
+                AND r.end_time>w.lo AND {bounds} {}",
             spans.join(","),
             self.clip_filter(journal && self.motion_listing),
+        );
+        let mut query = self.db.prepare_cached(&format!(
+            "{candidates} {boundary} {coverage} ORDER BY {priority}{order} LIMIT {}",
             MAX_CANDIDATES + 1
         ))?;
-        let mut rows = query.query(params_from_iter(args))?;
+        let mut rows = query.query(params_from_iter(&args))?;
+        let mut examined_per_event = vec![0_i64; self.events.len()];
+        let mut capped = false;
         let mut clips = Vec::new();
         let mut included = vec![false; self.events.len()];
         let mut count = 0;
         for examined in 0.. {
             if clips.len() == limit {
+                capped = true;
                 break;
             }
             ensure!(active(), "Archive scan canceled");
@@ -519,6 +598,7 @@ impl Archive {
                 && at.is_some()
                 && (count == 50 || matches!(detail, PageDetail::Follow(_)))
             {
+                capped = true;
                 break;
             }
             ensure!(examined < MAX_CANDIDATES, EXHAUSTED);
@@ -526,13 +606,17 @@ impl Archive {
             if count == 50 && !included[index] {
                 continue;
             }
-            if let Some(clip) =
+            examined_per_event[index] += 1;
+            if let Some(mut clip) =
                 self.checked_media(cam, journal, self.motion_listing, row, with_marks)?
             {
-                // Verify only the winning Jump candidate. Skip a failed
-                // seal before it can consume an event or clip slot. Other
-                // clips are checked on demand when playback opens them.
-                if jump && clips.is_empty() && self.open_clip_active(&clip, &active).is_err() {
+                clip.exact_index = true;
+                // Jump and Compare verify the winner before it consumes
+                // a slot. The rest are checked on demand at playback.
+                if (jump || compare)
+                    && clips.is_empty()
+                    && self.open_clip_active(&clip, &active).is_err()
+                {
                     ensure!(active(), "Archive scan canceled");
                     continue;
                 }
@@ -546,23 +630,23 @@ impl Archive {
         let mut result = Timeline::default();
         if matches!(detail, PageDetail::Timeline(_)) {
             if let Some(boundary) = resume {
-                result.previous = Some(match clips.first() {
-                    Some((0, first)) => ClipKey::from_clip(first)?,
+                result.previous = Some(ClipKey::after(match clips.first() {
+                    Some((0, first)) => ClipEdge::from_clip(first)?,
                     // Retention can empty just the unseen side of a split
                     // event. Reverse from the last displayed clip, including
                     // that clip, without applying its key to another event.
-                    _ => ClipKey {
+                    _ => ClipEdge {
                         inclusive: true,
                         ..boundary.clone()
                     },
-                });
+                }));
             }
             // One index-only lookahead does not open another file or
             // exceed the candidate budget, even on its very last row.
             if let Some((event, last)) = clips.last().filter(|_| clips.len() == limit) {
                 if let Some(row) = rows.next()? {
                     if row.get::<_, usize>(3)? == *event {
-                        result.next = Some(ClipKey::from_clip(last)?);
+                        result.next = Some(ClipKey::after(ClipEdge::from_clip(last)?));
                     }
                 }
             }
@@ -570,6 +654,25 @@ impl Archive {
         clips.sort_by(|(a, first), (b, second)| {
             a.cmp(b).then_with(|| first.start.total_cmp(&second.start))
         });
+        if capped && at.is_some() && matches!(detail, PageDetail::Marked | PageDetail::Follow(_)) {
+            if let Some((pivot, _)) = clips.first() {
+                // Ranking can skip both ends of this event. Look one
+                // distinct index row past the examined count, without
+                // opening any more files. A complete pivot stays strict.
+                ensure!(active(), "Archive scan canceled");
+                args.truncate(window_args);
+                args.extend([
+                    Value::Integer(*pivot as i64),
+                    Value::Integer(examined_per_event[*pivot]),
+                ]);
+                let mut probe = self
+                    .db
+                    .prepare_cached(&format!("{candidates} AND w.pos=? LIMIT 1 OFFSET ?"))?;
+                if probe.exists(params_from_iter(args))? {
+                    result.next = Some(ClipKey { edge: None });
+                }
+            }
+        }
         result.clips = clips;
         Ok(result)
     }
