@@ -33,7 +33,7 @@ impl<'a> Scan<'a> {
         self.file.read_exact_at(&mut header, region.start)?;
         let (size, skip) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
             // A zero-sized box runs to EOF, even when nested.
-            0 if region.end != file.metadata()?.len() => return Ok(None),
+            0 if region.end != self.file.metadata()?.len() => return Ok(None),
             0 => (left, 8),
             1 if left < 16 => return Ok(None),
             1 => {
