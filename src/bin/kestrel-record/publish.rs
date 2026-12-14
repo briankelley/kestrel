@@ -263,6 +263,14 @@ impl Budget {
         Ok(0)
     }
 
+    fn scanning_motion(&self) -> bool {
+        self.retention.scanning()
+            || self
+                .camera_retention
+                .values()
+                .any(events::Retention::scanning)
+    }
+
     fn removed(&mut self, db: &Connection, previous: Option<Total>, batch: events::Batch) -> usize {
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
@@ -474,7 +482,7 @@ fn maintain_and_control(
                 return Ok(None);
             }
             let mut used = budget.used(db)?;
-            if expired == 0 && used >= limit {
+            if expired == 0 && used >= limit && !budget.scanning_motion() {
                 // Confirm the full index before reporting a budget stop. Avoid
                 // rescanning between productive backlog batches.
                 budget.total = None;
@@ -496,6 +504,11 @@ fn maintain_and_control(
             return Ok(());
         };
         if expired == 0 {
+            // A bounded motion page can end inside a long held prefix.
+            // Give the desk a turn before continuing under storage pressure.
+            if budget.scanning_motion() {
+                continue;
+            }
             // A protected store must still accept release requests through
             // its only writer. Keep the control loop and mount checks alive
             // while the camera pipelines drain. Resume only on a fresh,
@@ -1210,6 +1223,69 @@ mod tests {
             cache.paused.load(Ordering::Acquire),
             sample.available_bytes < RESERVE
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tied_motion_prefixes_yield_even_when_every_row_is_pinned_or_invalid() -> Result<()> {
+        for per_camera in [false, true] {
+            let (_temp, mut cfg, store, mut db) = accounting_store()?;
+            cfg.retention_hours = Some(1);
+            if per_camera {
+                cfg.recording.insert("gate".into(), cfg.recording_default());
+            }
+            events::prepare(&db, &cfg, &store, 100)?;
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+                 INSERT INTO motion_clips
+                 SELECT printf('%s/motion-skip-%d.mp4',?1,i),'gate',5,6,1,1,x'01',1 FROM n",
+                [store.root.to_str().unwrap()],
+            )?;
+            db.execute_batch(
+                "INSERT INTO kestrel_protected SELECT path,1 FROM motion_clips WHERE rowid%2=0;",
+            )?;
+            let mut budget = Budget::default();
+            insert(&mut budget, &db, &cfg, &store, 5)?;
+            let file = store.media.join("motion-segment-5.mp4");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )?;
+            for _ in 0..2 {
+                budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+            }
+            db.progress_handler(0, None::<fn() -> bool>)?;
+            assert!(
+                calls.load(Ordering::Relaxed) < 10000,
+                "visited {} VM instructions",
+                calls.load(Ordering::Relaxed)
+            );
+            assert!(file.exists());
+            let storage = StorageCache::default();
+            let stop = AtomicBool::new(false);
+            for _ in 0..65 {
+                maintain(&db, &cfg, &store, 54, &stop, &storage, &mut budget)?;
+                if !file.exists() {
+                    break;
+                }
+                assert!(storage.paused.load(Ordering::Acquire));
+            }
+            assert!(!file.exists());
+            assert_eq!(budget.used(&db)?, 50);
+            assert_eq!(
+                db.query_one(
+                    "SELECT count(*) FROM motion_clips WHERE camera='gate'",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                2048
+            );
+        }
         Ok(())
     }
 

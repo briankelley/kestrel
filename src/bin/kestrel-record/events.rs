@@ -951,7 +951,14 @@ pub(super) struct Retention {
     // A moved archive can have thousands of old entries ahead of any
     // local one. Never rescan that prefix every tick. The bound is local
     // to this writer, and only useful until another connection commits.
-    skipped: Option<(i64, f64)>,
+    skipped: Option<Watermark>,
+}
+
+struct Watermark {
+    version: i64,
+    end: f64,
+    // Present only while paging. Cuts inside a timestamp resume by rowid.
+    after: Option<i64>,
 }
 
 pub(super) struct Batch {
@@ -1035,9 +1042,18 @@ impl Interrupted {
 impl Retention {
     pub fn published(&mut self, end: f64) {
         // A clock correction or delayed publication can insert an older clip.
-        if let Some((_, from)) = &mut self.skipped {
-            *from = from.min(end);
+        if let Some(cursor) = &mut self.skipped {
+            if end <= cursor.end {
+                cursor.end = end;
+                cursor.after = None;
+            }
         }
+    }
+
+    pub fn scanning(&self) -> bool {
+        self.skipped
+            .as_ref()
+            .is_some_and(|cursor| cursor.after.is_some())
     }
 
     /// Count only processed entries, including disputes and missing files.
@@ -1055,29 +1071,49 @@ impl Retention {
         camera: Option<&str>,
         stopped: impl Fn() -> bool,
     ) -> Result<Batch> {
+        // The candidate limit alone cannot bound a scan past a long prefix
+        // of protected, nonlocal or malformed rows. Limit raw index visits
+        // too and yield to the desk even if this page reclaimed no bytes.
         const BATCH: usize = 32;
+        const PAGE: usize = 96;
         let version = db.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))?;
-        let from = self
+        let (from, after) = self
             .skipped
-            .filter(|(seen, _)| *seen == version)
-            .map_or(f64::NEG_INFINITY, |(_, from)| from);
+            .as_ref()
+            .filter(|cursor| cursor.version == version)
+            .map_or((f64::NEG_INFINITY, None), |cursor| {
+                (cursor.end, cursor.after)
+            });
         let mut batch = Vec::new();
         let mut held = false;
-        {
-            // Two statement shapes keep both the global and per-camera
-            // scans indexed. Pins are checked again under the claim lock.
-            let condition = if camera.is_some() {
-                "camera=?3"
-            } else {
-                "?3 IS NULL"
-            };
+        let mut visited = 0;
+        let mut resume = None;
+        let (index, condition) = if camera.is_some() {
+            ("motion_camera_expiry", "camera=?3")
+        } else {
+            ("motion_expiry", "?3 IS NULL")
+        };
+        // Separate seeks keep both sides of a timestamp tie indexed.
+        let tie = if after.is_some() {
+            "end_time=?1 AND rowid>?4"
+        } else {
+            "end_time=?1 AND rowid>=?4"
+        };
+        for seek in [tie, "end_time>?1"] {
             let mut query = db.prepare_cached(&format!(
-                "SELECT camera,start_time,end_time,bytes,inode,modified,state,path FROM motion_clips m WHERE state=1 AND end_time>=?1
-                 AND end_time<?2 AND {condition}
-                 AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)
-                 ORDER BY end_time",
+                "SELECT camera,start_time,end_time,bytes,inode,modified,state,path,rowid,
+                        EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)
+                 FROM motion_clips m INDEXED BY {index}
+                 WHERE state=1 AND {condition} AND {seek} AND end_time<?2
+                 ORDER BY end_time,rowid LIMIT ?5",
             ))?;
-            let mut rows = query.query((from, cutoff, camera))?;
+            let mut rows = query.query((
+                from,
+                cutoff,
+                camera,
+                after.unwrap_or(i64::MIN),
+                PAGE - visited,
+            ))?;
             while batch.len() < BATCH {
                 let Some(row) = rows.next()? else { break };
                 if stopped() {
@@ -1085,6 +1121,16 @@ impl Retention {
                         processed: 0,
                         removed_bytes: 0,
                     });
+                }
+                visited += 1;
+                resume = Some(Watermark {
+                    version,
+                    end: row.get(2)?,
+                    after: Some(row.get(8)?),
+                });
+                if row.get::<_, bool>(9)? {
+                    held = true;
+                    continue;
                 }
                 let (Ok(path), Some(version)) = (row.get_ref(7)?.as_str(), Version::read(row))
                 else {
@@ -1096,6 +1142,9 @@ impl Retention {
                     continue;
                 }
                 batch.push((path.to_owned(), version));
+            }
+            if visited == PAGE || batch.len() == BATCH {
+                break;
             }
         }
         let mut removed_bytes = 0_u64;
@@ -1153,14 +1202,14 @@ impl Retention {
                 .checked_add(removed)
                 .context("Invalid expiry byte count")?;
         }
-        if held || self.skipped.is_some() {
-            // Keep equal timestamps eligible across a batch boundary.
-            let next = if batch.len() == BATCH {
-                batch[BATCH - 1].1.end
-            } else {
-                cutoff
-            };
-            self.skipped = Some((version, next));
+        if visited == PAGE || batch.len() == BATCH {
+            self.skipped = resume;
+        } else if held || self.skipped.is_some() {
+            self.skipped = Some(Watermark {
+                version,
+                end: cutoff,
+                after: None,
+            });
         }
         Ok(Batch {
             processed,
