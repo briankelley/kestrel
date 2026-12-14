@@ -31,8 +31,10 @@ use std::{
 const WINDOW: &str = "Choose a start and end up to 24 hours apart.";
 const CAMERAS: &str = "Choose one or more cameras from the current profile.";
 const EMPTY: &str = "No available recordings overlap that window on those cameras.";
-const MANY: &str = "Too many recordings. Choose a shorter window or fewer cameras.";
+const MANY: &str =
+    "Too many recordings or too much path data. Choose a shorter window or fewer cameras.";
 const MAX_ROWS: usize = 100_000;
+const MAX_PATH_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum Status {
@@ -49,6 +51,8 @@ pub(crate) enum Status {
 
 #[derive(Default)]
 struct Progress {
+    #[cfg(test)]
+    sync_movie_error: Option<Errno>,
     control: Arc<Control>,
     bytes: AtomicU64,
     clips: AtomicUsize,
@@ -95,6 +99,10 @@ impl Job {
         destination: PathBuf,
     ) -> Result<Self> {
         let spec = Spec::new(cfg, config_path, native, cameras, window, destination)?;
+        Self::spawn(move |state| spec.save(state))
+    }
+
+    fn spawn(work: impl FnOnce(&Progress) -> Result<Status> + Send + 'static) -> Result<Self> {
         if BUSY.swap(true, Ordering::Acquire) {
             return Err("A copy is already in progress.");
         }
@@ -105,7 +113,7 @@ impl Job {
             .name("save-incident".into())
             .spawn(move || {
                 let _permit = permit;
-                let outcome = match spec.save(&state) {
+                let outcome = match work(&state) {
                     Ok(status) => status,
                     Err(CANCELLED) => Status::Cancelled,
                     Err(error) => Status::Failed(error),
@@ -116,6 +124,21 @@ impl Job {
         Ok(Self { progress, worker })
     }
 
+    pub(crate) fn running(&self) -> bool {
+        !self.worker.is_finished()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delayed(result: Status) -> Result<(Self, std::sync::mpsc::Sender<()>)> {
+        let (release, wait) = std::sync::mpsc::channel();
+        let job = Self::spawn(move |_| {
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| "test timeout")?;
+            Ok(result)
+        })?;
+        Ok((job, release))
+    }
+
     pub(crate) fn cancel(&self) {
         self.progress
             .control
@@ -124,7 +147,7 @@ impl Job {
     }
 
     pub(crate) fn status(&self) -> Status {
-        if self.worker.is_finished() {
+        if !self.running() {
             self.progress
                 .outcome
                 .get()
@@ -270,6 +293,7 @@ impl Spec {
         // Count even unusable rows so a malformed import cannot exhaust the
         // worker with coincident entries. Never silently truncate a result.
         let rows = Cell::new(0usize);
+        let mut remaining = Some(MAX_PATH_BYTES);
         let control = state.control.clone();
         let mut seen = HashMap::new();
         let mut conflict = false;
@@ -279,12 +303,16 @@ impl Spec {
                 for (index, camera) in self.config.camera.iter().enumerate() {
                     state.control.check().map_err(anyhow::Error::msg)?;
                     let spans = &mut coverage[index];
-                    archive.visit_recordings(
+                    archive.visit_recordings_bounded(
                         camera,
                         self.window.clone(),
                         || {
                             rows.set(rows.get() + 1);
                             rows.get() <= MAX_ROWS && state.running()
+                        },
+                        |bytes| {
+                            remaining = remaining.and_then(|left| left.checked_sub(bytes));
+                            remaining.is_some()
                         },
                         |clip| {
                             // The row already counted against MAX_ROWS. It
@@ -297,10 +325,7 @@ impl Spec {
                             if let Some(part) = parts.get(*previous) {
                                 // An identical repeated row only needs one copy.
                                 // Conflicting labels for the same file are ambiguous.
-                                if part.camera != index
-                                    || !part.clip.same_recording(&clip)
-                                    || part.clip.end != clip.end
-                                {
+                                if part.camera != index || !part.clip.same_export_source(&clip) {
                                     conflict = true;
                                 }
                                 return;
@@ -331,7 +356,7 @@ impl Spec {
             },
         );
         state.control.check()?;
-        if rows.get() > MAX_ROWS {
+        if rows.get() > MAX_ROWS || remaining.is_none() {
             return Err(MANY);
         }
         scanned.map_err(|_| SOURCE)?;

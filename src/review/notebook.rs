@@ -59,6 +59,8 @@ struct Notebook {
 
 const WAITING: &str = "Waiting for the recorder to finish the bookmark change…";
 const UPDATE: &str = "Update the recorder to add or edit bookmarks.";
+const UNCONFIRMED: &str =
+    "Read only. The recorder hasn’t confirmed earlier changes. Reopen Bookmarks once it responds.";
 
 // The request belongs to the viewer. Closing a dialog drops its widgets,
 // but a new dialog must wait for the same writer before reading the list.
@@ -172,7 +174,13 @@ impl Notebook {
         let cfg = self.cfg.clone();
         let weak = Rc::downgrade(self);
         desktop_io::read(
-            move || Archive::motion_reader(&cfg)?.bookmark_snapshot(&cfg.camera),
+            move || {
+                // A new viewer cannot use the previous viewer's EDIT token.
+                // Only a list read after a recorder reply can enable edits.
+                let settled = desk::bookmarks_settled(&cfg);
+                let snapshot = Archive::motion_reader(&cfg)?.bookmark_snapshot(&cfg.camera)?;
+                Ok((settled, snapshot))
+            },
             move |res| {
                 let Some(ui) = weak.upgrade() else { return };
                 ui.chosen.remove_all();
@@ -180,8 +188,8 @@ impl Notebook {
                 ui.generation.set(None);
                 let mut index = 0;
                 match res {
-                    Ok((generation, items)) => {
-                        ui.generation.set(generation);
+                    Ok((settled, (generation, items))) => {
+                        ui.generation.set(generation.filter(|_| settled));
                         for (i, mark) in items.iter().enumerate() {
                             let name = mark
                                 .camera
@@ -199,10 +207,12 @@ impl Notebook {
                             }
                         }
                         ui.entries.replace(items);
-                        let message = if generation.is_some() {
-                            message
-                        } else {
+                        let message = if generation.is_none() {
                             UPDATE
+                        } else if !settled {
+                            UNCONFIRMED
+                        } else {
+                            message
                         };
                         ui.status.set_text(message);
                         ui.status.set_tooltip_text(Some(message));
@@ -225,7 +235,10 @@ impl Notebook {
     }
 
     fn change(self: &Rc<Self>, action: Action) {
-        if !self.body.is_sensitive() || EDIT.with_borrow(Option::is_some) {
+        if !self.body.is_sensitive()
+            || self.generation.get().is_none()
+            || EDIT.with_borrow(Option::is_some)
+        {
             return;
         }
         let (keep, success) = match action {
@@ -266,7 +279,10 @@ impl Notebook {
                         glib::ControlFlow::Break
                     });
                     let ui = EDIT.with_borrow(|edit| edit.as_ref().and_then(Weak::upgrade));
-                    show_result(ui.as_ref().map(|ui| &ui.status), WAITING, false)
+                    show_result(ui.as_ref().map(|ui| &ui.status), WAITING, false);
+                    // A visible progress message is not a terminal warning.
+                    // Keep shutdown informed until the actual reply settles.
+                    Outcome::WarningUnseen
                 }
                 Ok(desk::Confirmation::Done(reply)) => Self::complete(Ok(reply), keep, success),
                 Err(error) => Self::complete(Err(error), keep, success),
@@ -616,13 +632,19 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
          INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
     )?;
     let mut desk = desk::Desk::listen(&cfg)?;
-    let spin = |done: &dyn Fn() -> bool| {
+    let spin = |done: &mut dyn FnMut() -> bool| {
         let end = Instant::now() + Duration::from_secs(8);
         while !done() {
             assert!(Instant::now() < end);
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(5));
         }
+    };
+    let load = |desk: &mut desk::Desk, ui: &Notebook| {
+        spin(&mut || {
+            desk.next_edit(|_| panic!("Unexpected edit while loading"));
+            ui.body.is_sensitive()
+        });
     };
     let open = || {
         let dialog = Window::new(gtk::WindowType::Toplevel);
@@ -647,13 +669,14 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
         (dialog, ui)
     };
     let (dialog, ui) = open();
-    spin(&|| ui.body.is_sensitive());
+    load(&mut desk, &ui);
     assert!(ui.add.is_sensitive());
     ui.pin.set_active(true);
     ui.add.emit_clicked();
     // Leave the request on the socket until the client has timed out.
-    spin(&|| !desktop_io::saving());
+    spin(&mut || !desktop_io::saving());
     assert!(ui.status.text().contains("Waiting"), "{}", ui.status.text());
+    assert!(desktop_io::unconfirmed());
     assert!(!ui.body.is_sensitive());
     dialog.close();
     drop(ui);
@@ -673,15 +696,21 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
         .unwrap();
         Reply::Saved
     });
-    spin(&|| ui.body.is_sensitive());
+    load(&mut desk, &ui);
     assert_eq!(ui.entries.borrow().len(), 1);
     assert_eq!(ui.current().unwrap().pinned, 1);
     assert!(ui.status.text().contains("Bookmark saved"));
     assert!(!desktop_io::unconfirmed());
     desk.next_edit(|_| panic!("Duplicate edit"));
+    drop(desk);
+    ui.refresh(None, "Loaded");
+    spin(&mut || ui.body.is_sensitive());
+    assert_eq!(ui.status.text(), UNCONFIRMED);
+    assert!(!ui.add.is_sensitive() && !ui.protect.is_sensitive() && !ui.remove.is_sensitive());
+    assert!(ui.play.is_sensitive() && ui.export.is_sensitive());
     db.execute_batch("DROP TABLE kestrel_notebook")?;
     ui.refresh(None, "Loaded");
-    spin(&|| ui.body.is_sensitive());
+    spin(&mut || ui.body.is_sensitive());
     assert_eq!(ui.status.text(), UPDATE);
     assert!(!ui.add.is_sensitive() && !ui.pin.is_sensitive());
     assert!(!ui.protect.is_sensitive() && !ui.remove.is_sensitive());

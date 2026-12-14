@@ -152,7 +152,22 @@ pub fn confirm(cfg: &Config, action: &Action) -> Result<Confirmation> {
     request(cfg, action, Duration::from_secs(4))
 }
 
-fn request(cfg: &Config, action: &Action, wait: Duration) -> Result<Confirmation> {
+#[derive(Serialize, Deserialize)]
+enum Query {
+    BookmarkBarrier,
+}
+
+/// A viewer that exited may have lost its pending socket. Wait for the
+/// same serial recorder to finish earlier writes before enabling retries.
+/// This does not imply that the earlier edit succeeded. Read the list next.
+pub fn bookmarks_settled(cfg: &Config) -> bool {
+    matches!(
+        request(cfg, &Query::BookmarkBarrier, Duration::from_secs(4)),
+        Ok(Confirmation::Done(Answer::Saved))
+    )
+}
+
+fn request(cfg: &Config, action: &impl Serialize, wait: Duration) -> Result<Confirmation> {
     let client = Endpoint::client(cfg)?;
     let packet = serde_json::to_vec(action)?;
     ensure!(packet.len() <= MAX_PACKET, "Edit too long");
@@ -244,9 +259,14 @@ impl Desk {
             }
             _ => return,
         };
-        let status = serde_json::from_slice(&data[..size])
-            .map(apply)
-            .unwrap_or(Answer::Invalid);
+        // The writer calls next_edit synchronously, after the previous
+        // transaction has committed or rolled back. A read barrier never
+        // invokes the edit callback or touches the catalog itself.
+        let status = match serde_json::from_slice(&data[..size]) {
+            Ok(action) => apply(action),
+            Err(_) if serde_json::from_slice::<Query>(&data[..size]).is_ok() => Answer::Saved,
+            Err(_) => Answer::Invalid,
+        };
         if let Ok(packet) = serde_json::to_vec(&status) {
             let _ = send(peer.as_raw_fd(), &packet, MsgFlags::MSG_NOSIGNAL);
         }
@@ -334,6 +354,42 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_barrier_follows_a_previous_viewers_abandoned_edit() -> Result<()> {
+        let (_temp, cfg) = fixture()?;
+        let mut desk = Desk::listen(&cfg)?;
+        let prior = Action::Bookmark {
+            generation: [5; 16],
+            camera: 0,
+            start: 2.,
+            end: 5.,
+            title: "Door".into(),
+            protect: true,
+        };
+        let wait = Duration::from_millis(10);
+        let Confirmation::Pending(lost) = request(&cfg, &prior, wait)? else {
+            anyhow::bail!("Previous edit did not wait");
+        };
+        drop(lost);
+        let Confirmation::Pending(barrier) = request(&cfg, &Query::BookmarkBarrier, wait)? else {
+            anyhow::bail!("Barrier completed early");
+        };
+        let mut edits = 0;
+        desk.next_edit(|action| {
+            assert_eq!(action, prior);
+            assert!(barrier.poll().is_none());
+            edits += 1;
+            Answer::Saved
+        });
+        assert_eq!(edits, 1);
+        assert!(barrier.poll().is_none());
+        desk.next_edit(|_| panic!("A read barrier cannot apply an edit"));
+        assert_eq!(barrier.poll().context("Missing barrier")??, Answer::Saved);
+        drop(desk);
+        assert!(!bookmarks_settled(&cfg));
         Ok(())
     }
 

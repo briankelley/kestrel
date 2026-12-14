@@ -32,6 +32,30 @@ pub(super) struct Membership {
 }
 
 impl Membership {
+    // Keep reader preparation free of catalog locks. Wait for the first
+    // actual recheck before asking SQLite to create the temporary table.
+    fn stage(&self, db: &Connection) -> Result<()> {
+        // Untyped temporary columns preserve the affinity of bound parameters.
+        // SQLite can index this small selection while scanning the view once.
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS temp.kestrel_export_selection;
+             CREATE TEMP TABLE kestrel_export_selection(camera,path,start_time,end_time);",
+        )?;
+        let mut insert = tx.prepare("INSERT INTO temp.kestrel_export_selection VALUES(?,?,?,?)")?;
+        for key in self.entries.keys() {
+            insert.execute((
+                &key.camera,
+                &key.path,
+                f64::from_bits(key.start),
+                f64::from_bits(key.end),
+            ))?;
+        }
+        drop(insert);
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(super) fn contains(
         &self,
         db: &Connection,
@@ -48,10 +72,20 @@ impl Membership {
         // The connection is read-only. A commit by another writer
         // invalidates the whole set. Never hold a transaction across file I/O.
         let version: i64 = db.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+        if self.version.get().is_none() {
+            self.stage(db)?;
+        }
         if self.version.get() != Some(version) {
             let mut remaining = self.entries.len();
-            let mut query =
-                db.prepare_cached("SELECT camera,path,start_time,end_time FROM recordings")?;
+            // Put the catalog's own expressions on the left, just like the
+            // single-clip query. Return the matching *requested* spelling to
+            // the Rust map, even for views with NOCASE or RTRIM columns.
+            let mut query = db.prepare_cached(
+                "SELECT s.camera,s.path,s.start_time,s.end_time FROM main.recordings r
+                 CROSS JOIN temp.kestrel_export_selection s
+                 WHERE r.camera=s.camera AND r.path=s.path
+                   AND r.start_time=s.start_time AND r.end_time=s.end_time",
+            )?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let (Ok(camera), Ok(path), Ok(start), Ok(end)) = (

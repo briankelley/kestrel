@@ -85,7 +85,7 @@ fn exit_warning(status: Status) -> Option<(&'static str, String)> {
     }
 }
 
-fn warn_on_exit(status: Status) {
+pub(super) fn warn_on_exit(status: Status) {
     if let Some((title, message)) = exit_warning(status) {
         let warning = gtk::MessageDialog::builder()
             .title("Kestrel · Save a copy")
@@ -353,6 +353,13 @@ impl Copies {
             warn_on_exit(status);
             return;
         }
+        let final_status = Rc::new(job);
+        let job = final_status.clone();
+        Self::wait_for_cleanup(move || matches!(job.status(), Status::Copying { .. }));
+        warn_on_exit(final_status.status());
+    }
+
+    pub(super) fn wait_for_cleanup(active: impl Fn() -> bool + 'static) {
         // A blocking read or sync cannot be interrupted by the cancellation
         // flag. Keep the worker alive until it has cleaned up its own stage.
         // The viewer has released its feeds and its main timer at this point.
@@ -397,10 +404,8 @@ impl Copies {
         let done = wait.clone();
         let start = std::time::Instant::now();
         let mut announced = false;
-        let final_status = Rc::new(job);
-        let job = final_status.clone();
         glib::timeout_add_local(Duration::from_millis(75), move || {
-            if !matches!(job.status(), Status::Copying { .. }) {
+            if !active() {
                 cleanup.hide();
                 done.quit();
                 return glib::ControlFlow::Break;
@@ -412,7 +417,6 @@ impl Copies {
             glib::ControlFlow::Continue
         });
         wait.run();
-        warn_on_exit(final_status.status());
     }
 }
 
