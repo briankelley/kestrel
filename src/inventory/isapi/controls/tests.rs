@@ -407,7 +407,13 @@ fn accepting_plain_rtsp_does_not_grant_plain_settings_access() {
     assert!(target.offer_legacy_http(transport::FAILED));
     target.enable_legacy_http().unwrap();
     assert!(target.legacy_http());
-    assert_eq!(Some(target.origin.clone()), portal(&cfg.camera[0]));
+    assert_eq!(
+        Some(target.origin.clone()),
+        super::super::portal(&cfg.camera[0])
+    );
+    assert!(survey_origin(&cfg.camera[0])
+        .unwrap()
+        .starts_with("https://"));
     assert!(!target.offer_legacy_http(transport::FAILED));
     assert!(!new().legacy_http());
 
@@ -428,6 +434,10 @@ fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
         format!("http://{address}/"),
         format!("https://{address}/\nurl = http://{address}"),
     ] {
+        assert_eq!(
+            transport::page(&url, "user", "test", VerifiedHttps).err(),
+            Some(INVALID)
+        );
         assert_eq!(
             transport::put(&url, "user", "test", IMAGE, None, VerifiedHttps),
             Err(INVALID)

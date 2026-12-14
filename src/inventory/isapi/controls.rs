@@ -1,6 +1,8 @@
 //! An editor for one known ISAPI document at a time. The raw XML, device
 //! fingerprint and credentials stay in memory and out of diagnostics.
-use super::{channel, child, number, portal, transport, xml, Camera, Result, INVALID, MISMATCH};
+use super::{
+    channel, child, number, survey_origin, transport, xml, Camera, Result, INVALID, MISMATCH,
+};
 use crate::{accounts, model::Config};
 use roxmltree::Node;
 use sha2::{Digest, Sha256};
@@ -138,9 +140,7 @@ impl Target {
         let camera = config.camera.get(index).ok_or(CONFIG)?;
         // Camera controls always start on verified HTTPS, independent of the
         // protocol used for read-only surveys and previews.
-        let origin = portal(camera)
-            .ok_or(UNSUPPORTED)?
-            .replacen("http://", "https://", 1);
+        let origin = survey_origin(camera).ok_or(UNSUPPORTED)?;
         let id = channel(camera).ok_or(UNSUPPORTED)?;
         if config.username.is_empty() || config.password.is_empty() {
             return Err("Set a camera login in Camera setup before using camera controls.");
@@ -189,12 +189,13 @@ impl Target {
     }
 
     fn get(&self, path: &str) -> Result<String> {
-        transport::get(
+        transport::page(
             &format!("{}ISAPI/{path}", self.origin),
             &self.user,
             &self.password,
-        )?
-        .ok_or(UNSUPPORTED)
+            self.mode,
+        )
+        .map(|page| page.text)
     }
 
     // An abstract bind coordinates local editors across processes without a
@@ -234,13 +235,9 @@ impl Target {
             &format!("{}ISAPI/{path}", self.origin),
             &self.user,
             &self.password,
+            self.mode,
         )?;
-        let capabilities = transport::get(
-            &format!("{}ISAPI/{path}/capabilities", self.origin),
-            &self.user,
-            &self.password,
-        )
-        .unwrap_or_default();
+        let capabilities = self.get(&format!("{path}/capabilities")).ok();
         let mut page = Page::parse(section, self.id, fingerprint, source.text, capabilities)?;
         page.revision = source.revision;
         Ok(page)

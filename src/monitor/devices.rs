@@ -144,10 +144,7 @@ impl Card {
                 None if !isapi::supported(camera) => {
                     "Live refresh requires an ISAPI stream on a private IPv4 address."
                 }
-                None if camera.url.starts_with("rtsps:") => {
-                    "Survey and controls use HTTPS and this stream’s login."
-                }
-                None => "Survey uses HTTP Digest on a trusted network only. Controls start with verified HTTPS.",
+                None => "Surveys use verified HTTPS. Camera controls start with HTTPS.",
             },
             false,
         );
@@ -255,8 +252,10 @@ fn remember(entry: &mut Option<Survey>, reading: &isapi::Reading) -> bool {
     {
         return false;
     }
-    if reading.state == SaveState::Saved {
-        *entry = Some(reading.survey.clone());
+    match &reading.state {
+        SaveState::Saved => *entry = Some(reading.survey.clone()),
+        SaveState::Unconfirmed(active) => entry.clone_from(active),
+        SaveState::Partial | SaveState::NotSaved => {}
     }
     true
 }
@@ -266,24 +265,15 @@ enum Operation {
     Survey,
     Controls,
 }
+
 fn login_prompt(camera: &crate::model::Camera, operation: Operation) -> Option<String> {
-    if !isapi::supported(camera) {
-        return None;
-    }
-    // Use the same validated, credential-free origin as the survey worker.
-    let origin = isapi::portal(camera)?;
-    let origin = if operation == Operation::Controls {
-        origin.replacen("http://", "https://", 1)
-    } else {
-        origin
-    };
-    let (port, trust) = if origin.starts_with("https://") {
-        (443, "")
-    } else {
-        (80, " HTTP is unencrypted. Use a trusted network.")
+    let origin = isapi::survey_origin(camera)?;
+    let purpose = match operation {
+        Operation::Survey => "a read-only survey",
+        Operation::Controls => "camera controls",
     };
     Some(format!(
-        "Use the stream login at {}:{port}? Only continue if this web service belongs to the same camera.{trust}",
+        "Use the stream login at {}:443 for {purpose}? Only continue if this web service belongs to the same camera.",
         origin.trim_end_matches('/')
     ))
 }
@@ -441,7 +431,9 @@ fn connect_actions(
             button.set_sensitive(true);
             let result = result.and_then(|reading| {
                 // A disk batch started before publication must not restore stale data.
-                if reading.state == SaveState::Saved && pending.get() != Refresh::Idle {
+                if matches!(reading.state, SaveState::Saved | SaveState::Unconfirmed(_))
+                    && pending.get() != Refresh::Idle
+                {
                     pending.set(Refresh::Queued);
                 }
                 if remember(&mut saved.borrow_mut()[i], &reading) {
@@ -472,7 +464,10 @@ fn connect_actions(
                         SaveState::Partial => {
                             view.message("Partial survey. No saved details were replaced.", true)
                         }
-                        SaveState::Unconfirmed => {
+                        SaveState::NotSaved => {
+                            view.message("Survey read. The local snapshot was not replaced.", true)
+                        }
+                        SaveState::Unconfirmed(_) => {
                             view.message("Survey read. Could not confirm the local save.", true)
                         }
                         SaveState::Saved if levels.is_empty() => {
@@ -745,16 +740,17 @@ mod tests {
     #[test]
     fn consent_shows_only_the_validated_web_service() {
         let cameras = cameras();
-        for (i, endpoint) in [(0, "http://192.168.1.2:80"), (1, "https://192.168.1.2:443")] {
-            let text = login_prompt(&cameras[i], Operation::Survey).unwrap();
-            assert!(login_prompt(&cameras[i], Operation::Controls)
-                .unwrap()
-                .contains("https://192.168.1.2:443"));
-            assert!(text.contains(endpoint));
-            assert!(
-                !text.contains("hidden") && !text.contains("8554") && !text.contains("Channels")
-            );
-            assert_eq!(text.contains("unencrypted"), i == 0);
+        for camera in cameras.iter().take(2) {
+            for operation in [Operation::Survey, Operation::Controls] {
+                let text = login_prompt(camera, operation).unwrap();
+                assert!(text.contains("https://192.168.1.2:443"));
+                assert!(
+                    !text.contains("hidden")
+                        && !text.contains("8554")
+                        && !text.contains("Channels")
+                );
+                assert!(!text.contains("http://"));
+            }
         }
         let mut unsupported = cameras[0].clone();
         unsupported.url = "rtsp://192.168.1.2/stream".into();
@@ -835,6 +831,14 @@ mod tests {
         footer.hide();
         allow.emit_clicked();
         quiet();
+        footer.show();
+        assert!(read.is_mapped() && !allow.is_mapped());
+        read.emit_clicked();
+        assert!(!read.is_mapped() && allow.is_mapped());
+        quiet();
+        allow.emit_clicked();
+        listener.accept().unwrap();
+        quiet();
         window.close();
     }
 
@@ -908,11 +912,17 @@ mod tests {
         reading.survey.observed_at = 99;
         assert!(!remember(&mut entry, &reading));
         reading.survey.observed_at = 101;
-        for state in [SaveState::Partial, SaveState::Unconfirmed] {
+        for state in [SaveState::Partial, SaveState::NotSaved] {
             reading.state = state;
             assert!(remember(&mut entry, &reading));
         }
-        assert_eq!(entry.unwrap().observed_at, 100);
+        assert_eq!(entry.as_ref().unwrap().observed_at, 100);
+        reading.state = SaveState::Unconfirmed(Some(reading.survey.clone()));
+        assert!(remember(&mut entry, &reading));
+        assert_eq!(entry.as_ref().unwrap().observed_at, 101);
+        reading.state = SaveState::Unconfirmed(None);
+        assert!(remember(&mut entry, &reading));
+        assert!(entry.is_none());
     }
 
     #[test]

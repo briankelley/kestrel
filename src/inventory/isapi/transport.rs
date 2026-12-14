@@ -71,10 +71,28 @@ fn settings(url: &str, user: &str, password: &str) -> Result<String> {
 }
 
 pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String>> {
+    // A legacy exception belongs only to the editor that requested it.
+    if !url.starts_with("https://") {
+        return Err("Camera surveys require verified HTTPS.");
+    }
+    request(url, user, password, None, None)
+        .map(|response| response.map(|r| r.text))
+        .map_err(|error| match error {
+            FAILED => {
+                "Survey failed. Check camera HTTPS and certificate trust, or import a survey."
+            }
+            _ => error,
+        })
+}
+
+#[cfg(test)]
+pub(super) fn loopback(url: &str, user: &str, password: &str) -> Result<Option<String>> {
+    assert!(url.starts_with("http://127.0.0.1:"));
     Ok(request(url, user, password, None, None)?.map(|r| r.text))
 }
 
-pub(super) fn page(url: &str, user: &str, password: &str) -> Result<Response> {
+pub(super) fn page(url: &str, user: &str, password: &str, mode: WriteMode) -> Result<Response> {
+    mode.validate(url)?;
     request(url, user, password, None, None)?.ok_or(super::controls::UNSUPPORTED)
 }
 

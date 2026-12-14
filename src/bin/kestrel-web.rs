@@ -613,12 +613,26 @@ async fn events(
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Search {
-    At { at: f64 },
-    Follow { at: f64, target: String },
-    Older { older: EventKey },
-    Newer { newer: EventKey },
-    OlderSaved { older: Reference },
-    NewerSaved { newer: Reference },
+    At {
+        at: f64,
+    },
+    Follow {
+        at: f64,
+        target: String,
+        keep: Option<String>,
+    },
+    Older {
+        older: EventKey,
+    },
+    Newer {
+        newer: EventKey,
+    },
+    OlderSaved {
+        older: Reference,
+    },
+    NewerSaved {
+        newer: Reference,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -650,6 +664,7 @@ async fn list_events(
         Saved(Arc<media::SavedKey>, fn(EventKey) -> EventPage),
     }
     let mut target = None;
+    let mut original = None;
     let query = match search {
         None => Query::Direct(EventPage::Latest),
         Some(Search::At { at }) => Query::Direct(EventPage::Near(
@@ -658,8 +673,12 @@ async fn list_events(
         Some(Search::Follow {
             at,
             target: expected,
+            keep,
         }) => {
-            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            original = keep;
+            let invalid =
+                |id: &String| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit());
+            if invalid(&expected) || original.as_ref().is_some_and(invalid) {
                 return Err(StatusCode::UNPROCESSABLE_ENTITY);
             }
             // Rank against the same instant used to select the comparison
@@ -699,6 +718,9 @@ async fn list_events(
         .map(|(id, at)| catalog.follow_target(index, id, *at))
         .transpose()?;
     let permit = app.access.reader(&user)?;
+    if let Some(original) = original {
+        catalog.retain_original(original)?;
+    }
     catalog
         .list_before(
             Instant::now() + Duration::from_secs(10),

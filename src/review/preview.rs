@@ -8,7 +8,11 @@ use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
 use std::{
     collections::VecDeque,
     fs::File,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    io::Read,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, SyncSender, TrySendError},
@@ -26,6 +30,89 @@ const HEIGHT: i32 = 45;
 const STRIDE: i32 = WIDTH * 3;
 const CACHE: usize = 100;
 const IMPORT_SIZE: i32 = 56;
+const MAX_ENCODED: u64 = 4 << 20;
+const MAX_PIXELS: u64 = 4 << 20;
+
+// Sniff only static formats with known header dimensions. Asking a loader
+// to scale down does not bound the source raster it may allocate first.
+fn image_header(data: &[u8]) -> Option<(&'static str, u32, u32)> {
+    let (kind, w, h) = if data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        (
+            "png",
+            u32::from_be_bytes(data.get(16..20)?.try_into().ok()?),
+            u32::from_be_bytes(data.get(20..24)?.try_into().ok()?),
+        )
+    } else if data.starts_with(b"RIFF") && data.get(8..12)? == b"WEBP" {
+        let (w, h) = webp_size(data)?;
+        ("webp", w, h)
+    } else {
+        let mut cursor = data.strip_prefix(&[0xff, 0xd8])?;
+        loop {
+            cursor = cursor.strip_prefix(&[0xff])?;
+            while cursor.first() == Some(&0xff) {
+                cursor = &cursor[1..];
+            }
+            let marker = *cursor.first()?;
+            let len = usize::from(u16::from_be_bytes([*cursor.get(1)?, *cursor.get(2)?]));
+            if len < 2 {
+                return None;
+            }
+            let segment = cursor.get(1..=len)?;
+            match marker {
+                0xc0..=0xc2 if len >= 8 => {
+                    break (
+                        "jpeg",
+                        u32::from(u16::from_be_bytes([segment[5], segment[6]])),
+                        u32::from(u16::from_be_bytes([segment[3], segment[4]])),
+                    )
+                }
+                0xe0..=0xef | 0xfe | 0xdb | 0xc4 | 0xdd => cursor = &cursor[1 + len..],
+                _ => return None,
+            }
+        }
+    };
+    ((1..=8192).contains(&w)
+        && (1..=8192).contains(&h)
+        && u64::from(w) * u64::from(h) <= MAX_PIXELS)
+        .then_some((kind, w, h))
+}
+
+// An extended WebP declares a canvas separate from the compressed
+// picture. Validate both, and reject animations and additional frames.
+fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
+    let mut chunks = data.get(12..)?;
+    let mut canvas = None;
+    let mut picture = None;
+    while !chunks.is_empty() {
+        let tag = chunks.get(..4)?;
+        let size = u32::from_le_bytes(chunks.get(4..8)?.try_into().ok()?) as usize;
+        let bytes = chunks.get(8..)?.get(..size)?;
+        chunks = chunks.get(8 + size + (size & 1)..)?;
+        let dims = match tag {
+            b"VP8X" if canvas.is_none() && picture.is_none() && size == 10 && bytes[0] & 2 == 0 => {
+                let dim =
+                    |i: usize| 1 + u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], 0]);
+                canvas = Some((dim(4), dim(7)));
+                continue;
+            }
+            b"VP8 " if bytes.get(3..6)? == [0x9d, 0x01, 0x2a] && size >= 10 => {
+                let dim =
+                    |i: usize| u32::from(u16::from_le_bytes([bytes[i], bytes[i + 1]]) & 0x3fff);
+                (dim(6), dim(8))
+            }
+            b"VP8L" if bytes.first() == Some(&0x2f) => {
+                let packed = u32::from_le_bytes(bytes.get(1..5)?.try_into().ok()?);
+                (1 + (packed & 0x3fff), 1 + ((packed >> 14) & 0x3fff))
+            }
+            b"ALPH" | b"ICCP" | b"EXIF" | b"XMP " => continue,
+            _ => return None,
+        };
+        if picture.replace(dims).is_some() || canvas.is_some_and(|c| c != dims) {
+            return None;
+        }
+    }
+    picture
+}
 
 pub(super) struct Scan {
     pub archive: Option<Index>,
@@ -117,22 +204,61 @@ impl ImportedThumbnails {
             .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
             .open(&root)
             .ok()?;
-        Some(Self { root, directory })
+        Some(Self {
+            root: path.to_owned(),
+            directory,
+        })
     }
 
     fn load(&self, path: &Path) -> Option<Thumbnail> {
-        // A row may scroll into view long after the scan. Resolve its saved
-        // canonical path beneath the original directory and pin the file.
+        // Neither a replacement root nor a symlink can supply an image
+        // for a row from the previous archive.
+        let pinned = self.directory.metadata().ok()?;
+        let current = || {
+            self.root
+                .metadata()
+                .is_ok_and(|m| (m.dev(), m.ino()) == (pinned.dev(), pinned.ino()))
+        };
+        if !current() {
+            return None;
+        }
         let relative = path.strip_prefix(&self.root).ok()?;
         let how = OpenHow::new()
             .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
             .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
         let file = File::from(openat2(&self.directory, relative, how).ok()?);
-        if !file.metadata().ok()?.is_file() {
+        let info = file.metadata().ok()?;
+        if !info.is_file() || !(1..=MAX_ENCODED).contains(&info.len()) {
             return None;
         }
         let name = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let buf = Pixbuf::from_file_at_scale(name, IMPORT_SIZE, IMPORT_SIZE, true).ok()?;
+        let mut data = Vec::with_capacity(info.len() as usize);
+        File::open(name)
+            .ok()?
+            .take(MAX_ENCODED + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() as u64 != info.len()
+            || !kestrel_wall::seal::unchanged(&info, &file.metadata().ok()?)
+        {
+            return None;
+        }
+        let (kind, w, h) = image_header(&data)?;
+        let loader = gtk::gdk_pixbuf::PixbufLoader::with_type(kind).ok()?;
+        let result = loader.write(&data);
+        loader.close().ok()?;
+        result.ok()?;
+        let source = loader.pixbuf()?;
+        if (source.width(), source.height()) != (w as i32, h as i32) || !current() {
+            return None;
+        }
+        let large = w.max(h) as i32;
+        let fit = |n: i32| ((n * IMPORT_SIZE + large / 2) / large).max(1);
+        let buf = source.scale_simple(
+            fit(source.width()),
+            fit(source.height()),
+            gtk::gdk_pixbuf::InterpType::Bilinear,
+        )?;
         Some(Thumbnail {
             pixels: buf.read_pixel_bytes(),
             alpha: buf.has_alpha(),
@@ -664,6 +790,54 @@ mod tests {
             let _ = finished.send(ImportedThumbnails::open(&path).is_none());
         });
         ensure!(result.recv_timeout(Duration::from_secs(2))?);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_rasters_and_disagreeing_webp_headers_are_rejected_before_decode() -> Result<()> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(4096u32.to_be_bytes());
+        png.extend(4096u32.to_be_bytes());
+        assert_eq!(image_header(&png), None);
+        let source = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 112, 56).unwrap();
+        source.fill(0x405060ff);
+        assert_eq!(
+            image_header(&source.save_to_bufferv("jpeg", &[])?),
+            Some(("jpeg", 112, 56))
+        );
+        let mut webp=b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x0f\0\0\x0f\0\0VP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a\x10\0\x10\0".to_vec();
+        assert_eq!(image_header(&webp), Some(("webp", 16, 16)));
+        webp[44] = 17;
+        assert_eq!(image_header(&webp), None);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_thumbnail_checks_encoded_length_and_scan_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("thumbs");
+        fs::create_dir(&root)?;
+        let file = root.join("thumb.webp");
+        let pinned = ImportedThumbnails::open(&root).unwrap();
+        let source = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 16, 16).unwrap();
+        source.fill(0xff0000ff);
+        source.savev(&file, "png", &[])?;
+        assert!(pinned.load(&file).is_some());
+        let normal = fs::metadata(&file)?.len();
+        let descriptor = File::options().write(true).open(&file)?;
+        descriptor.set_len((4 << 20) + 1)?;
+        assert!(pinned.load(&file).is_none());
+        descriptor.set_len(normal)?;
+        fs::rename(&root, temp.path().join("old"))?;
+        fs::create_dir(&root)?;
+        source.fill(0xffff00ff);
+        source.savev(&file, "png", &[])?;
+        assert!(pinned.load(&file).is_none());
+        let fresh = ImportedThumbnails::open(&root)
+            .unwrap()
+            .load(&file)
+            .unwrap();
+        assert_eq!(&fresh.pixels[..3], &[255, 255, 0]);
         Ok(())
     }
 
