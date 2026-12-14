@@ -456,6 +456,20 @@ impl Scan {
     }
 }
 
+/// One bounded software preroll on the private lookup worker. An inconclusive
+/// MP4 codec probe still gets the same configured fallback as normal playback.
+pub(super) fn first_frame(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> bool {
+    decode_to_row(
+        file,
+        cam,
+        None,
+        active,
+        Instant::now() + Duration::from_secs(2),
+        &Mutex::new(None),
+    )
+    .is_some()
+}
+
 // Use the verified open descriptor throughout. Only a marked row seeks.
 // A single software decoder avoids competing for the wall's NVDEC sessions.
 fn decode_to_row(
@@ -704,7 +718,7 @@ impl Previews {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use anyhow::{ensure, Result};
     use std::{fs, path::Path};
@@ -960,7 +974,12 @@ mod tests {
 
     const WHITE: &str = "videotestsrc num-buffers=8 pattern=white";
 
-    fn fixture(path: &Path, codec: &str, mid_group: bool, source: &str) -> Result<()> {
+    pub(in crate::review) fn fixture(
+        path: &Path,
+        codec: &str,
+        mid_group: bool,
+        source: &str,
+    ) -> Result<()> {
         let encoder = if codec == "h265" {
             "x265enc option-string=pools=none:frame-threads=1"
         } else {

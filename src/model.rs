@@ -407,6 +407,25 @@ impl StreamScope {
     }
 }
 
+/// Distinguish a retired candidate from a replaced catalog. Other errors,
+/// including a temporarily unavailable disk or query, remain retryable.
+#[derive(Debug, Eq, PartialEq)]
+pub enum LookupFailure {
+    ArchiveChanged,
+    ClipGone,
+}
+
+impl std::fmt::Display for LookupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ArchiveChanged => "Archive changed",
+            Self::ClipGone => "Recording no longer available",
+        })
+    }
+}
+
+impl std::error::Error for LookupFailure {}
+
 /// Identity of both handles pinned by one scan. Normal commits, including
 /// WAL writes, can change the index contents without replacing the catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -421,7 +440,7 @@ impl ArchiveIdentity {
     /// the exact store and catalog that supplied the selected recording.
     pub fn reopen_desktop(self, cfg: &Config) -> Result<Archive> {
         let db = Archive::reader(cfg, self.native)?;
-        ensure!(db.identity == self, "Archive changed");
+        ensure!(db.identity == self, LookupFailure::ArchiveChanged);
         Ok(db)
     }
 }
@@ -1305,7 +1324,7 @@ impl Archive {
                 // Native desktop reads may span a rename. Browser handles
                 // bind the listed ctime even for metadata-only journals.
                 && ((self.identity.native && self.stream.is_none()) || seal::unchanged(original, &now)),
-            "Recording changed after lookup"
+            LookupFailure::ClipGone
         );
         Ok((file, now))
     }
@@ -1379,7 +1398,7 @@ impl Archive {
                 self.identity.native
                     && self.published(key, clip, now, &clip.stamp)?
                     && !self.disputed(&key.path)?,
-                "Motion clip is no longer published"
+                LookupFailure::ClipGone
             );
         } else {
             let (native, camera, path) = clip
@@ -1399,7 +1418,7 @@ impl Archive {
                             |r| r.get::<_, bool>(0)
                         )?)
                     && self.recording_member(camera, path, clip, final_check)?,
-                "Recording no longer belongs to this archive camera"
+                LookupFailure::ClipGone
             );
         }
         Ok(())
