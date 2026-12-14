@@ -70,6 +70,7 @@ fn cell_map(
 
 #[derive(Clone, Copy)]
 struct Drag {
+    button: u32,
     frame: Frame,
     start: Point,
     end: Point,
@@ -258,6 +259,31 @@ impl Mask {
         }
     }
 
+    fn press(&self, frame: Frame, start: Point, button: u32) {
+        if self.drag.get().is_some() {
+            return;
+        }
+        self.cursor.set(None);
+        self.drag.set(Some(Drag {
+            button,
+            frame,
+            start,
+            end: start,
+            watch: button == 1 && self.watching.get(),
+        }));
+        self.surface.grab_focus();
+        self.surface.queue_draw();
+    }
+
+    fn release(&self, button: u32, pos: (f64, f64)) -> bool {
+        if self.drag.get().is_none_or(|drag| drag.button != button) {
+            return false;
+        }
+        self.drag(pos, true);
+        self.refresh();
+        true
+    }
+
     fn drag(&self, pos: (f64, f64), finish: bool) {
         let Some(mut drag) = self.drag.take() else {
             return;
@@ -376,22 +402,13 @@ impl Mask {
             glib::Propagation::Proceed
         });
         let weak = Rc::downgrade(panel);
-        area.connect_button_press_event(move |area, e| {
+        area.connect_button_press_event(move |_, e| {
             if let Some(p) = weak.upgrade().filter(|p| p.grid_ready()) {
                 let m = &p.mask;
                 if matches!(e.button(), 1 | 3) && e.event_type() == gdk::EventType::ButtonPress {
                     if let (Some(frame), Some(grid)) = (m.frame(), m.grid.borrow().as_ref()) {
                         if let Some(start) = cell(frame, e.position(), grid.size(), false) {
-                            let watch = e.button() == 1 && m.watching.get();
-                            m.cursor.set(None);
-                            m.drag.set(Some(Drag {
-                                frame,
-                                start,
-                                end: start,
-                                watch,
-                            }));
-                            area.grab_focus();
-                            area.queue_draw();
+                            m.press(frame, start, e.button());
                         }
                     }
                 }
@@ -408,9 +425,9 @@ impl Mask {
         let weak = Rc::downgrade(panel);
         area.connect_button_release_event(move |_, e| {
             if let Some(p) = weak.upgrade().filter(|p| p.grid_ready()) {
-                p.mask.drag(e.position(), true);
-                p.mask.refresh();
-                p.changed();
+                if p.mask.release(e.button(), e.position()) {
+                    p.changed();
+                }
             }
             glib::Propagation::Stop
         });
@@ -485,6 +502,28 @@ mod tests {
 
     #[test]
     #[ignore = "requires a disposable GTK display"]
+    fn a_grid_drag_belongs_to_its_initiating_button() -> anyhow::Result<()> {
+        gtk::init()?;
+        let mask = Mask::new();
+        let frame = Frame::fit((400, 400), 1.).unwrap();
+        for (button, other, watching) in [(1, 3, true), (3, 1, true), (1, 3, false)] {
+            mask.watching.set(watching);
+            mask.press(frame, (0, 0), button);
+            assert!(!mask.release(2, (100., 100.)));
+            mask.press(frame, (1, 1), other);
+            assert!(!mask.release(other, (200., 200.)));
+            let active = mask.drag.get().unwrap();
+            assert_eq!(active.start, (0, 0));
+            assert_eq!(active.watch, button == 1 && watching);
+            assert!(mask.release(button, (300., 300.)));
+            assert!(mask.drag.get().is_none());
+            assert!(!mask.release(button, (300., 300.)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
     fn preview_changes_cancel_grid_input_before_the_next_timer_tick() -> anyhow::Result<()> {
         gtk::init()?;
         let mask = Mask::new();
@@ -500,6 +539,7 @@ mod tests {
             Some((0, 2))
         );
         let drag = Drag {
+            button: 1,
             frame,
             start: first,
             end: first,

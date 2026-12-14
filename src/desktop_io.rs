@@ -90,6 +90,8 @@ thread_local! {
 
 pub enum Outcome {
     Saved,
+    /// No write was sent. Preserve any unresolved earlier attempt, even on quit.
+    NotSent,
     WarningShown,
     WarningUnseen,
 }
@@ -105,6 +107,7 @@ impl Saves {
             Outcome::Saved => {
                 self.unseen.remove(&setting);
             }
+            Outcome::NotSent => {}
             Outcome::WarningShown if !self.closing => {}
             _ => {
                 self.unseen.insert(setting);
@@ -380,7 +383,11 @@ mod tests {
         });
         assert!(!saving());
         assert!(unconfirmed());
+        settled(Setting::Detection(2), Outcome::NotSent);
+        assert!(unconfirmed());
         settled(Setting::Detection(2), Outcome::Saved);
+        assert!(!unconfirmed());
+        settled(Setting::Detection(2), Outcome::NotSent);
         assert!(!unconfirmed());
         settled(Setting::Detection(2), Outcome::WarningShown);
         assert!(unconfirmed());

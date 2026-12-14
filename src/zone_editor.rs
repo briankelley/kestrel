@@ -264,6 +264,7 @@ pub struct Editor {
     summary: Label,
     feedback: Label,
     description: Label,
+    motion: Rc<Cell<bool>>,
     sensitivity: gtk::Scale,
     trigger: Label,
     period: period::Controls,
@@ -432,12 +433,14 @@ impl Editor {
         );
         body.add(&description);
         let live_description = description.clone();
+        let live_motion = Rc::new(Cell::new(motion));
+        let current_motion = live_motion.clone();
         panel.connect_size_allocate(move |panel, rect| {
             let small = rect.height() < 600;
             panel.set_spacing(if small { 6 } else { 10 });
             body.set_spacing(if small { 6 } else { 10 });
             explanation.set_visible(!small);
-            description.set_visible(!small || sample || !motion);
+            description.set_visible(!small || sample || !current_motion.get());
             if small {
                 class(panel, "compact")
             } else {
@@ -485,6 +488,7 @@ impl Editor {
             summary,
             feedback,
             description: live_description,
+            motion: live_motion,
             sensitivity,
             trigger,
             period,
@@ -636,6 +640,9 @@ impl Editor {
 
     pub fn live_mode(&self, motion: bool) {
         if !self.sample {
+            self.motion.set(motion);
+            self.description
+                .set_visible(self.panel.allocated_height() >= 600 || !motion);
             self.description.set_text(if motion {
                 "Saves take effect in a few seconds. Clips keep the full picture."
             } else {
@@ -1258,6 +1265,29 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn mixed_wall_compact_editor_uses_selected_recording_mode() {
+        gtk::init().unwrap();
+        let editor = Editor::new(false, false);
+        editor.panel.show();
+        let allocate = |height| {
+            editor
+                .panel
+                .size_allocate(&gtk::Allocation::new(0, 0, 370, height))
+        };
+        allocate(550);
+        assert!(editor.description.is_visible());
+        editor.live_mode(true);
+        assert!(!editor.description.is_visible());
+        allocate(650);
+        assert!(editor.description.is_visible());
+        allocate(550);
+        assert!(!editor.description.is_visible());
+        editor.live_mode(false);
+        assert!(editor.description.is_visible());
+    }
 
     #[test]
     #[ignore = "requires a private GTK display"]

@@ -304,7 +304,7 @@ impl Panel {
                             .target
                             .borrow()
                             .as_ref()
-                            .is_ok_and(|t| !t.legacy_http())
+                            .is_ok_and(|t| t.https_failed(message))
                         {
                             panel.form.add(&copy("Check the camera’s HTTPS service and trust its certificate on this desktop before reloading.", "zone-copy"));
                         }
@@ -1088,6 +1088,25 @@ fn open_editor(parent: &Window, cfg: &Config, index: usize, target: Result<Targe
 mod tests {
     use super::Encoding;
 
+    fn settings_fixture() -> super::Config {
+        let mut cfg = super::Config::parse(include_str!("../../cameras.example.toml")).unwrap();
+        cfg.camera[0].url = "rtsp://192.168.1.2:8554/Streaming/Channels/101?token=hidden".into();
+        cfg.camera[1].url = "rtsp://192.168.1.3/unrecognized".into();
+        cfg
+    }
+
+    #[test]
+    fn settings_do_not_suggest_certificate_changes_after_an_https_response() {
+        use super::*;
+        let mut cfg = settings_fixture();
+        cfg.username = "viewer".into();
+        cfg.password = "fixture".into();
+        let target = Target::for_settings(Path::new("demo"), &cfg, 0).unwrap();
+        assert!(!target.https_failed("Access denied. Check the camera login and Digest support."));
+        assert!(!target.https_failed("This camera did not report editable controls for this page."));
+        assert!(!target.https_failed(BUSY));
+    }
+
     #[test]
     #[ignore = "requires a disposable GTK display"]
     fn settings_controls_wait_for_one_explicit_target_specific_approval() -> anyhow::Result<()> {
@@ -1097,9 +1116,7 @@ mod tests {
         gtk::init()?;
         let parent = Window::new(gtk::WindowType::Toplevel);
         parent.show_all();
-        let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
-        cfg.camera[0].url = "rtsp://192.168.1.2:8554/Streaming/Channels/101?token=hidden".into();
-        cfg.camera[1].url = "rtsp://192.168.1.3/unrecognized".into();
+        let mut cfg = settings_fixture();
         cfg.username.clear();
         cfg.password.clear();
         ask_login(&parent, Rc::new(cfg.clone()), 0, |_, _, _| {

@@ -56,7 +56,7 @@ nix = { version = "0.32", features = ["fs", "user", "socket", "net", "inotify", 
 ctrlc = { version = "3.4", features = ["termination"] }
 tempfile = "3.27.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 futures-util = { version = "0.3", default-features = false }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 getrandom = "0.4"
@@ -64,9 +64,6 @@ sha2 = "0.10"
 subtle = "2.6"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "cuda", "api-26"] }
 roxmltree = { version = "0.21", default-features = false, features = ["std", "positions"] }
-
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
 debug = 0

@@ -568,7 +568,7 @@ function chime() {
 }
 
 function activeMotion(tile, now) {
-  return Boolean(session?.motion_only && tile.highlight && tile.status?.state === "watching"
+  return Boolean(session?.motion_only && tile.camera.motion !== false && tile.highlight && tile.status?.state === "watching"
     && tile.motionUntil > now && tile.motionExpiry > Date.now());
 }
 
@@ -608,7 +608,7 @@ function motionLink(tile, active) {
 function motionSummary(active, watched, unavailable) {
   if (active) return "Motion · " + active;
   if (unavailable) return "Recorder unavailable";
-  if (!tiles.some(t => t.highlight)) return "No cameras selected";
+  if (!tiles.some(t => t.camera.motion !== false && t.highlight)) return "No cameras selected";
   if (watched) return "Waiting for motion";
   return tiles.some(t => t.status) ? "Check recorder" : "Checking recorder…";
 }
@@ -626,7 +626,7 @@ function renderActivity() {
   for (const tile of tiles) {
     const status = tile.status;
     const motion = activeMotion(tile, now);
-    if (tile.highlight && status?.state === "watching") watched++;
+    if (tile.camera.motion !== false && tile.highlight && status?.state === "watching") watched++;
     if (motion) active++;
     motionLink(tile, bar && motion);
     if (motion) next = Math.min(next, tile.motionUntil - now);
@@ -1876,6 +1876,13 @@ function displayEvents(rows, nearest, refresh, move = null) {
   }
 }
 
+// An imported player can follow an instant beyond the calendar accepted
+// by Jump. Carry only that instant when changing cameras or selections.
+function eventSearch(at) {
+  if (session.sample && (at < -62135596800 || at >= 253402300800)) return {playhead: at};
+  return {at};
+}
+
 async function loadEvents({jump = false, turn = null} = {}) {
   syncTimeZone();
   const camera = $("camera").value;
@@ -1913,7 +1920,7 @@ async function loadEvents({jump = false, turn = null} = {}) {
     // A comparison refresh must rank the same subsecond instant. Never
     // carry its handle to a different camera or a different selection.
     const follow = refresh && followedClip && activeClip?.camera === camera && activeClip.id === followedClip;
-    let data = await read(at === null ? page : follow ? {at, target: followedClip} : {at});
+    let data = await read(at === null ? page : follow ? {at, target: followedClip} : eventSearch(at));
     if (controller !== eventRequest) return;
     if (turn && !data.events.length) {
       // Retention may have removed every playable clip on this page.
@@ -1933,8 +1940,9 @@ async function loadEvents({jump = false, turn = null} = {}) {
       matchesSelection(row) && row.clips.some(clip => clip.id === activeClip?.id));
     if (refresh && activeClip && at === null && (data.older || data.newer) && !hasClip(data)) {
       const when = playbackPosition();
-      // Older imports can be paged even outside the Jump picker's range.
-      const nearby = when >= (session.sample ? -62135596800 : 0) && when < 253402300800 ? await read({at: when}) : null;
+      const inRange = session.sample ? when >= -8640000000000 && when < 8640000000000 :
+        when >= 0 && when < 253402300800;
+      const nearby = inRange ? await read(eventSearch(when)) : null;
       if (controller !== eventRequest) return;
       if (nearby && hasClip(nearby)) {
         data = nearby;
@@ -1954,7 +1962,13 @@ async function loadEvents({jump = false, turn = null} = {}) {
     } else if (error.message === "409") {
       $("event-note").textContent = "That clip is no longer listed. Choose another event.";
     } else if (error.message === "410") {
-      $("event-note").textContent = "This page expired. Return to the latest events.";
+      $("event-note").textContent = "This page expired. Choose Latest to start again.";
+      // On the first page both Latest controls are normally hidden.
+      // Leave the current recording alone until the reader chooses Latest.
+      if (eventAt === null) {
+        $("event-top").hidden = $("recent-events").hidden = false;
+        $("event-scroll").scrollTop = 0;
+      }
     } else if (refresh || turn) {
       $("event-note").textContent = turn ? "Couldn’t load that page. Try again." :
         "Couldn’t refresh. Showing the previous list.";
@@ -2554,6 +2568,15 @@ function scheduledZones(draft) {
   $("editor-message").textContent = "This camera uses separate day and night settings. Edit them in Kestrel on the desktop.";
 }
 
+function unconfirmedZones(draft, message) {
+  // A failed reply can follow a successful publication. Only a new
+  // versioned save can establish durability from the browser.
+  draft.ready = false;
+  draft.stale = draft.retrySync = true;
+  $("editor-message").textContent = message;
+  updateEditor();
+}
+
 async function loadZones() {
   // Keep the stale draft visible and read-only until its replacement and
   // version have both arrived. Ignore responses after closing the editor.
@@ -2572,7 +2595,7 @@ async function loadZones() {
       ready: true, stale: false, selected: null, exclude: false, history: []});
     $("sensitivity").value = value.sensitivity;
     $("editor-message").textContent = draft.retrySync ?
-      "Check the reloaded zones. Save again to confirm them on disk." : "";
+      "Check the reloaded zones. Reapply any missing changes and save again when storage is healthy." : "";
   } catch (error) {
     if (editor !== draft) return;
     if (error.message === "423") scheduledZones(draft);
@@ -2629,11 +2652,7 @@ $("editor").onsubmit = async event => {
     if (editor !== draft) return;
     draft.saving = false;
     if (result?.durable === false) {
-      draft.ready = false;
-      draft.stale = true;
-      draft.retrySync = true;
-      $("editor-message").textContent = "Disk sync failed. Reload the visible zones, check them and save again to retry.";
-      return updateEditor();
+      return unconfirmedZones(draft, "Disk sync failed. Reload the visible zones, check them and save again to retry.");
     }
     closeEditor();
     notice("Motion zones saved");
@@ -2664,10 +2683,11 @@ $("editor").onsubmit = async event => {
       message.textContent = "Check the zones. Leave part of the frame active.";
     } else if (status === "413") {
       message.textContent = "Too many zones. Remove some and try again.";
-    } else if (status === "409") {
+    } else if (status === "409" || status === "429") {
       message.textContent = "Zone settings are busy. Try saving again.";
     } else {
-      message.textContent = "Couldn’t confirm the save. Reopen the editor to check.";
+      return unconfirmedZones(draft,
+        "Save unconfirmed. Changes may already be active. Reload zones, check them and save again when storage is healthy.");
     }
     updateEditor();
   }
