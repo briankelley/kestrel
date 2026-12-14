@@ -115,6 +115,15 @@ impl Filters {
             .unwrap_or_else(|| (widgets(), refresh))
     }
 
+    fn for_retry(&self, use_native: bool) -> Self {
+        // Auto-selection is a first-entry decision. Remember the source the
+        // scan tried, even if its disk disappears before the next attempt.
+        Self {
+            native: self.native.or(Some(use_native)),
+            ..self.clone()
+        }
+    }
+
     fn query(&self) -> DesktopFilter {
         DesktopFilter {
             day: self.day.as_ref().map(ToString::to_string),
@@ -760,14 +769,16 @@ impl Review {
             .active_id()
             .is_some_and(|id| (id == "native") != scan.use_native);
         if preserve && self.archive.borrow().is_some() && (archive.is_none() || changed_source) {
-            self.retry.replace(Some((filters, preserve)));
+            self.retry
+                .replace(Some((filters.for_retry(scan.use_native), preserve)));
             self.refresh.set_label("Retry");
             self.refresh
                 .set_tooltip_text(Some("Refresh failed. Showing previous results."));
             return;
         }
         if archive.is_none() {
-            self.retry.replace(Some((filters.clone(), preserve)));
+            self.retry
+                .replace(Some((filters.for_retry(scan.use_native), preserve)));
             self.refresh.set_label("Retry");
         }
         let selected = if preserve {
@@ -1571,6 +1582,21 @@ mod tests {
             Some((0, 0.))
         );
     }
+    #[test]
+    fn retry_keeps_the_auto_selected_source_until_a_new_search() {
+        for native in [true, false] {
+            let failed = Filters::default().for_retry(native);
+            let widgets = || Filters {
+                native: Some(!native),
+                ..Filters::default()
+            };
+            let (retry, _) = Filters::request(Some((failed.clone(), false)), true, widgets);
+            assert_eq!(retry.native, Some(native));
+            let (fresh, _) = Filters::request(Some((failed, false)), false, widgets);
+            assert_eq!(fresh.native, Some(!native));
+        }
+    }
+
     #[test]
     fn retry_keeps_an_alert_until_success_or_a_new_search() {
         let failed = || {

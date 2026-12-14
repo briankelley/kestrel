@@ -228,19 +228,29 @@ pub(super) fn save_from(
         let marks = seg.triggers.as_ref().and_then(|window| window.packed());
         tx.execute(
             "INSERT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
-            (path, source, marks),
+            (path, &source, marks),
         )?
     } else {
         tx.execute(
             "INSERT INTO main.motion_origins(path,source) VALUES(?1,?2)",
-            (path, source),
+            (path, &source),
         )?
     };
     ensure!(bound == 1, "Motion stream binding insert suppressed");
+    let intent = Intent {
+        camera: camera.id.clone(),
+        start: seg.start,
+        end: seg.end,
+        source: Some(source),
+    };
+    ensure!(
+        Intent::read(&tx, path)? == intent,
+        "Motion intent changed during staging"
+    );
     tx.commit()?;
     // From here an interruption leaves a recoverable entry. A disputed
     // publication is still a failure even if recovery can safely skip it.
-    match finish(db, store, path)? {
+    match finish(db, store, path, Some(&intent))? {
         Outcome::Published(bytes) => Ok(bytes),
         _ => {
             anyhow::bail!("Could not publish motion clip. Inspect staged files and motion_disputes")
@@ -420,7 +430,35 @@ fn local_name<'a>(root: &Path, path: &'a str) -> Result<Option<&'a str>> {
     Ok((file.parent() == Some(root)).then_some(name))
 }
 
-fn finish(db: &Connection, store: &Store, path: &str) -> Result<Outcome> {
+#[derive(PartialEq)]
+struct Intent {
+    camera: String,
+    start: f64,
+    end: f64,
+    // Legacy clips legitimately have no binding. Never assign one on replay.
+    source: Option<String>,
+}
+
+impl Intent {
+    fn read(tx: &Transaction<'_>, path: &str) -> rusqlite::Result<Self> {
+        tx.query_one(
+            "SELECT m.camera,m.start_time,m.end_time,o.source
+             FROM motion_clips m LEFT JOIN main.motion_origins o ON m.path=o.path
+             WHERE m.path=?1",
+            [path],
+            |r| {
+                Ok(Self {
+                    camera: r.get(0)?,
+                    start: r.get(1)?,
+                    end: r.get(2)?,
+                    source: r.get(3)?,
+                })
+            },
+        )
+    }
+}
+
+fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> Result<Outcome> {
     let output = &store.media;
     let name = local_name(&store.root, path)?
         .context("Refusing to modify a file outside this event store")?;
@@ -486,6 +524,13 @@ fn finish(db: &Connection, store: &Store, path: &str) -> Result<Outcome> {
     }
     fs::File::open(output)?.sync_all()?;
     let outcome = if state == 0 {
+        // A trigger can rewrite both rows to agree on the wrong time range,
+        // or remove the stream binding. Compare to the original intent.
+        let intent = Intent::read(&tx, path)?;
+        ensure!(
+            live.is_none_or(|expected| expected == &intent),
+            "Motion intent changed before publication"
+        );
         let inserted = tx.execute(
             "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
              SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
@@ -506,7 +551,10 @@ fn finish(db: &Connection, store: &Store, path: &str) -> Result<Outcome> {
             (path, bytes, inode, stamp),
             |row| row.get(0),
         )?;
-        ensure!(intact, "Motion recording changed during publication");
+        ensure!(
+            intact && Intent::read(&tx, path)? == intent,
+            "Motion recording changed during publication"
+        );
         Outcome::Published(bytes)
     } else {
         let removed = remove_indexed(&tx, path)?;
@@ -544,7 +592,7 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
         );
     }
     for path in paths {
-        finish(db, store, &path)?;
+        finish(db, store, &path, None)?;
     }
     reserve_partials(store)
 }
@@ -633,7 +681,7 @@ impl Retention {
                 )? == 1,
                 "Motion journal changed during expiry"
             );
-            let removed = match finish(db, store, path)? {
+            let removed = match finish(db, store, path, None)? {
                 Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
                 Outcome::Published(_) => anyhow::bail!("Unexpected publication during retention"),
             };
@@ -1350,6 +1398,14 @@ mod tests {
             "AFTER INSERT ON recordings BEGIN DELETE FROM recordings; END",
             "AFTER INSERT ON recordings BEGIN UPDATE recordings SET end_time=0; END",
             "AFTER UPDATE ON motion_clips BEGIN UPDATE recordings SET bytes=0; END",
+            "AFTER UPDATE OF state ON motion_clips BEGIN
+                UPDATE recordings SET start_time=10, end_time=11;
+                UPDATE motion_clips SET start_time=10, end_time=11; END",
+            "AFTER INSERT ON recordings BEGIN
+                UPDATE recordings SET camera='other';
+                UPDATE motion_clips SET camera='other'; END",
+            "AFTER UPDATE OF state ON motion_clips BEGIN DELETE FROM motion_origins; END",
+            "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_origins SET source='other'; END",
         ] {
             let (temp, cfg, store, db) = setup()?;
             db.execute_batch(&format!("CREATE TEMP TRIGGER change {trigger};"))?;
@@ -1362,10 +1418,44 @@ mod tests {
                 )
             };
             assert_eq!(counts()?, (0, 0));
+            assert!(recover(&db, &store).is_err());
+            assert_eq!(counts()?, (0, 0));
             db.execute_batch("DROP TRIGGER temp.change")?;
             assert_eq!(recover(&db, &store)?, 0);
             assert_eq!(counts()?, (1, 1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn removed_live_binding_cannot_be_mistaken_for_a_legacy_intent() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER unbind AFTER INSERT ON motion_origins
+             BEGIN DELETE FROM motion_origins; END;",
+        )?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        assert_eq!(recover(&db, &store)?, 6);
+        assert_eq!(fs::read(store.media.join("motion-clip-0.part"))?, b"motion");
+        db.execute_batch("DROP TRIGGER temp.unbind")?;
+        save(&db, &store, &cfg.camera[0], &source(temp.path(), 1)?)?;
+        db.execute_batch(
+            "DELETE FROM recordings; DELETE FROM motion_origins; UPDATE motion_clips SET state=0;",
+        )?;
+        assert_eq!(recover(&db, &store)?, 6);
+        let counts = db.query_one(
+            "SELECT state,(SELECT count(*) FROM recordings),(SELECT count(*) FROM motion_origins)
+             FROM motion_clips",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i32>(0)?,
+                    r.get::<_, i32>(1)?,
+                    r.get::<_, i32>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(counts, (1, 1, 0));
         Ok(())
     }
 

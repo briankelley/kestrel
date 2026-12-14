@@ -384,18 +384,26 @@ fn imported_links_may_use_the_original_configured_spelling() -> anyhow::Result<(
     let root = cfg.recordings.replace(alias.clone()).unwrap();
     symlink(&root, &alias)?;
     symlink(alias.join("second.mp4"), root.join("alias.mp4"))?;
-    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
         "DELETE FROM recordings; INSERT INTO recordings VALUES ('gate','alias.mp4',0,1);",
+    )?;
+    db.execute(
+        "INSERT INTO recordings VALUES ('gate',?1,1,2)",
+        [alias.join("second.mp4").to_str().unwrap()],
     )?;
     let archive = Archive::imported_reader(&cfg)?;
     fs::remove_file(&alias)?;
     fs::create_dir(&alias)?;
     fs::write(alias.join("second.mp4"), "wrong")?;
-    let clips = archive.clips(&cfg.camera[0], 0, 1)?;
-    assert_eq!(
-        std::io::read_to_string(archive.open_clip(&clips[0])?)?,
-        "second"
-    );
+    let clips = archive.clips(&cfg.camera[0], 0, 2)?;
+    assert_eq!(clips.len(), 2);
+    for clip in clips {
+        assert_eq!(
+            std::io::read_to_string(archive.open_clip(&clip)?)?,
+            "second"
+        );
+    }
     Ok(())
 }
 

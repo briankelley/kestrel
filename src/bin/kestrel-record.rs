@@ -333,23 +333,24 @@ impl Capture {
     ) -> Result<Self> {
         timing::attach(&pipe)?;
         let directory = &session.store.media;
-        let stem = format!(
-            "{}-{}",
-            cam.id,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("Clock outside range")?
-                .as_nanos()
-        );
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("Clock outside range")?
+            .as_nanos();
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
         let motion = if let Some(sink) = pipe.by_name("detector") {
+            let stem = format!("{}-{stamp}", cam.id);
             Some(motion::Motion::attach(&sink, &writer, stem, settings)?)
         } else {
             let prefix = directory.to_str().context("Store path must use UTF-8")?;
             ensure!(!prefix.contains('%'), "Unsupported store path");
             // Keep the continuous recovery namespace distinct even when a
             // camera ID itself starts with "motion-".
-            writer.set_property("location", format!("{prefix}/continuous-{stem}-%08d.part"));
+            let id = continuous::file_id(&cam.id);
+            writer.set_property(
+                "location",
+                format!("{prefix}/continuous-{id}-{stamp}-%08d.part"),
+            );
             None
         };
         let ingress = pipe.by_name("ingress").context("Missing queue")?;
@@ -1519,7 +1520,9 @@ mod tests {
     fn last_fragment_includes_the_entire_last_frame() -> Result<()> {
         gst::init()?;
         let temp = tempfile::tempdir()?;
-        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        // The raw ID plus a current timestamp would exceed NAME_MAX.
+        cfg.camera[1].id = "x".repeat(212);
         let cam = &cfg.camera[1];
         let pipe = gst::parse_launch(
             "videotestsrc num-buffers=7 ! video/x-raw,width=160,height=90,framerate=5/1 ! \
@@ -1534,10 +1537,11 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
-        let (path, duration): (String, f64) =
-            db.query_row("SELECT path,end_time-start_time FROM recordings", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+        let (path, duration): (String, f64) = db.query_row(
+            "SELECT path,end_time-start_time FROM recordings WHERE camera=?1",
+            [&cam.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         assert_eq!(
             mp4::duration(&fs::File::open(path)?)?,
             Some(Duration::from_millis(1400))

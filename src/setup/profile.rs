@@ -76,40 +76,15 @@ struct Folder {
 }
 
 impl Folder {
-    fn open(path: &Path, create: bool) -> Result<Option<Self>> {
+    fn open(path: &Path) -> Result<Option<Self>> {
         let name = path.file_name().context("Invalid profile name")?;
         let parent = path.parent().context("Invalid profile folder")?;
-        if create {
-            // Make each new name durable before installing a profile below
-            // it. An existing directory does not need to be writable by us.
-            let mut missing = Vec::new();
-            for folder in parent.ancestors() {
-                if folder.as_os_str().is_empty() || folder.try_exists()? {
-                    break;
-                }
-                missing.push(folder);
-            }
-            for folder in missing.into_iter().rev() {
-                match DirBuilder::new().mode(0o700).create(folder) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists && folder.is_dir() => (),
-                    Err(e) => return Err(e.into()),
-                }
-                let parent = folder
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                File::open(parent)?
-                    .sync_all()
-                    .context("Cannot sync the camera folder")?;
-            }
-        }
         let dir = match OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
             .open(parent)
         {
-            Err(e) if e.kind() == ErrorKind::NotFound && !create => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             other => other.context("Use a direct path to your camera folder.")?,
         };
         let info = dir.metadata()?;
@@ -209,6 +184,9 @@ pub(super) struct Profile {
     path: PathBuf,
     // Pin an existing directory even on first launch with no file yet.
     folder: Option<Folder>,
+    // The editor can retry a failed save. A created directory may still
+    // need its parent's sync, so keep the original list across attempts.
+    missing_dirs: Vec<PathBuf>,
     original: Option<Original>,
     config: Option<Config>,
 }
@@ -218,7 +196,16 @@ const BAD_FORMAT: &str = "Use a separate [[camera]] table for each camera in the
 impl Profile {
     pub fn read(path: &Path) -> Result<Self> {
         let path = std::env::current_dir()?.join(path);
-        let folder = Folder::open(&path, false)?;
+        let folder = Folder::open(&path)?;
+        let mut missing_dirs = Vec::new();
+        if folder.is_none() {
+            for dir in path.ancestors().skip(1) {
+                if dir.try_exists()? {
+                    break;
+                }
+                missing_dirs.push(dir.to_owned());
+            }
+        }
         let original = folder.as_ref().map(Folder::read).transpose()?.flatten();
         let config = original
             .as_ref()
@@ -227,6 +214,7 @@ impl Profile {
         let profile = Self {
             path,
             folder,
+            missing_dirs,
             original,
             config,
         };
@@ -414,12 +402,30 @@ impl Profile {
     }
 
     pub fn save(&self, rows: &[Row], login: &Login) -> Result<Saved> {
+        self.save_with_sync(rows, login, |parent| File::open(parent)?.sync_all())
+    }
+
+    fn save_with_sync(
+        &self,
+        rows: &[Row],
+        login: &Login,
+        mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<Saved> {
         let data = self.render(rows, login)?;
         let created;
         let folder = match &self.folder {
             Some(folder) => folder,
             None => {
-                created = Folder::open(&self.path, true)?.context("Camera folder disappeared.")?;
+                for dir in self.missing_dirs.iter().rev() {
+                    match DirBuilder::new().mode(0o700).create(dir) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                    let parent = dir.parent().context("Invalid profile folder")?;
+                    sync(parent).context("Cannot sync the camera folder")?;
+                }
+                created = Folder::open(&self.path)?.context("Camera folder disappeared.")?;
                 &created
             }
         };

@@ -681,6 +681,20 @@ impl Archive {
         }
         Ok(archive)
     }
+    // Both spellings identify the directory pinned at open. If one is
+    // beneath the other, strip the more specific prefix so a configured
+    // alias inside the root cannot redirect a lookup after replacement.
+    fn imported_suffix<'p>(&self, path: &'p Path) -> Result<&'p Path> {
+        let (first, other) = if self.configured_root.starts_with(&self.root) {
+            (&self.configured_root, &self.root)
+        } else {
+            (&self.root, &self.configured_root)
+        };
+        Ok(path
+            .strip_prefix(first)
+            .or_else(|_| path.strip_prefix(other))?)
+    }
+
     // BENEATH rejects even an absolute alias into this directory. Inspect
     // each link via a pinned descriptor, then restart from the same root.
     // Never resolve a link by opening an absolute pathname on the host.
@@ -699,12 +713,7 @@ impl Archive {
                 let link = nix::fcntl::readlinkat(&node, "")?;
                 let target = Path::new(&link);
                 if target.is_absolute() {
-                    // Both spellings identify the directory pinned at open.
-                    // Never follow a replacement at the configured pathname.
-                    prefix = target
-                        .strip_prefix(&self.configured_root)
-                        .or_else(|_| target.strip_prefix(&self.root))?
-                        .to_owned();
+                    prefix = self.imported_suffix(target)?.to_owned();
                 } else {
                     prefix.pop();
                     prefix.push(target);
@@ -728,11 +737,13 @@ impl Archive {
 
     /// Use the same pinned directory for listing, playback and later seeks.
     fn open_media(&self, path: &Path, flags: OFlag) -> Result<File> {
-        let relative = path.strip_prefix(&self.root)?;
         let mut resolve = ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_MAGICLINKS;
-        if self.identity.native {
+        let relative = if self.identity.native {
             resolve |= ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS;
-        }
+            path.strip_prefix(&self.root)?
+        } else {
+            self.imported_suffix(path)?
+        };
         let how = OpenHow::new()
             .flags(flags | OFlag::O_CLOEXEC)
             .resolve(resolve);

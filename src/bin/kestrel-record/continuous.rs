@@ -6,7 +6,9 @@ use anyhow::{ensure, Context, Result};
 use kestrel_wall::mp4;
 use nix::{fcntl::OFlag, unistd::Uid};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fs::{self, File, Metadata},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -41,6 +43,17 @@ fn journal(db: &Connection) -> Result<Journal> {
     })
 }
 
+// Reserve both separators, all 39 digits of a u128 nanosecond timestamp,
+// and up to 10 digits for the fragment index. '~' cannot occur in a camera ID.
+pub(super) fn file_id(camera: &str) -> Cow<'_, str> {
+    const MAX_ID: usize = 255 - "continuous-".len() - 2 - 39 - 10 - ".part".len();
+    if camera.len() <= MAX_ID {
+        Cow::Borrowed(camera)
+    } else {
+        Cow::Owned(format!("~{:x}", Sha256::digest(camera.as_bytes())))
+    }
+}
+
 // Compare the exact absolute path before constructing any local path.
 // Path equality alone also accepts duplicate separators and . components.
 fn target(store: &Store, path: &str, camera: &str) -> Option<PathBuf> {
@@ -50,9 +63,11 @@ fn target(store: &Store, path: &str, camera: &str) -> Option<PathBuf> {
     let (id, stamp) = rest.rsplit_once('-')?;
     (store.root.join(name).as_os_str() == path
         && name.len() <= 255
-        && id == camera
-        && !id.is_empty()
-        && id
+        // Existing journals can contain a longer literal ID if the
+        // timestamp and sequence number happened to leave enough room.
+        && (id == camera || id == file_id(camera))
+        && !camera.is_empty()
+        && camera
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         && stamp.bytes().all(|b| b.is_ascii_digit())
@@ -515,6 +530,29 @@ mod tests {
         }
         assert!(Stage::open(&store, CAMERA, &link).is_err());
         assert!(Stage::open(&store, CAMERA, &aliased).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn long_ids_survive_continuous_publication_and_recovery() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let camera = "x".repeat(212);
+        let label = file_id(&camera);
+        let name = format!("continuous-{label}-{}-{}.part", u128::MAX, u32::MAX);
+        assert!(name.len() <= 255);
+        let file = store.media.join(name);
+        fs::write(&file, b"clip")?;
+        assert!(Stage::open(&store, &format!("{camera}a"), &file).is_err());
+        assert!(Stage::open(&store, &label, &file).is_err());
+        Stage::open(&store, &camera, &file)?.journal(&db, &store, 1., 2.)?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        let recorded: String = db.query_row("SELECT camera FROM recordings", [], |r| r.get(0))?;
+        assert_eq!(recorded, camera);
+        let legacy = store
+            .root
+            .join(format!("continuous-{camera}-1-00000000.mp4"));
+        assert!(target(&store, legacy.to_str().unwrap(), &camera).is_some());
         Ok(())
     }
 

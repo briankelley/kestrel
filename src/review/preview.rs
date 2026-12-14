@@ -218,15 +218,15 @@ impl Scan {
                         let cam = &cfg.camera[job.event.camera];
                         // A valid file identity does not guarantee a decodable
                         // picture. Both candidates share one deadline and slot.
-                        let start = Instant::now();
-                        let visible = || active() && start.elapsed() < Duration::from_secs(2);
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let visible = || active() && Instant::now() < deadline;
                         reader
                             .preview_frames(cam, &job.event, visible)
                             .ok()
                             .and_then(|files| {
-                                files
-                                    .into_iter()
-                                    .find_map(|(file, burst)| decode(&file, cam, burst, visible))
+                                files.into_iter().find_map(|(file, burst)| {
+                                    decode(&file, cam, burst, active, deadline)
+                                })
                             })
                     } else {
                         thumbnails
@@ -256,8 +256,10 @@ fn decode(
     cam: &Camera,
     burst: Option<[u32; 2]>,
     active: impl Fn() -> bool,
+    deadline: Instant,
 ) -> Option<Thumbnail> {
-    if !active() {
+    let working = || active() && Instant::now() < deadline;
+    if !working() {
         return None;
     }
     let decoder = match cam.codec.as_str() {
@@ -281,9 +283,8 @@ fn decode(
     // Older clips may begin with frames that depend on a missing keyframe.
     kestrel_wall::stream::wait_for_keyframe(&pipeline.by_name("parsed")?).ok()?;
     let frame = pipeline.by_name("frame")?;
-    let start = Instant::now();
     let preroll = || {
-        while active() && start.elapsed() < Duration::from_secs(2) {
+        while working() {
             let (result, current, _) = pipeline.state(gst::ClockTime::from_mseconds(20));
             if result.ok()? == gst::StateChangeSuccess::Async {
                 continue;
@@ -296,7 +297,7 @@ fn decode(
         None
     };
     let seek = |flags, target: gst::ClockTime| {
-        if !active() || start.elapsed() >= Duration::from_secs(2) {
+        if !working() {
             return None;
         }
         pipeline
@@ -307,23 +308,35 @@ fn decode(
     let rgb = (|| {
         pipeline.set_state(gst::State::Paused).ok()?;
         let first = preroll()?;
-        let sample = burst
-            .and_then(|times| motion_sample(&pipeline, times, seek))
-            .unwrap_or(first);
-        if !active() {
-            return None;
-        }
-        let data = sample.buffer()?.map_readable().ok()?;
-        (data.len() == (HEIGHT * STRIDE) as usize).then(|| Thumbnail {
-            pixels: glib::Bytes::from_owned(data.to_vec()),
-            alpha: false,
-            width: WIDTH,
-            height: HEIGHT,
-            stride: STRIDE,
-        })
+        let motion = burst.and_then(|times| motion_sample(&pipeline, times, seek));
+        poster_pixels(first, motion, deadline, active())
     })();
     let _ = pipeline.set_state(gst::State::Null);
     rgb
+}
+
+// The deadline limits decoder work. Only cancellation discards pixels
+// already acquired while the optional motion seek still had time to run.
+fn poster_pixels(
+    first: gst::Sample,
+    motion: Option<gst::Sample>,
+    deadline: Instant,
+    waiting: bool,
+) -> Option<Thumbnail> {
+    if !waiting {
+        return None;
+    }
+    let sample = motion
+        .filter(|_| Instant::now() < deadline)
+        .unwrap_or(first);
+    let data = sample.buffer()?.map_readable().ok()?;
+    (data.len() == (HEIGHT * STRIDE) as usize).then(|| Thumbnail {
+        pixels: glib::Bytes::from_owned(data.to_vec()),
+        alpha: false,
+        width: WIDTH,
+        height: HEIGHT,
+        stride: STRIDE,
+    })
 }
 
 fn motion_sample(
@@ -704,6 +717,28 @@ mod tests {
         Ok(())
     }
 
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn an_expired_seek_keeps_the_first_frame_unless_canceled() -> Result<()> {
+        gst::init()?;
+        let sample = |value: u8| {
+            let frame = gst::Buffer::from_slice(vec![value; (HEIGHT * STRIDE) as usize]);
+            gst::Sample::builder().buffer(&frame).build()
+        };
+        let expired = Instant::now();
+        let poster = |motion, limit, waiting| {
+            poster_pixels(sample(1), motion, limit, waiting).map(|image| image.pixels[0])
+        };
+        assert_eq!(poster(None, expired, true), Some(1));
+        assert_eq!(poster(Some(sample(2)), expired, true), Some(1));
+        assert_eq!(poster(Some(sample(2)), deadline(), true), Some(2));
+        assert_eq!(poster(None, expired, false), None);
+        Ok(())
+    }
+
     #[test]
     fn preview_skips_undecodable_leading_delta_frames() -> Result<()> {
         gst::init()?;
@@ -712,7 +747,7 @@ mod tests {
         for cam in &cfg.camera {
             let path = temp.path().join(format!("{}.mp4", cam.id));
             fixture(&path, &cam.codec, true, WHITE)?;
-            let rgb = decode(&File::open(path)?, cam, None, || true)
+            let rgb = decode(&File::open(path)?, cam, None, || true, deadline())
                 .expect("missing keyframe preview")
                 .pixels;
             let center = (HEIGHT / 2 * STRIDE + STRIDE / 2) as usize;
@@ -784,7 +819,7 @@ mod tests {
             fixture(&path, &cam.codec, false, source)?;
             let file = File::open(path)?;
             let center = |burst| {
-                let image = decode(&file, cam, burst, || true).expect("missing poster");
+                let image = decode(&file, cam, burst, || true, deadline()).expect("missing poster");
                 let i = (HEIGHT / 2 * STRIDE + STRIDE / 2) as usize;
                 (image.pixels[i], image.pixels[i + 1])
             };
@@ -800,7 +835,7 @@ mod tests {
             }
             let (red, green) = center(Some([2200, 3200]));
             assert!(red < 16 && green > 220);
-            assert!(decode(&file, cam, Some([1600, 1800]), || false).is_none());
+            assert!(decode(&file, cam, Some([1600, 1800]), || false, deadline()).is_none());
         }
         Ok(())
     }

@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_INTERVAL: Duration = Duration::from_secs(30);
 const BEFORE: Duration = Duration::from_secs(5);
 const AFTER: Duration = Duration::from_secs(10);
 const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
@@ -41,7 +42,7 @@ struct Detector {
     changes: Sample,
     comparisons: u8,
     comparison_id: u64,
-    interval: Duration,
+    interval: Option<Duration>,
     hits: VecDeque<Duration>,
     last_frame: Option<Instant>,
     analyzed_through: Option<Duration>,
@@ -58,7 +59,7 @@ impl Default for Detector {
             changes: Sample::default(),
             comparisons: 0,
             comparison_id: 0,
-            interval: Duration::ZERO,
+            interval: None,
             hits: VecDeque::new(),
             last_frame: None,
             analyzed_through: None,
@@ -87,19 +88,23 @@ impl Detector {
     }
 
     fn set_rate(&mut self, caps: &gst::CapsRef) {
-        self.interval = caps
+        let interval = caps
             .structure(0)
             .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
             .filter(|fps| fps.numer() > 0 && fps.denom() > 0)
             .map(|fps| {
-                Duration::from_secs_f64((f64::from(fps.denom()) / f64::from(fps.numer())).min(30.))
+                Duration::from_secs_f64(
+                    (f64::from(fps.denom()) / f64::from(fps.numer()))
+                        .min(MAX_INTERVAL.as_secs_f64()),
+                )
             })
             .unwrap_or_default();
+        self.interval = Some(interval);
     }
 
     fn late_after(&self) -> Duration {
         // Allow for RTSP jitter buffering and decode at slow negotiated rates.
-        Duration::from_secs(5).max(self.interval + Duration::from_secs(3))
+        Duration::from_secs(5).max(self.interval.unwrap_or_default() + Duration::from_secs(3))
     }
 
     fn attach(sink: &gst::Element, state: Arc<Mutex<Self>>) -> Result<()> {
@@ -470,9 +475,10 @@ impl Motion {
 
     pub fn healthy(&self, since: Instant) -> bool {
         self.detector.lock().is_ok_and(|d| {
-            // The slowest allowed camera can legitimately need 30 seconds
-            // between frames. Retain the old timeout for ordinary feeds.
-            let deadline = Duration::from_secs(30).max(d.interval + Duration::from_secs(8));
+            // Raw CAPS can arrive with the first picture. Until then allow
+            // one slow frame plus the usual connection and decode margin.
+            let interval = d.interval.unwrap_or(MAX_INTERVAL);
+            let deadline = Duration::from_secs(30).max(interval + Duration::from_secs(8));
             d.last_frame.unwrap_or(since).elapsed() < deadline
         })
     }
@@ -648,6 +654,8 @@ mod tests {
             detector.set_rate(&caps);
             detector.last_frame = Some(Instant::now() - secs(seconds));
         };
+        assert!(motion.healthy(Instant::now() - secs(35.)));
+        assert!(!motion.healthy(Instant::now() - secs(40.)));
         set("1/30", 30.1);
         assert_eq!(motion.status(secs(30.1)), State::Watching);
         assert!(motion.healthy(Instant::now()));
@@ -1219,7 +1227,10 @@ mod tests {
             .parse()
             .unwrap();
         assert!(pad.send_event(gst::event::Caps::new(&caps)));
-        assert_eq!(motion.detector.lock().unwrap().interval, secs(1. / 3.));
+        assert_eq!(
+            motion.detector.lock().unwrap().interval,
+            Some(secs(1. / 3.))
+        );
         let segment = gst::FormattedSegment::<gst::ClockTime>::new();
         assert!(pad.send_event(gst::event::Segment::new(&segment)));
         let frame = |second, value, flags| {

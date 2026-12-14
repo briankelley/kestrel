@@ -50,6 +50,39 @@ fn first_launch_is_passive_then_creates_private_file_with_literal_credentials() 
 }
 
 #[test]
+fn retry_syncs_the_parent_even_after_a_failed_save_created_the_folder() -> Result<()> {
+    for failure_depth in [0, 1] {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("config");
+        let path = config.join("kestrel/wall.toml");
+        let profile = Profile::read(&path)?;
+        let parents = [temp.path(), config.as_path()];
+        let save = || {
+            profile.save_with_sync(&[simple()], &Login::default(), |parent| {
+                if parent == parents[failure_depth] {
+                    Err(std::io::Error::other("sync failed"))
+                } else {
+                    File::open(parent)?.sync_all()
+                }
+            })
+        };
+        assert!(save().is_err());
+        assert!(config.is_dir());
+        assert!(save().is_err());
+        assert!(!path.exists());
+        let mut synced = Vec::new();
+        let saved = profile.save_with_sync(&[simple()], &Login::default(), |parent| {
+            synced.push(parent.to_owned());
+            File::open(parent)?.sync_all()
+        })?;
+        assert_eq!(synced, parents);
+        assert!(saved == Saved::Done);
+        assert!(path.is_file());
+    }
+    Ok(())
+}
+
+#[test]
 fn bad_input_never_prints_the_url_or_shared_login_and_creates_nothing() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("new/wall.toml");

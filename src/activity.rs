@@ -27,8 +27,12 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::Path,
+    time::{Duration, Instant},
 };
 
+// Leave margin for kernel timer granularity within a 750 ms read budget.
+const READ_BUDGET: Duration = Duration::from_millis(650);
+const NUMBERED_BUDGET: Duration = Duration::from_millis(400);
 const MAX_PACKET: usize = 4096;
 const SAMPLE_BYTES: usize = 2 * BYTES;
 const NUMBERED_BYTES: usize = SAMPLE_BYTES + 8;
@@ -134,13 +138,26 @@ fn check_peer(fd: &OwnedFd) -> Result<()> {
 }
 
 fn receive_packet<'a>(client: &OwnedFd, data: &'a mut [u8]) -> Result<&'a [u8]> {
+    let packet = packet_until(client, data, Instant::now() + READ_BUDGET)?;
+    ensure!(!packet.is_empty(), "Recorder data unavailable");
+    Ok(packet)
+}
+
+fn packet_until<'a>(client: &OwnedFd, data: &'a mut [u8], deadline: Instant) -> Result<&'a [u8]> {
     check_peer(client)?;
     shutdown(client.as_raw_fd(), Shutdown::Write)?;
-    // Leave margin for kernel timer granularity within a 750 ms read budget.
-    setsockopt(client, ReceiveTimeout, &TimeVal::milliseconds(650))?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    // A zero SO_RCVTIMEO disables the timeout entirely.
+    ensure!(remaining > 0, "Recorder read timed out");
+    setsockopt(
+        client,
+        ReceiveTimeout,
+        &TimeVal::milliseconds(remaining.try_into()?),
+    )?;
     fcntl(client, FcntlArg::F_SETFL(OFlag::empty()))?;
     let n = recv(client.as_raw_fd(), data, MsgFlags::empty())?;
-    ensure!(n > 0, "Recorder data unavailable");
     // Callers provide one extra byte to catch an oversized valid prefix.
     ensure!(n < data.len(), "Oversized recorder packet");
     Ok(&data[..n])
@@ -314,21 +331,36 @@ impl Probe {
     /// A detector can report the same comparison across several polls.
     /// Older recorders have masks but no identity for de-duplicating them.
     pub fn read_numbered(&self) -> Result<(Option<u64>, Sample)> {
-        match connected(&self.numbered) {
-            Ok(client) => Self::receive_numbered(client).map(|(id, sample)| (Some(id), sample)),
-            Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::ECONNREFUSED) => {
-                self.read().map(|sample| (None, sample))
+        let start = Instant::now();
+        // The recorder can keep serving v1 if v2 is occupied. Reserve
+        // part of a single read budget for that independent endpoint.
+        match connected(&self.numbered)
+            .and_then(|client| Self::receive_numbered(client, start + NUMBERED_BUDGET))
+        {
+            Ok(Some((id, sample))) => Ok((Some(id), sample)),
+            // Clean EOF is the recorder's explicit no-sample reply.
+            Ok(None) => anyhow::bail!("Recorder data unavailable"),
+            Err(_) => {
+                let client = connected(&self.addr)?;
+                let mut data = [0u8; SAMPLE_BYTES + 1];
+                let packet = packet_until(&client, &mut data, start + READ_BUDGET)?;
+                Ok((None, Self::decode(packet)?))
             }
-            Err(e) => Err(e),
         }
     }
 
-    fn receive_numbered(client: OwnedFd) -> Result<(u64, Sample)> {
+    fn receive_numbered(client: OwnedFd, deadline: Instant) -> Result<Option<(u64, Sample)>> {
         let mut data = [0u8; NUMBERED_BYTES + 1];
-        let packet = receive_packet(&client, &mut data)?;
+        let packet = packet_until(&client, &mut data, deadline)?;
+        if packet.is_empty() {
+            return Ok(None);
+        }
         ensure!(packet.len() == NUMBERED_BYTES, "Invalid comparison length");
         let (id, sample) = packet.split_at(8);
-        Ok((u64::from_be_bytes(id.try_into()?), Self::decode(sample)?))
+        Ok(Some((
+            u64::from_be_bytes(id.try_into()?),
+            Self::decode(sample)?,
+        )))
     }
 
     fn receive(client: OwnedFd) -> Result<Sample> {
@@ -468,12 +500,15 @@ camera = [
         sample.current[2] = 17;
         server.publish_numbered(|| Some((0x102030405060708, sample)))?;
         assert_eq!(Probe::receive(v1)?, sample);
-        assert_eq!(Probe::receive_numbered(v2)?, (0x102030405060708, sample));
+        assert_eq!(
+            Probe::receive_numbered(v2, Instant::now() + NUMBERED_BUDGET)?,
+            Some((0x102030405060708, sample))
+        );
         for len in [SAMPLE_BYTES, NUMBERED_BYTES - 1, NUMBERED_BYTES + 1] {
             let (sender, client) =
                 socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
             send(sender.as_raw_fd(), &vec![0u8; len], MsgFlags::MSG_NOSIGNAL)?;
-            assert!(Probe::receive_numbered(client).is_err());
+            assert!(Probe::receive_numbered(client, Instant::now() + NUMBERED_BUDGET).is_err());
         }
         Ok(())
     }
@@ -489,6 +524,44 @@ camera = [
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(reader.join().unwrap()?, (None, Sample::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn occupied_numbered_probe_can_fall_back_but_no_sample_is_final() -> Result<()> {
+        for payload in [None, Some(&b"bad"[..]), Some(&b""[..])] {
+            let probe = address(&config()?)?.probe(0)?;
+            let occupied = bound(&probe.numbered)?;
+            let server = probe.listen()?;
+            assert!(server.numbered.is_none());
+            let reader = thread::spawn(move || probe.read_numbered());
+            while !reader.is_finished() {
+                if let Some(payload) = payload {
+                    send_updates(&occupied, |packet| {
+                        packet.extend_from_slice(payload);
+                        Ok(())
+                    })?;
+                }
+                server.publish(|| Some(Sample::default()))?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            let result = reader.join().unwrap();
+            if payload == Some(&b""[..]) {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?, (None, Sample::default()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_probe_endpoints_share_one_read_budget() -> Result<()> {
+        let probe = address(&config()?)?.probe(0)?;
+        let _server = probe.listen()?;
+        let start = Instant::now();
+        assert!(probe.read_numbered().is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
         Ok(())
     }
 

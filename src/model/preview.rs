@@ -49,12 +49,18 @@ impl Archive {
         }
         // Retention may retire the winner between lookup and opening it.
         // Retry selection once, always checking identity and journal again.
-        for retry in [false, true] {
+        let mut frames = Vec::new();
+        let mut opened = Vec::new();
+        for _ in 0..2 {
+            let remaining = limit - frames.len();
             ensure!(active(), "Preview canceled");
             let mut ranked = Vec::<(f64, Clip)>::new();
             let mut seen = 0;
             let select = |clip: Clip| {
                 seen += 1;
+                if opened.contains(&clip.path) {
+                    return;
+                }
                 // Prefer the first burst in absolute time. When annotations
                 // are absent, prefer the second motion segment after pre-roll.
                 let hit = clip
@@ -69,14 +75,13 @@ impl Archive {
                     f64::INFINITY
                 });
                 let i = ranked.partition_point(|(other, _)| *other <= rank);
-                if i < limit {
+                if i < remaining {
                     ranked.insert(i, (rank, clip));
-                    ranked.truncate(limit);
+                    ranked.truncate(remaining);
                 }
             };
             self.visit_clips(cam, event.exact_start..until, true, motion, &active, select)?;
             ensure!(active(), "Preview canceled");
-            let mut frames = Vec::new();
             let mut expired = false;
             for (rank, clip) in ranked {
                 ensure!(active(), "Preview canceled");
@@ -97,16 +102,15 @@ impl Archive {
                 } else {
                     None
                 };
+                opened.push(clip.path);
                 frames.push((file, burst));
             }
-            if !frames.is_empty() {
-                return Ok(frames);
-            }
-            if retry || !expired {
+            if !expired || frames.len() == limit {
                 break;
             }
         }
-        anyhow::bail!("Preview unavailable")
+        ensure!(!frames.is_empty(), "Preview unavailable");
+        Ok(frames)
     }
 }
 
@@ -116,6 +120,42 @@ mod tests {
     use crate::model::{stream_identity, Config, MARKED_ORIGINS};
     use rusqlite::Connection;
     use std::{fs, io, os::unix::fs::MetadataExt};
+
+    #[test]
+    fn missing_alternative_refills_without_reopening_the_first_clip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch("CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time)")?;
+        for (start, name) in [(1, "first.mp4"), (2, "second.mp4"), (3, "third.mp4")] {
+            fs::write(dir.path().join(name), name)?;
+            db.execute(
+                "INSERT INTO recordings VALUES (?1,?2,?3,?3+1)",
+                (&cam.id, name, start),
+            )?;
+        }
+        let archive = Archive::footage(&cfg, true)?;
+        let calls = std::cell::Cell::new(0);
+        let frames = archive.preview_frames(cam, &archive.events[0], || {
+            calls.set(calls.get() + 1);
+            // One initial poll, three row polls, one after the scan, then
+            // one before each verified open. Retire both selected paths
+            // once the first descriptor has already been acquired.
+            if calls.get() == 7 {
+                fs::remove_file(dir.path().join("first.mp4")).unwrap();
+                fs::remove_file(dir.path().join("second.mp4")).unwrap();
+            }
+            true
+        })?;
+        let names = frames
+            .into_iter()
+            .map(|(file, _)| io::read_to_string(file))
+            .collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(names, ["first.mp4", "third.mp4"]);
+        Ok(())
+    }
 
     #[test]
     fn posters_follow_the_first_verified_burst_and_keep_unmarked_fallbacks() -> Result<()> {
