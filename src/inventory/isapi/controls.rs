@@ -219,14 +219,9 @@ impl Target {
     }
 
     pub fn read(&self, section: Section) -> Result<Page> {
-        let page = self.reported(section)?;
-        // Reload Video must settle the preview codec even when firmware
-        // offers no further edits. Submission always requires editable fields.
-        if section == Section::Video {
-            Ok(page)
-        } else {
-            page.editable()
-        }
+        // Reload must show the effective settings even when the camera
+        // no longer offers edits. Apply separately rechecks permissions.
+        self.reported(section)
     }
 
     // After a write the device may no longer offer that setting. Its
@@ -326,6 +321,8 @@ pub struct Page {
     capabilities: Option<String>,
     codec: Option<&'static str>,
     fields: Vec<Field>,
+    readings: Vec<(&'static str, String)>,
+    timing: Result<Option<&'static str>>,
     grid: Option<Grid>,
     editable_grid: bool,
 }
@@ -372,6 +369,23 @@ impl Page {
             Some((fields, editable_grid))
         });
         let (fields, editable_grid) = controls.unwrap_or_default();
+        let mut readings = fields::readings(section, root, &fields);
+        if let Some(grid) = grid.as_ref().filter(|_| !editable_grid) {
+            let (cols, rows) = grid.size();
+            readings.push((
+                "Motion grid",
+                format!("{cols} × {rows}   ·   {} cells watched", grid.count()),
+            ));
+        }
+        // Assess the reported pair even after a lost PUT response or a
+        // capabilities failure. Keep unsafe values visible for recovery.
+        let timing = if section == Section::Video {
+            fields::timing(root).map_err(|_| {
+                "Camera reports unsafe timing. Restore a shorter keyframe interval and verify a new recording."
+            })
+        } else {
+            Ok(None)
+        };
         Ok(Self {
             section,
             id,
@@ -381,6 +395,8 @@ impl Page {
             capabilities,
             codec,
             fields,
+            readings,
+            timing,
             grid,
             editable_grid,
         })
@@ -400,6 +416,14 @@ impl Page {
 
     pub fn fields(&self) -> &[Field] {
         &self.fields
+    }
+
+    pub fn readings(&self) -> &[(&'static str, String)] {
+        &self.readings
+    }
+
+    pub fn timing_warning(&self) -> Option<&'static str> {
+        self.timing.unwrap_or_else(Some)
     }
 
     pub fn draft(&self) -> Draft {
@@ -448,6 +472,9 @@ impl Page {
         for (range, new) in patches.into_iter().rev() {
             body.replace_range(range, &new)
         }
+        if body.len() > transport::MAX_XML {
+            return Err("These changes make the settings page too large to send. Adjust the draft and try again.");
+        }
         let result = xml(&body, self.section.root())?;
         let warning = if fields::changes_timing(&self.fields, &draft.values) {
             fields::timing(result.root_element())?
@@ -461,13 +488,7 @@ impl Page {
         let read = xml(&after.source, self.section.root())?;
         let root = read.root_element();
         // Even a codec-only edit can reset timing values in firmware.
-        let timing_warning = if self.section == Section::Video {
-            fields::timing(root).map_err(|_| {
-                "Camera reports unsafe timing. Restore a shorter keyframe interval and verify a new recording."
-            })?
-        } else {
-            None
-        };
+        let timing_warning = after.timing?;
         let mut feedback = Readback::Verified;
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
