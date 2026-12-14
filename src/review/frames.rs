@@ -26,7 +26,6 @@ pub(super) fn near_frame(
 
 /// An accurate segment seek may clip the PTS of the covering picture to
 /// the requested time. Select the original PTS before decoding a still.
-#[cfg(test)]
 pub(super) fn covering_frame(
     file: &std::fs::File,
     offset: f64,

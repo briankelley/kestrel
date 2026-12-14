@@ -15,11 +15,14 @@ use std::{
 };
 
 mod compare;
+mod copies;
+mod export;
 mod frames;
 mod preview;
 mod reader;
 mod replay;
 mod timeline;
+pub use copies::Copies;
 pub(crate) use frames::frame_index_worker;
 use preview::{Previews, Scan};
 use reader::{Index, Reader, Selection};
@@ -28,6 +31,7 @@ pub use replay::Replay;
 const PAGE: usize = 50;
 const SPEEDS: [f64; 5] = [0.25, 0.5, 1., 2., 4.];
 const NORMAL: u32 = 2;
+const SAVE_RESULT: &str = "Save the original clips for this result  (Ctrl+S)";
 
 fn limit_choice_names(choice: &ComboBoxText, width: i32) {
     for cell in choice.cells() {
@@ -328,6 +332,8 @@ pub struct Review {
     play: Button,
     speed: ComboBoxText,
     reset: Button,
+    save: Button,
+    copies: Rc<Copies>,
     name: Label,
     time: Label,
     scale: Scale,
@@ -366,7 +372,12 @@ pub struct Review {
     pub open: Cell<bool>,
 }
 impl Review {
-    pub fn new(cfg: Rc<Config>, archive: Option<Archive>, footage: bool) -> Rc<Self> {
+    pub fn new(
+        cfg: Rc<Config>,
+        archive: Option<Archive>,
+        footage: bool,
+        copies: Rc<Copies>,
+    ) -> Rc<Self> {
         let view = row(0);
         let side = col(0);
         class(&side, "side");
@@ -503,6 +514,10 @@ impl Review {
         class(&reset, "outline");
         reset.set_no_show_all(true);
         line.add(&reset);
+        let save = button("save", "Save a copy", SAVE_RESULT);
+        class(&save, "outline");
+        save.set_sensitive(false);
+        line.add(&save);
         let scale = Scale::with_range(Orientation::Horizontal, 0., 1., 0.1);
         scale.set_draw_value(false);
         scale.set_can_focus(false);
@@ -515,6 +530,7 @@ impl Review {
         bar.add(&scrubber);
         bar.add(&line);
         let compact = Cell::new(false);
+        let copy = save.clone();
         bar.connect_size_allocate(move |bar, area| {
             let short = area.width() < 690;
             if compact.replace(short) != short {
@@ -532,6 +548,7 @@ impl Review {
                     Orientation::Horizontal
                 });
                 details.set_spacing(if short { 0 } else { 10 });
+                copy.set_label(if short { "Save" } else { "Save a copy" });
             }
         });
         let r = Rc::new_cyclic(|weak| Self {
@@ -549,6 +566,8 @@ impl Review {
             play,
             speed,
             reset,
+            save,
+            copies,
             name,
             time,
             scale,
@@ -602,6 +621,12 @@ impl Review {
         r.timeline
             .motion
             .connect_clicked(glib::clone!(@weak r => move |_| r.jump_motion(false)));
+        let weak = Rc::downgrade(&r);
+        r.save.connect_clicked(move |_| {
+            if let Some(review) = weak.upgrade() {
+                review.save_copy();
+            }
+        });
         let state = Rc::downgrade(&r);
         let click = state.clone();
         let adjust = state.clone();
@@ -1148,6 +1173,30 @@ impl Review {
             self.load_library(true);
         }
     }
+    fn can_save(&self) -> bool {
+        self.clip_list.get() == ClipList::Ready && !self.copies.busy() && !self.compare.switching()
+    }
+    pub fn save_copy(&self) {
+        self.timeline.cancel_seek();
+        if !self.can_save() {
+            return;
+        }
+        let p = self.player.borrow();
+        if p.clips.is_empty() {
+            return;
+        }
+        let native = self.source.active_id().as_deref() == Some("native");
+        let cursor = self.frames.cursor();
+        let point = cursor
+            .or_else(|| compare::playhead_offset(&p, self.scale.value()))
+            .map(|offset| copies::Point {
+                index: p.active,
+                offset,
+                exact: cursor.is_some(),
+            });
+        self.copies
+            .choose(self.cfg.clone(), native, p.camera, p.clips.clone(), point);
+    }
     pub fn enter(&self, camera: Option<usize>, from_recorder: bool, alert: Option<i64>) {
         if from_recorder && self.open.get() {
             self.leave();
@@ -1226,6 +1275,7 @@ impl Review {
         self.timeline.clear();
         self.event_bar.clear();
         self.scale.set_sensitive(false);
+        self.save.set_sensitive(false);
         self.play.set_sensitive(false);
         self.clear_feed();
         self.player.borrow_mut().clips = Arc::default();
@@ -1257,6 +1307,7 @@ impl Review {
         if refresh {
             self.frames.cancel_lookup();
             self.clip_list.set(ClipList::Refreshing);
+            self.save.set_sensitive(false);
         } else {
             self.reset_playback();
             self.clip_list.set(ClipList::Opening);
@@ -1388,8 +1439,12 @@ impl Review {
     fn describe(&self, event: &Event, clips: &[Clip]) {
         if self.native_motion() && event.exact_end - event.exact_start > Archive::WINDOW_SECONDS {
             self.event_bar.show(event, clips[0].start);
+            self.save.set_tooltip_text(Some(
+                "Save the clips loaded on the lower timeline  (Ctrl+S)",
+            ));
         } else {
             self.event_bar.clear();
+            self.save.set_tooltip_text(Some(SAVE_RESULT));
         }
         self.name.set_text(&format!(
             "{}    /    {}    /    {}",
@@ -1719,6 +1774,7 @@ impl Review {
         self.scale.set_sensitive(false);
         self.event_bar.scale.set_sensitive(false);
         self.play.set_sensitive(false);
+        self.save.set_sensitive(false);
         self.clear_feed();
         self.name.set_text("Opening event window…");
         let mut cam = self.cfg.camera[event.camera].clone();
@@ -1817,6 +1873,7 @@ impl Review {
         if !self.open.get() {
             return;
         }
+        self.save.set_sensitive(self.can_save());
         self.compare.update_buttons(self);
         // The wall's 125 ms health checks should not limit thumbnail delivery.
         // Stop the fast poll as soon as visible rows have been filled.
@@ -2118,7 +2175,8 @@ mod tests {
             &mut std::fs::File::create(temp.path().join("a.mp4"))?,
         )?;
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
-        let review = Review::new(Rc::new(cfg), None, false);
+        let copies = Copies::new(&window, temp.path().join("test.toml"));
+        let review = Review::new(Rc::new(cfg), None, false, copies);
         window.set_default_size(1152, 720);
         window.add(&review.view);
         window.show_all();
@@ -2233,7 +2291,7 @@ mod tests {
         // playback only. EOS can still open verified clips beyond it.
         review.clip_list.set(ClipList::Refreshing);
         review.selected_clips(None);
-        assert!(review.clip_list.get() != ClipList::Ready);
+        assert!(!review.can_save());
         review.shift_window(review.event_bar.current().unwrap(), end, false, true);
         assert!(review.clip_list.get() == ClipList::Opening);
         // A key arriving during the read must not reopen an old clip.
@@ -2303,7 +2361,9 @@ mod tests {
              INSERT INTO recordings VALUES ('gate','a.mp4',100,110);",
         )?;
         std::fs::write(temp.path().join("a.mp4"), b"fixture")?;
-        let review = Review::new(Rc::new(cfg), None, true);
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&window, temp.path().join("test.toml"));
+        let review = Review::new(Rc::new(cfg), None, true, copies);
         review.enter(None, false, None);
         wait(&|| review.clip_list.get() == ClipList::Ready)?;
         review.toggle();

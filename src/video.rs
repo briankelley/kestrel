@@ -23,6 +23,22 @@ pub enum Health {
     Unauthorized,
 }
 
+// A replacement pipeline or flushing seek starts a distinct sink counter,
+// even when the next sample has already exceeded the previous total.
+fn next_counter() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub struct Observation {
+    pub width: i32,
+    pub height: i32,
+    pub hw: bool,
+    pub rendered: u64,
+    pub counter: u64,
+    pub dropped: Option<u64>,
+}
+
 // Leave room for rapid switches, but never accumulate an unbounded
 // number of decoders if file reads are stuck during teardown.
 static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -78,6 +94,7 @@ pub struct Feed {
     watch: Option<gst::bus::BusWatchGuard>,
     live: bool,
     frames: u64,
+    counter: u64,
     last: Instant,
     state: Health,
 }
@@ -516,6 +533,7 @@ impl Feed {
         self.frames = 0;
         // The widget can outlive the clip. End any gesture held across it.
         self.viewport_revision = self.viewport_revision.wrapping_add(1);
+        self.counter = next_counter();
     }
 
     fn new(
@@ -615,6 +633,7 @@ impl Feed {
             watch: None,
             live: file.is_none(),
             frames: 0,
+            counter: next_counter(),
             last: Instant::now(),
             state: Health::Waiting,
         })
@@ -631,6 +650,22 @@ impl Feed {
             retained_dimensions(&self.sink, self.square_pixels)
         };
         video.map(|(_, _, aspect)| aspect)
+    }
+
+    pub fn observation(&self) -> Option<Observation> {
+        if self.state != Health::Running {
+            return None;
+        }
+        let (width, height, _) = self.dimensions()?;
+        let stats = self.sink.property::<gst::Structure>("stats");
+        Some(Observation {
+            width,
+            height,
+            hw: self.hw,
+            rendered: stats.get("rendered").ok()?,
+            counter: self.counter,
+            dropped: stats.get("dropped").ok(),
+        })
     }
 
     pub fn watch_picture(&mut self, invalidate: impl Fn() + 'static) {
@@ -758,6 +793,7 @@ impl Feed {
             )
             .is_ok();
         if accepted {
+            self.counter = next_counter();
             self.state = Health::Running;
         }
         accepted
@@ -1015,6 +1051,7 @@ mod tests {
                     watch: None,
                     live: false,
                     frames: 0,
+                    counter: next_counter(),
                     last: Instant::now(),
                     state: Health::Waiting,
                 };

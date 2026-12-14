@@ -255,6 +255,11 @@ def exercise(viewer):
     wait("fast playback across the gap", lambda: frame(2))
     send("key", "space", "BackSpace")
 
+    title = "Choose where to save the recording"
+    send("key", "ctrl+s")
+    dialog = wait("Save a copy dialog", lambda: window(title))
+    send("windowfocus", dialog, "key", "Escape")
+    wait("Save a copy cancellation", lambda: not window(title))
     send("windowfocus", main, "key", "ctrl+q")
     if viewer.wait(timeout=5):
         raise RuntimeError("Viewer failed to close cleanly")
@@ -285,7 +290,7 @@ def check():
             log.seek(0)
             sys.stderr.write(log.read())
             raise
-    print("Verified live keyboard pan, full-screen zone editing, sample playback, paused zoom and pan, camera comparison, day view, recorded zone test, time search, timeline hover, frame stepping across gaps, and 4x playback.")
+    print("Verified live keyboard pan, full-screen zone editing, sample playback, paused zoom and pan, camera comparison, day view, recorded zone test, time search, timeline hover, frame stepping across gaps, 4x playback and copy cancellation.")
 
 
 if __name__ == "__main__":

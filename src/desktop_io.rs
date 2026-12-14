@@ -17,6 +17,11 @@ use tokio::sync::Semaphore;
 pub(crate) struct DirectoryLock<'a>(&'a std::fs::File);
 
 impl<'a> DirectoryLock<'a> {
+    pub(crate) fn try_acquire(dir: &'a std::fs::File) -> std::io::Result<Self> {
+        fs2::FileExt::try_lock_exclusive(dir)?;
+        Ok(Self(dir))
+    }
+
     pub(crate) fn acquire(dir: &'a std::fs::File) -> std::io::Result<Self> {
         fs2::FileExt::lock_exclusive(dir)?;
         Ok(Self(dir))
@@ -63,9 +68,8 @@ pub fn read<T: Send + 'static>(
 
 #[derive(Hash, Eq, PartialEq, Debug)]
 pub enum Setting {
-    #[cfg(test)]
     Profile,
-    #[cfg(test)]
+    Recording,
     Login,
     Zones(std::path::PathBuf),
 }
@@ -102,7 +106,6 @@ impl Saves {
     }
 }
 
-#[cfg(test)]
 pub fn save<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
     done: impl FnOnce(Result<T>) -> Outcome + 'static,

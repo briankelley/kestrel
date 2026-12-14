@@ -1,8 +1,10 @@
 //! Save committed wall preferences on change. A scheduled reboot can end a
 //! desktop session without ever delivering the window's normal close event.
 use super::Wall;
+use crate::monitor::{AlertHours, Monitor};
 use anyhow::{ensure, Context, Result};
 use std::{
+    cell::RefCell,
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -25,6 +27,8 @@ struct ViewSettings {
     labels: bool,
     #[serde(default)]
     alerts: Vec<String>,
+    #[serde(default, skip_serializing_if = "AlertHours::always")]
+    alert_hours: AlertHours,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
 }
@@ -94,35 +98,79 @@ pub(super) struct WallEdits {
     pub order: bool,
 }
 
+#[derive(Default, PartialEq)]
+struct Edits {
+    wall: WallEdits,
+    alerts: Vec<String>,
+    hours: bool,
+}
+
+impl Edits {
+    fn take(wall: &Wall, monitor: Option<&Monitor>) -> Self {
+        let (alerts, hours) = monitor.map(Monitor::take_edits).unwrap_or_default();
+        Self {
+            wall: wall.edited.take(),
+            alerts,
+            hours,
+        }
+    }
+}
+
 impl ViewSettings {
     // A click made during the read wins over the corresponding saved
     // value. Other settings can still be restored independently.
-    fn preserve_changes(&mut self, before: &Self, now: &Self, edits: &WallEdits) {
-        if edits.labels || before.labels != now.labels {
+    fn preserve_changes(&mut self, before: &Self, now: &Self, edits: &Edits) {
+        if edits.wall.labels || before.labels != now.labels {
             self.labels = now.labels;
         }
-        if edits.layout || before.balanced != now.balanced {
+        if edits.wall.layout || before.balanced != now.balanced {
             self.balanced = now.balanced;
         }
-        if edits.order || before.order != now.order {
+        if !edits.alerts.is_empty() || before.alerts != now.alerts {
+            self.alerts.retain(|key| {
+                now.alerts.contains(key)
+                    || (!before.alerts.contains(key) && !edits.alerts.contains(key))
+            });
+            for key in &now.alerts {
+                if (!before.alerts.contains(key) || edits.alerts.contains(key))
+                    && !self.alerts.contains(key)
+                {
+                    self.alerts.push(key.clone());
+                }
+            }
+        }
+        if edits.hours || before.alert_hours != now.alert_hours {
+            self.alert_hours = now.alert_hours;
+        }
+        if edits.wall.order || before.order != now.order {
             self.order.clone_from(&now.order);
         }
     }
 
-    fn apply(&self, wall: &Wall) {
+    fn apply(&self, wall: &Wall, monitor: Option<&Monitor>, edits: &Edits) {
         wall.restore_order(&self.order);
+        if let Some(m) = monitor {
+            m.restore(&self.alerts, (!edits.hours).then_some(self.alert_hours));
+        }
         wall.restore_layout(self.balanced);
         if wall.labels.get() != self.labels {
             wall.toggle_labels();
         }
     }
 
-    fn capture(wall: &Wall, previous: Option<&Self>) -> Self {
+    fn capture(wall: &Wall, monitor: Option<&Monitor>, previous: Option<&Self>) -> Self {
         Self {
             balanced: wall.balanced.get(),
             labels: wall.labels.get(),
             order: wall.saved_order(),
-            alerts: previous.map(|p| p.alerts.clone()).unwrap_or_default(),
+            alerts: monitor
+                .map(Monitor::enabled)
+                .or_else(|| previous.map(|p| p.alerts.clone()))
+                .unwrap_or_default(),
+            alert_hours: monitor
+                .and_then(Monitor::alert_hours)
+                .or_else(|| previous.map(|p| p.alert_hours))
+                .unwrap_or_default(),
         }
     }
 }
@@ -195,11 +243,13 @@ impl Preferences {
     pub fn restore(
         path: PathBuf,
         wall: Rc<Wall>,
+        monitor: Option<Rc<RefCell<Monitor>>>,
         samples: bool,
         done: impl FnOnce(Result<Option<Self>>) + 'static,
     ) {
-        wall.edited.take();
-        let before = ViewSettings::capture(&wall, None);
+        Edits::take(&wall, monitor.as_ref().map(|m| m.borrow()).as_deref());
+        let before =
+            ViewSettings::capture(&wall, monitor.as_ref().map(|m| m.borrow()).as_deref(), None);
         glib::MainContext::ref_thread_default().spawn_local(async move {
             let task = gtk::gio::spawn_blocking(move || Store::open(path));
             let opened = glib::future_with_timeout(Duration::from_secs(5), task).await;
@@ -207,17 +257,18 @@ impl Preferences {
                 let (store, previous) = opened
                     .context("View settings timed out")?
                     .map_err(|_| anyhow::anyhow!("Cannot open view settings"))??;
-                let now = ViewSettings::capture(&wall, None);
-                let edits = wall.edited.take();
+                let status = monitor.as_ref().map(|m| m.borrow());
+                let now = ViewSettings::capture(&wall, status.as_deref(), None);
+                let edits = Edits::take(&wall, status.as_deref());
                 if let Some(mut view) = previous.clone() {
                     view.preserve_changes(&before, &now, &edits);
-                    view.apply(&wall);
+                    view.apply(&wall, status.as_deref(), &edits);
                 }
                 if samples {
                     return Ok(None);
                 }
-                let last = if before == now && edits == WallEdits::default() {
-                    ViewSettings::capture(&wall, previous.as_ref())
+                let last = if before == now && edits == Edits::default() {
+                    ViewSettings::capture(&wall, status.as_deref(), previous.as_ref())
                 } else {
                     previous.unwrap_or(before)
                 };
@@ -248,8 +299,8 @@ impl Preferences {
         })
     }
 
-    pub fn update(&mut self, wall: &Wall) -> bool {
-        self.submit(ViewSettings::capture(wall, Some(&self.last)))
+    pub fn update(&mut self, wall: &Wall, monitor: Option<&Monitor>) -> bool {
+        self.submit(ViewSettings::capture(wall, monitor, Some(&self.last)))
     }
 
     fn submit(&mut self, view: ViewSettings) -> bool {
@@ -270,8 +321,8 @@ impl Preferences {
         !self.unsaved.load(Ordering::Relaxed)
     }
 
-    pub fn finish(&mut self, wall: &Wall, send: mpsc::Sender<bool>) {
-        self.update(wall);
+    pub fn finish(&mut self, wall: &Wall, monitor: Option<&Monitor>, send: mpsc::Sender<bool>) {
+        self.update(wall, monitor);
         self.flush_to(send);
     }
 
@@ -296,6 +347,30 @@ impl Preferences {
 mod tests {
     use super::*;
 
+    #[test]
+    fn invalid_alert_hours_leave_the_existing_wall_settings_intact() {
+        let base = "balanced=true\nlabels=false\nalerts=['gate']\norder=['b','a']\n";
+        for extra in [
+            "",
+            "alert_hours = '00:00-00:00'",
+            "alert_hours = '25:00-07:00'",
+            "alert_hours = false",
+            "alert_hours = [1, 2]",
+        ] {
+            let view: ViewSettings = toml::from_str(&format!("{base}{extra}")).unwrap();
+            assert!(view.alert_hours.always());
+            assert!(view.balanced && !view.labels);
+            assert_eq!(view.alerts, ["gate"]);
+            assert_eq!(view.order, ["b", "a"]);
+            assert!(!toml::to_string(&view).unwrap().contains("alert_hours"));
+        }
+        let view: ViewSettings =
+            toml::from_str(&format!("{base}alert_hours = '22:30-07:15'")).unwrap();
+        let saved = toml::to_string(&view).unwrap();
+        assert!(saved.contains("22:30-07:15"));
+        assert!(view == toml::from_str::<ViewSettings>(&saved).unwrap());
+    }
+
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
     }
@@ -308,7 +383,7 @@ mod tests {
         now.order.reverse();
         let mut saved = before.clone();
         saved.balanced = !before.balanced;
-        saved.preserve_changes(&before, &now, &WallEdits::default());
+        saved.preserve_changes(&before, &now, &Edits::default());
         assert_eq!(saved.labels, now.labels);
         assert_eq!(saved.order, now.order);
         assert_ne!(saved.balanced, before.balanced);
@@ -321,15 +396,37 @@ mod tests {
         saved.labels = !before.labels;
         saved.balanced = !before.balanced;
         saved.order.reverse();
-        let edits = WallEdits {
-            layout: true,
-            labels: true,
-            order: true,
+        saved.alerts = vec!["barn".into(), "porch".into()];
+        saved.alert_hours = AlertHours::from(toml::Value::String("22:00-07:00".into()));
+        let edits = Edits {
+            wall: WallEdits {
+                layout: true,
+                labels: true,
+                order: true,
+            },
+            alerts: vec!["barn".into()],
+            hours: true,
         };
         saved.preserve_changes(&before, &before, &edits);
+        assert_eq!(saved.alerts, ["porch"]);
         assert_eq!(saved.labels, before.labels);
         assert_eq!(saved.balanced, before.balanced);
         assert_eq!(saved.order, before.order);
+        assert!(saved.alert_hours.always());
+    }
+
+    #[test]
+    fn edits_during_restore_merge_alerts_per_camera() {
+        let mut before = settings();
+        before.alerts = vec!["porch".into()];
+        let mut now = before.clone();
+        now.alerts = vec!["gate".into()];
+        let mut saved = before.clone();
+        saved.alerts.push("barn".into());
+        saved.preserve_changes(&before, &now, &Edits::default());
+        assert_eq!(saved.alerts, ["barn", "gate"]);
+        saved.preserve_changes(&before, &now, &Edits::default());
+        assert_eq!(saved.alerts, ["barn", "gate"]);
     }
 
     #[test]

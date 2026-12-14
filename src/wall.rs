@@ -477,6 +477,9 @@ impl Wall {
             t.shell.set_visible(focus.is_none() || focus == Some(i));
         }
     }
+    pub fn labels_visible(&self) -> bool {
+        self.labels.get()
+    }
     pub fn toggle_labels(&self) {
         self.edited
             .update(|e| preferences::WallEdits { labels: true, ..e });
@@ -484,6 +487,16 @@ impl Wall {
         for t in self.tiles.borrow().iter() {
             t.badge
                 .set_visible(self.labels.get() && !t.waiting.is_visible());
+        }
+    }
+    pub fn highlight(&self, index: usize, active: bool) {
+        if let Some(t) = self.tiles.borrow().get(index) {
+            let style = t.badge.style_context();
+            if active {
+                style.add_class("motion")
+            } else {
+                style.remove_class("motion")
+            }
         }
     }
     pub fn toggle_layout(&self) {
@@ -513,6 +526,29 @@ impl Wall {
             17,
         )));
         self.redraw_order();
+    }
+    pub fn observations(&self) -> Vec<Result<Observation, &'static str>> {
+        self.tiles
+            .borrow()
+            .iter()
+            .map(|tile| {
+                if tile.blocked {
+                    Err(if self.sample {
+                        "No sample"
+                    } else {
+                        "Login failed"
+                    })
+                } else if let Some(feed) = &tile.feed {
+                    feed.observation().ok_or("Starting…")
+                } else if self.sample {
+                    Err("Loading…")
+                } else if tile.failures > 0 {
+                    Err("Retrying…")
+                } else {
+                    Err("Connecting…")
+                }
+            })
+            .collect()
     }
     pub fn tick(&self) {
         let mut online = 0;

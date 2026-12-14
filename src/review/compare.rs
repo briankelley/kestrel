@@ -726,6 +726,11 @@ impl Review {
                 "{}    /    {context}",
                 self.cfg.camera[point.camera].name
             ));
+            self.save.set_tooltip_text(Some(if alternate {
+                "Save only this camera’s clips on the timeline, in full. Includes neighboring clips within 30 seconds of the pinned time.  (Ctrl+S)"
+            } else {
+                SAVE_RESULT
+            }));
             self.timeline.pin(&point.clips, point.at);
         } else if let Some(selected) = self.selected() {
             self.describe(&selected, &point.clips);
