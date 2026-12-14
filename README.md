@@ -18,7 +18,7 @@ cargo build --locked
 /usr/bin/python3 tools/demo.py
 ```
 
-The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install `kestrel` and `kestrel-record` in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
+The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install `kestrel`, `kestrel-record` and `kestrel-web` in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
 
 ## Connect cameras
 

@@ -14,8 +14,10 @@ from urllib.parse import urlsplit
 WEB = Path(__file__).resolve().parents[1] / "web"
 # Most UI cases start with a paired tab. Authentication cases below use
 # separate browser contexts without this fixture.
-PAIRED = """if (location.origin === 'http://kestrel.invalid' && !sessionStorage.getItem('kestrel-tab-proof'))
-    sessionStorage.setItem('kestrel-tab-proof', 'a'.repeat(64))"""
+PAIRED = """if (location.origin === 'http://kestrel.invalid' && !sessionStorage.getItem('kestrel-tab-proof')) {
+    sessionStorage.setItem('kestrel-tab-proof', 'a'.repeat(64));
+    sessionStorage.setItem('kestrel-tab-login', '3'.repeat(32));
+}"""
 
 
 def synthetic_clip(duration=8):
@@ -220,6 +222,36 @@ class WebInteractions(unittest.TestCase):
             self.assertEqual(request.headers.get("x-kestrel-session"),
                              proof if protected and url.port is None else None)
 
+    def test_first_access_failure_keeps_the_proof_without_showing_the_wall(self):
+        page = self.login_page()
+        proof = "19" * 32
+        requests = []
+        page.on("request", requests.append)
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.route("**/api/cameras", lambda r: r.fulfill(status=503), times=1)
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        page.wait_for_selector("#retry-session")
+        self.assertFalse(page.is_visible("#app"))
+        self.assertFalse(page.input_value("#key"))
+        self.assertFalse(any(r.url.endswith("preview.jpg") for r in requests))
+        with page.expect_request("**/api/cameras") as retry:
+            page.click("#retry-session")
+        self.assertEqual(retry.value.headers["x-kestrel-session"], proof)
+        page.wait_for_selector(".tile.ready")
+        page.route("**/api/cameras", lambda r: r.abort("connectionfailed"), times=1)
+        page.reload()
+        page.wait_for_selector("#retry-session")
+        self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), proof)
+        self.assertFalse(page.is_visible("#app"))
+        page.route("**/api/cameras", lambda r: r.fulfill(status=401), times=1)
+        page.click("#retry-session")
+        page.wait_for_selector("#account:enabled")
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+        self.assertFalse(page.is_visible("#retry-session"))
+        self.assertEqual(sum(r.url.endswith("/api/login") for r in requests), 1)
+
     def test_invalid_session_proof_cannot_open_the_wall(self):
         page = self.login_page()
         before = self.calls["/api/cameras"]
@@ -233,6 +265,44 @@ class WebInteractions(unittest.TestCase):
             self.assertFalse(page.is_visible("#app"))
             self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
         self.assertEqual(before, self.calls["/api/cameras"])
+
+    def test_duplicate_tab_honors_sign_out_from_the_retry_screen(self):
+        page = self.login_page()
+        page.context.route("**/*", self.route)
+        proof = "16" * 32
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        page.wait_for_selector(".tile.ready")
+        with page.expect_popup() as opened:
+            page.evaluate("void window.open('/')")
+        sibling = opened.value
+        sibling.set_default_timeout(4000)
+        sibling.on("pageerror", self.errors.append)
+        sibling.wait_for_selector(".tile.ready")
+        page.route("**/api/cameras", lambda r: r.fulfill(status=503), times=1)
+        page.reload()
+        page.set_viewport_size(dict(width=320, height=480))
+        page.wait_for_selector("#retry-session")
+        self.assertTrue(page.evaluate("""() => {
+            const retry = document.querySelector('#retry-session').getBoundingClientRect();
+            const out = document.querySelector('#session-logout').getBoundingClientRect();
+            return retry.width > 80 && retry.right <= out.left &&
+                   out.right <= innerWidth && out.bottom <= innerHeight;
+        }"""))
+        pending = []
+        page.route("**/api/logout", pending.append)
+        with page.expect_request("**/api/logout") as request:
+            page.click("#session-logout")
+        self.assertEqual(request.value.headers["x-kestrel-session"], proof)
+        sibling.wait_for_selector("#retry-logout")
+        self.assertFalse(sibling.is_visible("#app"))
+        pending.pop().fulfill(status=204)
+        for tab in [page, sibling]:
+            tab.wait_for_selector("#account:enabled")
+            self.assertIsNone(tab.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+            self.assertIsNone(tab.evaluate("sessionStorage.getItem('kestrel-tab-login')"))
 
     def test_session_proof_in_memory_when_storage_disabled(self):
         page = self.login_page(block_storage=True)
@@ -318,6 +388,39 @@ class WebInteractions(unittest.TestCase):
         with sibling.expect_request("**/events"):
             sibling.click("#events-tab")
         self.assertEqual(sibling.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "c"*64)
+
+    def test_delayed_sign_out_lock_cannot_retire_a_new_session(self):
+        page = self.page
+        page.evaluate("""() => {
+            window.observer = new BroadcastChannel("kestrel-session");
+            observer.onmessage = e => { if (e.data.startsWith("lock:")) window.oldLock = e.data; };
+        }""")
+        page.route("**/api/logout", lambda r: r.fulfill(status=204))
+        page.click("#logout")
+        page.wait_for_function("window.oldLock")
+        old = page.evaluate("oldLock")
+        proof = "c" * 64
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.fill("#account", "second")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        page.wait_for_selector(".tile.ready")
+        page.reload()
+        page.wait_for_selector(".tile.ready")
+        page.evaluate("""old => {
+            window.observer = new BroadcastChannel("kestrel-session");
+            observer.onmessage = e => { if (e.data === "delivered") window.delivered = true; };
+            const sender = new BroadcastChannel("kestrel-session");
+            sender.postMessage(old);
+            sender.postMessage("lock:" + "d".repeat(32));
+            sender.postMessage("lock");
+            sender.postMessage("delivered");
+            sender.close();
+        }""", old)
+        page.wait_for_function("window.delivered")
+        self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), proof)
+        self.assertFalse(page.is_visible("#retry-logout"))
+        self.assertTrue(page.is_visible(".tile.ready:first-child"))
 
     def test_old_retirement_acknowledgment_cannot_clear_a_new_sign_out(self):
         page = self.page
@@ -429,7 +532,7 @@ class WebInteractions(unittest.TestCase):
             sibling.click("#login button.primary")
             page.wait_for_function("signals.length >= 3 && !document.querySelector('#account').value")
             lock, retired, reset = page.evaluate("signals")
-            self.assertRegex(lock, r"^lock:[0-9a-f]{32}$")
+            self.assertRegex(lock, r"^lock:[0-9a-f]{32}:3{32}$")
             self.assertEqual(retired, "retired:" + lock.split(":")[1])
             self.assertEqual(reset, "reset")
             self.assertEqual(page.input_value("#account"), "")
@@ -746,9 +849,14 @@ class WebInteractions(unittest.TestCase):
             page.click(".tile")
         with page.expect_response(lambda r: r.status == 304 and r.headers.get("etag") == '"full"'):
             page.wait_for_function("decodes === 2")
+        # This poll is scheduled only after the browser handles the 304.
+        with page.expect_request("**/0/preview.jpg") as unchanged:
+            pass
+        self.assertEqual(unchanged.value.headers.get("if-none-match"), '"full"')
         self.assertEqual(page.evaluate("decodes"), 2)
         self.assertTrue(page.is_visible(".tile.ready"))
-        missing = True
+        with page.expect_response(lambda r: r.url.endswith("/0/preview.jpg") and r.status == 204):
+            missing = True
         page.wait_for_selector(".tile:not(.ready)")
         with page.expect_request("**/0/preview.jpg") as resumed:
             missing = False
@@ -818,6 +926,35 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#refresh:enabled")
         self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/0/clips/selected")
         self.assertTrue(page.eval_on_selector("video", "v => v.paused && v.currentTime >= 2.9"))
+
+    def test_bad_archive_times_do_not_block_playable_events_or_paging(self):
+        page = self.page
+        self.video = synthetic_clip()
+        bad_time = -8640000000001
+        bad_clip = dict(id="bad", start=bad_time, end=105)
+        good_clip = dict(id="test", start=100, end=108)
+        bad_event = dict(id="bad", start=bad_time, end=108, clips=[good_clip])
+        valid = dict(id="good", start=100, end=108, clips=[bad_clip, good_clip])
+        first = dict(start=100, id="good")
+        second = dict(start=5, id="next")
+        page.route("**/0/events", lambda r: r.fulfill(json=dict(
+            events=[bad_event, valid, dict(id="empty", start=101, end=104, clips=[bad_clip])],
+            older=first)), times=1)
+        page.click("#events-tab")
+        page.wait_for_selector("#inspect-in:enabled")
+        self.assertEqual(page.locator(".event").count(), 1)
+        self.assertEqual(page.locator("#clips option").count(), 1)
+        self.assertEqual(self.calls["/api/cameras/0/clips/bad"], 0)
+        page.route("**/0/events", lambda r: r.fulfill(json=dict(events=[bad_event], older=second)),
+                   times=1)
+        with page.expect_request("**/0/events") as older:
+            page.click("#older-events")
+        self.assertEqual(older.value.post_data_json, dict(older=first))
+        page.wait_for_selector("#older-events:enabled")
+        self.assertTrue(page.is_visible(".event[aria-current]"))
+        with page.expect_request("**/0/events") as again:
+            page.click("#older-events")
+        self.assertEqual(again.value.post_data_json, dict(older=second))
 
     def test_overlap_precise_duration_and_selection_with_same_start(self):
         def clip(start, end):
@@ -1634,6 +1771,36 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(request.value.headers["if-match"], '"original"')
         self.assertEqual(request.value.post_data_json["zones"], [])
         page.wait_for_selector("#editor", state="hidden")
+
+    def test_zone_conflict_rechecks_the_version_before_offering_retry(self):
+        page = self.open_zone_editor()
+        page.press("#sensitivity", "ArrowRight")
+        requests = []
+        version = '"original"'
+
+        def conflict(route):
+            requests.append(route.request.method)
+            if route.request.method == "PUT":
+                self.assertEqual(route.request.headers["if-match"], '"original"')
+                self.assertEqual(route.request.post_data_json["sensitivity"], 51)
+                return route.fulfill(status=409)
+            route.fulfill(headers={"ETag": version}, json=dict(zones=[], sensitivity=13))
+
+        page.route("**/0/zones", conflict)
+        page.click("#save")
+        page.wait_for_selector("#save:enabled:text('Save zones')")
+        self.assertEqual(requests, ["PUT", "GET"])
+        self.assertTrue(page.is_enabled("#zone-edit"))
+        self.assertEqual(page.input_value("#sensitivity"), "51")
+        version = '"desktop"'
+        page.click("#save")
+        page.wait_for_selector("#save:enabled:text('Reload zones')")
+        self.assertEqual(requests, ["PUT", "GET", "PUT", "GET"])
+        self.assertEqual(page.input_value("#sensitivity"), "51")
+        self.assertTrue(page.is_disabled("#zone-edit"))
+        page.click("#save")
+        page.wait_for_selector("#save:enabled:text('Save zones')")
+        self.assertEqual(page.input_value("#sensitivity"), "13")
 
     def test_zone_conflict_keeps_the_draft_until_a_versioned_reload_succeeds(self):
         page = self.open_zone_editor()
