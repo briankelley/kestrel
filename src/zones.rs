@@ -503,10 +503,19 @@ fn exchange_with_cleanup(
         }
         return Ok(true);
     }
+    // A failed rollback (including descriptor exhaustion) must leave the
+    // original bytes and both sides of the recovery proof intact.
+    rollback(target, tmp.path(), tmp.as_file(), before_rollback)?;
+    File::open(target.parent().unwrap())?.sync_all()?;
+    let restored = target.symlink_metadata()?;
+    let draft = tmp.as_file().metadata()?;
+    ensure!(
+        restored.dev() != draft.dev() || restored.ino() != draft.ino(),
+        "Cannot confirm motion settings rollback"
+    );
     // An old reader may already hold a descriptor to the rejected draft.
     // Invalidate it before dropping either of its links.
     tmp.as_file().set_len(0)?;
-    rollback(target, tmp.path(), tmp.as_file(), before_rollback)?;
     for path in [tmp.path(), &pending] {
         if same_file(path, tmp.as_file()) {
             fs::remove_file(path)?;
@@ -874,7 +883,43 @@ mod tests {
         Ok(())
     }
 
+    // Descriptor exhaustion is process-wide. Keep it off all other tests
+    // and cap the number of open files even on a very large workstation.
+    fn isolated_limit(test: &str) -> Result<bool> {
+        const CHILD: &str = "KESTREL_TEST_LIMITED_FILES";
+        if std::env::var_os(CHILD).is_some() {
+            return Ok(false);
+        }
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -n 64 && exec "$@" "#, "kestrel-test"])
+            .arg(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(format!("zones::tests::{test}"))
+            .env(CHILD, "yes")
+            .output()?;
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+        Ok(true)
+    }
+
+    fn exhaust(file: &File, held: &mut Vec<File>) -> io::Result<()> {
+        for _ in 0..64 {
+            match file.try_clone() {
+                Ok(other) => held.push(other),
+                Err(e) if e.raw_os_error() == Some(nix::errno::Errno::EMFILE as i32) => {
+                    return Ok(())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("Expected descriptor exhaustion"))
+    }
+
     fn interrupt(path: &Path) -> Result<(Settings, File, PathBuf, PathBuf)> {
+        interrupt_with(path, false)
+    }
+
+    fn interrupt_with(path: &Path, shortage: bool) -> Result<(Settings, File, PathBuf, PathBuf)> {
         let original = Settings {
             zones: vec![Zone {
                 x: 0.,
@@ -895,6 +940,7 @@ mod tests {
         let pending = guard_path(&previous, &original, &checked, tmp.as_file())?;
         let lock = File::open(path.parent().unwrap())?;
         lock.lock()?;
+        let mut held = Vec::new();
         let result = exchange_with_cleanup(
             tmp,
             path,
@@ -904,15 +950,39 @@ mod tests {
             || {
                 assert_eq!(path.metadata()?.nlink(), 2);
                 assert!(read(path).is_err());
+                if shortage {
+                    return exhaust(&lock, &mut held);
+                }
                 Err(io::Error::other("interruption before validation"))
             },
             || Ok(()),
         );
-        assert!(result.is_err());
+        drop(held);
+        let error = result.unwrap_err();
+        if shortage {
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(nix::errno::Errno::EMFILE as i32)
+            );
+        }
         assert!(busy(&load(path).unwrap_err()));
         drop(lock);
         assert!(same_file(&pending, &File::open(path)?));
         Ok((original, checked, previous, pending))
+    }
+
+    #[test]
+    fn descriptor_shortage_preserves_the_rollback_pair() -> Result<()> {
+        if isolated_limit("descriptor_shortage_preserves_the_rollback_pair")? {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let (original, checked, previous, pending) = interrupt_with(&path, true)?;
+        assert_eq!(load(&path)?, original);
+        assert!(same_file(&path, &checked));
+        assert!(!pending.exists() && !previous.exists());
+        Ok(())
     }
 
     #[test]
