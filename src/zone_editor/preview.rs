@@ -256,7 +256,9 @@ impl Preview {
                 );
             }
         }
-        changed
+        // The recorder may be silent indefinitely. Trail checks still age
+        // out independently of the short-lived Latest sample.
+        self.trail.borrow_mut().expire(Instant::now()) || changed
     }
 
     pub fn score(&self, settings: &Settings, ready: bool) {
@@ -340,7 +342,7 @@ impl Preview {
             .as_ref()
             .or_else(|| observation.as_ref().and_then(Reading::fresh));
         let trail = self.trail.borrow();
-        if sample.is_none() && !trail.held() {
+        if layer == Layer::Live && sample.is_none() {
             return;
         }
         let mask = settings.mask();
