@@ -113,7 +113,26 @@ struct Policy {
     threshold: u8,
 }
 
+#[derive(Default, PartialEq)]
+struct Binding {
+    start: f64,
+    end: f64,
+    bytes: u64,
+    inode: u64,
+}
+impl Binding {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            start: row.get(0)?,
+            end: row.get(1)?,
+            bytes: row.get(2)?,
+            inode: row.get(3)?,
+        })
+    }
+}
+
 struct Job {
+    binding: Binding,
     path: String,
     camera: String,
     stamp: String,
@@ -130,16 +149,18 @@ impl Job {
     // Publication has already committed. Save the scores and success status
     // together, then check both the original binding and the final label row
     // after any triggers have run.
-    fn save_labels(
+    fn save_result(
         &self,
         db: &Connection,
+        store: &Store,
         policy: &Policy,
-        [person, vehicle, animal]: [u8; 3],
+        scores: Result<[u8; 3], &'static str>,
     ) -> Result<()> {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        store.check_catalog(&tx)?;
         let current = || {
             tx.query_row(
-                "SELECT m.start_time FROM main.motion_clips m
+                "SELECT m.start_time,m.end_time,m.bytes,m.inode FROM main.motion_clips m
                  JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
                  JOIN main.motion_origins o ON o.path=m.path
                  JOIN main.kestrel_classifiers c ON c.camera=m.camera AND c.source=o.source
@@ -152,45 +173,61 @@ impl Job {
                     &policy.source,
                     self.threshold,
                 ),
-                |r| r.get::<_, f64>(0),
+                Binding::read,
             )
             .optional()
         };
-        let Some(start) = current()? else {
+        if current()?.as_ref() != Some(&self.binding) {
             // Expiry or a policy change can legitimately win this race.
             return Ok(());
-        };
-        let expected = (
-            &self.path,
-            &self.camera,
-            &self.stamp,
-            start,
-            person,
-            vehicle,
-            animal,
-        );
-        let inserted = tx.execute(
-            "INSERT OR REPLACE INTO main.kestrel_objects
-             (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            expected,
-        )?;
-        ensure!(inserted == 1, "Classifier insert suppressed");
+        }
+        let expected = scores.ok().map(|[person, vehicle, animal]| {
+            (
+                &self.path,
+                &self.camera,
+                &self.stamp,
+                self.binding.start,
+                person,
+                vehicle,
+                animal,
+            )
+        });
+        if let Some(values) = expected {
+            let inserted = tx.execute(
+                "INSERT OR REPLACE INTO main.kestrel_objects
+                 (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                values,
+            )?;
+            ensure!(inserted == 1, "Classifier insert suppressed");
+        }
+        let status = scores.err().unwrap_or("GPU active");
+        let seen = super::now();
         let updated = tx.execute(
-            "UPDATE main.kestrel_classifiers SET status='GPU active',last_seen=?2 WHERE camera=?1",
-            (&self.camera, super::now()),
+            "UPDATE main.kestrel_classifiers SET status=?2,last_seen=?3 WHERE camera=?1",
+            (&self.camera, status, seen),
         )?;
         ensure!(updated == 1, "Classifier status update suppressed");
         let verified: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.kestrel_objects
-             WHERE path=?1 AND camera=?2 AND stamp=?3 AND start_time=?4
-               AND person=?5 AND vehicle=?6 AND animal=?7)",
-            expected,
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_classifiers
+             WHERE camera=?1 AND status=?2 AND last_seen=?3)",
+            (&self.camera, status, seen),
             |r| r.get(0),
         )?;
         ensure!(
-            verified && current()? == Some(start),
-            "Object labels changed during save"
+            verified && current()?.as_ref() == Some(&self.binding),
+            "Classifier status or recording changed during save"
         );
+        if let Some(values) = expected {
+            let verified: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.kestrel_objects
+                 WHERE path=?1 AND camera=?2 AND stamp=?3 AND start_time=?4
+                   AND person=?5 AND vehicle=?6 AND animal=?7)",
+                values,
+                |r| r.get(0),
+            )?;
+            ensure!(verified, "Object labels changed during save");
+        }
+        store.check_catalog(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -369,17 +406,18 @@ impl Objects {
                 .to_str()
                 .context("Path")?
                 .to_owned();
-            let sample: Option<(String, Vec<u8>)> = db
+            let sample: Option<(Binding, String, Vec<u8>)> = db
                 .query_row(
-                    "SELECT m.modified,o.kestrel_trigger_ms
+                    "SELECT m.start_time,m.end_time,m.bytes,m.inode,m.modified,o.kestrel_trigger_ms
                      FROM main.motion_clips m JOIN main.motion_origins o USING(path)
+                     JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
                      WHERE m.path=?1 AND m.camera=?2 AND o.source=?3
                        AND m.state=1 AND length(o.kestrel_trigger_ms) BETWEEN 4 AND 8192",
                     (&path, &camera.id, &policy.source),
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((Binding::read(r)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            let Some((stamp, packed)) = sample else {
+            let Some((binding, stamp, packed)) = sample else {
                 return Ok(());
             };
             // Bound the amount of temporary video retained after publication.
@@ -394,6 +432,7 @@ impl Objects {
             queue
                 .tx
                 .try_send(Job {
+                    binding,
                     path,
                     stamp,
                     frames: samples(&packed),
@@ -420,24 +459,16 @@ impl Objects {
                 continue;
             }
             let status = if let Some(scores) = score {
-                if job.save_labels(db, &policy, scores).is_ok() {
+                if job.save_result(db, store, &policy, Ok(scores)).is_ok() {
                     continue;
                 }
                 "Could not save labels"
             } else {
                 "Check GPU, model and decoder"
             };
-            let _ = db.execute(
-                "UPDATE main.kestrel_classifiers SET status=?2,last_seen=?3
-                 WHERE camera=?1 AND source=?4 AND threshold=?5",
-                (
-                    &job.camera,
-                    status,
-                    super::now(),
-                    &policy.source,
-                    job.threshold,
-                ),
-            );
+            // Failure reporting must not let the same trigger mutate the clip
+            // outside the transaction that guarded the attempted label write.
+            let _ = job.save_result(db, store, &policy, Err(status));
         }
     }
 }
@@ -476,6 +507,7 @@ mod tests {
         let queued = |id: &str| -> Result<Job> {
             let policy = &objects.enabled[id];
             Ok(Job {
+                binding: Binding::default(),
                 camera: id.to_owned(),
                 path: String::new(),
                 stamp: String::new(),
@@ -528,18 +560,23 @@ mod tests {
         cfg.store = Some(temp.path().join("recordings"));
         let store = Store::open(&cfg, false)?;
         let db = store.open_index()?;
+        let file = store.root.join("motion-clip.mp4");
+        let path = file.to_str().unwrap();
         db.execute_batch(
-            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time,bytes);
-             INSERT INTO recordings VALUES('clip','a',1,2,4);",
+            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time,bytes)",
         )?;
+        db.execute("INSERT INTO recordings VALUES(?1,'a',1,2,4)", [path])?;
         super::super::events::init(&db)?;
         super::super::desk::tables(&db)?;
         let source = stream_identity(&cfg.camera[0]);
         db.execute(
-            "INSERT INTO motion_origins(path,source) VALUES ('clip',?1)",
-            [&source],
+            "INSERT INTO motion_origins(path,source,kestrel_trigger_ms) VALUES (?1,?2,x'00000000')",
+            (path, &source),
         )?;
-        db.execute_batch("INSERT INTO motion_clips VALUES('clip','a',1,2,4,10,'stamp',1)")?;
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'a',1,2,4,10,'stamp',1)",
+            [path],
+        )?;
         db.execute(
             "INSERT INTO kestrel_classifiers(camera,source,threshold,status)
              VALUES('a',?1,50,'Waiting for motion')",
@@ -547,30 +584,48 @@ mod tests {
         )?;
         // Feed a synthetic reply through the writer without starting any GPU worker.
         let mut objects = Objects::new(&db, &cfg);
-        let policy = Arc::downgrade(&objects.enabled["a"]);
         let (results, rx) = mpsc::sync_channel(1);
-        objects.queue = Some(Queue {
-            tx: mpsc::sync_channel(1).0,
-            rx,
-        });
-        let mut classify = || -> Result<String> {
-            let job = Job {
-                camera: "a".into(),
-                path: "clip".into(),
-                stamp: "stamp".into(),
-                frames: vec![0],
-                clip: tempfile::tempfile()?,
-                threshold: 50,
-                policy: policy.clone(),
-            };
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        let segment = Segment {
+            path: "clip.part".into(),
+            start: 1.,
+            end: 2.,
+            triggers: None,
+        };
+        let mut classify = |change: &str| -> Result<String> {
+            objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
+            let job = jobs.try_recv()?;
+            db.execute_batch(change)?;
             results.send((job, Some([93, 0, 0]))).unwrap();
             objects.receive(&db, &store, &cfg);
             Ok(db.query_row("SELECT status FROM kestrel_classifiers", [], |r| r.get(0))?)
         };
-        db.execute_batch("UPDATE motion_clips SET modified='replacement'")?;
-        assert_eq!(classify()?, "Waiting for motion");
-        db.execute_batch("UPDATE motion_clips SET modified='stamp'")?;
+        for change in [
+            "UPDATE motion_clips SET modified='replacement'",
+            "UPDATE motion_clips SET end_time=3; UPDATE recordings SET end_time=3",
+            "UPDATE motion_clips SET bytes=5; UPDATE recordings SET bytes=5",
+            "UPDATE motion_clips SET inode=11",
+        ] {
+            assert_eq!(classify(change)?, "Waiting for motion");
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM kestrel_objects", [], |r| r
+                    .get::<_, usize>(0))?,
+                0
+            );
+            db.execute_batch("UPDATE motion_clips SET modified='stamp',end_time=2,bytes=4,inode=10; UPDATE recordings SET end_time=2,bytes=4")?;
+        }
         for trigger in [
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE motion_clips SET end_time=3; UPDATE recordings SET end_time=3; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE motion_clips SET bytes=5; UPDATE recordings SET bytes=5; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE motion_clips SET inode=20; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE kestrel_classifiers SET status='Waiting for motion'; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE kestrel_classifiers SET last_seen=NULL; END",
             "AFTER INSERT ON kestrel_objects BEGIN UPDATE kestrel_objects SET person=0,vehicle=87; END",
             "AFTER INSERT ON kestrel_objects BEGIN UPDATE kestrel_objects SET stamp='other'; END",
             "AFTER INSERT ON kestrel_objects BEGIN UPDATE motion_clips SET modified='other'; END",
@@ -579,18 +634,20 @@ mod tests {
              BEGIN UPDATE kestrel_objects SET animal=80; END",
         ] {
             db.execute_batch(&format!("CREATE TEMP TRIGGER alter_labels {trigger};"))?;
-            assert_eq!(classify()?, "Could not save labels");
+            assert_eq!(classify("")?, "Could not save labels");
             let intact: bool = db.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM kestrel_objects)
                  AND EXISTS(SELECT 1 FROM recordings JOIN motion_clips USING(path)
-                            WHERE path='clip' AND modified='stamp')",
-                [],
+                            WHERE path=?1 AND modified='stamp' AND inode=10
+                            AND motion_clips.end_time=2 AND recordings.end_time=2
+                            AND motion_clips.bytes=4 AND recordings.bytes=4)",
+                [path],
                 |r| r.get(0),
             )?;
             assert!(intact);
             db.execute_batch("DROP TRIGGER alter_labels")?;
         }
-        assert_eq!(classify()?, "GPU active");
+        assert_eq!(classify("")?, "GPU active");
         assert_eq!(
             db.query_row(
                 "SELECT person,vehicle,animal FROM kestrel_objects",
