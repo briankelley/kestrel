@@ -1,0 +1,45 @@
+# Camera recording
+
+Choose a private recording folder and a default capture mode in **Recording setup**. In **Camera recording**, each camera can follow that default or have its own settings.
+
+| Capture | What the recorder keeps |
+| --- | --- |
+| Default | The folder's capture and expiry settings. Motion defaults use 5 seconds before and 10 seconds after a trigger. |
+| Motion | Whole MP4 clips overlapping a trigger window. Set 0–30 seconds before motion and 0–300 seconds after. |
+| Continuous | All completed clips from the camera, including quiet periods. Motion controls are disabled for this camera. |
+
+The recorder uses one connection per camera. A longer pre-trigger window needs more temporary memory. The encoder's keyframe spacing and fragment boundaries can give you extra seconds. No recording exists for time before a camera connects or while the stream is down.
+
+Check **Delete** and set 1–8760 whole hours to expire eligible clips automatically. Leave it clear to keep clips without a deadline. Changing between Motion and Continuous clears the deletion choice. Choosing Default restores the folder policy. Review and confirm any newly enabled or shorter deletion period before saving.
+
+**Save for next start** updates only the private camera file. You can reopen the editor to revise pending changes. Restart the existing recorder separately, then reopen the viewer and restart the web companion if used. Allow the old recorder to finish writing before starting it again. Closing the viewer leaves the recorder running. An active recorder keeps its old policy, including existing deletion deadlines, until it stops.
+
+## Editing the file directly
+
+These top-level tables can follow the last `[[camera]]` section. Use the camera ID, independent of its display name.
+
+```toml
+[recording.gate]
+mode = "motion"
+pre_trigger_seconds = 8
+post_trigger_seconds = 25
+retention_hours = 72
+
+[recording.garage]
+mode = "continuous"
+retention_hours = 48
+```
+
+An override replaces the entire default policy for that camera. Omitting `retention_hours` inside an override disables expiry even if the folder expires motion clips. Omitting the buffer values uses 5 and 10 seconds. Remove the override table to follow the folder default. Unrecognized camera IDs, invalid modes, unknown keys and out-of-range numbers prevent the recorder from starting.
+
+## Expiry and storage
+
+- Age is measured from the clip's end time. The recorder processes expired clips in batches. A clip can remain longer than its configured period.
+- An override expires only media from the selected mode and camera ID. Switching capture modes leaves recordings of the other kind in place. Switching back with a deadline can make those older clips eligible immediately.
+- Continuous expiry applies only to clips published with a verified identity by this version or newer. Legacy continuous files, imported media, protected clips and disputed files are preserved. A deletion that was already committed to the recovery journal can finish at the next start.
+- With any camera override present, removed camera IDs have no automatic expiry. Removing the final override restores the original global motion policy, including its handling of older motion recordings for removed cameras.
+- The storage budget still applies to the entire recorder. Protected and retained files use space. If the recorder reaches its budget without enough eligible clips to expire, it stops. Allow room for the bitrate and duration of each continuous feed.
+
+## Local check
+
+Build the debug binaries, then run `/usr/bin/python3 tools/check_mixed.py`. The fixture creates disposable H.264 and H.265 sources on loopback. It checks that one quiet continuous camera produces clips while another quiet motion camera produces none, verifies recorded identities, and decodes every saved file.

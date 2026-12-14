@@ -13,7 +13,8 @@ use gtk::{
     gdk, prelude::*, Button, CheckButton, ComboBoxText, Dialog, Entry, Label, ListBox,
     ResponseType, Stack, Window,
 };
-use profile::{Login, Profile, Row, Saved};
+pub(crate) use profile::Saved;
+use profile::{Login, Profile, Row};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -21,7 +22,7 @@ use std::{
     sync::Arc,
 };
 
-fn text(value: &str, style: &str) -> Label {
+pub(crate) fn text(value: &str, style: &str) -> Label {
     let l = label(value, style);
     l.set_xalign(0.);
     l.set_line_wrap(true);
@@ -29,7 +30,7 @@ fn text(value: &str, style: &str) -> Label {
     l
 }
 
-fn input(title: &str, placeholder: &str) -> Entry {
+pub(crate) fn input(title: &str, placeholder: &str) -> Entry {
     let e = Entry::new();
     e.set_placeholder_text(Some(placeholder));
     e.set_width_chars(12);
@@ -320,7 +321,7 @@ fn heading(dialog: &Dialog, body: &gtk::Box, new: bool) {
     body.add(&top);
 }
 
-fn quit(dialog: &Dialog) {
+pub(crate) fn quit(dialog: &Dialog) {
     if let Some(settings) = dialog.transient_for() {
         glib::idle_add_local_once(move || {
             let parent = settings.transient_for();
@@ -356,7 +357,7 @@ fn check<T: Send + 'static>(
     output.take()
 }
 
-fn save(
+pub(crate) fn save(
     dialog: &Dialog,
     dismissible: bool,
     work: impl FnOnce() -> anyhow::Result<Saved> + Send + 'static,
@@ -535,7 +536,7 @@ fn editor(profile: Arc<Profile>, parent: Option<&Window>) -> Option<Saved> {
     result
 }
 
-fn note(parent: Option<&Window>, message: &str) {
+pub(crate) fn note(parent: Option<&Window>, message: &str) {
     let dialog = Dialog::new();
     dialog.set_title("Kestrel · Camera setup");
     dialog.set_transient_for(parent);
@@ -583,7 +584,7 @@ fn note(parent: Option<&Window>, message: &str) {
     dialog.close();
 }
 
-fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
     let dialog = Dialog::new();
     dialog.set_title("Kestrel · Opening profile");
     dialog.set_transient_for(parent);

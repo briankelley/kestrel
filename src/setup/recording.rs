@@ -107,13 +107,13 @@ impl Form {
             "dim",
         ));
         let line = row(14);
-        line.add(&text("Capture", "zone-camera"));
+        line.add(&text("Default capture", "zone-camera"));
         let mode = ComboBoxText::new();
         mode.append_text("Motion only");
         mode.append_text("Continuous");
         mode.set_active(Some(u32::from(!initial.motion)));
         if let Some(a) = mode.accessible() {
-            a.set_name("Capture mode");
+            a.set_name("Default capture mode");
         }
         line.add(&mode);
         view.add(&line);
@@ -133,7 +133,10 @@ impl Form {
         retention.set_sensitive(initial.motion);
         view.add(&retention);
         mode.connect_changed(move |mode| retention.set_sensitive(mode.active() == Some(0)));
-        view.add(&text("Only saved motion clips expire. The recorder stops at its storage limit. Its launch settings control that limit.", "dim"));
+        view.add(&text(
+            "Individual camera settings take precedence. The recorder stops at its storage limit.",
+            "dim",
+        ));
         Self {
             view,
             path,
@@ -195,12 +198,12 @@ fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
         page.add(&text("Without a disk ID, the recorder can write to the system disk if this drive is missing.", "zone-warning"));
     }
     if plan.new_expiry {
-        page.add(&text("On its next start the recorder can permanently delete older motion clips for every camera in this folder.", "zone-warning"));
+        page.add(&text("On its next start the recorder can permanently delete eligible clips. Individual camera settings still apply.", "zone-warning"));
     }
     let unguarded = plan.changed_folder && !plan.guarded();
     let confirm = CheckButton::with_label(match (plan.new_expiry, unguarded) {
         (true, true) => "Allow permanent deletion and recording without a disk ID",
-        (true, false) => "Allow permanent deletion of older motion clips",
+        (true, false) => "Allow permanent deletion of older clips",
         _ => "Allow recording without a disk ID",
     });
     if plan.requires_confirmation() {
