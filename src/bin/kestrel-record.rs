@@ -5,7 +5,7 @@ use kestrel_wall::{
     activity::{Address, CameraStatus, Snapshot, State as CameraState},
     hours,
     model::{Camera, Config},
-    mp4, stream,
+    mp4, seal, stream,
     zones::{self, Settings},
 };
 use nix::sys::stat::{umask, Mode};
@@ -20,8 +20,6 @@ mod motion;
 #[path = "kestrel-record/publish.rs"]
 mod publish;
 use publish::{Closed, Finalized, Output};
-#[path = "kestrel-record/seal.rs"]
-mod seal;
 #[path = "kestrel-record/store.rs"]
 mod store;
 #[path = "kestrel-record/timing.rs"]

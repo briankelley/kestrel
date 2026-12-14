@@ -1,0 +1,260 @@
+//! Recording identity for the storage worker and archive readers.
+//! Append a SHA-256 digest to the existing opaque mtime stamp so old
+//! journals keep their layout.
+//! A metadata-only stamp is never upgraded by trusting today's file.
+use anyhow::{ensure, Result};
+use nix::fcntl::OFlag;
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    fs::{self, File, Metadata},
+    io::{self, Read, Write},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+    sync::Arc,
+};
+
+const SEPARATOR: &str = ":sha256:";
+
+pub fn present(stamp: &str) -> bool {
+    let Some((time, hex)) = stamp.split_once(SEPARATOR) else {
+        return false;
+    };
+    time.rsplit_once('-').is_some_and(|(seconds, nanos)| {
+        seconds.parse::<i64>().is_ok() && nanos.parse::<u32>().is_ok_and(|n| n < 1_000_000_000)
+    }) && hex.len() == 64
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn modified(info: &Metadata) -> String {
+    format!("{}-{}", info.mtime(), info.mtime_nsec())
+}
+
+pub fn same_time(info: &Metadata, stamp: &str) -> bool {
+    stamp
+        .split_once(SEPARATOR)
+        .is_some_and(|(time, _)| time == modified(info))
+}
+
+// ctime changes on rename, so compare it only across one open/read/check,
+// never against the long-lived journal.
+pub(crate) fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+// Only playback accepts the historical metadata-only stamp. Unknown or
+// malformed suffixes must never fall through to the legacy comparison.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum PlaybackStamp {
+    Legacy,
+    Sealed(Arc<str>),
+}
+
+impl PlaybackStamp {
+    pub(crate) fn parse(info: &Metadata, stamp: &str) -> Option<Self> {
+        if stamp == modified(info) {
+            Some(Self::Legacy)
+        } else if present(stamp) && same_time(info, stamp) {
+            Some(Self::Sealed(Arc::from(stamp)))
+        } else {
+            None
+        }
+    }
+}
+
+// Cache successful content checks only for the lifetime of this pinned
+// archive. Every open still verifies the current journal and file identity.
+// A content edit with restored mtime changes ctime and forces a fresh hash.
+const CACHE_LIMIT: usize = 64;
+#[derive(Default)]
+pub(crate) struct PlaybackCache(RefCell<VecDeque<(Metadata, Arc<str>)>>);
+
+impl PlaybackCache {
+    pub(crate) fn verify(
+        &self,
+        file: &File,
+        info: &Metadata,
+        stamp: &PlaybackStamp,
+        active: impl Fn() -> bool,
+    ) -> Result<()> {
+        let PlaybackStamp::Sealed(expected) = stamp else {
+            return Ok(());
+        };
+        if self
+            .0
+            .borrow()
+            .iter()
+            .any(|(seen, digest)| unchanged(info, seen) && digest == expected)
+        {
+            return Ok(());
+        }
+        ensure!(
+            create_while(file, info, active)? == expected.as_ref(),
+            "Recording checksum changed"
+        );
+        let mut cache = self.0.borrow_mut();
+        if cache.len() >= CACHE_LIMIT {
+            cache.pop_front();
+        }
+        cache.push_back((info.clone(), expected.clone()));
+        Ok(())
+    }
+}
+
+// Fixed memory and a fixed upper bound on bytes read even when a file grows.
+fn digest(size: u64, mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut offset = 0;
+    while offset < size {
+        let n = (size - offset).min(buffer.len() as u64) as usize;
+        read(offset, &mut buffer[..n])?;
+        hash.update(&buffer[..n]);
+        offset += n as u64;
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+// Hash the anonymous motion source as it is copied to the private stage.
+// This avoids a separate read of the output before the publication check.
+pub fn copy(src: &mut impl Read, mut out: &File, size: u64) -> Result<String> {
+    let hash = digest(size, |_, block| {
+        src.read_exact(block)?;
+        out.write_all(block)
+    })?;
+    let info = out.metadata()?;
+    ensure!(info.len() == size, "Incomplete motion clip");
+    Ok(format!("{}{SEPARATOR}{hash}", modified(&info)))
+}
+
+pub fn create(file: &File, info: &Metadata) -> Result<String> {
+    create_while(file, info, || true)
+}
+
+fn create_while(file: &File, info: &Metadata, active: impl Fn() -> bool) -> Result<String> {
+    ensure!(info.is_file() && info.len() > 0, "Invalid recording file");
+    // Leave the caller's file position unchanged.
+    let hash = digest(info.len(), |offset, block| {
+        if !active() {
+            return Err(io::Error::other("Recording check canceled"));
+        }
+        file.read_exact_at(block, offset)
+    })?;
+    ensure!(
+        unchanged(info, &file.metadata()?),
+        "Recording changed while hashing"
+    );
+    Ok(format!("{}{SEPARATOR}{hash}", modified(info)))
+}
+
+pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
+    if !info.is_file() || !present(stamp) || !same_time(info, stamp) {
+        return Ok(false);
+    }
+    let file = match File::options()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !unchanged(info, &file.metadata()?) || create(&file, info)? != stamp {
+        return Ok(false);
+    }
+    Ok(unchanged(info, &fs::symlink_metadata(path)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, Write};
+
+    #[test]
+    fn playback_accepts_only_exact_legacy_or_sealed_stamps() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"fixture")?;
+        let info = file.metadata()?;
+        let old = modified(&info);
+        assert!(matches!(
+            PlaybackStamp::parse(&info, &old),
+            Some(PlaybackStamp::Legacy)
+        ));
+        let stamp = create(&file, &info)?;
+        assert!(matches!(
+            PlaybackStamp::parse(&info, &stamp),
+            Some(PlaybackStamp::Sealed(_))
+        ));
+        for bad in [
+            format!("{old}:"),
+            format!("{old}:sha256:"),
+            format!("{old}:sha256:{}", "X".repeat(64)),
+            format!("{stamp}0"),
+            format!("0{stamp}"),
+            stamp.to_uppercase(),
+        ] {
+            assert!(PlaybackStamp::parse(&info, &bad).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_cache_is_bounded_and_checks_the_complete_stamp() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let cache = PlaybackCache::default();
+        for i in 0..CACHE_LIMIT + 1 {
+            file.write_all(&[i as u8])?;
+            let info = file.metadata()?;
+            let stamp = create(&file, &info)?;
+            let expected = PlaybackStamp::parse(&info, &stamp).unwrap();
+            cache.verify(&file, &info, &expected, || true)?;
+            cache.verify(&file, &info, &expected, || true)?;
+            assert_eq!(cache.0.borrow().len(), (i + 1).min(CACHE_LIMIT));
+            let wrong = PlaybackStamp::Sealed(Arc::from(format!(
+                "{}:sha256:{}",
+                modified(&info),
+                "0".repeat(64)
+            )));
+            assert!(cache.verify(&file, &info, &wrong, || true).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hashes_the_complete_file_independent_of_cursor_position() -> Result<()> {
+        let mut clip = tempfile::NamedTempFile::new()?;
+        clip.write_all(&vec![1; 2 * 65536 + 1])?;
+        let mut file = clip.as_file();
+        let info = file.metadata()?;
+        let stamp = create(file, &info)?;
+        assert_eq!(file.stream_position()?, info.len());
+        let checks = std::cell::Cell::new(0);
+        let cache = PlaybackCache::default();
+        let expected = PlaybackStamp::parse(&info, &stamp).unwrap();
+        assert!(cache
+            .verify(file, &info, &expected, || {
+                checks.set(checks.get() + 1);
+                checks.get() < 2
+            })
+            .is_err());
+        assert_eq!(checks.get(), 2);
+        assert!(cache.0.borrow().is_empty());
+        cache.verify(file, &info, &expected, || true)?;
+        assert_eq!(file.stream_position()?, info.len());
+        assert!(verify(clip.path(), &info, &stamp)?);
+        file.write_all_at(&[2], info.len() - 1)?;
+        file.set_modified(info.modified()?)?;
+        assert!(!verify(clip.path(), &file.metadata()?, &stamp)?);
+        assert!(!present(&modified(&info)));
+        assert!(!present("0-0:sha256:1234"));
+        Ok(())
+    }
+}

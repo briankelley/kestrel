@@ -69,7 +69,7 @@ impl Archive {
         while let Some(row) = rows.next()? {
             ensure!(active(), "Day search canceled");
             if let Some(clip) = self.checked_clip(camera, journal, false, row)? {
-                if self.open_clip(&clip).is_ok() {
+                if self.open_candidate(&clip).is_ok() {
                     return Ok(Some(clip));
                 }
             }

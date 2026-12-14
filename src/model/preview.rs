@@ -85,7 +85,7 @@ impl Archive {
             let mut expired = false;
             for (rank, clip) in ranked {
                 ensure!(active(), "Preview canceled");
-                let Ok(file) = self.open_clip(&clip) else {
+                let Ok(file) = self.open_clip_active(&clip, &active) else {
                     expired = true;
                     continue;
                 };
