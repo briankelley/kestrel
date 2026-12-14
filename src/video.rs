@@ -72,6 +72,7 @@ pub struct Feed {
     square_pixels: bool,
     // filesrc can open or reopen its location after the initial state change.
     clip: Option<File>,
+    painted_time: Rc<Cell<Option<f64>>>,
     playback_slot: Option<PlaybackSlot>,
     trim: Option<(gst::Pad, gst::PadProbeId)>,
     pub hw: bool,
@@ -457,6 +458,19 @@ impl Feed {
         // A paused sink may show a preroll frame ahead of the pipeline
         // clock. Review needs its PTS on both software and hardware sinks.
         feed.sink.set_property("enable-last-sample", true);
+        // last-sample may advance while GTK is busy. Only latch a new
+        // timestamp when the actual sink widget is drawing, including
+        // redraws through the software zoom container.
+        let sink = feed.sink.downgrade();
+        let painted = feed.painted_time.clone();
+        feed.sink
+            .property::<gtk::Widget>("widget")
+            .connect_draw(move |_, _| {
+                if let Some(at) = sink.upgrade().and_then(|sink| Self::sample_time(&sink)) {
+                    painted.set(Some(at));
+                }
+                glib::Propagation::Proceed
+            });
         Ok(feed)
     }
 
@@ -511,6 +525,7 @@ impl Feed {
             .unwrap()
             .set_property("location", path);
         self.clip = Some(file);
+        self.painted_time.set(None);
         self.pipeline.bus().unwrap().set_flushing(false);
         self.state = Health::Waiting;
         self.frames = 0;
@@ -526,23 +541,21 @@ impl Feed {
         gl_zoom: bool,
     ) -> Result<Self> {
         let codec = &cam.codec;
-        let hw = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
+        // A hardware path without a transform loses saved zoom and cannot
+        // zoom while paused. The software renderer supports both cases.
+        let hw = gl_zoom
+            && gst::ElementFactory::find("gltransformation").is_some()
+            && gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
             && gst::ElementFactory::find("gtkglsink").is_some()
             && gst::ElementFactory::find("glcolorconvert").is_some();
-        let gl_zoom = hw && gl_zoom && gst::ElementFactory::find("gltransformation").is_some();
         let input = if file.is_some() {
             "filesrc name=source ! qtdemux name=m queue name=inlet".to_string()
         } else {
             kestrel_wall::stream::input(cam, false)
         };
         let decode = if hw {
-            let transform = if gl_zoom {
-                "gltransformation name=zoom ! "
-            } else {
-                ""
-            };
             let delay = kestrel_wall::stream::low_delay(codec);
-            format!("nv{codec}dec{delay} ! video/x-raw(memory:GLMemory) ! glcolorconvert ! {transform}gtkglsink")
+            format!("nv{codec}dec{delay} ! video/x-raw(memory:GLMemory) ! glcolorconvert ! gltransformation name=zoom ! gtkglsink")
         } else {
             let decoder = if file.is_none() {
                 kestrel_wall::stream::software_live(codec)
@@ -556,7 +569,7 @@ impl Feed {
             file.is_some()
         );
         let pipeline = match gst::parse_launch(&description) {
-            Err(_) if gl_zoom => return Self::new(config, cam, file, initial, false),
+            Err(_) if hw => return Self::new(config, cam, file, initial, false),
             other => other?,
         }
         .downcast::<gst::Pipeline>()
@@ -582,11 +595,7 @@ impl Feed {
         let widget = sink.property::<gtk::Widget>("widget");
         let transform = pipeline.by_name("zoom");
         let zoom = Rc::new(Cell::new(ZoomState {
-            zoom: if hw && transform.is_none() {
-                Zoom::default()
-            } else {
-                initial
-            },
+            zoom: initial,
             editing: false,
         }));
         let widget = if hw {
@@ -606,6 +615,7 @@ impl Feed {
             viewport_revision: 0,
             square_pixels: cam.force_square_pixels,
             clip: None,
+            painted_time: Rc::default(),
             playback_slot: None,
             trim: None,
             pipeline,
@@ -763,7 +773,10 @@ impl Feed {
         accepted
     }
     pub fn displayed_time(&self) -> Option<f64> {
-        let sample = self.sink.property::<Option<gst::Sample>>("last-sample")?;
+        self.painted_time.get()
+    }
+    fn sample_time(sink: &gst::Element) -> Option<f64> {
+        let sample = sink.property::<Option<gst::Sample>>("last-sample")?;
         let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
         let pts = segment.to_stream_time(sample.buffer()?.pts()?)?;
         Some(pts.nseconds() as f64 / 1e9)
@@ -1006,6 +1019,7 @@ mod tests {
                     viewport_revision: 0,
                     square_pixels: false,
                     clip: Some(file),
+                    painted_time: Rc::default(),
                     playback_slot: Some(slot),
                     trim: None,
                     sink: pipeline.by_name("output").unwrap(),
@@ -1223,6 +1237,49 @@ mod tests {
         feed.start();
         let end = eos(feed.pipeline.upcast_ref())?;
         Ok((feed, end))
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display and software sample plugins"]
+    fn stepping_uses_the_last_drawn_frame_while_the_next_preroll_waits() -> Result<()> {
+        use gtk::prelude::*;
+        let (source, _) = finished_sample()?;
+        let file = source.clip.as_ref().unwrap().try_clone()?;
+        let cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        let mut cam = cfg.camera[0].clone();
+        cam.codec = "h264".to_owned();
+        let mut zoom = Zoom::default();
+        zoom.scroll(2., (0.5, 0.5));
+        let mut feed = Feed::recording(&cfg, &cam, file, zoom, PLAYBACK_SLOTS.try_acquire()?)?;
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.add(&feed.widget);
+        window.show_all();
+        feed.preroll();
+        let draw = |feed: &Feed, wanted: f64| -> Result<()> {
+            let until = Instant::now() + Duration::from_secs(3);
+            while !feed
+                .displayed_time()
+                .is_some_and(|at| (at - wanted).abs() < 0.001)
+            {
+                anyhow::ensure!(Instant::now() < until, "No draw at {wanted}");
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        };
+        draw(&feed, 0.)?;
+        assert_eq!(feed.current_zoom().scale(), zoom.scale());
+        assert!(feed.seek(1. / 30.));
+        feed.pipeline.state(gst::ClockTime::from_seconds(3)).0?;
+        let newer = feed
+            .sink
+            .property::<Option<gst::Sample>>("last-sample")
+            .unwrap();
+        assert!(newer.buffer().unwrap().pts().unwrap() > gst::ClockTime::ZERO);
+        assert_eq!(feed.displayed_time(), Some(0.));
+        draw(&feed, 1. / 30.)?;
+        window.close();
+        Ok(())
     }
 
     #[test]
