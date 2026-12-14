@@ -158,8 +158,21 @@ type Shared = Arc<App>;
 type WebResult<T> = Result<T, StatusCode>;
 
 struct CachedStatus {
+    started: Instant,
     read_at: Instant,
     snapshot: Option<activity::Snapshot>,
+}
+
+impl CachedStatus {
+    fn read(address: Option<&activity::Address>) -> Self {
+        let started = Instant::now();
+        let snapshot = address.and_then(|a| a.snapshot().ok());
+        Self {
+            started,
+            read_at: Instant::now(),
+            snapshot,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -189,11 +202,9 @@ impl App {
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE);
         }
         tokio::task::spawn_blocking(move || {
-            let snapshot = address.snapshot().ok();
-            *cache = Some(CachedStatus {
-                read_at: Instant::now(),
-                snapshot: snapshot.clone(),
-            });
+            let report = CachedStatus::read(Some(&address));
+            let snapshot = report.snapshot.clone();
+            *cache = Some(report);
             snapshot
         })
         .await

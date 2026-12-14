@@ -324,7 +324,7 @@ impl Conversions {
             // The final metadata check can block past cancellation. Only
             // this closure runs under the converter lock on a cache miss.
             anyhow::ensure!(active(), "Conversion expired");
-            super::compat::convert(&input, cam, deadline)
+            super::compat::convert(&input, cam, deadline, active)
         })
     }
 
