@@ -262,6 +262,7 @@ pub struct Review {
     cfg: Rc<Config>,
     holder: BoxUi,
     parked: RefCell<Option<Feed>>,
+    opening: RefCell<Option<glib::JoinHandle<()>>>,
     play: Button,
     speed: ComboBoxText,
     reset: Button,
@@ -489,6 +490,7 @@ impl Review {
             cfg,
             holder,
             parked: RefCell::default(),
+            opening: RefCell::default(),
             play,
             speed,
             reset,
@@ -1130,7 +1132,13 @@ impl Review {
             self.list.remove(&row);
         }
     }
+    fn cancel_open(&self) {
+        if let Some(wait) = self.opening.take() {
+            wait.abort();
+        }
+    }
     fn clear_feed(&self) {
+        self.cancel_open();
         self.frames.clear();
         self.reset.hide();
         // Unparent video widgets on GTK before their decoders stop.
@@ -1329,6 +1337,7 @@ impl Review {
         true
     }
     fn show_clip(&self, i: usize, offset: f64) {
+        self.cancel_open();
         self.frames.clear();
         let old = self.player.borrow_mut().feed.take();
         if let Some(mut feed) = old {
@@ -1368,26 +1377,57 @@ impl Review {
         );
     }
     fn start_clip(&self, i: usize, offset: f64, file: Option<PlaybackFile>) {
-        let mut p = self.player.borrow_mut();
-        let Some(mut f) = file.and_then(|file| {
-            let file = if let Some(mut feed) = self.parked.take() {
-                match feed.reopen(file) {
-                    Ok(()) => return Some(feed),
-                    Err(file) => {
-                        // Unparent on GTK before asynchronous decoder teardown.
-                        self.holder.remove(&feed.widget);
-                        file
-                    }
-                }
-            } else {
-                file
-            };
-            Feed::recording(&self.cfg, &self.cfg.camera[p.camera], file, p.zoom).ok()
-        }) else {
-            drop(p);
+        self.cancel_open();
+        let Some(file) = file else {
             self.blank("Cannot open video");
             return;
         };
+        let file = if let Some(mut feed) = self.parked.take() {
+            match feed.reopen(file) {
+                Ok(()) => return self.attach_clip(i, offset, feed),
+                Err(file) => {
+                    // Unparent on GTK before asynchronous decoder teardown.
+                    self.holder.remove(&feed.widget);
+                    file
+                }
+            }
+        } else {
+            file
+        };
+        {
+            // Retain scrubs and pause changes while a slot becomes available.
+            let mut p = self.player.borrow_mut();
+            p.active = i;
+            p.finished = false;
+            p.seek = Some(offset);
+        }
+        let weak = self.weak.clone();
+        let wait = playback_slot(move |slot| {
+            let Some(review) = weak.upgrade() else { return };
+            review.opening.take();
+            let Some(slot) = slot else {
+                review.blank("Playback decoders busy. Try again.");
+                return;
+            };
+            let p = review.player.borrow();
+            let offset = p.seek.unwrap_or(offset);
+            let result = Feed::recording(
+                &review.cfg,
+                &review.cfg.camera[p.camera],
+                file,
+                p.zoom,
+                slot,
+            );
+            drop(p);
+            match result {
+                Ok(feed) => review.attach_clip(i, offset, feed),
+                Err(_) => review.blank("Cannot open video"),
+            }
+        });
+        self.opening.replace(wait);
+    }
+    fn attach_clip(&self, i: usize, offset: f64, mut f: Feed) {
+        let mut p = self.player.borrow_mut();
         let weak = self.weak.clone();
         f.watch_playback(move |message| {
             if let Some(review) = weak.upgrade() {

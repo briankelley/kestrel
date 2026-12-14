@@ -42,7 +42,36 @@ pub struct Observation {
 // Leave room for rapid switches, but never accumulate an unbounded
 // number of decoders if file reads are stuck during teardown.
 static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
+pub(crate) type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
+
+/// A parked decoder can be incompatible with the next file. Its permit
+/// remains held until asynchronous teardown finishes. Keep the common path
+/// immediate and let GTK continue processing input during a bounded wait.
+pub(crate) fn playback_slot(
+    ready: impl FnOnce(Option<PlaybackSlot>) + 'static,
+) -> Option<glib::JoinHandle<()>> {
+    request_slot(&PLAYBACK_SLOTS, Duration::from_secs(2), ready)
+}
+
+fn request_slot(
+    pool: &'static tokio::sync::Semaphore,
+    timeout: Duration,
+    ready: impl FnOnce(Option<PlaybackSlot>) + 'static,
+) -> Option<glib::JoinHandle<()>> {
+    if let Ok(slot) = pool.try_acquire() {
+        ready(Some(slot));
+        return None;
+    }
+    Some(
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let slot = glib::future_with_timeout(timeout, pool.acquire())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            ready(slot);
+        }),
+    )
+}
 
 /// Keep the decoder choice tied to the same descriptor the archive verified.
 /// Inspect on the archive reader thread, never on the GTK event loop.
@@ -329,7 +358,10 @@ impl Feed {
 
     pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
         // Sample wall tiles use the configured codec without probing on GTK.
-        Self::recording(config, cam, PlaybackFile { file, codec: None }, zoom)
+        let slot = PLAYBACK_SLOTS
+            .try_acquire()
+            .context("Playback decoders busy")?;
+        Self::recording(config, cam, PlaybackFile { file, codec: None }, zoom, slot)
     }
 
     pub fn recording(
@@ -337,11 +369,9 @@ impl Feed {
         cam: &Camera,
         input: PlaybackFile,
         zoom: Zoom,
+        slot: PlaybackSlot,
     ) -> Result<Self> {
         let PlaybackFile { file, codec } = input;
-        let slot = PLAYBACK_SLOTS
-            .try_acquire()
-            .context("Playback decoders busy")?;
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         let mut feed = Self::new(config, cam, Some(Path::new(&path)), codec, zoom, true)?;
         feed.clip = Some(file);
@@ -802,6 +832,45 @@ mod tests {
             assert!(!input.compatible(None));
         }
         Ok(())
+    }
+
+    #[test]
+    fn decoder_pressure_allows_async_replacement_cancellation_and_timeout() -> Result<()> {
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let old = POOL.try_acquire()?;
+            let wait = Duration::from_secs(2);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let superseded = request_slot(&POOL, wait, move |_| {
+                let _ = send.send(());
+            })
+            .unwrap();
+            let (send, next) = tokio::sync::oneshot::channel();
+            let _replacement = request_slot(&POOL, wait, move |slot| {
+                let _ = send.send(slot);
+            })
+            .unwrap();
+            ctx.spawn_local(async move {
+                glib::timeout_future(Duration::from_millis(10)).await;
+                superseded.abort();
+                drop(old);
+            });
+            let replacement = ctx.block_on(next)?.context("decoder not replaced")?;
+            assert!(ctx.block_on(receive).is_err());
+            assert_eq!(POOL.available_permits(), 0);
+
+            let (send, timeout) = tokio::sync::oneshot::channel();
+            let _pending = request_slot(&POOL, Duration::from_millis(10), move |slot| {
+                let _ = send.send(slot);
+            })
+            .unwrap();
+            assert!(ctx.block_on(timeout)?.is_none());
+            drop(replacement);
+            assert!(request_slot(&POOL, wait, |slot| assert!(slot.is_some())).is_none());
+            assert_eq!(POOL.available_permits(), 1);
+            Ok(())
+        })?
     }
 
     #[test]
