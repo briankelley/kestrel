@@ -1,7 +1,14 @@
 # Deciding on a pull request
 
-A human maintainer makes the final decision. Check the revision again after
-every push and after changes to the base branch.
+A human maintainer makes the final merge decision for outside contributions,
+including dependency bots and changes of uncertain origin. Moving those
+changes to an owner branch leaves that requirement in place.
+
+For work produced directly for the owner, the owner may explicitly delegate
+the merge decision through a trusted channel outside the proposed changes.
+Verify that the entire change is covered. An author's name or access to the
+repository alone is insufficient. The same checks apply in either case.
+Check the revision again after every push and after changes to the base branch.
 
 - **Wait** if checks are missing, skipped, pending or failing, a review is
   rate-limited, or a discussion is unresolved. A green CodeRabbit check

@@ -13,6 +13,10 @@ from urllib.parse import urlsplit
 
 
 WEB = Path(__file__).resolve().parents[1] / "web"
+# Most UI cases start with a paired tab. Authentication cases below use
+# separate browser contexts without this fixture.
+PAIRED = """if (location.origin === 'http://kestrel.invalid' && !sessionStorage.getItem('kestrel-tab-proof'))
+    sessionStorage.setItem('kestrel-tab-proof', 'a'.repeat(64))"""
 
 
 def synthetic_clip():
@@ -88,6 +92,7 @@ class WebInteractions(unittest.TestCase):
         context = self.browser.new_context(
             viewport={"width": 850, "height": 360}, service_workers="block"
         )
+        context.add_init_script(PAIRED)
         self.addCleanup(context.close)
         self.page = context.new_page()
         self.page.set_default_timeout(4000)
@@ -160,6 +165,105 @@ class WebInteractions(unittest.TestCase):
         else:
             route.fulfill(status=404)
 
+    def login_page(self, block_storage=False):
+        page = self.browser.new_page(service_workers="block")
+        self.addCleanup(page.close)
+        page.set_default_timeout(4000)
+        page.on("pageerror", self.errors.append)
+        page.route("**/*", self.route)
+        if block_storage:
+            page.add_init_script("""Object.defineProperty(window, "sessionStorage", {
+                get() { throw new Error("Storage disabled") }
+            })""")
+        page.goto("http://kestrel.invalid/")
+        page.wait_for_selector("#account:enabled")
+        return page
+
+    def test_session_proof_survives_reload_and_failed_logout_only_in_its_origin(self):
+        page = self.login_page()
+        proof = "ce" * 32
+        requests = []
+        page.on("request", requests.append)
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        page.wait_for_selector(".tile.ready")
+        page.reload()
+        page.wait_for_selector(".tile.ready")
+        page.click("#events-tab")
+        page.wait_for_selector("#history")
+        self.assertEqual(page.evaluate("localStorage.length"), 0)
+        self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), proof)
+        # A second listener on the same host must not receive this origin's proof.
+        page.goto("http://kestrel.invalid:8977/")
+        page.wait_for_selector("#account:enabled")
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+        page.goto("http://kestrel.invalid/")
+        page.wait_for_selector(".tile.ready")
+        page.click("#logout")
+        page.wait_for_selector("#retry-logout")
+        self.assertTrue(page.evaluate("sessionStorage.getItem('kestrel-tab-proof').startsWith('logout:')"))
+        page.evaluate("sessionStorage.removeItem('kestrel-logout-pending')")
+        page.reload()
+        page.wait_for_selector("#retry-logout")
+        page.click("#retry-logout")
+        page.wait_for_selector("#account:enabled")
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+        page.reload()
+        page.wait_for_selector("#account:enabled")
+        self.assertEqual(self.calls["/api/logout"], 2)
+        self.assertTrue(any(r.url.endswith("/events") for r in requests))
+        for request in requests:
+            url = urlsplit(request.url)
+            self.assertNotIn(proof, request.url)
+            protected = url.path.startswith("/api/") and url.path != "/api/login"
+            self.assertEqual(request.headers.get("x-kestrel-session"),
+                             proof if protected and url.port is None else None)
+
+    def test_invalid_session_proof_cannot_open_the_wall(self):
+        page = self.login_page()
+        before = self.calls["/api/cameras"]
+        for status, value in [(204, ""), (204, "a"*63), (204, "x"*64), (401, "b"*64)]:
+            page.route("**/api/login", lambda r: r.fulfill(
+                status=status, headers={"X-Kestrel-Session": value}), times=1)
+            page.fill("#account", "sample")
+            page.fill("#key", "fixture")
+            page.click("#login button.primary")
+            page.wait_for_selector("#account:enabled")
+            self.assertFalse(page.is_visible("#app"))
+            self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+        self.assertEqual(before, self.calls["/api/cameras"])
+
+    def test_session_proof_in_memory_when_storage_disabled(self):
+        page = self.login_page(block_storage=True)
+        proof = "9" * 64
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        with page.expect_request("**/api/cameras") as cameras:
+            page.click("#login button.primary")
+        self.assertEqual(cameras.value.headers["x-kestrel-session"], proof)
+        page.wait_for_selector(".tile.ready")
+        page.reload()
+        page.wait_for_selector("#account:enabled")
+        self.assertFalse(page.is_visible("#app"))
+
+    def test_session_proof_expired_during_logout(self):
+        page = self.login_page()
+        proof = "d" * 64
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.route("**/api/logout", lambda r: r.fulfill(status=401))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        page.click("#logout")
+        page.wait_for_selector("#account:enabled")
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+        page.reload()
+        page.wait_for_selector("#account:enabled")
+        self.assertFalse(page.is_visible("#app"))
+
     def test_retry_sign_out_after_failure_and_reload(self):
         page = self.page
         page.click("#logout")
@@ -224,7 +328,8 @@ class WebInteractions(unittest.TestCase):
             page.route("**/api/login", delayed.append)
             with page.expect_request("**/api/login"):
                 page.click("#login button.primary")
-            sibling.route("**/api/login", lambda r: r.fulfill(status=204))
+            sibling.route("**/api/login", lambda r: r.fulfill(
+                status=204, headers={"X-Kestrel-Session": "b" * 64}))
             sibling.fill("#account", "second")
             sibling.fill("#key", "new")
             sibling.click("#login button.primary")
@@ -236,10 +341,12 @@ class WebInteractions(unittest.TestCase):
             # A late successful login can change the cookie even after the
             # page has been cleared. Neither tab should retain another wall.
             sibling.wait_for_selector(".tile.ready")
-            delayed[0].fulfill(status=204)
+            delayed[0].fulfill(status=204, headers={"X-Kestrel-Session": "d" * 64})
             sibling.wait_for_selector("#credentials")
             self.assertEqual(sibling.locator(".tile").count(), 0)
             self.assertFalse(page.is_visible("#app"))
+            for tab in [page, sibling]:
+                self.assertIsNone(tab.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
             page.unroute("**/api/login")
             self.assertIsNone(page.evaluate("localStorage.getItem('kestrel-session')"))
             sibling.close()
@@ -1413,6 +1520,7 @@ class WebInteractions(unittest.TestCase):
         self.addCleanup(page.close)
         page.set_default_timeout(4000)
         page.on("pageerror", self.errors.append)
+        page.add_init_script(PAIRED)
         page.route("**/*", self.route)
         page.goto("http://kestrel.invalid/")
         cdp = page.context.new_cdp_session(page)

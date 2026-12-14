@@ -6,7 +6,7 @@ Run `python3 -I tools/review.py OWNER/REPO NUMBER` to check a revision. The tool
 
 An outside contribution needs the owner's approval on the current revision and active protection on GitHub. Allow only Rust or CSS under src and tests, Markdown under docs and the top-level README. Handle build, dependency, workflow and other sensitive changes in a separate maintainer PR. Treat changes proposed by automation as outside contributions too.
 
-This tool is read-only. It requires the trusted policy result on the exact base and head for every author. Follow the [independent verification steps](QUALITY.md) from a trusted installation, review the security assessment and check the revision again before using GitHub to squash and merge. A human maintainer makes that decision.
+This tool is read-only. It requires the trusted policy result on the exact base and head for every author. Follow the [independent verification steps](QUALITY.md) from a trusted installation, review the security assessment and check the revision again before using GitHub to squash and merge. A human maintainer makes that decision for all outside contributions. For work produced directly for the owner, follow the explicit delegation limits in the [review guide](QUALITY.md).
 
 ## Sensitive changes
 

@@ -6,6 +6,8 @@ mod access;
 mod compat;
 #[path = "kestrel-web/media.rs"]
 mod media;
+#[path = "kestrel-web/origin.rs"]
+mod origin;
 #[path = "kestrel-web/preview.rs"]
 mod preview;
 
@@ -186,6 +188,7 @@ struct App {
     sample: bool,
     port: u16,
     access: access::Access,
+    origin: origin::Binding,
     activity: Option<activity::Address>,
     status_cache: Arc<Mutex<Option<CachedStatus>>>,
     probe_slots: Arc<Semaphore>,
@@ -320,7 +323,13 @@ async fn authenticate(
     mut req: Request,
     next: Next,
 ) -> WebResult<Response> {
-    let headers = req.headers().clone();
+    let clip = req.extensions().get::<MatchedPath>().is_some_and(|route| {
+        matches!(
+            route.as_str(),
+            "/api/cameras/{id}/clips/{clip}" | "/api/cameras/{id}/clips/{clip}/compatible"
+        )
+    });
+    let headers = app.origin.session(req.headers(), clip)?;
     let (profile, catalog) = tokio::task::spawn_blocking(move || {
         let (profile, catalog) = app.access.user(&headers)?;
         app.location.check()?;
@@ -340,20 +349,18 @@ async fn login(
     let cookie = tokio::task::spawn_blocking(move || {
         let cookie = app.access.login(data)?;
         app.location.check()?;
-        Ok::<_, StatusCode>(cookie)
+        app.origin.issued(&cookie)
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+    Ok((StatusCode::NO_CONTENT, cookie).into_response())
 }
 
-async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
+async fn logout(State(app): State<Shared>, headers: HeaderMap) -> WebResult<Response> {
+    let headers = app.origin.session(&headers, false)?;
     app.access.logout(&headers);
-    (
-        StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, access::DELETE_COOKIE)],
-    )
-        .into_response()
+    let expired = app.origin.cookie(access::DELETE_COOKIE)?;
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, expired)]).into_response())
 }
 
 async fn cameras(
@@ -852,7 +859,7 @@ async fn main() -> Result<()> {
         zone_paths: cfg
             .camera
             .iter()
-            .map(|cam| zones::camera_path(&path, cam))
+            .map(|cam| zones::camera_path_resolved(&path, cam))
             .collect(),
         zone_epoch,
         location: Location {
@@ -863,6 +870,7 @@ async fn main() -> Result<()> {
         },
         config: cfg,
         port,
+        origin: origin::Binding::new(port)?,
         access,
         sample: args.sample,
         conversions: media::Conversions::default(),

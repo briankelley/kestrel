@@ -53,6 +53,8 @@ Sign in using the account name and the contents of its key file. Each key is a r
 
 Each of up to 64 accounts can use two to eight sessions. Signing in at the limit replaces that account’s oldest session. If adding accounts lowers the limit, the oldest excess sessions end first. The companion allows four active video transfers in total. With multiple accounts, each can start up to two transfers at a time. Existing transfers keep their slots until they finish. Archive reads have a separate four-slot limit with the same split. Restart the companion after 4,096 distinct keys to clear its history of retired keys.
 
+Keep watching in the tab you signed into. Kestrel keeps a second sign-in check in that tab’s session storage. If the browser disables storage, refreshing can require another sign-in. Each browser session receives different playback links for the same video. Keep those links private.
+
 Changing accounts or signing out asks other open tabs on the same origin to clear their views. A visible tab also checks access about every 20 seconds, even on a paused event or comparison. It hides pictures when you switch away or a check fails. On return it verifies access before showing them again. If the connection drops, wait for the automatic retry or choose **Retry**. Playback resumes paused. Close all tabs on shared machines.
 
 To revoke an account, use the command below. If you supplied a config path, use the original concrete path for revocation even if the config file is now missing. New requests from that account are rejected. Playback already in progress may have buffered data. Revocation cannot recall a downloaded clip. Remove saved copies of the retired key.
