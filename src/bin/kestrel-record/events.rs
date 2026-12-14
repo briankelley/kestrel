@@ -279,7 +279,7 @@ enum Outcome {
 }
 
 #[derive(PartialEq)]
-enum Identity {
+pub(super) enum Identity {
     Missing,
     Owned,
     Changed,
@@ -298,7 +298,7 @@ pub(super) fn move_exclusive(from: &Path, to: &Path) -> Result<bool> {
 /// Move a candidate out of the public store namespace before the decisive
 /// identity check. On restart the journal and basename identify either side
 /// of the move. Never unlink a path in the public directory.
-fn retire(
+pub(super) fn retire(
     path: &Path,
     observed: Identity,
     authorized: bool,
