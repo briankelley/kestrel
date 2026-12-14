@@ -83,6 +83,10 @@ thread_local! {
 
 pub enum Outcome {
     Saved,
+    // The editor verified that another file replaced the publication.
+    ConflictShown,
+    // Seeing a sync failure does not settle it. Keep warning at shutdown.
+    CheckRequired,
     WarningShown,
     WarningUnseen,
 }
@@ -92,6 +96,9 @@ impl Saves {
         self.pending -= 1;
         match result {
             Outcome::Saved => {
+                self.unseen.remove(&setting);
+            }
+            Outcome::ConflictShown if !self.closing => {
                 self.unseen.remove(&setting);
             }
             Outcome::WarningShown if !self.closing => {}
@@ -166,12 +173,14 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
     body.set_border_width(20);
     body.set_spacing(14);
     let status = crate::widgets::label("Saving settings…", "zone-copy");
+    status.set_line_wrap(true);
+    status.set_max_width_chars(54);
     body.add(&status);
     let actions = crate::widgets::row(10);
     let back = gtk::Button::with_label("Return to wall");
     actions.add(&back);
     crate::widgets::spacer(&actions);
-    let exit = gtk::Button::with_label("Exit without saving");
+    let exit = gtk::Button::with_label("Exit anyway");
     exit.set_halign(gtk::Align::End);
     crate::widgets::class(&exit, "outline");
     actions.add(&exit);
@@ -228,15 +237,15 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
         }
         if saving() {
             if started.elapsed() >= Duration::from_secs(5) {
-                status.set_text("Still saving settings. Exiting now may lose your changes.");
+                status.set_text("Still saving settings. Changes may already be on disk. Exiting now stops waiting for confirmation.");
                 exit.set_label("Exit anyway");
                 exit.show();
             }
         } else {
             status.set_text(match (saved, unseen) {
-                (None, false) => "Saving the wall layout and alert preferences…",
+                (None, false) => "Saving wall preferences. Changes may already be on disk.",
                 (None, true) => {
-                    "A settings change was not confirmed. Still saving wall preferences…"
+                    "A settings change was not confirmed. Wall preferences may already be on disk."
                 }
                 (Some(false), false) => {
                     "Couldn’t save wall preferences. Check the file before reopening."
@@ -260,6 +269,47 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
 mod tests {
     use super::*;
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn exiting_while_preferences_are_pending_does_not_promise_cancellation() -> Result<()> {
+        gtk::init()?;
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        let (pending, receiver) = sync_channel(1);
+        finish(&parent, Some(receiver), || {});
+        let context = glib::MainContext::default();
+        let start = Instant::now();
+        let dialog = loop {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            context.iteration(true);
+            if let Some(dialog) = Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<Dialog>().ok())
+                .find(|d| d.is_visible() && d.title().as_deref() == Some("Kestrel · Closing"))
+            {
+                break dialog;
+            }
+        };
+        let controls = dialog.content_area().children();
+        let actions = controls[1].downcast_ref::<gtk::Box>().unwrap().children();
+        let exit = actions
+            .last()
+            .unwrap()
+            .downcast_ref::<gtk::Button>()
+            .unwrap();
+        assert_eq!(exit.label().as_deref(), Some("Exit anyway"));
+        assert!(controls[0]
+            .downcast_ref::<gtk::Label>()
+            .unwrap()
+            .text()
+            .contains("already"));
+        exit.emit_clicked();
+        while dialog.is_visible() {
+            context.iteration(true);
+        }
+        drop(pending);
+        Ok(())
+    }
 
     #[test]
     fn dismissed_save_is_still_pending_at_quit_and_failure_must_be_seen() -> Result<()> {
