@@ -175,6 +175,17 @@ Choose **30 s trail** to see where motion recurs while the editor is open. Each 
 
 The recorder and viewer follow the configuration file selected at startup, even if a symbolic link changes later. Restart both to switch configurations. Each camera has its own file in the directory named after the configuration, such as `cameras.toml.motion-zones/`. An ID and a digest of the stream URL identify the camera. Changing the URL starts with a fresh mask. If a second editor changes the zones, reopen them before saving your changes. Install the matching viewer and recorder under the same account. Keep this directory private. A running recorder retains its previous settings if a file becomes unreadable. A missing file uses the full frame at sensitivity 50.
 
+### Use different motion settings at night
+
+1. Open **Motion zones** for one camera. Set up the areas and sensitivity you want during the day.
+2. Select **Separate night settings**. Kestrel copies the current draft into **Night** the first time you turn this on. Set the night hours in local 24-hour time. The initial interval runs from 18:00 until 06:00. The first time starts Night and the second starts Day. Use the up and down arrows in a time field to adjust it by 15 minutes.
+3. Switch between **Day** and **Night** to edit each picture. Each has its own undo history. The pixel count under Sensitivity is the minimum number of watched pixels that must change in each of two consecutive comparisons of a 160 × 90 image. A small watched area can lower that minimum.
+4. Choose **Save zones** to save both rules together. Clearing **Separate night settings** and saving removes the night rule and uses Day at all hours.
+
+The live editor opens on the current period. Testing a recording opens on the period for the selected frame. The editor stays on your selection until you switch. The recorder follows the workstation clock and rechecks rules every few seconds. These settings affect motion triggers. They leave the alert schedule, continuous recording and the camera itself alone.
+
+Use a matching viewer and recorder before saving a night rule. An all-day file keeps its existing format. Earlier versions cannot read the two-rule format. Before downgrading, back up the rules privately and return each scheduled camera to all-day detection or restore its earlier file.
+
 ### Test zones on a recording
 
 Choose **Test zones** or press **Z** during review. Kestrel pauses playback and samples the current MP4 segment in memory. **Clip trail** shows where movement occurred. **Frame** shows the changes at the selected sample. Drag the slider, play the samples, or step with comma and period. **Next trigger** moves to the next sample that meets your draft settings.
@@ -249,6 +260,7 @@ cargo build --locked
 /usr/bin/python3 tools/demo.py --test-recorder
 /usr/bin/python3 tools/demo.py --test-motion
 /usr/bin/python3 tools/demo.py --test-zones
+/usr/bin/python3 tools/demo.py --test-schedule
 /usr/bin/python3 tools/demo.py --test-restart
 ```
 
