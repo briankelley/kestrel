@@ -28,6 +28,7 @@ use std::{
 };
 
 const FRAME: usize = 320 * 320 * 3;
+const IDLE: Duration = Duration::from_secs(120);
 
 // The writer can be blocked on disk and the classifier can be blocked on
 // a socket. Give the publisher its own way to stop and reap both helpers.
@@ -153,6 +154,7 @@ impl Service {
 struct Worker {
     child: Process,
     pipe: UnixStream,
+    idle_at: Instant,
 }
 
 impl Worker {
@@ -169,11 +171,52 @@ impl Worker {
         // Command keeps copies of the child's socket until dropped. Close
         // them before waiting so cancellation can interrupt startup too.
         drop(command);
-        let mut worker = Worker { child, pipe: input };
+        let mut worker = Worker {
+            child,
+            pipe: input,
+            idle_at: Instant::now() + IDLE,
+        };
         let mut ready = [0; 4];
         worker.pipe.read_exact(&mut ready)?;
         ensure!(ready == *b"KOB1", "Unrecognized object worker");
         Ok(worker)
+    }
+
+    // Check before waiting and again on reuse. Even a perpetually nonempty
+    // queue of revoked jobs or undecodable clips cannot renew this lease.
+    fn remaining(slot: &mut Option<Self>, now: Instant) -> Duration {
+        if let Some(worker) = slot {
+            if worker.idle_at > now {
+                return worker.idle_at - now;
+            }
+            *slot = None;
+        }
+        IDLE
+    }
+
+    fn infer(
+        slot: &mut Option<Self>,
+        rgb: &[u8],
+        start: impl FnOnce() -> Result<Self>,
+    ) -> Result<[u8; 3]> {
+        Self::remaining(slot, Instant::now());
+        if slot
+            .as_ref()
+            .is_some_and(|w| !matches!(w.child.try_wait(), Ok(None)))
+        {
+            *slot = None;
+        }
+        if slot.is_none() {
+            *slot = Some(start()?);
+        }
+        exchange(slot, |worker| {
+            worker.pipe.write_all(rgb)?;
+            let mut score = [0; 3];
+            worker.pipe.read_exact(&mut score)?;
+            ensure!(score.iter().all(|&v| v <= 100), "Invalid score");
+            worker.idle_at = Instant::now() + IDLE;
+            Ok(score)
+        })
     }
 }
 
@@ -458,21 +501,23 @@ impl Job {
         Ok(())
     }
 
-    fn analyze(&self, worker: &mut Worker, clip: &File) -> Result<Option<[u8; 3]>> {
+    fn analyze(
+        &self,
+        shutdown: &Shutdown,
+        clip: &File,
+        mut infer: impl FnMut(&[u8]) -> Result<[u8; 3]>,
+    ) -> Result<Option<[u8; 3]>> {
         let mut best = [0; 3];
         let mut sampled = false;
         for ms in samples(self.published.marks.as_deref().unwrap_or_default()) {
             ensure!(self.active(), "Analysis cancelled");
             // A container may end just before its reported final mark.
-            let Ok(rgb) = frame(clip, ms, &worker.child.shutdown) else {
+            let Ok(rgb) = frame(clip, ms, shutdown) else {
                 continue;
             };
             ensure!(self.active(), "Analysis cancelled");
-            worker.pipe.write_all(&rgb)?;
-            let mut score = [0; 3];
-            worker.pipe.read_exact(&mut score)?;
+            let score = infer(&rgb)?;
             for (seen, v) in best.iter_mut().zip(score) {
-                ensure!(v <= 100, "Invalid score");
                 if v >= self.threshold {
                     *seen = (*seen).max(v);
                 }
@@ -503,15 +548,13 @@ fn samples(packed: &[u8]) -> Vec<u32> {
 // before the cancellation check, even if no result will be delivered.
 fn exchange<W>(
     worker: &mut Option<W>,
-    run: impl FnOnce(&mut W) -> Result<Option<[u8; 3]>>,
-) -> Option<[u8; 3]> {
-    match run(worker.as_mut()?) {
-        Ok(scores) => scores,
-        Err(_) => {
-            *worker = None;
-            None
-        }
+    run: impl FnOnce(&mut W) -> Result<[u8; 3]>,
+) -> Result<[u8; 3]> {
+    let result = run(worker.as_mut().context("Missing worker")?);
+    if result.is_err() {
+        *worker = None;
     }
+    result
 }
 
 type Reply = (Job, Option<[u8; 3]>);
@@ -530,37 +573,44 @@ impl Queue {
                 let mut worker = None;
                 let mut retry = Instant::now();
                 loop {
-                    let mut job = match jobs.recv_timeout(Duration::from_secs(120)) {
-                        Ok(job) => job,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            worker = None;
-                            continue;
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
+                    let mut job =
+                        match jobs.recv_timeout(Worker::remaining(&mut worker, Instant::now())) {
+                            Ok(job) => job,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                worker = None;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
                     if !job.active() {
                         continue;
                     }
-                    if worker.is_none() && Instant::now() >= retry {
-                        worker = service.start(&shutdown).ok();
-                    }
-                    let scores = if worker.is_some() {
+                    let scores = if Instant::now() >= retry {
                         let Ok(clip) = job.open(&store) else {
                             continue;
                         };
-                        exchange(&mut worker, |w| job.analyze(w, &clip))
+                        // Start only when a real frame needs inference.
+                        let result = job.analyze(&shutdown, &clip, |rgb| {
+                            Worker::infer(&mut worker, rgb, || service.start(&shutdown))
+                        });
+                        if !job.active() {
+                            // Finishing an in-flight frame for a revoked job is
+                            // neither a label nor a reason to pause other cameras.
+                            continue;
+                        }
+                        match result {
+                            Ok(scores) => {
+                                job.no_frames = scores.is_none();
+                                scores
+                            }
+                            Err(_) => {
+                                retry = Instant::now() + Duration::from_secs(20);
+                                None
+                            }
+                        }
                     } else {
                         None
                     };
-                    if !job.active() {
-                        // Finishing an in-flight frame for a revoked job is
-                        // neither a label nor a reason to pause other cameras.
-                        continue;
-                    }
-                    if worker.is_none() && Instant::now() >= retry {
-                        retry = Instant::now() + Duration::from_secs(20);
-                    }
-                    job.no_frames = worker.is_some() && scores.is_none();
                     if results.send((job, scores)).is_err() {
                         break;
                     }
@@ -1103,19 +1153,56 @@ os.write(1,b'KOB1')
 assert len(sys.stdin.buffer.read(320*320*3)) == 320*320*3
 os.write(1,bytes([95,0,0]))",
         ]);
-        let mut worker = Some(Worker::start(command, &Shutdown::default())?);
+        let shutdown = Shutdown::default();
+        let mut worker = Some(Worker::start(command, &shutdown)?);
+        let idle = worker.as_ref().unwrap().idle_at;
         let file = tempfile::tempfile()?;
-        assert!(exchange(&mut worker, |w| job.analyze(w, &file)).is_none());
-        assert!(worker.is_some());
+        assert!(job
+            .analyze(&shutdown, &file, |_| panic!("Invalid frame submitted"))?
+            .is_none());
         assert_eq!(
-            exchange(&mut worker, |w| {
-                w.pipe.write_all(&vec![0; FRAME])?;
-                let mut score = [0; 3];
-                w.pipe.read_exact(&mut score)?;
-                Ok(Some(score))
-            }),
-            Some([95, 0, 0])
+            Worker::remaining(&mut worker, idle - Duration::from_secs(60)),
+            Duration::from_secs(60)
         );
+        assert_eq!(
+            Worker::infer(&mut worker, &vec![0; FRAME], || panic!(
+                "Healthy worker restarted"
+            ))?,
+            [95, 0, 0]
+        );
+        let renewed = worker.as_ref().unwrap().idle_at;
+        assert!(renewed > idle);
+        assert!(job
+            .analyze(&shutdown, &file, |_| panic!("Invalid frame submitted"))?
+            .is_none());
+        Worker::remaining(&mut worker, renewed);
+        assert!(worker.is_none());
+        assert!(shutdown.children().processes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn exited_worker_restarts_for_the_current_frame() -> Result<()> {
+        let shutdown = Shutdown::default();
+        let mut command = Command::new("/usr/bin/printf");
+        command.env_clear().arg("KOB1");
+        let mut worker = Some(Worker::start(command, &shutdown)?);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.as_ref().unwrap().child.try_wait()?.is_none() {
+            ensure!(Instant::now() < deadline, "Test worker did not exit");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let score = Worker::infer(&mut worker, &[80, 10, 0], || {
+            let mut command = Command::new("/usr/bin/python3");
+            command.env_clear().args([
+                "-I",
+                "-c",
+                "import os; os.write(1,b'KOB1'); os.write(1,os.read(0,3))",
+            ]);
+            Worker::start(command, &shutdown)
+        })?;
+        assert_eq!(score, [80, 10, 0]);
+        assert_eq!(shutdown.children().processes.len(), 1);
         Ok(())
     }
 
@@ -1232,18 +1319,18 @@ os.write(1,bytes([95,0,0]))",
         let (client, mut late) = UnixStream::pair()?;
         client.set_nonblocking(true)?;
         let mut worker = Some(client);
-        let read = |stream: &mut UnixStream| -> Result<Option<[u8; 3]>> {
+        let read = |stream: &mut UnixStream| -> Result<[u8; 3]> {
             let mut score = [0; 3];
             stream.read_exact(&mut score)?;
-            Ok(Some(score))
+            Ok(score)
         };
-        assert!(exchange(&mut worker, read).is_none());
+        assert!(exchange(&mut worker, read).is_err());
         assert!(worker.is_none());
         assert!(late.write_all(&[95, 0, 0]).is_err());
         let (next, mut active) = UnixStream::pair()?;
         worker = Some(next);
         active.write_all(&[0, 87, 0])?;
-        assert_eq!(exchange(&mut worker, read), Some([0, 87, 0]));
+        assert_eq!(exchange(&mut worker, read)?, [0, 87, 0]);
         assert!(worker.is_some());
         Ok(())
     }
