@@ -86,6 +86,15 @@ pub(super) fn register(
     Ok(())
 }
 
+#[derive(Debug)]
+struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Continuous expiry deferred for shutdown")
+    }
+}
+
 struct Claim {
     path: String,
     camera: String,
@@ -184,8 +193,22 @@ impl Claim {
         Ok(true)
     }
 
-    fn finish(&self, db: &Connection, store: &Store) -> Result<bool> {
-        self.finish_with(db, store, false, seal::verify)
+    // None means a shutdown interrupted the durable claim. Never turn
+    // cancellation into a failed checksum or a disputed recording.
+    fn finish(
+        &self,
+        db: &Connection,
+        store: &Store,
+        repairing: bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<bool>> {
+        let result = self.finish_with(db, store, repairing, &stopped, |path, info, stamp| {
+            seal::verify_while(path, info, stamp, || !stopped())
+        });
+        match result {
+            Err(error) if error.is::<Stopped>() => Ok(None),
+            other => other.map(Some),
+        }
     }
 
     fn finish_with(
@@ -193,11 +216,17 @@ impl Claim {
         db: &Connection,
         store: &Store,
         repairing: bool,
+        stopped: impl Fn() -> bool,
         checksum: impl Fn(&Path, &std::fs::Metadata, &str) -> Result<bool>,
     ) -> Result<bool> {
         use events::Identity::{Changed, Missing, Owned};
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-        let verify = || store.check_catalog(&tx);
+        let running = || (!stopped()).then_some(()).context(Stopped);
+        // retire checks this callback again immediately before unlink.
+        let verify = || {
+            store.check_catalog(&tx)?;
+            running()
+        };
         verify()?;
         let Some(file) = target(store, &self.path, &self.camera) else {
             return Ok(false);
@@ -221,7 +250,9 @@ impl Claim {
             if !self.identity.matches(&info, &parent) {
                 return Ok(Changed);
             }
-            match checksum(p, &info, &self.identity.modified) {
+            let result = checksum(p, &info, &self.identity.modified);
+            running()?;
+            match result {
                 Ok(true) => Ok(Owned),
                 Ok(false) => Ok(Changed),
                 Err(error) if events::unreadable_clip(&error, store, &tx)? => {
@@ -240,6 +271,7 @@ impl Claim {
             return Ok(false);
         }
         if !events::retire(&file, identify(&file)?, true, identify, verify)? {
+            running()?;
             if inaccessible.get() {
                 return Ok(false);
             }
@@ -372,7 +404,13 @@ impl Sweep {
                 self.pending = rowid.checked_add(1);
             }
             if let Some(claim) = claim {
-                if claim.finish_with(db, store, self.repairing, seal::verify)? {
+                // Pass zero inside a claim. Queue pressure yields between
+                // clips, while shutdown can interrupt a checksum block.
+                let Some(removed) = claim.finish(db, store, self.repairing, || stopped(0))? else {
+                    self.pending = Some(rowid);
+                    break;
+                };
+                if removed {
                     batch.processed += 1;
                     batch.removed_bytes = batch
                         .removed_bytes
@@ -438,8 +476,12 @@ impl Sweep {
             }
             cursor = (claim.end, rowid);
             if claim.claim(db, store)? {
+                let Some(removed) = claim.finish(db, store, false, || stopped(0))? else {
+                    self.cameras.insert(camera.to_owned(), cursor);
+                    break;
+                };
                 batch.processed += 1;
-                if claim.finish(db, store)? {
+                if removed {
                     batch.removed_bytes = batch
                         .removed_bytes
                         .checked_add(claim.identity.bytes)
@@ -489,6 +531,69 @@ mod tests {
     use std::{fs, io};
 
     #[test]
+    fn stopping_inside_a_continuous_hash_preserves_the_claim_for_retry() -> Result<()> {
+        for retry in [false, true] {
+            for moved in [false, true] {
+                let (_temp, cfg, store, db) = super::super::tests::setup()?;
+                events::prepare(&db, &cfg, &store, 100)?;
+                let stage = store.media.join("continuous-gate-1-00000000.part");
+                let bytes = vec![0x42; 5 * 65536];
+                fs::write(&stage, &bytes)?;
+                super::super::Stage::open(&store, "gate", &stage)?.publish(&db, &store, 1., 2.)?;
+                let file = stage.with_extension("mp4");
+                let held = store
+                    .media
+                    .join(".kestrel-expiring")
+                    .join(file.file_name().unwrap());
+                let mut sweep = Sweep::default();
+                let checks = Cell::new(0);
+                let stopped = |processed| {
+                    assert_eq!(processed, 0);
+                    // Stop on the second checksum block, first in public,
+                    // then after the move into the private directory.
+                    if !db.is_autocommit() && held.exists() == moved {
+                        checks.set(checks.get() + 1);
+                    }
+                    checks.get() >= if moved { 2 } else { 3 }
+                };
+                let batch = if retry {
+                    let claim = db.query_one(
+                        &format!("SELECT {COLUMNS} FROM kestrel_continuous_clips c"),
+                        [],
+                        Claim::decode,
+                    )?;
+                    assert!(claim.claim(&db, &store)?);
+                    sweep.retry(&db, &store, stopped)?
+                } else {
+                    sweep.expire(&db, &store, "gate", 10., stopped)?
+                };
+                assert_eq!((batch.processed, batch.removed_bytes), (0, 0));
+                assert_eq!((file.exists(), held.exists()), (!moved, moved));
+                assert_eq!(fs::read(if moved { &held } else { &file })?, bytes);
+                assert_eq!(
+                    db.query_one(
+                        "SELECT state FROM kestrel_continuous_clips JOIN recordings USING(path)",
+                        [],
+                        |row| row.get::<_, u8>(0)
+                    )?,
+                    2
+                );
+                let resumed = sweep.retry(&db, &store, |_| false)?;
+                assert_eq!(
+                    (resumed.processed, resumed.removed_bytes),
+                    (1, bytes.len() as u64)
+                );
+                assert!(!file.exists() && !held.exists());
+                assert!(!db.prepare("SELECT 1 FROM recordings")?.exists([])?);
+                assert!(!db
+                    .prepare("SELECT 1 FROM kestrel_continuous_clips")?
+                    .exists([])?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn isolated_clip_read_failure_keeps_its_claim_and_detects_mount_loss() -> Result<()> {
         let (temp, cfg, store, db) = super::super::tests::setup()?;
         events::prepare(&db, &cfg, &store, 100)?;
@@ -511,14 +616,20 @@ mod tests {
             || -> Result<bool> { Err(io::Error::from_raw_os_error(nix::libc::EIO).into()) };
         for fail_at in [0, 1] {
             let calls = Cell::new(0);
-            let removed = claim.finish_with(&db, &store, false, |path, info, stamp| {
-                let step = calls.replace(calls.get() + 1);
-                if step == fail_at {
-                    failed()
-                } else {
-                    seal::verify(path, info, stamp)
-                }
-            })?;
+            let removed = claim.finish_with(
+                &db,
+                &store,
+                false,
+                || false,
+                |path, info, stamp| {
+                    let step = calls.replace(calls.get() + 1);
+                    if step == fail_at {
+                        failed()
+                    } else {
+                        seal::verify(path, info, stamp)
+                    }
+                },
+            )?;
             assert!(!removed);
             assert_eq!(fs::read(&original)?, b"video");
             assert_eq!(
@@ -531,14 +642,20 @@ mod tests {
         assert_eq!(expire(&db, &store, "gate", 10.)?.removed_bytes, 5);
         assert!(!neighbor.exists() && original.exists());
         assert!(claim
-            .finish_with(&db, &store, false, |_, _, _| {
-                fs::rename(&store.root, temp.path().join("previous"))?;
-                failed()
-            })
+            .finish_with(
+                &db,
+                &store,
+                false,
+                || false,
+                |_, _, _| {
+                    fs::rename(&store.root, temp.path().join("previous"))?;
+                    failed()
+                }
+            )
             .is_err());
         assert_eq!(fs::read(original)?, b"video");
         fs::rename(temp.path().join("previous"), &store.root)?;
-        assert!(claim.finish(&db, &store)?);
+        assert_eq!(claim.finish(&db, &store, false, || false)?, Some(true));
         Ok(())
     }
 }
