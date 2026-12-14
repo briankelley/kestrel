@@ -422,8 +422,35 @@ pub(super) fn retiring_directory(parent: &Path) -> Result<Option<fs::File>> {
     .then_some(dir))
 }
 
-// This is only for checksum reads on a single already identified file.
-// Never downgrade catalog, directory, metadata, sync or write failures.
+// A failed stat is distinct from an absent clip. In particular it cannot
+// authorize clearing two apparently missing names after a private move.
+pub(super) enum ClipInfo {
+    Present(fs::Metadata),
+    Missing,
+    Unreadable,
+}
+
+pub(super) fn clip_info(
+    metadata: io::Result<fs::Metadata>,
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> Result<ClipInfo> {
+    match metadata {
+        Ok(info) => Ok(ClipInfo::Present(info)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ClipInfo::Missing),
+        Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => {
+            let error = e.into();
+            if unreadable_clip(&error, store, tx)? {
+                return Ok(ClipInfo::Unreadable);
+            }
+            Err(error)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Only per-clip metadata and checksum reads can be deferred. Never
+// downgrade catalog, directory, sync or write failures.
 pub(super) fn unreadable_clip(
     error: &anyhow::Error,
     store: &Store,
@@ -887,6 +914,17 @@ fn finish_while(
     job: Completion<'_>,
     stopped: impl Fn() -> bool,
 ) -> Result<Outcome> {
+    finish_with_metadata(db, store, path, job, stopped, |p| fs::symlink_metadata(p))
+}
+
+fn finish_with_metadata(
+    db: &Connection,
+    store: &Store,
+    path: &str,
+    job: Completion<'_>,
+    stopped: impl Fn() -> bool,
+    metadata: impl Fn(&Path) -> io::Result<fs::Metadata>,
+) -> Result<Outcome> {
     let output = &store.media;
     let name = local_name(&store.root, path)?
         .context("Refusing to modify a file outside this event store")?;
@@ -966,14 +1004,30 @@ fn finish_while(
     let target = output.join(name);
     let inaccessible = Cell::new(false);
     let identify = |p: &Path| -> Result<Identity> {
-        let m = match fs::symlink_metadata(p) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
-            // The final basename can fit when its .part name is one byte too long.
-            Err(e) if live.is_none() && e.raw_os_error() == Some(nix::libc::ENAMETOOLONG) => {
-                inaccessible.set(true);
-                return Ok(Identity::Changed);
+        let lookup = metadata(p);
+        // The final basename can fit when its .part name is one byte too long.
+        if live.is_none()
+            && lookup
+                .as_ref()
+                .is_err_and(|e| e.raw_os_error() == Some(nix::libc::ENAMETOOLONG))
+        {
+            inaccessible.set(true);
+            return Ok(Identity::Changed);
+        }
+        let m = if state == 2 {
+            match clip_info(lookup, store, &tx)? {
+                ClipInfo::Present(m) => m,
+                ClipInfo::Missing => return Ok(Identity::Missing),
+                ClipInfo::Unreadable => {
+                    inaccessible.set(true);
+                    return Ok(Identity::Changed);
+                }
             }
-            result => result?,
+        } else {
+            match lookup {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
+                result => result?,
+            }
         };
         if !m.is_file()
             || m.len() != bytes
@@ -2809,6 +2863,66 @@ mod tests {
                 b"motion"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_io_failure_keeps_a_motion_claim_until_replay() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..2 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute("UPDATE motion_clips SET state=2", [])?;
+        persist_claims(&db)?;
+        let path = store.root.join("motion-clip-0.mp4");
+        let name = path.to_str().unwrap();
+        let failed = || io::Error::from_raw_os_error(nix::libc::EIO);
+        for step in [0, 1, 2] {
+            let calls = Cell::new(0);
+            let result = finish_with_metadata(
+                &db,
+                &store,
+                name,
+                Completion::Recovery,
+                || false,
+                |p| {
+                    if calls.replace(calls.get() + 1) == step {
+                        Err(failed())
+                    } else {
+                        fs::symlink_metadata(p)
+                    }
+                },
+            )?;
+            assert!(matches!(result, Outcome::Held));
+            assert_eq!(fs::read(&path)?, b"motion");
+            assert_eq!(
+                db.query_one(
+                    "SELECT count(*) FROM kestrel_motion_expiry JOIN recordings USING(path)",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                2
+            );
+        }
+        let next = store.root.join("motion-clip-1.mp4");
+        finish(&db, &store, next.to_str().unwrap(), Completion::Recovery)?;
+        assert!(!next.exists());
+        let moved = temp.path().join("moved");
+        assert!(finish_with_metadata(
+            &db,
+            &store,
+            name,
+            Completion::Recovery,
+            || false,
+            |_| {
+                fs::rename(&store.root, &moved)?;
+                Err(failed())
+            }
+        )
+        .is_err());
+        fs::rename(moved, &store.root)?;
+        recover(&db, &store)?;
+        assert!(!path.exists());
         Ok(())
     }
 
