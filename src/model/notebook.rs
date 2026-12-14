@@ -1,11 +1,20 @@
 //! Read only desktop annotations on the same native recording disk.
-use super::{stream_identity, Archive, Camera, Clip, ClipScan};
+use super::{stream_identity, Archive, ArchiveIdentity, Camera, Clip, ClipScan};
 use anyhow::{ensure, Result};
 use rusqlite::OptionalExtension;
 use std::{fs::File, ops::Range};
 
+/// Even a byte-for-byte copy of the catalog is a different source.
+/// Older stores have no recorder generation but still bind both files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BookmarkSource {
+    archive: ArchiveIdentity,
+    generation: Option<[u8; 16]>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Bookmark {
+    archive: ArchiveIdentity,
     pub id: i64,
     pub generation: Option<[u8; 16]>,
     pub camera: Option<usize>,
@@ -17,6 +26,16 @@ pub struct Bookmark {
     pub protected: bool,
     pub clips: usize,
 }
+
+impl Bookmark {
+    pub fn source(&self) -> BookmarkSource {
+        BookmarkSource {
+            archive: self.archive,
+            generation: self.generation,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Classifier {
     pub threshold: u8,
@@ -64,20 +83,13 @@ impl Archive {
         Ok(self.bookmark_snapshot(cameras)?.1)
     }
 
-    /// Creation needs the same catalog binding even when the list is empty.
-    pub fn bookmark_snapshot(
-        &self,
-        cameras: &[Camera],
-    ) -> Result<(Option<[u8; 16]>, Vec<Bookmark>)> {
+    pub fn bookmark_source(&self) -> Result<BookmarkSource> {
         ensure!(
             self.identity.native && self.stream.is_none(),
             "Native desktop required"
         );
-        // Keep the generation and the rows in one snapshot. Older catalogs
-        // remain readable but cannot supply a bound protection or removal.
-        let snapshot = self.db.unchecked_transaction()?;
-        let generation = if snapshot.table_exists(Some("main"), "kestrel_notebook")? {
-            snapshot
+        let generation = if self.db.table_exists(Some("main"), "kestrel_notebook")? {
+            self.db
                 .query_row(
                     "SELECT generation FROM main.kestrel_notebook WHERE id=1",
                     [],
@@ -87,6 +99,24 @@ impl Archive {
         } else {
             None
         };
+        Ok(BookmarkSource {
+            archive: self.identity,
+            generation,
+        })
+    }
+
+    /// Creation needs the same catalog binding even when the list is empty.
+    pub fn bookmark_snapshot(
+        &self,
+        cameras: &[Camera],
+    ) -> Result<(Option<[u8; 16]>, Vec<Bookmark>)> {
+        // Keep the generation and the rows in one snapshot. Older catalogs
+        // remain readable but cannot supply a bound protection or removal.
+        let snapshot = self.db.unchecked_transaction()?;
+        let BookmarkSource {
+            archive,
+            generation,
+        } = self.bookmark_source()?;
         let mut statement = snapshot.prepare(
             "SELECT id,camera,start_time,end_time,substr(title,1,120),protected,
             (SELECT COUNT(*) FROM recordings r WHERE r.camera=b.camera AND
@@ -100,6 +130,7 @@ impl Archive {
             let name = r.get_ref(1)?.as_str()?;
             let camera = cameras.iter().position(|c| c.id == name);
             list.push(Bookmark {
+                archive,
                 id: r.get(0)?,
                 generation,
                 camera,

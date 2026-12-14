@@ -13,7 +13,7 @@ use super::{
     copy_clip, filename, source, utc, Archive, Clip, Config, Control, Permit, Request, Result,
     Stage, BUSY, CANCELLED, DESTINATION, EXISTS, SOURCE, WRITE,
 };
-use crate::model::Camera;
+use crate::model::{BookmarkSource, Camera};
 use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
 use std::{
     collections::{HashMap, HashSet},
@@ -34,6 +34,18 @@ const MANY: &str =
     "Too many recordings or too much path data. Choose a shorter window or fewer cameras.";
 const MAX_ROWS: usize = 100_000;
 const MAX_PATH_BYTES: usize = 32 << 20;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+    Current(bool),
+    Bookmark(BookmarkSource),
+}
+
+impl Source {
+    fn native(self) -> bool {
+        !matches!(self, Self::Current(false))
+    }
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum Status {
@@ -94,12 +106,12 @@ impl Job {
     pub(crate) fn start(
         cfg: &Config,
         config_path: &Path,
-        native: bool,
+        source: Source,
         cameras: Vec<usize>,
         window: Range<f64>,
         destination: PathBuf,
     ) -> Result<Self> {
-        let spec = Spec::new(cfg, config_path, native, cameras, window, destination)?;
+        let spec = Spec::new(cfg, config_path, source, cameras, window, destination)?;
         Self::spawn(move |state| spec.save(state))
     }
 
@@ -169,7 +181,7 @@ impl Drop for Job {
 struct Spec {
     config: Config,
     config_path: PathBuf,
-    native: bool,
+    source: Source,
     window: Range<f64>,
     destination: PathBuf,
     #[cfg(test)]
@@ -194,7 +206,7 @@ impl Spec {
     fn new(
         cfg: &Config,
         path: &Path,
-        native: bool,
+        source: Source,
         mut cameras: Vec<usize>,
         window: Range<f64>,
         destination: PathBuf,
@@ -247,7 +259,7 @@ impl Spec {
         Ok(Self {
             config,
             config_path: path.to_owned(),
-            native,
+            source,
             window,
             destination,
             #[cfg(test)]
@@ -256,12 +268,20 @@ impl Spec {
     }
 
     fn archive(&self) -> Result<Archive> {
-        if self.native {
+        let archive = if self.source.native() {
             Archive::motion_reader(&self.config)
         } else {
             Archive::imported_reader(&self.config)
         }
-        .map_err(|_| SOURCE)
+        .map_err(|_| SOURCE)?;
+        // The first reader must match the saved list, not just subsequent
+        // verification passes. Keep this binding even after editing the span.
+        if let Source::Bookmark(expected) = self.source {
+            if archive.bookmark_source().map_err(|_| SOURCE)? != expected {
+                return Err(crate::review::STALE_BOOKMARK);
+            }
+        }
+        Ok(archive)
     }
 
     fn scan(&self, archive: &mut Archive, state: &Progress) -> Result<Selection> {
@@ -381,7 +401,7 @@ impl Spec {
         let request = Request::new(
             &self.config,
             &self.config_path,
-            self.native,
+            self.source.native(),
             0,
             selection
                 .parts

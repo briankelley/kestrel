@@ -3,7 +3,7 @@
 use super::{
     copies,
     export::Bundle,
-    incident::{Job, Status},
+    incident::{Job, Source, Status},
 };
 use crate::widgets::{class, col, label, row, spacer};
 use glib::{DateTime, TimeType, TimeZone};
@@ -249,7 +249,7 @@ pub(crate) struct Dialog {
     window: glib::WeakRef<Window>,
     config: Arc<Config>,
     path: PathBuf,
-    native: bool,
+    source: Source,
     form: gtk::Box,
     start: Endpoint,
     end: Endpoint,
@@ -270,7 +270,7 @@ pub(crate) fn show(
     parent: &Window,
     cfg: Arc<Config>,
     config_path: PathBuf,
-    native: bool,
+    source: Source,
     camera: usize,
     start: f64,
     end: f64,
@@ -391,7 +391,7 @@ pub(crate) fn show(
         window: dialog.downgrade(),
         config: cfg,
         path: config_path,
-        native,
+        source,
         form,
         start: from,
         end: to,
@@ -608,7 +608,7 @@ impl Dialog {
     }
 
     fn begin(self: &Rc<Self>, selected: Vec<usize>, span: Range<f64>, path: PathBuf) {
-        match Job::start(&self.config, &self.path, self.native, selected, span, path) {
+        match Job::start(&self.config, &self.path, self.source, selected, span, path) {
             Err(reason) => self.message(reason, true),
             Ok(job) => self.track(job),
         }
@@ -876,7 +876,15 @@ mod tests {
         let cfg = Arc::new(Config::parse(include_str!("../../cameras.example.toml")).unwrap());
         let parent = Window::new(gtk::WindowType::Toplevel);
         parent.show();
-        let ui = show(&parent, cfg.clone(), PathBuf::new(), false, 0, 100., 120.);
+        let ui = show(
+            &parent,
+            cfg.clone(),
+            PathBuf::new(),
+            Source::Current(false),
+            0,
+            100.,
+            120.,
+        );
         let dialog = ui.window.upgrade().unwrap();
         let (job, release) = Job::delayed(Status::CleanupFailed(None)).unwrap();
         ui.track(job);
@@ -884,7 +892,15 @@ mod tests {
         assert!(!dialog.is_visible() && !dialog.is_modal());
         assert!(!ui.cancelling.get());
         assert!(Job::delayed(Status::Cancelled).is_err());
-        let recalled = show(&parent, cfg, PathBuf::new(), false, 0, 100., 120.);
+        let recalled = show(
+            &parent,
+            cfg,
+            PathBuf::new(),
+            Source::Current(false),
+            0,
+            100.,
+            120.,
+        );
         assert!(Rc::ptr_eq(&ui, &recalled));
         assert!(dialog.is_visible() && dialog.is_modal());
         ui.close.emit_clicked();
@@ -913,7 +929,7 @@ mod tests {
             &parent,
             ui.config.clone(),
             PathBuf::new(),
-            false,
+            Source::Current(false),
             0,
             100.,
             120.,
@@ -940,8 +956,24 @@ mod tests {
         let cfg = Arc::new(Config::parse(include_str!("../../cameras.example.toml")).unwrap());
         let parent = Window::new(gtk::WindowType::Toplevel);
         parent.show();
-        let retry = show(&parent, cfg.clone(), PathBuf::new(), false, 0, 100., 120.);
-        let old = show(&parent, cfg, PathBuf::new(), false, 0, 100., 120.);
+        let retry = show(
+            &parent,
+            cfg.clone(),
+            PathBuf::new(),
+            Source::Current(false),
+            0,
+            100.,
+            120.,
+        );
+        let old = show(
+            &parent,
+            cfg,
+            PathBuf::new(),
+            Source::Current(false),
+            0,
+            100.,
+            120.,
+        );
         let (job, release) = Job::delayed(Status::Cancelled).unwrap();
         old.track(job);
         old.hide.emit_clicked();

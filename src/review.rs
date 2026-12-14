@@ -171,10 +171,16 @@ fn retained_clip(clips: &[Clip], current: &Clip, offset: f64) -> Option<usize> {
     })
 }
 
+const STALE_BOOKMARK: &str = "The recording archive changed. Reopen Bookmarks to refresh the list.";
+
 #[derive(Clone, Copy)]
 pub enum Target {
     Alert(i64),
-    Bookmark { start: f64, end: f64 },
+    Bookmark {
+        start: f64,
+        end: f64,
+        source: BookmarkSource,
+    },
 }
 
 #[derive(Clone, Default)]

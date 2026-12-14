@@ -9,7 +9,7 @@ mod desktop;
 mod export;
 mod marks;
 mod notebook;
-pub use notebook::{Bookmark, Classifier};
+pub use notebook::{Bookmark, BookmarkSource, Classifier};
 mod page;
 mod preview;
 pub mod recording;

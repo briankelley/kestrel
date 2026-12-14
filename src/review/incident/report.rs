@@ -109,7 +109,7 @@ fn manifest<'a>(
     let playback_order = selection.chapters().into_iter().map(|c| c.index).collect();
     Ok(Manifest {
         format: "Kestrel incident 1",
-        source: if spec.native {
+        source: if spec.source.native() {
             "Kestrel"
         } else {
             "Imported archive"

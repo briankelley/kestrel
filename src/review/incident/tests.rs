@@ -98,7 +98,7 @@ impl Fixture {
         Spec::new(
             &self.cfg,
             &self.camera_file,
-            native,
+            Source::Current(native),
             vec![1, 0],
             1.25..5.25,
             self.output.clone(),
@@ -537,6 +537,49 @@ fn cancellation_and_exhausted_space_clean_partial_originals() -> anyhow::Result<
 }
 
 #[test]
+fn saved_bookmark_export_refuses_a_replacement_even_before_scan() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.add("gate", "clip.mp4", 1., 4.)?;
+    f.db.execute_batch(
+        "CREATE TABLE kestrel_bookmarks(id,camera,start_time,end_time,title,protected);
+         CREATE TABLE kestrel_protected(path,bookmark_id);
+         CREATE TABLE kestrel_notebook(id,generation);
+         INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));
+         INSERT INTO kestrel_bookmarks VALUES(1,'gate',1.25,5.25,'Gate',0);",
+    )?;
+    let mut spec = f.spec(true);
+    let saved = || Archive::motion_reader(&f.cfg)?.bookmarks(&f.cfg.camera);
+    spec.source = Source::Bookmark(saved()?.remove(0).source());
+    let index = f.media.join("index.db");
+    let old = f.media.join("old.db");
+    fs::rename(&index, &old)?;
+    fs::copy(old, &index)?;
+    // Same rows, same generation and same media, but a new catalog.
+    assert_eq!(
+        spec.save(&ample()).unwrap_err(),
+        crate::review::STALE_BOOKMARK
+    );
+    assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+    spec.source = Source::Bookmark(saved()?.remove(0).source());
+    let mut archive = spec.archive().unwrap();
+    let selection = spec.scan(&mut archive, &ample()).unwrap();
+    Connection::open(&index)?
+        .execute_batch("UPDATE kestrel_notebook SET generation=randomblob(16)")?;
+    assert_eq!(
+        spec.verify(&archive, &selection, &ample()),
+        Err(crate::review::STALE_BOOKMARK)
+    );
+    assert_eq!(
+        spec.save(&ample()).unwrap_err(),
+        crate::review::STALE_BOOKMARK
+    );
+    assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+    spec.source = Source::Bookmark(saved()?.remove(0).source());
+    assert!(matches!(spec.save(&ample()), Ok(Status::Complete(_))));
+    Ok(())
+}
+
+#[test]
 fn invalid_and_empty_windows_and_archive_destinations_do_not_publish() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     for (indices, window) in [
@@ -550,7 +593,7 @@ fn invalid_and_empty_windows_and_archive_destinations_do_not_publish() -> anyhow
         assert!(Spec::new(
             &f.cfg,
             &f.camera_file,
-            true,
+            Source::Current(true),
             indices,
             window,
             f.output.clone()
