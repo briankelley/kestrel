@@ -56,7 +56,7 @@ pub(super) struct Outcome {
 impl Outcome {
     fn reload(cfg: &Config, dir: &Path, receipt: Option<Receipt>) -> Self {
         // A failed refresh cannot undo a visible mutation or lose its key path.
-        let users = accounts::list(cfg, dir).map_err(|_| READ);
+        let users = accounts::desktop_list(cfg, dir).map_err(|_| READ);
         Self { users, receipt }
     }
 
@@ -226,18 +226,39 @@ fn publication_error(error: &anyhow::Error, path: &Path, fallback: &str) -> Stri
     }
 }
 
-pub(super) fn run_with_receipt(
+#[cfg(test)]
+fn run_with_receipt(
     config: &Path,
     cfg: &Config,
     action: Action,
     deliver: impl FnOnce(&Receipt),
 ) -> std::result::Result<Outcome, String> {
+    perform(
+        config,
+        cfg,
+        action,
+        &tokio::sync::Semaphore::new(1),
+        deliver,
+    )
+}
+
+pub(super) fn perform(
+    config: &Path,
+    cfg: &Config,
+    action: Action,
+    reload: &tokio::sync::Semaphore,
+    deliver: impl FnOnce(&Receipt),
+) -> std::result::Result<Outcome, String> {
+    const BUSY: &str = "Account refresh is already running. Retry shortly.";
     let dir = accounts::resolved_directory(config);
     // A missing or edited configuration prevents granting access, but it
     // should never trap a selected account. Read it only after revocation.
     let disk = || active_config(config, cfg);
     let receipt = match action {
-        Action::Refresh => return Ok(Outcome::reload(&disk()?, &dir, None)),
+        Action::Refresh => {
+            let _slot = reload.try_acquire().map_err(|_| BUSY)?;
+            return Ok(Outcome::reload(&disk()?, &dir, None));
+        }
         Action::Issue { name, rights } => {
             let disk = disk()?;
             let users = accounts::list(&disk, &dir).map_err(|_| READ)?;
@@ -272,6 +293,12 @@ pub(super) fn run_with_receipt(
     };
     deliver(&receipt);
     let receipt = Some(receipt);
+    let Ok(_slot) = reload.try_acquire() else {
+        return Ok(Outcome {
+            users: Err(BUSY),
+            receipt,
+        });
+    };
     // A different viewer may have changed streams since publication.
     Ok(match disk() {
         Ok(disk) => Outcome::reload(&disk, &dir, receipt),
@@ -297,6 +324,35 @@ mod tests {
             "failed"
         );
     }
+    #[test]
+    fn post_mutation_reload_cannot_trap_checked_revoke() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let pending = tokio::sync::Semaphore::new(0);
+        let issue = Action::Issue {
+            name: "viewer".into(),
+            rights: ["door".into(), String::new(), String::new()],
+        };
+        let mut users = Vec::new();
+        let created = perform(&path, &cfg, issue, &pending, |receipt| {
+            receipt.reconcile(&mut users, Some("viewer"))
+        })
+        .unwrap();
+        assert!(created.users.is_err());
+        let expected = users[0].clone();
+        let done = perform(&path, &cfg, Action::Revoke(expected), &pending, |receipt| {
+            receipt.reconcile(&mut users, None)
+        })
+        .unwrap();
+        assert!(done.users.is_err());
+        assert!(users.is_empty());
+        assert!(run(&path, &cfg, Action::Refresh)
+            .unwrap()
+            .users
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn an_absent_recording_root_cannot_become_the_private_key_folder() {
         let tmp = tempfile::tempdir().unwrap();
