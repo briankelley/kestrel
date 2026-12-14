@@ -298,7 +298,7 @@ const MAX_CLIP_BYTES: u64 = 32 << 20;
 struct Job {
     published: Publication,
     verified: Option<std::fs::Metadata>,
-    no_frames: bool,
+    problem: Option<&'static str>,
     threshold: u8,
     policy: Weak<Policy>,
 }
@@ -368,10 +368,15 @@ impl Job {
                 && info.uid() == nix::unistd::Uid::effective().as_raw()
                 && info.len() == p.bytes
                 && p.bytes <= MAX_CLIP_BYTES
-                && seal::same_time(&info, &p.stamp)
-                && seal::create(&file, &info)? == p.stamp,
+                && seal::same_time(&info, &p.stamp),
             "Unverified classifier input"
         );
+        // At most one bounded clip is ever copied. Retention can reclaim
+        // the original immediately, even if a decoder or GPU gets stuck.
+        let mut snapshot = File::from(memfd_create("kestrel-analysis", MFdFlags::MFD_CLOEXEC)?);
+        seal::verified_copy(&file, &info, &p.stamp, &snapshot)?;
+        drop(file);
+        snapshot.rewind()?;
         store.check_catalog(&db)?;
         ensure!(
             self.active()
@@ -380,7 +385,7 @@ impl Job {
             "Recording changed"
         );
         self.verified = Some(info);
-        Ok(file)
+        Ok(snapshot)
     }
 
     // Publication has already committed. Save the scores and success status
@@ -415,7 +420,7 @@ impl Job {
         // previously verified labels, even through catalog triggers.
         let labels = || {
             tx.query_row(
-                "SELECT path,camera,stamp,start_time,person,vehicle,animal
+                "SELECT path,camera,stamp,start_time,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms
                  FROM main.kestrel_objects WHERE path=?1",
                 [&self.published.path],
                 |r| {
@@ -427,6 +432,11 @@ impl Job {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
                     ])
                 },
             )
@@ -443,15 +453,23 @@ impl Job {
                 person,
                 vehicle,
                 animal,
+                self.published.end,
+                self.published.bytes,
+                self.published.inode,
+                &self.published.source,
+                &self.published.marks,
             )
         });
         if let Some(values) = expected {
             let inserted = tx.execute(
                 "INSERT INTO main.kestrel_objects
-                 (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 (path,camera,stamp,start_time,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                  ON CONFLICT(path) DO UPDATE SET camera=excluded.camera,stamp=excluded.stamp,
                  start_time=excluded.start_time,person=excluded.person,
-                 vehicle=excluded.vehicle,animal=excluded.animal",
+                 vehicle=excluded.vehicle,animal=excluded.animal,
+                 end_time=excluded.end_time,bytes=excluded.bytes,inode=excluded.inode,
+                 source=excluded.source,trigger_ms=excluded.trigger_ms",
                 values,
             )?;
             ensure!(inserted == 1, "Classifier insert suppressed");
@@ -485,7 +503,8 @@ impl Job {
             let verified: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.kestrel_objects
                  WHERE path=?1 AND camera=?2 AND stamp=?3 AND start_time=?4
-                   AND person=?5 AND vehicle=?6 AND animal=?7)",
+                   AND person=?5 AND vehicle=?6 AND animal=?7
+                   AND end_time=?8 AND bytes=?9 AND inode=?10 AND source=?11 AND trigger_ms=?12)",
                 values,
                 |r| r.get(0),
             )?;
@@ -587,6 +606,12 @@ impl Queue {
                     }
                     let scores = if Instant::now() >= retry {
                         let Ok(clip) = job.open(&store) else {
+                            // The receiver checks publication and permission again
+                            // under the same transaction as the status update.
+                            job.problem = Some("Cannot read recording");
+                            if results.send((job, None)).is_err() {
+                                break;
+                            }
                             continue;
                         };
                         // Start only when a real frame needs inference.
@@ -600,7 +625,8 @@ impl Queue {
                         }
                         match result {
                             Ok(scores) => {
-                                job.no_frames = scores.is_none();
+                                job.problem =
+                                    scores.is_none().then_some("No decodable motion frames");
                                 scores
                             }
                             Err(_) => {
@@ -682,7 +708,7 @@ impl Objects {
         let job = Job {
             published,
             verified: None,
-            no_frames: false,
+            problem: None,
             threshold: policy.threshold,
             policy: Arc::downgrade(policy),
         };
@@ -725,10 +751,8 @@ impl Objects {
                     continue;
                 }
                 "Could not save labels"
-            } else if job.no_frames {
-                "No decodable motion frames"
             } else {
-                "Check GPU, model and decoder"
+                job.problem.unwrap_or("Check GPU, model and decoder")
             };
             // Failure reporting must not let the same trigger mutate the clip
             // outside the transaction that guarded the attempted label write.
@@ -803,7 +827,7 @@ mod tests {
                     ..Publication::default()
                 },
                 verified: None,
-                no_frames: false,
+                problem: None,
                 policy: Arc::downgrade(policy),
                 threshold: policy.threshold,
             })
@@ -932,10 +956,10 @@ mod tests {
         objects.queue = Some(Queue { tx, rx });
         db.execute_batch("CREATE TEMP TRIGGER forge AFTER UPDATE OF status ON kestrel_classifiers
             WHEN NEW.status='Check GPU, model and decoder' BEGIN
-            INSERT OR REPLACE INTO kestrel_objects SELECT path,camera,modified,start_time,93,0,0 FROM motion_clips; END;")?;
+            INSERT OR REPLACE INTO kestrel_objects(path,camera,stamp,start_time,person,vehicle,animal) SELECT path,camera,modified,start_time,93,0,0 FROM motion_clips; END;")?;
         for previous in [None, Some(51)] {
             if previous.is_some() {
-                db.execute_batch("INSERT INTO kestrel_objects SELECT path,camera,modified,start_time,51,0,0 FROM motion_clips;")?;
+                db.execute_batch("INSERT INTO kestrel_objects(path,camera,stamp,start_time,person,vehicle,animal) SELECT path,camera,modified,start_time,51,0,0 FROM motion_clips;")?;
             }
             objects.submit(&db, &store, published.clone());
             results.send((jobs.try_recv()?, None)).unwrap();
@@ -976,7 +1000,7 @@ mod tests {
         let policy = job.policy.upgrade().unwrap();
         db.execute_batch(
             "INSERT INTO recordings VALUES('other','b',1,2,4);
-             INSERT INTO kestrel_objects VALUES('other','b','other-seal',1,93,0,0);
+             INSERT INTO kestrel_objects(path,camera,stamp,start_time,person,vehicle,animal) VALUES('other','b','other-seal',1,93,0,0);
              CREATE TEMP TRIGGER clear_other AFTER UPDATE OF status ON kestrel_classifiers
              BEGIN DELETE FROM kestrel_objects WHERE camera='b'; END;",
         )?;
@@ -1034,7 +1058,11 @@ mod tests {
         drop(probe);
         let mut job = jobs.try_recv()?;
         let mut bytes = Vec::new();
-        job.open(&store)?.read_to_end(&mut bytes)?;
+        let mut snapshot = job.open(&store)?;
+        let archive = path.metadata()?;
+        let info = snapshot.metadata()?;
+        assert_ne!((info.dev(), info.ino()), (archive.dev(), archive.ino()));
+        snapshot.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"sealed");
         results.send((job, Some([91, 0, 0]))).unwrap();
         objects.receive(&db, &store, &cfg);
@@ -1077,6 +1105,84 @@ mod tests {
             )?,
             91
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_scores_stay_unbound_until_a_verified_result_replaces_them() -> Result<()> {
+        let (_temp, cfg, store, db, published) = fixture()?;
+        db.execute_batch("DROP TABLE kestrel_objects;
+            CREATE TABLE kestrel_objects(path TEXT PRIMARY KEY,camera,stamp,start_time,person,vehicle,animal);
+            INSERT INTO kestrel_objects SELECT path,camera,modified,start_time,85,0,0 FROM motion_clips;")?;
+        super::super::desk::schema(&db)?;
+        super::super::desk::schema(&db)?;
+        assert!(db
+            .prepare("SELECT 1 FROM kestrel_objects WHERE person=85 AND end_time IS NULL")?
+            .exists([])?);
+        let mut objects = Objects::new(&db, &cfg);
+        let (results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        objects.submit(&db, &store, published.clone());
+        results.send((jobs.try_recv()?, Some([92, 0, 0]))).unwrap();
+        objects.receive(&db, &store, &cfg);
+        assert!(db
+            .prepare(
+                "SELECT 1 FROM kestrel_objects WHERE person=92 AND end_time=2
+            AND bytes=4 AND inode=10 AND source=?1 AND trigger_ms=x'00000000'"
+            )?
+            .exists([&published.source])?);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_publication_reports_only_while_current() -> Result<()> {
+        let (_temp, cfg, store, db, published) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        // The fixture's publication is current but the media is missing.
+        objects.submit(&db, &store, published.clone());
+        let status = || {
+            db.query_one("SELECT status FROM kestrel_classifiers", [], |r| {
+                r.get::<_, String>(0)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while status()? == "Waiting for motion" {
+            objects.receive(&db, &store, &cfg);
+            ensure!(
+                Instant::now() < deadline,
+                "Worker silently dropped an unreadable clip"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status()?, "Cannot read recording");
+        db.execute(
+            "UPDATE kestrel_classifiers SET status='Waiting for motion'",
+            [],
+        )?;
+        for stale in ["expired", "revoked"] {
+            objects.submit(&db, &store, published.clone());
+            let reply = objects
+                .queue
+                .as_ref()
+                .unwrap()
+                .rx
+                .recv_timeout(Duration::from_secs(3))?;
+            let (results, rx) = mpsc::sync_channel(1);
+            let (tx, _jobs) = mpsc::sync_channel(1);
+            objects.queue = Some(Queue { tx, rx });
+            if stale == "expired" {
+                db.execute("UPDATE motion_clips SET state=2", [])?;
+            } else {
+                objects.enabled.clear();
+            }
+            results.send(reply).unwrap();
+            objects.receive(&db, &store, &cfg);
+            assert_eq!(status()?, "Waiting for motion");
+            assert!(!db.prepare("SELECT 1 FROM kestrel_objects")?.exists([])?);
+            objects.queue = None;
+            db.execute("UPDATE motion_clips SET state=1", [])?;
+        }
         Ok(())
     }
 

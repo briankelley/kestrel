@@ -3,8 +3,15 @@
 use super::*;
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
+
+#[derive(Clone, Copy)]
+struct Motion {
+    camera: usize,
+    at: i64,
+    received: Instant,
+}
 
 pub struct Footer {
     recorder: Button,
@@ -13,7 +20,8 @@ pub struct Footer {
     latest_title: Label,
     space: Label,
     fill: gtk::ProgressBar,
-    target: Rc<Cell<Option<(usize, i64)>>>,
+    monitor: Weak<RefCell<Monitor>>,
+    target: Rc<Cell<Option<Motion>>>,
     cameras: Vec<String>,
     samples: bool,
 }
@@ -142,6 +150,7 @@ impl Footer {
             latest_title,
             space,
             fill,
+            monitor: Rc::downgrade(monitor),
             target: Rc::new(Cell::new(None)),
             cameras,
             samples,
@@ -149,9 +158,23 @@ impl Footer {
     }
     pub fn connect(&self, review: impl Fn(usize, i64) + 'static) {
         let target = self.target.clone();
-        self.latest.connect_clicked(move |_| {
-            if let Some((camera, at)) = target.get() {
-                review(camera, at);
+        let monitor = self.monitor.clone();
+        self.latest.connect_clicked(move |button| {
+            let Some(displayed) = target.get() else {
+                return;
+            };
+            // The monitor ticks faster than the footer. Do not substitute
+            // a newer detection or act on a report that has since expired.
+            if displayed.received.elapsed() < REPORT_LIFETIME
+                && monitor.upgrade().is_some_and(|m| {
+                    m.try_borrow()
+                        .is_ok_and(|m| m.recording && m.report.snapshot.is_some())
+                })
+            {
+                review(displayed.camera, displayed.at);
+            } else {
+                target.set(None);
+                button.hide();
             }
         });
     }
@@ -187,7 +210,11 @@ impl Footer {
                 })
                 .max_by_key(|&(_, t)| t)
         });
-        self.target.set(latest.map(|(i, t)| (i, t as i64)));
+        self.target.set(latest.map(|(camera, time)| Motion {
+            camera,
+            at: time as i64,
+            received: monitor.report.received,
+        }));
         self.latest.set_visible(width >= 1150 && latest.is_some());
         if let Some((i, time)) = latest {
             if let Some(camera) = self.cameras.get(i) {
@@ -195,9 +222,16 @@ impl Footer {
                 if name.len() < camera.len() {
                     name.push('…');
                 }
-                let detail = format!("{name} · {}", age(now - time));
+                let age = age(now - time);
+                let detail = format!("{name} · {age}");
                 if self.latest_title.text().as_str() != detail {
-                    set_caption(&self.latest, &self.latest_title, &detail);
+                    self.latest_title.set_text(&detail);
+                }
+                if let Some(accessible) = self.latest.accessible() {
+                    let full = format!("Last motion · {camera} · {age}");
+                    if accessible.name().as_deref() != Some(full.as_str()) {
+                        accessible.set_name(&full);
+                    }
                 }
                 let tip = format!("Last detection · {camera}\nCheck Events for a recording. The clip may still be saving or unavailable.");
                 if self.latest.tooltip_text().as_deref() != Some(tip.as_str()) {
@@ -237,6 +271,64 @@ impl Footer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn last_motion_uses_the_displayed_report_until_it_expires() {
+        gtk::init().unwrap();
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml")).unwrap();
+        cfg.camera.truncate(2);
+        cfg.camera[0].name = "Warehouse Camera A".into();
+        cfg.camera[1].name = "Warehouse Camera B".into();
+        let tmp = tempfile::tempdir().unwrap();
+        // Sample mode suppresses the status thread. Drive reports by hand.
+        let monitor = Rc::new(RefCell::new(Monitor::new(tmp.path(), &cfg, true)));
+        monitor.borrow_mut().recording = true;
+        let footer = Footer::attach(&row(0), &cfg, false, &monitor);
+        let selected = Rc::new(Cell::new(None));
+        let clicked = selected.clone();
+        footer.connect(move |camera, time| clicked.set(Some((camera, time))));
+        let report = |active| Report {
+            received: Instant::now(),
+            ticks: vec![],
+            snapshot: Some(Snapshot {
+                cameras: (0..2)
+                    .map(|i| CameraStatus {
+                        state: State::Watching,
+                        invalid_zones: false,
+                        last_motion: (active == i).then(now),
+                    })
+                    .collect(),
+                pending: 0,
+                storage: None,
+                paused: None,
+            }),
+        };
+        monitor.borrow_mut().report = report(0);
+        footer.refresh(&monitor.borrow(), 1600);
+        let caption = footer.latest_title.text();
+        let name = || footer.latest.accessible().unwrap().name().unwrap();
+        assert_eq!(name(), "Last motion · Warehouse Camera A · now");
+        let at = footer.target.get().unwrap().at;
+        monitor.borrow_mut().report = report(1);
+        footer.latest.emit_clicked();
+        assert_eq!(selected.take(), Some((0, at)));
+        footer.refresh(&monitor.borrow(), 1600);
+        assert_eq!(footer.latest_title.text(), caption);
+        assert_eq!(name(), "Last motion · Warehouse Camera B · now");
+        let expiry = monitor.borrow().report.received + REPORT_LIFETIME;
+        monitor.borrow_mut().report.refresh(None, expiry);
+        footer.latest.emit_clicked();
+        assert_eq!(selected.take(), None);
+        assert!(footer.target.get().is_none());
+        assert!(!footer.latest.is_visible());
+        let mut stale = report(1);
+        stale.received -= REPORT_LIFETIME;
+        monitor.borrow_mut().report = stale;
+        footer.refresh(&monitor.borrow(), 1600);
+        footer.latest.emit_clicked();
+        assert_eq!(selected.take(), None);
+    }
+
     #[test]
     #[ignore = "requires a disposable GTK display"]
     fn compact_status_caption_still_shrinks_after_refresh() {

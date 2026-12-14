@@ -5,7 +5,7 @@ use kestrel_wall::{
     zones::{Settings, HEIGHT, MAX_HOLD_MS, WIDTH},
 };
 use std::{
-    cell::{Cell, Ref, RefCell},
+    cell::{Ref, RefCell},
     collections::VecDeque,
     rc::Rc,
     time::{Duration, Instant},
@@ -22,10 +22,51 @@ struct Check {
     restart: bool,
 }
 
+// Each unchanged mask has one running tracker. Letting a comparison leave
+// the visible window discards its result, not the stream's Hold clock.
+#[derive(Default)]
+struct Series {
+    tracker: Tracker,
+    origin: Option<Instant>,
+    decisions: VecDeque<Decision>,
+    hits: usize,
+    #[cfg(test)]
+    observations: usize,
+}
+
+impl Series {
+    fn push(&mut self, mask: &CompiledMask, check: &Check, visible: bool) {
+        #[cfg(test)]
+        {
+            self.observations += 1;
+        }
+        if check.restart {
+            self.tracker.reset();
+        }
+        let origin = *self.origin.get_or_insert(check.at);
+        let elapsed = check
+            .running
+            .unwrap_or_else(|| check.at.saturating_duration_since(origin));
+        let decision = self.tracker.observe(mask, &check.sample, elapsed);
+        if visible {
+            self.hits += usize::from(decision.score.triggered);
+            self.decisions.push_back(decision);
+        }
+    }
+
+    fn evict(&mut self) {
+        let expired = self
+            .decisions
+            .pop_front()
+            .expect("one decision per visible check");
+        self.hits -= usize::from(expired.score.triggered);
+    }
+}
+
 pub(super) struct Trail {
     saved: CompiledMask,
-    original_count: Cell<Option<usize>>,
-    scored: RefCell<Option<(Rc<CompiledMask>, Vec<Decision>)>>,
+    original: RefCell<Option<Series>>,
+    scored: RefCell<Option<(Rc<CompiledMask>, Series)>>,
     // A hidden prefix lets edited masks rebuild Hold clocks for the first
     // visible comparison, even if the next check arrives after the 30 s mark.
     warmup: VecDeque<Check>,
@@ -40,7 +81,7 @@ impl Trail {
     pub fn new(saved: &Settings) -> Self {
         Self {
             saved: CompiledMask::new(saved),
-            original_count: Cell::new(None),
+            original: RefCell::new(None),
             scored: RefCell::new(None),
             warmup: VecDeque::new(),
             recent: VecDeque::new(),
@@ -53,7 +94,7 @@ impl Trail {
 
     pub fn published(&mut self, settings: &Settings) {
         self.saved = CompiledMask::new(settings);
-        self.original_count.set(None);
+        self.original.take();
     }
 
     // The replay decoder bounds a clip to 91 frames. Keep original frame
@@ -95,15 +136,11 @@ impl Trail {
     }
 
     fn reset(&mut self) {
-        self.invalidate();
+        self.original.take();
+        self.scored.take();
         self.warmup.clear();
         self.recent.clear();
         self.counts.fill(0);
-    }
-
-    fn invalidate(&self) {
-        self.scored.take();
-        self.original_count.set(None);
     }
 
     pub fn legacy_polls(&self) -> bool {
@@ -152,10 +189,9 @@ impl Trail {
         });
         self.last_id = id;
         self.evict(at, true);
-        self.invalidate();
         self.accumulate(&sample, true);
         let mut history = self.recent.iter().rev().chain(self.warmup.iter().rev());
-        self.recent.push_back(Check {
+        let check = Check {
             at,
             running,
             index: 0,
@@ -181,7 +217,14 @@ impl Trail {
                     gap > Duration::from_secs(3) && !steady
                 }),
             sample,
-        });
+        };
+        if let Some(series) = self.original.get_mut() {
+            series.push(&self.saved, &check, true);
+        }
+        if let Some((mask, series)) = self.scored.get_mut() {
+            series.push(mask, &check, true);
+        }
+        self.recent.push_back(check);
     }
 
     pub fn expire(&mut self, at: Instant) -> bool {
@@ -200,7 +243,12 @@ impl Trail {
                 .is_some_and(|c| at.saturating_duration_since(c.at) >= SPAN)
         {
             let old = self.recent.pop_front().unwrap();
-            self.invalidate();
+            if let Some(series) = self.original.get_mut() {
+                series.evict();
+            }
+            if let Some((_, series)) = self.scored.get_mut() {
+                series.evict();
+            }
             self.accumulate(&old.sample, false);
             // Keep the longest possible Hold interval plus the comparison
             // that crosses its boundary. Preserve two samples for estimating
@@ -242,33 +290,20 @@ impl Trail {
         }
     }
 
-    fn evaluate(&self, mask: &CompiledMask) -> Vec<Decision> {
-        let mut tracker = Tracker::default();
-        if self.recent.is_empty() {
-            return vec![];
-        }
-        let origin = self.warmup.front().unwrap_or(&self.recent[0]).at;
-        let mut score = |check: &Check| {
-            if check.restart {
-                tracker.reset();
-            }
-            tracker.observe(
-                mask,
-                &check.sample,
-                check
-                    .running
-                    .unwrap_or_else(|| check.at.saturating_duration_since(origin)),
-            )
-        };
+    fn evaluate(&self, mask: &CompiledMask) -> Series {
+        let mut series = Series::default();
         for check in &self.warmup {
-            score(check);
+            series.push(mask, check, false);
         }
-        self.recent.iter().map(score).collect()
+        for check in &self.recent {
+            series.push(mask, check, true);
+        }
+        series
     }
 
     // Scrubbing and jumping between frames must not rescore the clip or
     // change the elapsed time of a motion streak.
-    fn scores(&self, mask: &Rc<CompiledMask>) -> Ref<'_, [Decision]> {
+    fn scores(&self, mask: &Rc<CompiledMask>) -> Ref<'_, Series> {
         if self
             .scored
             .borrow()
@@ -278,20 +313,18 @@ impl Trail {
             let decisions = self.evaluate(mask);
             self.scored.replace(Some((mask.clone(), decisions)));
         }
-        Ref::map(self.scored.borrow(), |scores| {
-            scores.as_ref().unwrap().1.as_slice()
-        })
+        Ref::map(self.scored.borrow(), |scores| &scores.as_ref().unwrap().1)
     }
 
     pub fn decision(&self, mask: &Rc<CompiledMask>, index: Option<usize>) -> Option<Decision> {
         let scores = self.scores(mask);
         match index {
-            None => scores.last().copied(),
+            None => scores.decisions.back().copied(),
             Some(i) => self
                 .recent
                 .iter()
                 .position(|c| c.index == i)
-                .map(|j| scores[j]),
+                .map(|j| scores.decisions[j]),
         }
     }
 
@@ -300,7 +333,7 @@ impl Trail {
         let mut hits = self
             .recent
             .iter()
-            .zip(scores.iter())
+            .zip(scores.decisions.iter())
             .filter_map(|(c, d)| d.score.triggered.then_some(c.index));
         hits.clone().find(|i| *i > index).or_else(|| hits.next())
     }
@@ -314,20 +347,12 @@ impl Trail {
         if self.recent.is_empty() {
             return None;
         }
-        let original = self.original_count.get().unwrap_or_else(|| {
-            let count = self
-                .evaluate(&self.saved)
-                .iter()
-                .filter(|d| d.score.triggered)
-                .count();
-            self.original_count.set(Some(count));
-            count
-        });
-        let after = self
-            .scores(draft)
-            .iter()
-            .filter(|d| d.score.triggered)
-            .count();
+        let original = self
+            .original
+            .borrow_mut()
+            .get_or_insert_with(|| self.evaluate(&self.saved))
+            .hits;
+        let after = self.scores(draft).hits;
         Some((original, after, self.recent.len()))
     }
 }
@@ -344,6 +369,44 @@ mod tests {
         }
         data.previous = data.current;
         data
+    }
+
+    #[test]
+    fn rolling_scores_observe_each_new_sample_once_per_mask() {
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 1000;
+        let mask = Rc::new(CompiledMask::new(&settings));
+        let mut trail = Trail::new(&settings);
+        let start = Instant::now();
+        let first = 1_u64 << 63;
+        for i in 0..2 * LIMIT {
+            let running = Duration::from_millis(300 * i as u64);
+            trail.update_timed(
+                start + running,
+                Some(first + i as u64),
+                Some(running),
+                Some(sample()),
+            );
+            let visible = (i + 1).min(100);
+            let hits = visible.min((i + 1).saturating_sub(4));
+            assert_eq!(trail.summary_for(&mask), Some((hits, hits, visible)));
+            assert_eq!(trail.decision(&mask, None).unwrap().score.triggered, i >= 4);
+            assert_eq!(trail.scores(&mask).observations, i + 1);
+            assert_eq!(
+                trail.original.borrow().as_ref().unwrap().observations,
+                i + 1
+            );
+        }
+        let edited = Rc::new(CompiledMask::new(&settings));
+        assert_eq!(trail.summary_for(&edited), Some((100, 100, 100)));
+        assert_eq!(
+            trail.scores(&edited).observations,
+            trail.warmup.len() + trail.recent.len()
+        );
+        assert_eq!(
+            trail.original.borrow().as_ref().unwrap().observations,
+            2 * LIMIT
+        );
     }
 
     #[test]

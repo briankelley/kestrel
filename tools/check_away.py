@@ -50,7 +50,10 @@ def request(port, method, path, cookie=None, payload=None):
 
 
 def trial(config, mode):
-    command = [BINARY, config, "--away", "--port", "0", "--live", "a", "--events", "b"]
+    live, events = ("-entry", "-yard") if mode == "enter" else ("a", "b")
+    permissions = ([f"--live={live}", f"--events={events}"] if mode == "enter"
+                   else ["--live", live, "--events", events])
+    command = [BINARY, config, "--away", "--port", "0", *permissions]
     master, slave = pty.openpty()
     try:
         child = subprocess.Popen(command, stdin=slave, stdout=slave)
@@ -64,8 +67,8 @@ def trial(config, mode):
             status, data, _ = request(port, "GET", "cameras", cookie)
             check(status == 200, "Could not list cameras")
             grants = [(c["id"], c["live"], c["events"], c["zones"]) for c in json.loads(data)["cameras"]]
-            check(grants == [("a", True, False, False), ("b", False, True, False)], "Wrong grants")
-            for endpoint in ["a/events", "b/preview.jpg", "c/preview.jpg", "a/zones"]:
+            check(grants == [(live, True, False, False), (events, False, True, False)], "Wrong grants")
+            for endpoint in [f"{live}/events", f"{events}/preview.jpg", "c/preview.jpg", f"{live}/zones"]:
                 check(request(port, "GET", "cameras/" + endpoint, cookie)[0] == 404, "Scope leak")
             if mode == "logout":
                 check(request(port, "POST", "logout", cookie)[0] == 204, "Sign out failed")
@@ -93,7 +96,7 @@ def main():
         profile = Path(tmp) / "test.toml"
         profile.write_text("".join(
             f"[[camera]]\nid='{c}'\nname='{c}'\ncodec='h264'\nurl='rtsps://127.0.0.1:1/{c}'\n"
-            for c in "abc"))
+            for c in ["a", "b", "c", "-entry", "-yard"]))
         blocked = subprocess.run([BINARY, profile, "--away", "--port", "0"],
                                  capture_output=True, stdin=subprocess.DEVNULL, timeout=10)
         check(blocked.returncode and not blocked.stdout, "Noninteractive key output")
