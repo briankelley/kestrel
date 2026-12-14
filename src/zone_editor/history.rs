@@ -31,8 +31,17 @@ impl Draft {
 
     // A slider drag can emit dozens of values. Save a single change on
     // release, while individual keyboard adjustments are immediately undoable.
-    fn begin_sensitivity(&mut self) {
-        self.slider = Slider::Dragging(self.settings.sensitivity);
+    fn slider_button(&mut self, button: u32, pressed: bool) {
+        if button != 1 {
+            return;
+        }
+        if pressed {
+            if matches!(self.slider, Slider::Idle) {
+                self.slider = Slider::Dragging(self.settings.sensitivity);
+            }
+        } else {
+            self.finish_sensitivity();
+        }
     }
 
     fn set_sensitivity(&mut self, amount: u8) -> u8 {
@@ -89,19 +98,28 @@ impl Editor {
             }
         });
         let weak = Rc::downgrade(self);
-        self.sensitivity.connect_button_press_event(move |_, _| {
-            if let Some(editor) = weak.upgrade() {
-                editor.draft.borrow_mut().begin_sensitivity();
-            }
-            glib::Propagation::Proceed
-        });
+        self.sensitivity
+            .connect_button_press_event(move |_, event| {
+                if let Some(editor) = weak.upgrade() {
+                    editor
+                        .draft
+                        .borrow_mut()
+                        .slider_button(event.button(), true);
+                }
+                glib::Propagation::Proceed
+            });
         let weak = Rc::downgrade(self);
-        self.sensitivity.connect_button_release_event(move |_, _| {
-            if let Some(editor) = weak.upgrade() {
-                editor.finish_sensitivity();
-            }
-            glib::Propagation::Proceed
-        });
+        self.sensitivity
+            .connect_button_release_event(move |_, event| {
+                if let Some(editor) = weak.upgrade() {
+                    editor
+                        .draft
+                        .borrow_mut()
+                        .slider_button(event.button(), false);
+                    editor.update_undo();
+                }
+                glib::Propagation::Proceed
+            });
         let weak = Rc::downgrade(self);
         self.sensitivity.connect_grab_broken_event(move |_, event| {
             if !event.is_keyboard() {
@@ -175,7 +193,7 @@ mod tests {
         d.press(frame, (0., 0.), 1);
         d.drag_to(frame, (0.5, 0.5), true);
         let geometry = d.settings.clone();
-        d.begin_sensitivity();
+        d.slider_button(1, true);
         for value in 51..=88 {
             d.set_sensitivity(value);
         }
@@ -198,11 +216,25 @@ mod tests {
     }
 
     #[test]
+    fn secondary_click_during_drag_does_not_split_the_undo_step() {
+        let mut d = Draft::default();
+        d.slider_button(1, true);
+        d.set_sensitivity(60);
+        d.slider_button(3, true);
+        d.slider_button(3, false);
+        d.set_sensitivity(75);
+        d.slider_button(1, false);
+        d.undo();
+        assert_eq!(d.settings.sensitivity, 50);
+        assert!(d.history.is_empty());
+    }
+
+    #[test]
     fn canceled_or_unchanged_slider_gestures_leave_prior_edits_intact() {
         let mut d = Draft::default();
         d.set_sensitivity(72);
         for cancel in [false, true] {
-            d.begin_sensitivity();
+            d.slider_button(1, true);
             d.set_sensitivity(10);
             if cancel {
                 d.undo();
