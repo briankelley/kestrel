@@ -198,12 +198,14 @@ fn private(dir: &File) -> Result<()> {
     Ok(())
 }
 
-fn active_directory(path: &Path, dir: &File) -> bool {
-    let parent = path
-        .parent()
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    same_file(parent, dir)
+        .unwrap_or(Path::new("."))
+}
+
+fn active_directory(path: &Path, dir: &File) -> bool {
+    same_file(parent_directory(path), dir)
 }
 
 fn pinned(dir: &File, path: &Path) -> Result<PathBuf> {
@@ -327,8 +329,16 @@ fn load_with(
 }
 
 fn same_file(path: &Path, file: &File) -> bool {
-    matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b))
-        if a.dev() == b.dev() && a.ino() == b.ino())
+    check_identity(path, file).unwrap_or(false)
+}
+
+fn check_identity(path: &Path, file: &File) -> io::Result<bool> {
+    let named = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let pinned = file.metadata()?;
+    Ok(named.dev() == pinned.dev() && named.ino() == pinned.ino())
 }
 
 fn prefix(target: &Path) -> String {
@@ -561,6 +571,31 @@ pub enum SaveOutcome {
     VisibleNotSynced,
 }
 
+/// The rename completed, but the final read failed. Keep both identities
+/// pinned without holding the directory lock while the editor is waiting.
+#[derive(Debug)]
+pub struct UnconfirmedSave {
+    dir: File,
+    published: File,
+}
+
+impl std::fmt::Display for UnconfirmedSave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not confirm the published motion settings")
+    }
+}
+
+impl std::error::Error for UnconfirmedSave {}
+
+impl UnconfirmedSave {
+    /// Retry only the sync and verification, never the write.
+    pub fn recheck(&self, path: &Path, settings: &Settings) -> Result<SaveOutcome> {
+        self.dir.try_lock().context("Motion settings are busy")?;
+        let _lock = DirectoryLock(&self.dir);
+        confirm(path, &self.dir, &self.published, settings, File::sync_all)
+    }
+}
+
 pub fn save_checked(path: &Path, original: &Settings, settings: &Settings) -> Result<SaveOutcome> {
     save_with_sync(path, original, settings, File::sync_all)
 }
@@ -569,7 +604,7 @@ fn save_with_sync(
     path: &Path,
     original: &Settings,
     settings: &Settings,
-    mut sync_directory: impl FnMut(&File) -> io::Result<()>,
+    sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
     settings.validate()?;
     let text = toml::to_string(&Document {
@@ -627,16 +662,41 @@ fn save_with_sync(
             }
         }
     }
+    let result = confirm(path, &dir, &published, settings, sync_directory);
+    drop(_lock);
+    result.with_context(|| UnconfirmedSave { dir, published })
+}
+
+fn confirm(
+    path: &Path,
+    dir: &File,
+    published: &File,
+    settings: &Settings,
+    mut sync_directory: impl FnMut(&File) -> io::Result<()>,
+) -> Result<SaveOutcome> {
     // Sync both the rename and the sidecar directory entry, even on a
     // retry after the directory was created but the parent flush failed.
-    let synced = sync_directory(&dir)
+    let synced = sync_directory(dir)
         .and_then(|()| File::open(format!("/proc/self/fd/{}/..", dir.as_raw_fd())))
         .and_then(|parent| sync_directory(&parent));
     // An unlocked restore may rewrite the very same inode during sync.
     // Recheck the submitted settings as well as both pinned identities.
-    let confirmed = matches!(read(&target), Ok(Some((s, file)))
-        if s == *settings && same_file(&target, &file) && same_file(&target, &published));
-    if !confirmed || !active_directory(path, &dir) || published.metadata()?.nlink() != 1 {
+    let target = pinned(dir, path)?;
+    let observed = read(&target);
+    if published.metadata()?.nlink() != 1
+        || !check_identity(&target, published)?
+        || !check_identity(parent_directory(path), dir)?
+    {
+        return Ok(SaveOutcome::Conflict);
+    }
+    // A changed or malformed sidecar is a confirmed conflict. Failure to
+    // read it says nothing about the bytes that were actually published.
+    let (actual, file) = match observed {
+        Ok(Some(value)) => value,
+        Err(error) if error.is::<io::Error>() => return Err(error),
+        _ => return Ok(SaveOutcome::Conflict),
+    };
+    if actual != *settings || !check_identity(&target, &file)? {
         return Ok(SaveOutcome::Conflict);
     }
     Ok(if synced.is_ok() {
@@ -1227,6 +1287,44 @@ mod tests {
         assert!(load(&path).is_err());
         drop(lock);
         assert_eq!(load(&path)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_confirmation_can_recheck_the_exact_publication() -> Result<()> {
+        if isolated_limit("failed_confirmation_can_recheck_the_exact_publication")? {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let original = Settings::default();
+        let submitted = Settings {
+            sensitivity: 77,
+            ..Settings::default()
+        };
+        save(&path, &original)?;
+        let mut held = Vec::new();
+        let result = save_with_sync(&path, &original, &submitted, |folder| {
+            folder.sync_all()?;
+            exhaust(folder, &mut held)
+        });
+        drop(held);
+        assert_eq!(load(&path)?, submitted);
+        let receipt = result.unwrap_err().downcast::<UnconfirmedSave>()?;
+        let published = File::open(&path)?;
+        let locked = File::open(dir.path())?;
+        locked.lock()?;
+        assert!(busy(&receipt.recheck(&path, &submitted).unwrap_err()));
+        drop(locked);
+        assert_eq!(receipt.recheck(&path, &submitted)?, SaveOutcome::Saved);
+        assert!(same_file(&path, &published));
+        let bytes = fs::read(&path)?;
+        fs::write(&path, b"invalid replacement")?;
+        assert_eq!(receipt.recheck(&path, &submitted)?, SaveOutcome::Conflict);
+        fs::write(&path, bytes)?;
+        save(&path, &submitted)?;
+        assert_eq!(receipt.recheck(&path, &submitted)?, SaveOutcome::Conflict);
+        assert_eq!(load(&path)?, submitted);
         Ok(())
     }
 

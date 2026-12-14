@@ -179,7 +179,7 @@ impl Editor {
     }
 
     pub fn undo(&self) {
-        if self.busy() {
+        if self.busy() || self.draft.borrow().confirmation.is_some() {
             return;
         }
         let amount = {
