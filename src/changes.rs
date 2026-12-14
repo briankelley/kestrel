@@ -87,6 +87,19 @@ impl CompiledMask {
         Self { watched, threshold }
     }
 
+    /// Active samples in the same mask used for scoring.
+    pub fn watched_pixels(&self) -> usize {
+        self.watched.iter().map(|b| b.count_ones() as usize).sum()
+    }
+
+    pub fn watches(&self, x: usize, y: usize) -> bool {
+        if x >= WIDTH || y >= HEIGHT {
+            return false;
+        }
+        let i = y * WIDTH + x;
+        self.watched[i / 8] & (1 << (i % 8)) != 0
+    }
+
     /// Fast yes/no path for rechecking a batch of observed changes after
     /// every motion-zone edit. Unwatched pixels never enter either count.
     pub fn would_trigger(&self, sample: &Sample) -> bool {

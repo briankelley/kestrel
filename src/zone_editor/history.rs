@@ -36,7 +36,7 @@ impl Draft {
     // release, while individual keyboard adjustments are immediately undoable.
     fn slider_button(&mut self, button: u32, pressed: bool) {
         match (&self.slider, pressed) {
-            (Slider::Idle, true) if matches!(button, 1 | 2) => {
+            (Slider::Idle, true) if matches!(button, 1..=3) => {
                 self.slider = Slider::Dragging {
                     start: self.settings.sensitivity,
                     button,
@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn secondary_click_during_drag_does_not_split_the_undo_step() {
-        for (owner, other) in [(1, 3), (2, 1), (1, 2), (2, 3)] {
+        for (owner, other) in [(1, 3), (2, 1), (1, 2), (2, 3), (3, 1), (3, 2)] {
             let mut d = Draft::default();
             d.slider_button(owner, true);
             d.set_sensitivity(60);
