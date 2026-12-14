@@ -361,7 +361,9 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
         back.hide();
         next.set_sensitive(false);
         note.set_text("Saving. Closing this window won’t cancel the save.");
-        match super::save(&dialog, true, move || plan.save(approved)) {
+        match super::save(&dialog, super::Section::Recording, true, move || {
+            plan.save(approved)
+        }) {
             None => break,
             Some(Err(error)) => note.set_text(&error.to_string()),
             Some(Ok(saved)) => {

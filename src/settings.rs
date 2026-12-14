@@ -76,7 +76,8 @@ fn startup(section: &gtk::Box, profile: Profile, saving: Rc<Cell<bool>>) {
                 let status = status.clone();
                 let login = login.clone();
                 let saving = saving.clone();
-                desktop_io::save(
+                desktop_io::save_for(
+                    desktop_io::Setting::Login,
                     move || {
                         let confirmed = login.set(enabled).is_ok();
                         let actual = if confirmed {

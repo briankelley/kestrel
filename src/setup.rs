@@ -358,13 +358,14 @@ fn check<T: Send + 'static>(
 
 fn save(
     dialog: &Dialog,
+    section: Section,
     dismissible: bool,
     work: impl FnOnce() -> anyhow::Result<Saved> + Send + 'static,
 ) -> Option<anyhow::Result<Saved>> {
     let output = Rc::new(RefCell::new(None));
     let slot = Rc::downgrade(&output);
     let weak = dialog.downgrade();
-    desktop_io::save(work, move |result| {
+    let complete = move |result| {
         let saved = matches!(result, Ok(Saved::Done | Saved::Unchanged));
         let shown = if let (Some(dialog), Some(slot)) = (weak.upgrade(), slot.upgrade()) {
             slot.replace(Some(result));
@@ -378,7 +379,11 @@ fn save(
             (false, true) => Outcome::WarningShown,
             _ => Outcome::WarningUnseen,
         }
-    });
+    };
+    match section {
+        Section::Cameras => desktop_io::save(work, complete),
+        Section::Recording => desktop_io::save_for(desktop_io::Setting::Recording, work, complete),
+    }
     let mut quitting = false;
     loop {
         let response = dialog.run();
@@ -524,7 +529,7 @@ fn editor(profile: Arc<Profile>, parent: Option<&Window>) -> Option<Saved> {
         columns.set_sensitive(false);
         save.set_sensitive(false);
         message.set_text("Saving camera profile…");
-        let result = self::save(&dialog, parent.is_some(), move || {
+        let result = self::save(&dialog, Section::Cameras, parent.is_some(), move || {
             source.save(&rows, &login)
         });
         columns.set_sensitive(true);
