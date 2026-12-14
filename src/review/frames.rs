@@ -130,10 +130,10 @@ struct Table {
 }
 
 impl Table {
-    // Crossing backward means the displayed picture is the first one
-    // in this table. It can arrive after the indexed clip start.
-    fn first_picture(&self) -> f64 {
-        self.clip.start + self.times[0]
+    // A pending seek can precede the first picture in this clip. Until
+    // that picture is displayed, a backward step must stay before the seek.
+    fn backward_cut(&self, offset: f64) -> f64 {
+        self.clip.start + self.times[0].min(offset)
     }
 
     fn load(
@@ -379,7 +379,7 @@ impl Review {
                 }
                 if back {
                     if let Some((earlier, j, t)) =
-                        first_earlier(&clips[..i], table.first_picture(), active, |clip| {
+                        first_earlier(&clips[..i], table.backward_cut(offset), active, |clip| {
                             Table::load(&open, clip, active)
                         })?
                     {
@@ -400,7 +400,7 @@ impl Review {
                     let clips = db.motion_window(&camera, &event, at)?;
                     let load = |clip: &Clip| Table::load(&open, clip, active);
                     let target = if back {
-                        first_earlier(&clips, table.first_picture(), active, load)?
+                        first_earlier(&clips, table.backward_cut(offset), active, load)?
                     } else {
                         first_later(&clips, 0, at, active, load)?
                     };
@@ -614,14 +614,21 @@ mod tests {
             clip: nested[1].clone(),
             times: vec![0.12],
         };
-        let (_, i, t) = first_earlier(&nested[..1], current.first_picture(), &|| true, |clip| {
-            Ok(Table {
-                clip: clip.clone(),
-                times: vec![0.9, 1.05, 1.12],
-            })
-        })?
-        .unwrap();
-        assert_eq!((i, t), (0, 1.05));
+        for (offset, expected) in [(0., 0.9), (0.12, 1.05)] {
+            let (_, i, t) = first_earlier(
+                &nested[..1],
+                current.backward_cut(offset),
+                &|| true,
+                |clip| {
+                    Ok(Table {
+                        clip: clip.clone(),
+                        times: vec![0.9, 1.05, 1.12],
+                    })
+                },
+            )?
+            .unwrap();
+            assert_eq!((i, t), (0, expected));
+        }
         let mut overlap = clips.clone();
         overlap[0].start = 110.;
         overlap[0].end = 112.;
