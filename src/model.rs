@@ -468,6 +468,20 @@ pub struct Archive {
     pub overview: Overview,
 }
 
+/// Maximum total path and camera metadata retained by an incident scan.
+pub const INCIDENT_METADATA_BYTES: usize = 32 << 20;
+
+#[derive(Debug)]
+pub struct IncidentMetadataLimit;
+
+impl std::fmt::Display for IncidentMetadataLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Incident metadata budget exceeded")
+    }
+}
+
+impl std::error::Error for IncidentMetadataLimit {}
+
 enum ClipScan {
     Bookmark,
     Overlap,
@@ -1470,7 +1484,12 @@ impl Archive {
             )?)
     }
 
-    fn check_publication(&self, clip: &Clip, now: &Metadata, check: export::Check) -> Result<()> {
+    fn check_publication(
+        &self,
+        clip: &Clip,
+        now: &Metadata,
+        check: export::Check<'_>,
+    ) -> Result<()> {
         if let Some(key) = &clip.journal {
             ensure!(
                 self.identity.native
@@ -1507,7 +1526,7 @@ impl Archive {
         camera: &str,
         path: &str,
         clip: &Clip,
-        check: export::Check,
+        check: export::Check<'_>,
     ) -> Result<bool> {
         // Native keys and browser grants require byte-exact text. A local
         // import may honor catalog aliases, including in its export cache.
@@ -1523,10 +1542,27 @@ impl Archive {
                 .exists((camera, path, clip.start, clip.end))?);
         }
         let exact = clip.exact_camera || self.exact_cameras.contains(camera);
+        if let Some(rowid) = clip.imported_rowid {
+            if self.import_has_rowid()?
+                && self
+                    .db
+                    .prepare_cached(
+                        "SELECT 1 FROM recordings WHERE _rowid_=?5 AND camera=?1 AND path=?2
+                 AND start_time=?3 AND end_time=?4
+                 AND (NOT ?6 OR CAST(camera AS TEXT) COLLATE BINARY=?1)",
+                    )?
+                    .exists((camera, path, clip.start, clip.end, rowid, exact))?
+            {
+                return Ok(true);
+            }
+        }
+        // VACUUM can renumber any or all rows, even after preparation.
+        // Share one fallback scan across all missed hints.
         if let Some(batch) = &self.imported_selection {
-            if check == export::Check::WholeSelection {
+            if let export::Check::WholeSelection(deferred) = check {
                 // The caller checks this entire selection in a fresh
                 // statement after the per-file identity checks.
+                deferred.set(true);
                 return Ok(batch.includes(camera, path, clip, exact));
             }
             // A view (e.g. WHERE expires > unixepoch()) or a virtual table
@@ -1545,21 +1581,6 @@ impl Archive {
                 }
             }
         }
-        if let Some(rowid) = clip.imported_rowid {
-            if self.import_has_rowid()?
-                && self
-                    .db
-                    .prepare_cached(
-                        "SELECT 1 FROM recordings WHERE _rowid_=?5 AND camera=?1 AND path=?2
-                 AND start_time=?3 AND end_time=?4
-                 AND (NOT ?6 OR CAST(camera AS TEXT) COLLATE BINARY=?1)",
-                    )?
-                    .exists((camera, path, clip.start, clip.end, rowid, exact))?
-            {
-                return Ok(true);
-            }
-        }
-        // VACUUM can renumber a row without changing its recording.
         Ok(self
             .db
             .prepare_cached(
@@ -1576,7 +1597,7 @@ impl Archive {
         self.recheck_clip(clip, export::Check::Individual)
     }
 
-    fn recheck_clip(&self, clip: &Clip, check: export::Check) -> Result<()> {
+    fn recheck_clip(&self, clip: &Clip, check: export::Check<'_>) -> Result<()> {
         let (file, now) = self.open_candidate(clip)?;
         self.check_publication(clip, &now, check)?;
         ensure!(
@@ -1781,7 +1802,15 @@ impl Archive {
         // check. Insert only admitted clips, checking cancellation between
         // insertions and again when delivering the ordered selection.
         let mut admitted = std::collections::BTreeSet::new();
-        self.scan_clips(
+        // Each path is charged twice below. Reject a value that cannot
+        // possibly fit before SQLite materializes it for the row callback.
+        use rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH;
+        let prior = self.db.limit(SQLITE_LIMIT_LENGTH)?;
+        self.db.set_limit(
+            SQLITE_LIMIT_LENGTH,
+            prior.min((INCIDENT_METADATA_BYTES / 2) as i32),
+        )?;
+        let result = self.scan_clips(
             camera,
             range,
             ClipScan::Incident,
@@ -1799,7 +1828,7 @@ impl Archive {
                 } else {
                     0 // Malformed rows still count against the row limit.
                 };
-                ensure!(charge(bytes), "Incident metadata budget exceeded");
+                ensure!(charge(bytes), IncidentMetadataLimit);
                 // Coverage requires read access, but keep checksum verification
                 // for the actual copy. Incident files need no timeline marks.
                 if let Some(mut clip) = self.checked_media(camera, journal, false, row, false)? {
@@ -1810,7 +1839,18 @@ impl Archive {
                 }
                 Ok(None::<()>)
             },
-        )?;
+        );
+        self.db.set_limit(SQLITE_LIMIT_LENGTH, prior)?;
+        if let Err(error) = result {
+            if error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code())
+                == Some(rusqlite::ErrorCode::TooBig)
+            {
+                return Err(error.context(IncidentMetadataLimit));
+            }
+            return Err(error);
+        }
         for export::Admitted(clip, _) in admitted {
             ensure!(active(), "Archive scan canceled");
             visit(clip);
@@ -2766,7 +2806,7 @@ mod tests {
             Arc,
         };
 
-        fn work(db: &mut Archive, clips: &[Clip]) -> Result<usize> {
+        fn work(db: &mut Archive, clips: &[Clip], whole: bool) -> Result<usize> {
             let ticks = Arc::new(AtomicUsize::new(0));
             let count = ticks.clone();
             db.db.progress_handler(
@@ -2776,9 +2816,13 @@ mod tests {
                     false
                 }),
             )?;
-            for clip in clips {
-                db.open_clip(clip)?;
-                db.recheck_publication(clip)?;
+            if whole {
+                db.recheck_export(clips, || true)?;
+            } else {
+                for clip in clips {
+                    db.open_clip(clip)?;
+                    db.recheck_publication(clip)?;
+                }
             }
             db.db.progress_handler(0, None::<fn() -> bool>)?;
             Ok(ticks.load(Ordering::Relaxed))
@@ -2810,8 +2854,8 @@ mod tests {
         assert_eq!(incident.len(), 12);
         assert_eq!(ordinary.len(), incident.len());
         let mut reader = Archive::imported_reader(&cfg)?;
-        let linear = work(&mut reader, &ordinary)?;
-        let quick = work(&mut reader, &incident)?;
+        let linear = work(&mut reader, &ordinary, false)?;
+        let quick = work(&mut reader, &incident, false)?;
         eprintln!("SQLite progress ticks, ordinary {linear}, incident {quick}");
         assert!(
             linear > 100 && quick * 10 < linear,
@@ -2847,6 +2891,25 @@ mod tests {
         reader.recheck_publication(clip)?;
         db.execute("DELETE FROM recordings WHERE path='clip-0.mp4'", [])?;
         assert!(reader.recheck_publication(clip).is_err());
+
+        // Renumber every surviving hint between preparation and copy, then
+        // use a new reader with the old selection at the final barrier.
+        let remaining = &incident[1..];
+        assert!(reader.prepare_export(remaining, || true).is_err());
+        reader.prepare_export(remaining, || false)?;
+        let direct = work(&mut reader, remaining, true)?;
+        db.execute_batch("DELETE FROM recordings WHERE _rowid_=1; VACUUM;")?;
+        let moved = work(&mut reader, remaining, false)?;
+        let mut latest = Archive::imported_reader(&cfg)?;
+        latest.prepare_export(remaining, || false)?;
+        let final_pass = work(&mut latest, remaining, true)?;
+        eprintln!(
+            "SQLite progress ticks, direct {direct}, renumbered opens {moved}, final {final_pass}"
+        );
+        assert!(direct < 15 && moved < 160 && final_pass < 160);
+        db.execute("DELETE FROM recordings WHERE path='clip-1.mp4'", [])?;
+        assert!(reader.open_clip(&remaining[0]).is_err());
+        assert!(latest.recheck_export(remaining, || true).is_err());
         Ok(())
     }
 
@@ -2929,6 +2992,52 @@ mod tests {
         assert!(reader.recheck_export(&clips, || false).is_err());
         fs::write(dir.path().join("b.mp4"), b"altered")?;
         assert!(reader.recheck_export(&clips, || true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incident_metadata_stops_oversized_values_inside_sqlite() -> Result<()> {
+        use rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE VIEW recordings AS SELECT 'gate' AS camera,
+            CAST(zeroblob(16777217) AS TEXT) AS path, 0 AS start_time, 1 AS end_time;",
+        )?;
+        let mut reader = Archive::imported_reader(&cfg)?;
+        let original = reader.db.limit(SQLITE_LIMIT_LENGTH)?;
+        for limit in [original, 1024 * 1024] {
+            reader.db.set_limit(SQLITE_LIMIT_LENGTH, limit)?;
+            let mut charged = false;
+            let error = reader
+                .desktop_read(
+                    || false,
+                    |archive| {
+                        archive.visit_recordings_bounded(
+                            &cfg.camera[0],
+                            0.0..1.,
+                            || true,
+                            |_| {
+                                charged = true;
+                                false
+                            },
+                            |_| {},
+                        )
+                    },
+                )
+                .unwrap_err();
+            assert!(!charged && error.to_string().contains("metadata budget"));
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(|e| e.sqlite_error_code()),
+                Some(rusqlite::ErrorCode::TooBig)
+            );
+            assert_eq!(reader.db.limit(SQLITE_LIMIT_LENGTH)?, limit);
+        }
         Ok(())
     }
 
