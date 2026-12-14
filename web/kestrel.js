@@ -28,19 +28,35 @@ function notice(text) {
 // session stays in this tab's origin and never enters a URL or a message.
 const proofKey = "kestrel-tab-proof";
 const validProof = value => typeof value === "string" && /^[a-fA-F0-9]{64}$/.test(value);
-let proof = null, retiringProof = null;
+// Duplicate tabs inherit a random login ID along with the proof. Only this
+// independent, non-authorizing ID may identify the login in a peer message.
+const loginKey = "kestrel-tab-login";
+const validId = id => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+function randomId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+}
+let proof = null, retiringProof = null, loginId = null;
 try {
   const saved = sessionStorage.getItem(proofKey);
-  if (validProof(saved)) proof = saved;
-  else if (saved?.startsWith("logout:") && validProof(saved.slice(7))) retiringProof = saved.slice(7);
+  if (validProof(saved)) {
+    proof = saved;
+    loginId = sessionStorage.getItem(loginKey);
+    if (!validId(loginId)) {
+      loginId = randomId();
+      sessionStorage.setItem(loginKey, loginId);
+    }
+  } else if (saved?.startsWith("logout:") && validProof(saved.slice(7))) retiringProof = saved.slice(7);
 } catch { /* Without tab storage the session ends on reload. */ }
 
 function setProof(value, retiring = false) {
   proof = retiring ? null : value;
   retiringProof = retiring ? value : null;
+  loginId = proof ? randomId() : null;
   try {
     if (value) sessionStorage.setItem(proofKey, retiring ? "logout:" + value : value);
     else sessionStorage.removeItem(proofKey);
+    if (loginId) sessionStorage.setItem(loginKey, loginId);
+    else sessionStorage.removeItem(loginKey);
   } catch { /* Keep the proof only in memory. */ }
 }
 
@@ -137,6 +153,7 @@ function signIn(message = "", pendingLogout = false) {
   $("key").type = "password";
   $("reveal").setAttribute("aria-pressed", "false");
   $("retry-logout").hidden = true;
+  $("session-retry").hidden = true;
   $("credentials").hidden = $("credentials").disabled = false;
   $("login-message").textContent = message;
   document.title = "Kestrel";
@@ -144,6 +161,8 @@ function signIn(message = "", pendingLogout = false) {
 
 async function openSession() {
   const start = epoch;
+  $("session-retry").hidden = true;
+  $("login-message").textContent = "Checking access…";
   try {
     const grants = await api("/cameras");
     if (start !== epoch) return;
@@ -177,9 +196,22 @@ async function openSession() {
     else scheduleAccessCheck();
   } catch (error) {
     if (start !== epoch) return;
-    signIn(error.message === "401" ? "" : "Couldn’t reach Kestrel. Check your connection.");
+    if (!session && proof && !["401", "403"].includes(error.message)) {
+      // The companion may be restarting. No camera request is allowed
+      // until we have a fresh grant list for this proof.
+      $("credentials").hidden = $("credentials").disabled = true;
+      $("login-message").textContent = "Can’t verify access. Check your connection and retry.";
+      $("session-retry").hidden = false;
+      $("retry-session").focus();
+      return;
+    }
+    signIn(["401", "403"].includes(error.message) ? "Session expired. Sign in again." :
+      "Couldn’t reach Kestrel. Check your connection.");
   }
 }
+$("retry-session").onclick = () => {
+  if (proof && !$("session-retry").hidden) openSession();
+};
 
 $("login").onsubmit = async event => {
   event.preventDefault();
@@ -216,12 +248,6 @@ try { logoutId = sessionStorage.getItem(logoutFlag) || logoutId; }
 catch { /* Tab storage can be disabled. */ }
 const logoutPending = () => Boolean(retiringProof || logoutId);
 
-// One random correlation ID per sign-out, independent of the credentials.
-// Keep it on retry so tabs that saw the original lock can match the reply.
-function newLogoutId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
-}
-
 function markLogout(id) {
   logoutId = id;
   try {
@@ -251,14 +277,16 @@ const channelName = "kestrel-session";
 let peers;
 function invalidateTab(message) {
   if (typeof message !== "string") return;
-  const match = /^(lock|retired):([0-9a-f]{32})$/.exec(message);
+  const match = /^(lock|retired):([0-9a-f]{32})(?::([0-9a-f]{32}))?$/.exec(message);
   const signal = match?.[1] ?? message, id = match?.[2];
   if (signal !== "lock" && signal !== "reset" && signal !== "retired") return;
-  if (signal === "retired" && (!id || id !== logoutId)) return;
+  if (signal === "retired" && (!id || id !== logoutId || match[3])) return;
+  // A delayed lock must never move a newer login's proof into a retry.
+  if (signal === "lock" && proof && (!loginId || match?.[3] !== loginId)) return;
   // Overlapping sign-outs must not invalidate both in-flight confirmations.
   if (signal === "lock" && !session && logoutPending()) return;
   const unconfirmed = signal === "reset" && logoutPending();
-  markLogout(signal === "lock" ? id || newLogoutId() : null);
+  markLogout(signal === "lock" ? id || randomId() : null);
   signIn(unconfirmed ? "Session changed in another tab. Previous sign-out was not confirmed."
     : "Session changed in another tab. Sign in again.", signal === "lock");
   if (signal === "lock") retryLogout("Sign-out started in another tab. Retry if needed.");
@@ -279,14 +307,17 @@ function notifyTabs(signal) {
   } catch { /* Tab storage can be disabled. Recheck on return as usual. */ }
 }
 
-$("logout").onclick = $("access-logout").onclick = $("retry-logout").onclick = async () => {
+$("logout").onclick = $("access-logout").onclick = $("session-logout").onclick =
+$("retry-logout").onclick = async () => {
   if (!proof && !retiringProof) return retryLogout();
-  const initial = Boolean(proof);
-  const id = !initial && /^[0-9a-f]{32}$/.test(logoutId) ? logoutId : newLogoutId();
+  const initial = loginId;
+  // Retain one correlation ID on retries so a delayed reply can only
+  // release the corresponding lock in another tab.
+  const id = !proof && validId(logoutId) ? logoutId : randomId();
   markLogout(id);
   signIn("Signing out…", true);
   const start = epoch;
-  if (initial) notifyTabs("lock:" + id);
+  if (initial) notifyTabs("lock:" + id + ":" + initial);
   $("credentials").hidden = $("credentials").disabled = true;
   try {
     await api("/logout", {method: "POST", body: {}});
@@ -1771,7 +1802,13 @@ function eventButton(row) {
 }
 
 function eventRows(data) {
-  return data.events.filter(e => e.clips.length).sort((a, b) => b.start - a.start);
+  // Imported archive timestamps can be finite but outside Date's range.
+  // Keep playable siblings and leave the server's page cursors untouched.
+  const validTime = t => Number.isFinite(t) && Number.isFinite(new Date(t * 1000).getTime());
+  const validRange = item => validTime(item.start) && validTime(item.end);
+  return data.events.filter(validRange)
+    .map(row => ({...row, clips: row.clips.filter(validRange)}))
+    .filter(row => row.clips.length).sort((a, b) => b.start - a.start);
 }
 
 function matchesSelection(row) {
@@ -1843,6 +1880,7 @@ async function loadEvents({jump = false, turn = null} = {}) {
   async function read(body) {
     const request = body ? {controller, method: "POST", body} : {controller};
     const data = await api(cameraPath(camera) + "/events", request);
+    data.events = eventRows(data);
     // Keep the same track under the pointer or held key. After release,
     // match the newly sought clip against the refreshed list. Navigation
     // and sign-out must still be able to discard this response immediately.
@@ -1889,7 +1927,7 @@ async function loadEvents({jump = false, turn = null} = {}) {
       }
     }
     setPage(page, data);
-    const rows = eventRows(data);
+    const rows = data.events;
     displayEvents(rows, at === null ? null : nearestClip(rows, at), refresh, jump ? "jump" : turn);
   } catch (error) {
     if (controller !== eventRequest) return;
@@ -2581,20 +2619,33 @@ $("editor").onsubmit = async event => {
     notice("Motion zones saved");
   } catch (error) {
     if (editor !== draft) return;
+    let status = error.message;
+    if (status === "409") {
+      // The checked writer can report a busy lock or a concurrent save.
+      // Inspect the version without loading over the operator's draft.
+      try {
+        const {etag} = await api(cameraPath(focusTile.camera.id) + "/zones", {tagged: true});
+        if (!etag) status = "unknown";
+        else if (etag !== draft.etag) status = "412";
+      } catch (check) {
+        status = check.message === "423" ? "423" : "unknown";
+      }
+      if (editor !== draft) return;
+    }
     draft.saving = false;
     const message = $("editor-message");
-    if (error.message === "423") {
+    if (status === "423") {
       scheduledZones(draft);
-    } else if (["412", "428"].includes(error.message)) {
+    } else if (["412", "428"].includes(status)) {
       draft.ready = false;
       draft.stale = true;
       message.textContent = "Zones changed elsewhere. Reload to discard this draft and see the latest settings.";
-    } else if (["400", "422"].includes(error.message)) {
+    } else if (["400", "422"].includes(status)) {
       message.textContent = "Check the zones. Leave part of the frame active.";
-    } else if (error.message === "413") {
+    } else if (status === "413") {
       message.textContent = "Too many zones. Remove some and try again.";
-    } else if (error.message === "409") {
-      message.textContent = "Couldn’t update the current settings. Try saving again.";
+    } else if (status === "409") {
+      message.textContent = "Zone settings are busy. Try saving again.";
     } else {
       message.textContent = "Couldn’t confirm the save. Reopen the editor to check.";
     }
