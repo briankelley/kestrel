@@ -839,9 +839,16 @@ impl Review {
         }
         // Changing cameras can clear both filters. Reflect the request
         // even if the scan later times out and only Retry remains.
-        for (combo, value) in [(&self.days, &filters.day), (&self.kind, &filters.kind)] {
+        for (combo, value, day) in [
+            (&self.days, &filters.day, true),
+            (&self.kind, &filters.kind, false),
+        ] {
             if let Some(id) = value {
-                combo.set_active_id(Some(id));
+                if !combo.set_active_id(Some(id)) {
+                    let display = if day { date_label(id) } else { title(id) };
+                    combo.append(Some(id), &display);
+                    combo.set_active_id(Some(id));
+                }
             } else {
                 combo.set_active(Some(0));
             }
@@ -2274,6 +2281,18 @@ mod tests {
         assert!(review.player.borrow().clips.is_empty());
         assert!(review.list.selected_row().is_none());
         assert!(review.name.text().contains("expired"));
+        // Inspect immediately, before any worker result can reach GTK.
+        let mut filters = review.filters();
+        filters.day = Some("2025-10-01".into());
+        filters.kind = Some("person".into());
+        review.scan(filters, false);
+        assert_eq!(review.days.active_id().as_deref(), Some("2025-10-01"));
+        assert_eq!(review.kind.active_id().as_deref(), Some("person"));
+        let mut filters = review.filters();
+        filters.day = None;
+        filters.kind = None;
+        review.scan(filters, false);
+        assert!(review.days.active_id().is_none() && review.kind.active_id().is_none());
         review.leave();
         assert!(review.event_bar.current().is_none());
         Ok(())

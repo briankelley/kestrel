@@ -245,6 +245,8 @@ fn main() -> anyhow::Result<()> {
     pages.add_named(&wall.view, "live");
     let review = review::Review::new(cfg.clone(), archive, false);
     let library = review::Review::new(cfg.clone(), None, true);
+    review.bind_fullscreen(&full);
+    library.bind_fullscreen(&full);
     {
         let events = review.clone();
         let recordings = library.clone();
