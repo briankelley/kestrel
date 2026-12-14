@@ -62,11 +62,17 @@ impl Rules {
         // If the clock is temporarily unavailable, keep the last local
         // minute. Use the day rule until the first successful clock read.
         let minute = minute.or(self.minute);
-        let mut clock_only = minute != self.minute;
+        let before = self.minute;
+        let mut clock_only = minute != before;
         self.minute = minute;
         match zones::load_profile(path) {
             Ok(profile) => {
-                clock_only &= profile == self.profile;
+                // A simultaneous edit elsewhere in the schedule must not
+                // interrupt a qualifying pair across this boundary.
+                clock_only &= before.zip(minute).is_some_and(|(from, to)| {
+                    self.profile.at(from) == profile.at(from)
+                        && self.profile.at(to) == profile.at(to)
+                });
                 self.profile = profile;
                 self.invalid = false;
             }
@@ -765,6 +771,31 @@ mod tests {
                 assert!(motion.sample().unwrap().score(rules.active()).triggered);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_morning_cutoff_does_not_break_the_evening_transition() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let motion = synthetic();
+        rules.reload(&path, "fixture", Some(1079), Some(&motion));
+        let dark = [0; PIXELS];
+        let mut pulse = dark;
+        pulse[..35].fill(255);
+        pulse[zones::WIDTH / 2] = 255;
+        let observe = |frame: &[u8], at| motion.detector.lock().unwrap().observe(frame, secs(at));
+        observe(&dark, 0.);
+        observe(&pulse, 1.);
+        let mut changed = profile.clone();
+        changed.night.as_mut().unwrap().end += 10;
+        assert_eq!(
+            zones::save_profile_checked(&path, &profile, &changed)?,
+            zones::SaveOutcome::Saved
+        );
+        rules.reload(&path, "fixture", Some(1080), Some(&motion));
+        observe(&dark, 2.);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
         Ok(())
     }
 

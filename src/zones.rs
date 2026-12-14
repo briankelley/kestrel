@@ -341,6 +341,18 @@ fn save_with_sync(
     mut sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
     settings.validate()?;
+    if settings.night.is_some() {
+        // Clearing the night checkbox must leave a writable legacy rule.
+        let standalone = Document {
+            format: FORMAT.to_owned(),
+            settings: settings.day.clone(),
+            night: None,
+        };
+        ensure!(
+            toml::to_string(&standalone)?.len() as u64 <= MAX_BYTES,
+            "Reduce the day rule to fit a single motion profile"
+        );
+    }
     let text = toml::to_string(&Document {
         format: settings.format().to_owned(),
         settings: settings.day.clone(),
@@ -478,6 +490,17 @@ mod tests {
             SaveOutcome::Saved
         );
         assert_eq!(fs::read_to_string(&path)?, single);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scheduled_day_rule_must_still_fit_on_its_own() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let mut both = pair();
+        both.day.zones = vec![strip(0., 0.5, false); 1200];
+        assert!(save_profile_checked(&path, &Profile::default(), &both).is_err());
+        assert!(!path.exists());
         Ok(())
     }
 
