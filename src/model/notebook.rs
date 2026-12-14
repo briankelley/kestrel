@@ -2,7 +2,7 @@
 use super::{stream_identity, Archive, ArchiveIdentity, Camera, Clip, ClipScan};
 use anyhow::{ensure, Result};
 use rusqlite::OptionalExtension;
-use std::{fs::File, ops::Range};
+use std::{fs::File, ops::Range, os::unix::fs::MetadataExt};
 
 /// Even a byte-for-byte copy of the catalog is a different source.
 /// Older stores have no recorder generation but still bind both files.
@@ -112,6 +112,19 @@ impl Archive {
         } else {
             None
         };
+        // A renamed SQLite handle can still read the old generation and
+        // recordings. Recheck both names at the configured location after
+        // reading generation, including a profile directory link retarget.
+        let directory = self.configured_root.metadata()?;
+        ensure!(
+            (directory.dev(), directory.ino()) == self.identity.directory,
+            super::LookupFailure::ArchiveChanged
+        );
+        let catalog = self.configured_root.join("index.db").symlink_metadata()?;
+        ensure!(
+            (catalog.dev(), catalog.ino()) == self.identity.catalog,
+            super::LookupFailure::ArchiveChanged
+        );
         Ok(BookmarkSource {
             archive: self.identity,
             generation,
@@ -208,6 +221,7 @@ impl Archive {
                 ensure!(active(), "Bookmark lookup canceled");
                 match file {
                     Ok(file) => select(clip, file),
+                    Err(error) if error.is::<rusqlite::Error>() => Err(error),
                     Err(_) => Ok(None),
                 }
             },

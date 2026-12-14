@@ -91,6 +91,20 @@ impl Reader {
         read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
         done: impl FnOnce(Result<Option<T>, glib::FutureWithTimeoutError>) + 'static,
     ) {
+        self.request_bound(index, cfg, timeout, None, read, done);
+    }
+
+    /// Only a proven identity mismatch uses the supplied stale result.
+    /// A timeout or failed disk read can succeed on retry.
+    pub fn request_bound<T: Send + 'static>(
+        &self,
+        index: &Index,
+        cfg: &crate::model::Config,
+        timeout: std::time::Duration,
+        stale: Option<T>,
+        read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        done: impl FnOnce(Result<Option<T>, glib::FutureWithTimeoutError>) + 'static,
+    ) {
         self.cancel();
         let identity = index.identity;
         let mut cfg = cfg.clone();
@@ -115,23 +129,30 @@ impl Reader {
                         if !active() {
                             return;
                         }
-                        let Ok(mut db) = identity.reopen_desktop(&cfg) else {
-                            return;
+                        let value = identity.reopen_desktop(&cfg).and_then(|mut db| {
+                            anyhow::ensure!(active(), "Read canceled");
+                            db.desktop_read(
+                                move || {
+                                    pending.strong_count() == 0
+                                        || std::time::Instant::now() >= deadline
+                                },
+                                |db| read(db, &active),
+                            )
+                        });
+                        let value = match value {
+                            Ok(value) => Some(value),
+                            Err(error)
+                                if error.downcast_ref()
+                                    == Some(&crate::model::LookupFailure::ArchiveChanged) =>
+                            {
+                                stale
+                            }
+                            Err(_) => None,
                         };
-                        if !active() {
-                            return;
-                        }
-                        let value = db.desktop_read(
-                            move || {
-                                pending.strong_count() == 0 || std::time::Instant::now() >= deadline
-                            },
-                            |db| read(db, &active),
-                        );
-                        drop(db);
                         drop(slot);
                         // GTK may not poll until both the reply and timer
                         // are ready. Stamp completion on the worker.
-                        let _ = reply.send((std::time::Instant::now(), value.ok()));
+                        let _ = reply.send((std::time::Instant::now(), value));
                     })
                     .ok()?;
                 let value = result.await.ok();

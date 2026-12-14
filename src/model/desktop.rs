@@ -280,7 +280,15 @@ impl Archive {
         // Only reaching the row budget permits this fallback. I/O errors,
         // cancellation and changes since discovery must still abort.
         if let Some(target) = wanted.filter(|_| rows.get() > MAX_ROWS) {
-            self.open_clip_active(target, active)?;
+            if let Err(error) = self.open_clip_active(target, &active) {
+                ensure!(active(), "Time search canceled");
+                // The file can disappear before its publication is checked.
+                // Keep permission, I/O and SQLite errors distinct.
+                if error.downcast_ref() == Some(&nix::errno::Errno::ENOENT) {
+                    return Err(super::LookupFailure::ClipGone.into());
+                }
+                return Err(error);
+            }
             return Ok(vec![target.clone()]);
         }
         scan?;
