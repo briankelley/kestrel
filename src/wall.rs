@@ -211,7 +211,7 @@ impl Wall {
             zone_paths: cfg
                 .camera
                 .iter()
-                .map(|cam| kestrel_wall::zones::camera_path(&config_path, cam))
+                .map(|cam| kestrel_wall::zones::camera_path_resolved(&config_path, cam))
                 .collect(),
             activity: kestrel_wall::activity::Address::new(&config_path, &cfg).ok(),
             previous: Cell::new(None),

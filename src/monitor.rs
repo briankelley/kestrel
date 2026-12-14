@@ -307,7 +307,7 @@ impl Monitor {
             class(&history, "history-link");
             line.add(&history);
             list.add(&line);
-            let file = zones::camera_path(path, cam);
+            let file = zones::camera_path_resolved(path, cam);
             let key = file
                 .file_stem()
                 .unwrap_or_default()

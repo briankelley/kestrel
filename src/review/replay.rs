@@ -204,7 +204,7 @@ impl Replay {
                 // Practice sessions never load real settings. Imported
                 // footage may show an entirely different camera.
                 let draft = config.filter(|p| matched && Config::resolve(p).ok().as_ref()==Some(p))
-                    .map(|p| Draft::load(zones::camera_path(&p, &cam)));
+                    .map(|p| Draft::load(zones::camera_path_resolved(&p, &cam)));
                 Ok((frames, cam.name, draft))
             })
         }, move |result| {
