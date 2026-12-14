@@ -264,6 +264,20 @@ impl State {
         }
     }
 
+    fn cutoff_status(awaiting_writer: bool, drain_until: Option<Instant>) -> Result<Self> {
+        // A cutoff can never be a clean drain. Allow an already selected
+        // clip to retry, without extending the camera's own drain deadline.
+        ensure!(
+            awaiting_writer,
+            "Cannot reserve motion buffer space on tmpfs"
+        );
+        Ok(Self::drain_status(
+            false,
+            true,
+            drain_until.is_some_and(|until| Instant::now() >= until),
+        ))
+    }
+
     fn lost_finalization(self, shutting_down: bool) -> bool {
         match self {
             Self::TimedOut { unfinished } => unfinished || shutting_down,
@@ -339,7 +353,7 @@ impl Capture {
             .as_nanos();
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
         let motion = if let Some(sink) = pipe.by_name("detector") {
-            let stem = format!("{}-{stamp}", cam.id);
+            let stem = events::motion_stem(cam, stamp);
             Some(motion::Motion::attach(&sink, &writer, stem, settings)?)
         } else {
             let prefix = directory.to_str().context("Store path must use UTF-8")?;
@@ -577,11 +591,7 @@ impl Capture {
                 // A partially written MP4 must never enter the publication
                 // queue. Give already selected complete clips a final drain.
                 m.flush(output.motion()?, cam, true)?;
-                ensure!(
-                    m.awaiting_writer(),
-                    "Cannot reserve motion buffer space on tmpfs"
-                );
-                return Ok(State::Running);
+                return State::cutoff_status(m.awaiting_writer(), self.drain_until);
             }
             m.flush(
                 output.motion()?,
@@ -1058,6 +1068,22 @@ mod tests {
         write_only.set_len(8)?;
         assert!(mp4::duration(&write_only).is_err());
         assert_eq!(mp4::duration(&fs::File::open(&path)?)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn motion_cutoff_retries_cannot_extend_the_camera_drain() -> Result<()> {
+        let now = Instant::now();
+        assert_eq!(State::cutoff_status(true, None)?, State::Running);
+        assert_eq!(
+            State::cutoff_status(true, Some(now + DRAIN_TIMEOUT))?,
+            State::Running
+        );
+        assert_eq!(
+            State::cutoff_status(true, Some(now))?,
+            State::TimedOut { unfinished: true }
+        );
+        assert!(State::cutoff_status(false, Some(now)).is_err());
         Ok(())
     }
 

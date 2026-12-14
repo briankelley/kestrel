@@ -172,6 +172,12 @@ fn copy_source(
     attempt().context("Motion copy failed after three attempts")
 }
 
+// Use the same bounded filesystem label as continuous capture. Camera
+// identity and stream binding always use the original, full ID.
+pub(super) fn motion_stem(camera: &Camera, stamp: u128) -> String {
+    format!("{}-{stamp}", super::continuous::file_id(&camera.id))
+}
+
 /// The source may already be unlinked when the writer handles it.
 /// Only use the fragment path to construct the final filename.
 /// Return the bytes actually indexed, and only after the commit succeeds.
@@ -815,6 +821,30 @@ mod tests {
             end: f64::from(i + 1),
             triggers: Some(TriggerWindow::fixture()),
         })
+    }
+
+    #[test]
+    fn long_ids_keep_their_full_motion_binding_without_exceeding_name_max() -> Result<()> {
+        let (temp, mut cfg, store, db) = setup()?;
+        let camera = &mut cfg.camera[0];
+        camera.id = "x".repeat(215);
+        let stem = motion_stem(camera, u128::MAX);
+        let name = format!("{stem}-{}.part", u32::MAX);
+        assert!("motion-".len() + name.len() <= 255);
+        let mut segment = source(temp.path(), 0)?;
+        let path = temp.path().join(name);
+        fs::rename(&segment.path, &path)?;
+        segment.path = path;
+        save(&db, &store, camera, &segment)?;
+        let (id, source, path): (String, String, String) = db.query_one(
+            "SELECT camera,source,path FROM recordings JOIN motion_origins USING(path)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(id, camera.id);
+        assert_eq!(source, stream_identity(camera));
+        assert_eq!(fs::read(path)?, b"motion");
+        Ok(())
     }
 
     #[test]
