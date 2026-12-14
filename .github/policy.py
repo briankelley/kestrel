@@ -93,7 +93,8 @@ def inspect(event, repo, trusted_sha, api):
     post("pending")
     try:
         # A shared head or matching login never grants signing authority.
-        files = gate["comparison_files"](pr, api(f"{root}/compare/{base}...{head}"))
+        diff = gate["fetch_comparison"](f"{root}/compare/{base}...{head}", api)
+        files = gate["comparison_files"](pr, diff)
         authorization = None if gate["ordinary_paths"](files) else authorization_id(pr)
         # A queued run can be old. Check the live refs and the exact owner
         # decision again immediately before publishing for this commit.
