@@ -288,6 +288,10 @@ fn main() -> Result<()> {
     };
     let path = options.path;
     let cfg = Config::load(&path)?;
+    ensure!(
+        !cfg.motion_only && cfg.store_uuid.is_none() && cfg.store_identity.is_none(),
+        "Motion capture and volume-bound stores require the updated recorder"
+    );
     cfg.check_transport()?;
     let limit_gib: u64 = std::env::var("KESTREL_LIMIT_GIB")
         .unwrap_or_else(|_| "30".into())
