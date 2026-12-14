@@ -157,18 +157,22 @@ mod tests {
             )?;
         }
         let archive = Archive::footage(&cfg, true)?;
-        let calls = std::cell::Cell::new(0);
-        let frames = archive.preview_frames(cam, &archive.events[0], || {
-            calls.set(calls.get() + 1);
-            // One initial poll, three row polls, one after the scan, then
-            // one before each verified open. Retire both selected paths
-            // once the first descriptor has already been acquired.
-            if calls.get() == 7 {
-                fs::remove_file(dir.path().join("first.mp4")).unwrap();
-                fs::remove_file(dir.path().join("second.mp4")).unwrap();
-            }
-            true
-        })?;
+        let mut frames = Vec::new();
+        archive.try_preview(
+            cam,
+            &archive.events[0],
+            || true,
+            |frame| {
+                // Retire both ranked paths as soon as the first descriptor
+                // reaches the decoder, independent of cancellation polls.
+                if frames.is_empty() {
+                    fs::remove_file(dir.path().join("first.mp4")).unwrap();
+                    fs::remove_file(dir.path().join("second.mp4")).unwrap();
+                }
+                frames.push(frame);
+                None::<()>
+            },
+        )?;
         let names = frames
             .into_iter()
             .map(|(file, _)| io::read_to_string(file))
