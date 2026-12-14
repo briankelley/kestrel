@@ -45,7 +45,36 @@ static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_ne
 // Looping sample tiles can occupy the entire wall for the session. Keep
 // the review player's slots free, including during asynchronous teardown.
 static SAMPLE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(36);
-type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
+pub(crate) type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
+
+/// A parked decoder can be incompatible with the next file. Its permit
+/// remains held until asynchronous teardown finishes. Keep the common path
+/// immediate and let GTK continue processing input during a bounded wait.
+pub(crate) fn playback_slot(
+    ready: impl FnOnce(Option<PlaybackSlot>) + 'static,
+) -> Option<glib::JoinHandle<()>> {
+    request_slot(&PLAYBACK_SLOTS, Duration::from_secs(2), ready)
+}
+
+fn request_slot(
+    pool: &'static tokio::sync::Semaphore,
+    timeout: Duration,
+    ready: impl FnOnce(Option<PlaybackSlot>) + 'static,
+) -> Option<glib::JoinHandle<()>> {
+    if let Ok(slot) = pool.try_acquire() {
+        ready(Some(slot));
+        return None;
+    }
+    Some(
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let slot = glib::future_with_timeout(timeout, pool.acquire())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            ready(slot);
+        }),
+    )
+}
 
 pub struct Feed {
     pub pipeline: gst::Pipeline,
@@ -325,11 +354,14 @@ impl Feed {
         Self::new(config, cam, None, zoom, true)
     }
 
-    pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
-        let slot = PLAYBACK_SLOTS
-            .try_acquire()
-            .context("Playback decoders busy")?;
-        let feed = Self::file_feed(config, cam, file, zoom, slot)?;
+    pub fn recording(
+        config: &Config,
+        cam: &Camera,
+        input: File,
+        zoom: Zoom,
+        slot: PlaybackSlot,
+    ) -> Result<Self> {
+        let feed = Self::file_feed(config, cam, input, zoom, slot)?;
         // Keep a single sample for the review player only. A paused sink may
         // be showing a preroll frame ahead of the pipeline's clock.
         feed.sink.set_property("enable-last-sample", true);
@@ -770,6 +802,45 @@ impl Drop for Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_pressure_allows_async_replacement_cancellation_and_timeout() -> Result<()> {
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let old = POOL.try_acquire()?;
+            let wait = Duration::from_secs(2);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let superseded = request_slot(&POOL, wait, move |_| {
+                let _ = send.send(());
+            })
+            .unwrap();
+            let (send, next) = tokio::sync::oneshot::channel();
+            let _replacement = request_slot(&POOL, wait, move |slot| {
+                let _ = send.send(slot);
+            })
+            .unwrap();
+            ctx.spawn_local(async move {
+                glib::timeout_future(Duration::from_millis(10)).await;
+                superseded.abort();
+                drop(old);
+            });
+            let replacement = ctx.block_on(next)?.context("decoder not replaced")?;
+            assert!(ctx.block_on(receive).is_err());
+            assert_eq!(POOL.available_permits(), 0);
+
+            let (send, timeout) = tokio::sync::oneshot::channel();
+            let _pending = request_slot(&POOL, Duration::from_millis(10), move |slot| {
+                let _ = send.send(slot);
+            })
+            .unwrap();
+            assert!(ctx.block_on(timeout)?.is_none());
+            drop(replacement);
+            assert!(request_slot(&POOL, wait, |slot| assert!(slot.is_some())).is_none());
+            assert_eq!(POOL.available_permits(), 1);
+            Ok(())
+        })?
+    }
 
     #[test]
     fn blocked_playback_teardown_keeps_its_file_and_does_not_block_the_caller() -> Result<()> {

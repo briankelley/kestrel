@@ -74,6 +74,12 @@ impl Reader {
         }
     }
 
+    /// Decoder allocation continues a completed read. Refresh, a new seek
+    /// or leaving Review must also cancel this last stage of the request.
+    pub fn await_decoder(&self, wait: glib::JoinHandle<()>) {
+        self.pending.replace(Some(wait));
+    }
+
     /// Only the latest selection or seek may update playback. Closing its
     /// reply also lets the worker skip obsolete jobs queued behind slow I/O.
     pub fn request<T: Send + 'static>(
@@ -367,6 +373,36 @@ mod tests {
         let index = Index::new(archive);
         assert!(!index.same_archive(&Index::new(Archive::open(&cfg)?)));
         Ok(())
+    }
+
+    #[test]
+    fn refresh_supersedes_the_decoder_wait_before_it_can_cancel_the_new_read() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let index = Index::new(Archive::open(&cfg)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Rc::new(Reader::default());
+            let previous = Rc::downgrade(&reader);
+            let (timeout, stale) = oneshot::channel();
+            // The old timeout is runnable on GTK's next dispatch. As in
+            // Review::blank, it would cancel the new reader if left armed.
+            reader.await_decoder(ctx.spawn_local(async move {
+                previous.upgrade().unwrap().cancel();
+                let _ = timeout.send(());
+            }));
+            let (send, refresh) = oneshot::channel();
+            reader.request(
+                &index,
+                |_| Ok(42),
+                move |result| {
+                    let _ = send.send(result);
+                },
+            );
+            assert_eq!(ctx.block_on(refresh)?, Some(42));
+            assert!(ctx.block_on(stale).is_err());
+            Ok(())
+        })?
     }
 
     #[test]
