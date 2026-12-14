@@ -108,9 +108,9 @@ pub(super) fn compile(
                 unavailable: None,
             })
         }
-        Err(reason) if reason == DECODE || reason == UNAVAILABLE => {
-            // Preserve the verified originals and offline player if an old
-            // codec, missing plugin or sub-frame range prevents a full reel.
+        Err(reason @ (DECODE | UNAVAILABLE | SPACE)) => {
+            // Only the optional movie failed. Discard its partial file.
+            // Reports and publication still check free space independently.
             let (_, dev, ino) = stage.created.get(index).ok_or(WRITE)?;
             let stat =
                 fstatat(&stage.dir, FILE, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| WRITE)?;
@@ -121,7 +121,11 @@ pub(super) fn compile(
             stage.created.pop();
             Ok(Presentation {
                 video: None,
-                unavailable: Some(reason),
+                unavailable: Some(if reason == SPACE {
+                    "Not enough free space for the optional review video."
+                } else {
+                    reason
+                }),
             })
         }
         Err(error) => Err(error),
