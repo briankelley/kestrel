@@ -494,16 +494,6 @@ pub fn save_profile_checked(
     save_with_sync(path, original, settings, File::sync_all)
 }
 
-// Closing a descriptor alone leaves its lock active if a concurrently
-// spawned process has inherited a copy and has not reached exec yet.
-struct SaveLock<'a>(&'a File);
-
-impl Drop for SaveLock<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 fn save_with_sync(
     path: &Path,
     original: &Profile,
@@ -527,7 +517,7 @@ fn save_with_sync(
         Err(fs::TryLockError::WouldBlock) => return Ok(SaveOutcome::Conflict),
         Err(e) => return Err(e).context("Cannot lock motion settings"),
     }
-    let _lock = SaveLock(&dir);
+    let dir = crate::LockedDirectory(dir);
     let target = pinned(&dir, path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
     tmp.write_all(text.as_bytes())?;

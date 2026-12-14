@@ -1,6 +1,6 @@
 //! Local web accounts are separate from camera credentials. Management
 //! callers receive only the grants and a revision, never the stored key proof.
-use crate::model::Config;
+use crate::{model::Config, LockedDirectory};
 use anyhow::{ensure, Context, Result};
 use nix::{fcntl::OFlag, unistd::Uid};
 use serde::{Deserialize, Serialize};
@@ -266,7 +266,7 @@ pub fn prepare_sidecar(dir: &Path) -> Result<File> {
 
 // In particular a writer can already have staged a private key. Give it a
 // chance to roll back instead of holding the desktop open indefinitely.
-fn acquire(dir: &Path, file: &File, shared: bool) -> Result<()> {
+fn acquire(dir: &Path, file: File, shared: bool) -> Result<LockedDirectory> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let attempt = if shared {
@@ -275,7 +275,11 @@ fn acquire(dir: &Path, file: &File, shared: bool) -> Result<()> {
             file.try_lock()
         };
         match attempt {
-            Ok(()) => return verify_directory(dir, file),
+            Ok(()) => {
+                let locked = LockedDirectory(file);
+                verify_directory(dir, &locked)?;
+                return Ok(locked);
+            }
             Err(TryLockError::WouldBlock) => (),
             Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => (),
             Err(TryLockError::Error(e)) => return Err(e.into()),
@@ -288,10 +292,9 @@ fn acquire(dir: &Path, file: &File, shared: bool) -> Result<()> {
     }
 }
 
-fn lock_directory(dir: &Path) -> Result<File> {
+fn lock_directory(dir: &Path) -> Result<LockedDirectory> {
     let file = open_directory(dir)?.context("Missing web access directory")?;
-    acquire(dir, &file, false)?;
-    Ok(file)
+    acquire(dir, file, false)
 }
 
 fn verify_directory(dir: &Path, file: &File) -> Result<()> {
@@ -378,7 +381,7 @@ fn stage_profile(profiles: &File, body: &str) -> Result<tempfile::NamedTempFile>
     Ok(profile)
 }
 
-fn lock_current(dir: &Path, profiles: &File) -> Result<File> {
+fn lock_current(dir: &Path, profiles: &File) -> Result<LockedDirectory> {
     let locked = lock_directory(dir)?;
     let original = profiles.metadata()?;
     let current = locked.metadata()?;
@@ -667,7 +670,7 @@ pub fn credentials(cfg: &Config, dir: &Path) -> Result<Vec<(Account, KeyDigest)>
     let Some(profiles) = open_directory(dir)? else {
         return Ok(Vec::new());
     };
-    acquire(dir, &profiles, true)?;
+    let profiles = acquire(dir, profiles, true)?;
     let mut accounts = Vec::new();
     for (profile, revision) in read_profiles(&profiles)? {
         let valid = profile.binding_sha256.as_ref().is_some_and(|binding| {
@@ -853,6 +856,19 @@ camera = [
     }
 
     #[test]
+    fn inherited_directory_handles_do_not_extend_a_finished_edit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, dir) = issue_test_account(root.path())?;
+        let next = open_directory(&dir)?.unwrap();
+        let current = lock_directory(&dir)?;
+        let _inherited = current.try_clone()?;
+        assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(current);
+        next.try_lock()?;
+        Ok(())
+    }
+
+    #[test]
     fn lock_timeout_rolls_back_new_keys_and_leaves_grants_usable() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, dir) = issue_test_account(root.path())?;
@@ -891,7 +907,7 @@ camera = [
             Ok(Change::Durable)
         });
         assert!(result.is_err() && !key.exists());
-        assert!(acquire(&dir, &folder, true).is_err());
+        assert!(acquire(&dir, folder, true).is_err());
         assert!(list(&cfg, &dir)?.is_empty());
         assert_eq!(list(&cfg, &retired)?.len(), 1);
         Ok(())
