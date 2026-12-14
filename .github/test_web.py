@@ -358,8 +358,11 @@ class WebInteractions(unittest.TestCase):
         page.route("**/api/logout", lambda r: r.fulfill(status=401))
         page.evaluate("""() => {
             window.signals = [];
-            window.observer = new BroadcastChannel("kestrel-session");
-            observer.onmessage = e => signals.push(e.data);
+            const send = BroadcastChannel.prototype.postMessage;
+            BroadcastChannel.prototype.postMessage = function(message) {
+                if (this.name === "kestrel-session") signals.push(message);
+                return send.call(this, message);
+            };
         }""")
         page.click("#logout")
         page.click("#dismiss-logout")
@@ -368,6 +371,7 @@ class WebInteractions(unittest.TestCase):
         self.assertFalse(page.is_visible("#app"))
         for key in ("kestrel-tab-proof", "kestrel-logout-pending"):
             self.assertIsNone(page.evaluate("k => sessionStorage.getItem(k)", key))
+        self.assertTrue(page.evaluate("signals.some(s => s.startsWith('lock:'))"))
         self.assertFalse(page.evaluate("signals.some(s => s.startsWith('retired:'))"))
         page.reload()
         page.wait_for_selector("#account:enabled")
@@ -1497,6 +1501,28 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#recent-events")
         self.assertFalse(page.is_visible("#event-range"))
 
+    def test_refresh_keeps_fresh_cursors_when_the_followup_search_fails(self):
+        page = self.page
+        starts, searches = self.busy_camera()
+        calls = []
+
+        def unavailable(route):
+            if "at" in (route.request.post_data_json or {}):
+                calls.append(route.request.post_data_json)
+                return route.fulfill(status=503)
+            route.fallback()
+
+        page.route("**/0/events", unavailable)
+        starts[:0] = [starts[0] + 30 * i for i in range(51, 0, -1)]
+        page.click("#refresh")
+        page.wait_for_selector("#refresh:enabled")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(page.locator(".event").first.get_attribute("data-start"), str(starts[0]))
+        self.assertIn("refresh", page.inner_text("#event-note").lower())
+        page.click("#older-events")
+        page.wait_for_selector("#refresh:enabled")
+        self.assertEqual(searches[-1], {"older": dict(start=starts[49] + .125, id=None)})
+
     def test_pending_or_empty_page_preserves_recording_and_cannot_cross_sessions(self):
         page = self.page
         starts, searches = self.busy_camera()
@@ -1607,6 +1633,22 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(requested[1], {"older": dict(start=requested[0]["at"], id=None)})
         self.assertFalse(page.is_visible("#event-range"))
         self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/0/clips/test")
+
+    def test_jump_accepts_the_last_utc_second_in_positive_offsets(self):
+        page = self.page
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Emulation.setTimezoneOverride", {"timezoneId": "Pacific/Kiritimati"})
+        page.reload()
+        page.click("#events-tab")
+        page.click("#jump")
+        page.fill("#jump-date", "10000-01-01")
+        page.fill("#jump-time", "14:00:00")
+        page.click("#jump-go")
+        self.assertIn("UTC", page.inner_text("#jump-zone"))
+        page.fill("#jump-time", "13:59:59")
+        with page.expect_request("**/0/events") as request:
+            page.click("#jump-go")
+        self.assertEqual(request.value.post_data_json, {"at": 253402300799})
 
     def test_jump_uses_local_clock_and_keeps_the_instant_across_cameras(self):
         page = self.page
@@ -2278,7 +2320,9 @@ class WebInteractions(unittest.TestCase):
                 self.assertEqual(route.request.headers["if-match"], '"original"')
                 self.assertEqual(route.request.post_data_json["sensitivity"], 51)
                 return route.fulfill(status=409)
-            route.fulfill(headers={"ETag": version}, json=dict(zones=[], sensitivity=13))
+            settings = (dict(zones=self.zones, sensitivity=50) if version == '"original"'
+                        else dict(zones=[], sensitivity=13))
+            route.fulfill(headers={"ETag": version}, json=settings)
 
         page.route("**/0/zones", conflict)
         page.click("#save")
@@ -2302,12 +2346,12 @@ class WebInteractions(unittest.TestCase):
         page.route("**/0/zones", pending.append)
         for reply in [dict(json={"durable": False}),
                       dict(headers={"ETag": '"new"'}, json=dict(zones=[], sensitivity=52)),
-                      dict(json={"durable": True})]:
+                      dict(status=204)]:
             with page.expect_request("**/0/zones") as request:
                 page.click("#save")
             if "headers" in reply:
                 self.assertEqual(request.value.method, "GET")
-            elif reply["json"]["durable"]:
+            elif reply.get("status") == 204:
                 self.assertEqual(request.value.headers["if-match"], '"new"')
             pending.pop().fulfill(**reply)
         page.wait_for_selector("#editor", state="hidden")
@@ -2349,7 +2393,7 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#save:enabled:text('Save zones')")
         final = submit("PUT")
         self.assertEqual(final.request.headers["if-match"], '"after-loss"')
-        final.fulfill(json=dict(durable=True))
+        final.fulfill(status=204)
         page.wait_for_selector("#editor", state="hidden")
 
     def test_zone_conflict_keeps_the_draft_until_a_versioned_reload_succeeds(self):
@@ -2383,7 +2427,7 @@ class WebInteractions(unittest.TestCase):
             page.click("#save")
         self.assertEqual(saved.value.headers["if-match"], '"updated"')
         self.assertEqual(saved.value.post_data_json, dict(zones=[], sensitivity=12))
-        pending.pop().fulfill(json={"durable": True})
+        pending.pop().fulfill(status=204)
         page.wait_for_selector("#editor", state="hidden")
 
     def test_edit_live_zone_preview_undo_keyboard_and_conflict(self):
@@ -2452,6 +2496,30 @@ class WebInteractions(unittest.TestCase):
         page.click("#save")
         page.wait_for_selector("#zone-edit:enabled")
         self.assertEqual(len(self.saved_zones), 1)
+
+    def test_escape_keeps_the_selected_zone_draft_when_detail_disappears(self):
+        page = self.open_zone_editor()
+        page.click("#zone-edit")
+        page.keyboard.press("ArrowRight")
+        self.assertEqual(page.inner_text("#zone-number"), "1/1")
+        page.route("**/0/preview.jpg", lambda r: r.fulfill(status=204))
+        page.wait_for_selector(".tile:visible:not(.ready)")
+        page.focus(".tile:visible")
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("Delete")
+        page.keyboard.press("Control+z")
+        self.assertTrue(page.is_disabled("#save"))
+        page.keyboard.press("Escape")
+        self.assertTrue(page.is_visible("#editor"))
+        self.assertEqual(page.inner_text("#zone-number"), "")
+        with page.expect_request("**/zone-test") as probe:
+            page.unroute("**/0/preview.jpg")
+        zone, = probe.value.post_data_json["zones"]
+        self.assertAlmostEqual(zone["x"], .125 + 1 / 160)
+        self.assertTrue(page.is_enabled("#save"))
+        page.keyboard.press("Escape")
+        self.assertFalse(page.is_visible("#editor"))
+        self.assertFalse(self.saved_zones)
 
     def test_missing_preview_discards_delayed_motion_result_until_recovery(self):
         self.zones = []

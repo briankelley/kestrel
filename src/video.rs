@@ -84,9 +84,9 @@ pub struct PlaybackFile {
 }
 
 impl PlaybackFile {
-    pub fn inspect(file: File) -> Result<Self> {
-        let codec = kestrel_wall::mp4::video_codec(&file)?;
-        Ok(Self { file, codec })
+    pub fn inspect(file: File) -> Self {
+        let codec = kestrel_wall::mp4::playback_codec(&file);
+        Self { file, codec }
     }
 
     pub fn file(&self) -> &File {
@@ -1004,9 +1004,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_codec_probe_must_not_reuse_a_parked_decoder() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let input = tempfile::NamedTempFile::new()?;
+        input.as_file().set_len(16)?;
+        let pinned = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_PATH)
+            .open(input.path())?;
+        assert!(kestrel_wall::mp4::video_codec(&pinned).is_err());
+        let fallback = PlaybackFile::inspect(pinned);
+        assert!(!fallback.compatible(None));
+        assert!(!fallback.compatible(Some("h264")));
+        assert!(!fallback.compatible(Some("h265")));
+        Ok(())
+    }
+
+    #[test]
     fn parked_playback_requires_a_matching_verified_stream_format() -> Result<()> {
         gst::init()?;
-        let unknown = PlaybackFile::inspect(tempfile::tempfile()?)?;
+        let unknown = PlaybackFile::inspect(tempfile::tempfile()?);
         assert!(!unknown.compatible(None));
         assert!(!unknown.compatible(Some("h264")));
         for (codec, other, encoder) in [
@@ -1032,7 +1049,7 @@ mod tests {
             );
             pipeline.set_state(gst::State::Null)?;
             assert!(end.is_some_and(|e| e.type_() == gst::MessageType::Eos));
-            let input = PlaybackFile::inspect(file)?;
+            let input = PlaybackFile::inspect(file);
             assert!(input.compatible(Some(codec)));
             assert!(!input.compatible(Some(other)));
             assert!(!input.compatible(None));
@@ -1346,7 +1363,7 @@ mod tests {
         let done = eos(&create);
         create.set_state(gst::State::Null)?;
         done?;
-        let input = PlaybackFile::inspect(file)?;
+        let input = PlaybackFile::inspect(file);
         let mut feed = Feed::sample(&cfg, &cam, input.try_clone()?, Zoom::default())?;
         assert_eq!(feed.clip_codec, Some("h264"));
         assert_eq!(cam.codec, "h265");
@@ -1419,7 +1436,7 @@ mod tests {
         feed.borrow().pipeline.set_state(gst::State::Ready)?;
         assert!(feed
             .borrow_mut()
-            .reopen(PlaybackFile::inspect(next)?)
+            .reopen(PlaybackFile::inspect(next))
             .is_ok());
         send(ButtonRelease);
         assert_eq!(clicks.get(), 1);

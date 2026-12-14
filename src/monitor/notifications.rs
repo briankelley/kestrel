@@ -1,12 +1,12 @@
 //! Optional, viewer-only desktop notices. Never send camera names, source
 //! details or images to the notification daemon, even for click-to-review.
-use super::history::Boundary;
+use super::{history::Boundary, schedule::Controls};
 use crate::widgets::*;
 use gtk::{gio, prelude::*, Button, CheckButton, ComboBoxText, Label};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
@@ -93,39 +93,46 @@ impl From<toml::Value> for Notifications {
 // Motion uses wall-clock timestamps. The repeat limit uses elapsed time so
 // an NTP correction or a clock change cannot flood the desktop.
 #[derive(Clone, Copy, Default)]
-enum Delivery {
-    #[default]
-    Ready,
-    Pending,
-    Cooldown(Instant),
-    Failed(Instant),
+struct Delivery {
+    pending: bool,
+    last: Option<Instant>,
+    failed: Option<Instant>,
 }
 
 impl Delivery {
+    fn due(&self, clock: Instant, seconds: u64) -> bool {
+        self.last.is_none_or(|last| {
+            clock.saturating_duration_since(last) >= Duration::from_secs(seconds)
+        })
+    }
+
     fn reserve(&mut self, clock: Instant, seconds: u64) -> bool {
-        let ready = match *self {
-            Self::Ready => true,
-            Self::Pending => false,
-            Self::Cooldown(last) => {
-                clock.saturating_duration_since(last) >= Duration::from_secs(seconds)
-            }
-            // Limit attempts against an unavailable service without silencing
-            // this camera for the entire user-selected repeat interval.
-            Self::Failed(last) => clock.saturating_duration_since(last) >= Duration::from_secs(3),
-        };
-        if ready {
-            *self = Self::Pending;
+        // Pending work and a short service retry delay must never erase
+        // the last delivery when the operator increases the interval.
+        if self.pending
+            || !self.due(clock, seconds)
+            || self
+                .failed
+                .is_some_and(|last| clock.saturating_duration_since(last) < Duration::from_secs(3))
+        {
+            return false;
         }
-        ready
+        self.pending = true;
+        true
     }
 
     fn finish(&mut self, clock: Instant, dispatched: bool) {
-        *self = if dispatched {
-            Self::Cooldown(clock)
-        } else {
-            Self::Failed(clock)
-        };
+        self.pending = false;
+        self.failed = (!dispatched).then_some(clock);
+        if dispatched {
+            self.last = Some(clock);
+        }
     }
+}
+
+enum Outcome {
+    Sent,
+    Suppressed,
 }
 
 struct Motion {
@@ -150,6 +157,7 @@ pub(super) struct Desktop {
     note: Label,
     edits: Cell<NotificationEdits>,
     quiet: Cell<bool>,
+    schedule: OnceCell<Weak<Controls>>,
     since: Cell<Option<Boundary>>,
     testing: Cell<bool>,
     delivery: RefCell<Vec<Delivery>>,
@@ -193,8 +201,9 @@ impl Desktop {
             since: Cell::new(None),
             edits: Cell::default(),
             quiet: Cell::new(true),
+            schedule: OnceCell::new(),
             testing: Cell::new(false),
-            delivery: RefCell::new(vec![Delivery::Ready; cameras]),
+            delivery: RefCell::new(vec![Delivery::default(); cameras]),
         });
         let weak = Rc::downgrade(&panel);
         panel.enabled.connect_toggled(move |_| {
@@ -234,6 +243,12 @@ impl Desktop {
         });
         panel.restore(Notifications::default());
         panel
+    }
+
+    pub(super) fn bind_schedule(&self, schedule: &Rc<Controls>) {
+        self.schedule
+            .set(Rc::downgrade(schedule))
+            .expect("The monitor shares one wall schedule");
     }
 
     pub fn restore(&self, options: Notifications) {
@@ -326,18 +341,24 @@ impl Desktop {
                 panel.notify(motion, &dispatched),
             )
             .await;
+            let suppressed = matches!(result, Ok(Some(Outcome::Suppressed)));
             if let Some(camera) = camera {
-                panel.delivery.borrow_mut()[camera].finish(Instant::now(), dispatched.get());
+                let delivery = &mut panel.delivery.borrow_mut()[camera];
+                if suppressed {
+                    delivery.pending = false;
+                } else {
+                    delivery.finish(Instant::now(), dispatched.get());
+                }
             } else {
                 panel.testing.set(false);
                 panel.update();
             }
-            if panel.enabled.is_active() && !panel.quiet.get() {
+            if !suppressed && panel.enabled.is_active() && !panel.quiet.get() {
                 let note = match result {
-                    Ok(Some(())) if test => {
+                    Ok(Some(Outcome::Sent)) if test => {
                         "Test sent. Desktop notification and sound settings apply."
                     }
-                    Ok(Some(())) => NOTE,
+                    Ok(Some(Outcome::Sent)) => NOTE,
                     _ if dispatched.get() => {
                         "Desktop notification unconfirmed. Wall alerts still work."
                     }
@@ -348,7 +369,25 @@ impl Desktop {
         });
     }
 
-    async fn notify(&self, motion: Option<Motion>, dispatched: &Cell<bool>) -> Option<()> {
+    fn can_dispatch(&self, motion: Option<&Motion>, now: u64, clock: Instant) -> bool {
+        self.enabled.is_active()
+            && !self.quiet.get()
+            && self
+                .schedule
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|controls| controls.hours().allows(now))
+            && motion.is_none_or(|m| {
+                m.selected()
+                    && self.delivery.borrow()[m.camera].due(clock, self.options().repeat_seconds)
+                    && self
+                        .since
+                        .get()
+                        .is_none_or(|since| since.allows(m.at, m.tick))
+            })
+    }
+
+    async fn notify(&self, motion: Option<Motion>, dispatched: &Cell<bool>) -> Option<Outcome> {
         let proxy = gio::DBusProxy::for_bus_future(
             gio::BusType::Session,
             gio::DBusProxyFlags::DO_NOT_LOAD_PROPERTIES
@@ -364,19 +403,13 @@ impl Desktop {
         // reuse the same notification ID for an unrelated application.
         let owner = proxy.name_owner()?;
         let bus = proxy.connection();
-        if bus.is_closed()
-            || !self.enabled.is_active()
-            || self.quiet.get()
-            || crate::desktop_io::closing()
-            || motion.as_ref().is_some_and(|m| {
-                !m.selected()
-                    || self
-                        .since
-                        .get()
-                        .is_some_and(|since| !since.allows(m.at, m.tick))
-            })
-        {
+        if bus.is_closed() || crate::desktop_io::closing() {
             return None;
+        }
+        // The service lookup may finish between heartbeats or after a
+        // settings edit. Check live controls and local time before Notify.
+        if !self.can_dispatch(motion.as_ref(), super::now(), Instant::now()) {
+            return Some(Outcome::Suppressed);
         }
         dispatched.set(true);
         let reply = bus
@@ -419,7 +452,7 @@ impl Desktop {
                 bus.signal_unsubscribe(sub)
             });
         }
-        Some(())
+        Some(Outcome::Sent)
     }
 }
 
@@ -495,6 +528,57 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn queued_notice_rechecks_live_hours_and_repeat_without_a_heartbeat() {
+        gtk::init().unwrap();
+        let content = col(0);
+        let panel = Desktop::new(&content, 1);
+        let schedule = Rc::new(Controls::new(&content));
+        panel.bind_schedule(&schedule);
+        schedule.restore(crate::monitor::AlertHours::from(toml::Value::String(
+            "22:00-07:00".into(),
+        )));
+        let end = glib::DateTime::from_local(2025, 1, 15, 7, 0, 0.)
+            .unwrap()
+            .to_unix() as u64;
+        panel.enabled.set_active(true);
+        panel.since.set(None);
+        panel.tick(end - 1, false);
+        let selected = CheckButton::new();
+        selected.set_active(true);
+        let motion = Motion {
+            camera: 0,
+            at: end - 1,
+            tick: None,
+            selected: selected.downgrade(),
+            review: Box::new(|| {}),
+        };
+        let start = Instant::now();
+        let queued = start + Duration::from_secs(60);
+        panel.delivery.borrow_mut()[0].finish(start, true);
+        assert!(panel.delivery.borrow_mut()[0].reserve(queued, 60));
+        // Simulate a delay in D-Bus setup. Stop at the authorization
+        // decision, without requesting a notification service.
+        let allowed = |now| panel.can_dispatch(Some(&motion), now, queued);
+        assert!(allowed(end - 1));
+        let after_boundary = allowed(end);
+        panel.repeat.set_active(Some(3));
+        let after_repeat_change = allowed(end - 1);
+        assert_eq!((after_boundary, after_repeat_change), (false, false));
+        assert!(!panel.can_dispatch(None, end, queued));
+        panel.repeat.set_active(Some(1));
+        assert!(allowed(end - 1));
+        schedule.restore(crate::monitor::AlertHours::from(toml::Value::String(
+            "22:00-06:00".into(),
+        )));
+        assert!(!allowed(end - 1));
+        schedule.restore(crate::monitor::AlertHours::default());
+        assert!(allowed(end - 1));
+        drop(schedule);
+        assert!(!allowed(end - 1));
+    }
+
+    #[test]
     fn desktop_opt_in_rejects_an_old_hit_after_clock_rollback() {
         let old = glib::monotonic_time() as u64;
         let mut since = Boundary::new(120);
@@ -519,6 +603,21 @@ mod tests {
         assert!(first.reserve(start + Duration::from_secs(60), 60));
         assert!(!first.reserve(start + Duration::from_secs(61), 60));
         assert!(second.reserve(start + Duration::from_secs(61), 60));
+    }
+
+    #[test]
+    fn pending_or_failed_attempts_keep_the_last_delivery_for_longer_intervals() {
+        let mut camera = Delivery::default();
+        let start = Instant::now();
+        assert!(camera.reserve(start, 30));
+        camera.finish(start, true);
+        let queued = start + Duration::from_secs(30);
+        assert!(camera.reserve(queued, 30));
+        assert!(camera.due(queued, 30));
+        assert!(!camera.due(queued, 900));
+        camera.finish(queued, false);
+        assert!(!camera.reserve(queued + Duration::from_secs(3), 900));
+        assert!(camera.reserve(start + Duration::from_secs(900), 900));
     }
 
     #[test]

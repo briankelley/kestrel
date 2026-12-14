@@ -833,6 +833,47 @@ camera = [
     }
 
     #[test]
+    fn pairing_waits_for_key_flush_and_cannot_reopen_after_input() -> Result<()> {
+        struct Output<'a> {
+            access: &'a Access,
+            stop: bool,
+            flushed: bool,
+        }
+        impl std::io::Write for Output<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(self.access.lock().unwrap().started.is_none());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                assert!(self.access.lock().unwrap().started.is_none());
+                self.flushed = true;
+                if self.stop {
+                    self.access.terminal_grant().unwrap().revoke();
+                }
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for stop in [false, true] {
+            let (access, key) = Access::prepare_terminal(&cfg, "a", "")?;
+            let mut output = Output {
+                access: &access,
+                stop,
+                flushed: false,
+            };
+            assert_eq!(
+                crate::display_key(&access, &key, &mut output).is_ok(),
+                !stop
+            );
+            assert!(output.flushed);
+            assert_eq!(access.login(credentials("away", &key)).is_ok(), !stop);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delayed_setup_cannot_consume_or_restart_the_pairing_window() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, _) = issue_test_account(root.path())?;
