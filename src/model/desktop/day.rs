@@ -1,6 +1,6 @@
 //! Hourly coverage describes the index. Reading a whole day's worth of media
 //! metadata just to draw a chart could wake a sleeping recording disk.
-use super::{Archive, DesktopFilter, Scan, TimeZone, DAY, HOUR};
+use super::{Archive, Camera, Clip, DesktopFilter, Scan, TimeZone, DAY, HOUR};
 use anyhow::{ensure, Context, Result};
 use rusqlite::ToSql;
 use std::{collections::BTreeMap, ops::Range};
@@ -41,6 +41,42 @@ fn hours(day: &str, zone: TimeZone) -> Result<Vec<Range<i64>>> {
 }
 
 impl Archive {
+    /// Resolve a chart cell lazily. Keep the requested instant when
+    /// covered, or use the first surviving clip in this particular hour.
+    pub fn first_in_hour(
+        &self,
+        camera: &Camera,
+        at: f64,
+        until: f64,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<Clip>> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        ensure!(
+            at.is_finite() && until.is_finite() && at < until && active(),
+            "Invalid hour"
+        );
+        let Some(journal) = self.clip_journal(camera)? else {
+            return Ok(None);
+        };
+        let mut query = self.db.prepare_cached(
+            "SELECT path,start_time,end_time FROM recordings
+             WHERE camera=?1 AND end_time>?2 AND start_time<?3
+               AND typeof(start_time) IN ('integer','real')
+               AND typeof(end_time) IN ('integer','real')
+             ORDER BY start_time,end_time DESC,path",
+        )?;
+        let mut rows = query.query((&camera.id, at, until))?;
+        while let Some(row) = rows.next()? {
+            ensure!(active(), "Day search canceled");
+            if let Some(clip) = self.checked_clip(camera, journal, false, row)? {
+                if self.open_clip(&clip).is_ok() {
+                    return Ok(Some(clip));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn recording_day(
         &self,
         cameras: &[String],
@@ -135,6 +171,31 @@ mod tests {
         );
         assert!(hours("2011-12-30", TimeZone::new(Some("Pacific/Apia")))?.is_empty());
         assert!(hours("2026-02-29", ny()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn first_playable_picture_stays_in_the_selected_camera_hour() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../../cameras.example.toml"))?;
+        cfg.recordings = Some(temp.path().to_owned());
+        cfg.archive_db = Some(temp.path().join("import.db"));
+        Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES
+               ('gate','first.mp4',-1,12.75),('other','second.mp4',13,20),
+               ('gate','second.mp4',25.5,26),('gate','later.mp4',3600,3610);",
+        )?;
+        for name in ["first.mp4", "second.mp4", "later.mp4"] {
+            std::fs::write(temp.path().join(name), b"fixture")?;
+        }
+        let db = Archive::imported_reader(&cfg)?;
+        let first = || db.first_in_hour(&cfg.camera[0], 0., 3600., || true);
+        assert_eq!(first()?.unwrap().start, -1.);
+        std::fs::remove_file(temp.path().join("first.mp4"))?;
+        assert_eq!(first()?.unwrap().start, 25.5);
+        std::fs::remove_file(temp.path().join("second.mp4"))?;
+        assert!(first()?.is_none());
         Ok(())
     }
 

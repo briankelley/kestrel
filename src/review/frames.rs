@@ -1,6 +1,6 @@
 //! Pause on a neighboring picture or the one covering a detector hit.
 //! Both operations share one worker and one cached timestamp table.
-use super::{reader::Reader, Archive, Clip, ClipList, Review};
+use super::{reader::Reader, Clip, ClipList, Review};
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use gtk::prelude::*;
@@ -14,11 +14,18 @@ mod times;
 pub(super) fn near_frame(
     file: &std::fs::File,
     target: f64,
+    duration: f64,
     active: &dyn Fn() -> bool,
 ) -> Option<f64> {
-    let times = times::read(file, active).ok()?;
+    match_frame(&times::read(file, active).ok()?, target, duration)
+}
+
+fn match_frame(times: &[f64], target: f64, duration: f64) -> Option<f64> {
     let index = times.partition_point(|&t| t < target - 250e-9);
-    times.get(index).copied().filter(|&t| t <= target + 250e-9)
+    times
+        .get(index)
+        .copied()
+        .filter(|&t| t < duration && t <= target + 250e-9)
 }
 
 #[derive(Default)]
@@ -36,9 +43,15 @@ pub(super) struct Steps {
 
 impl Steps {
     pub fn cancel(&self) {
+        self.cancel_lookup();
+        self.cursor.set(None);
+    }
+
+    // A library refresh can retain the paused feed and its precise PTS.
+    // Marker offsets, on the other hand, are relative to the old timeline.
+    pub fn cancel_lookup(&self) {
         self.reader.cancel();
         self.loading.set(false);
-        self.cursor.set(None);
         self.marker.set(None);
         self.queued.set(0);
         self.failed.set(false);
@@ -95,8 +108,13 @@ struct Table {
 }
 
 impl Table {
-    fn load(db: &Archive, clip: &Clip, active: &dyn Fn() -> bool) -> Result<Self> {
-        let mut times = times::read(&db.open_clip(clip)?, active)?;
+    fn load(
+        open: &dyn Fn(&Clip) -> Result<std::fs::File>,
+        clip: &Clip,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let file = open(clip)?;
+        let mut times = times::read(&file, active)?;
         times.retain(|&pts| pts < clip.end - clip.start);
         ensure!(!times.is_empty(), "No frames in recording interval");
         Ok(Self {
@@ -116,8 +134,36 @@ fn adjacent(times: &[f64], offset: f64, back: bool) -> Option<f64> {
     times.get(neighbor).copied()
 }
 
+fn last_before(times: &[f64], boundary: f64) -> Option<f64> {
+    let cut = times.partition_point(|&t| t < boundary - 1e-6);
+    times.get(cut.checked_sub(1)?).copied()
+}
+
 fn first_unseen(times: &[f64], cut: f64) -> Option<f64> {
     times.get(times.partition_point(|&t| t < cut)).copied()
+}
+
+fn first_later(
+    clips: &[Clip],
+    from: usize,
+    covered: f64,
+    active: &dyn Fn() -> bool,
+    load: impl Fn(&Clip) -> Result<Table>,
+) -> Result<Option<(Table, usize, f64)>> {
+    for (candidate, clip) in clips.iter().enumerate().skip(from) {
+        ensure!(active(), "Frame step canceled");
+        if clip.end <= covered {
+            continue;
+        }
+        let Ok(next) = load(clip) else {
+            ensure!(active(), "Frame step canceled");
+            continue;
+        };
+        if let Some(t) = first_unseen(&next.times, covered - clip.start) {
+            return Ok(Some((next, candidate, t)));
+        }
+    }
+    Ok(None)
 }
 
 fn previous(intervals: impl Iterator<Item = (f64, f64)>, at: f64) -> Option<usize> {
@@ -220,12 +266,15 @@ impl Review {
         steps.marker.set(marker);
         steps.loading.set(true);
         let weak = self.weak.clone();
-        steps.reader.request_active(
+        let open = index.opener();
+        steps.reader.request_then(
             index,
-            move |archive, active| {
+            Some(std::time::Duration::from_secs(3)),
+            |_, _| Ok(()),
+            move |(), active| {
                 let mut table = match table {
                     Some(t) => t,
-                    None => Table::load(archive, &clips[i], active)?,
+                    None => Table::load(&open, &clips[i], active)?,
                 };
                 let Request::Step { back, crossing } = request else {
                     let at = at_or_before(&table.times, offset).context("No preceding picture")?;
@@ -236,23 +285,18 @@ impl Review {
                     t
                 } else if let Some((j, boundary)) = crossing {
                     if back {
-                        table = Table::load(archive, &clips[j], active)?;
+                        table = Table::load(&open, &clips[j], active)?;
                         i = j;
-                        let cut = table.times.partition_point(|&t| t < boundary - 1e-6);
-                        table.times[cut.saturating_sub(1)]
+                        last_before(&table.times, boundary).context("No earlier picture")?
                     } else {
                         // A catalog end can extend beyond the last encoded
                         // picture. Never clamp an exhausted cut backwards.
-                        let covered = clips[i].end;
-                        for (candidate, clip) in clips.iter().enumerate().skip(j) {
-                            ensure!(active(), "Frame step canceled");
-                            if clip.end <= covered {
-                                continue;
-                            }
-                            let next = Table::load(archive, clip, active)?;
-                            if let Some(t) = first_unseen(&next.times, covered - clip.start) {
-                                return Ok((next, candidate, Some(t)));
-                            }
+                        if let Some((next, candidate, t)) =
+                            first_later(&clips, j, clips[i].end, active, |clip| {
+                                Table::load(&open, clip, active)
+                            })?
+                        {
+                            return Ok((next, candidate, Some(t)));
                         }
                         // The last overlapping clip had no later picture.
                         // Keep the original cursor and skip an extra seek.
@@ -308,6 +352,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refreshing_cancels_pending_lookups_without_rounding_the_settled_cursor() {
+        let steps = Steps::default();
+        steps.restore(Some(0.123456789), Some(4.0));
+        steps.loading.set(true);
+        steps.queued.set(2);
+        steps.cancel_lookup();
+        assert!(!steps.loading.get() && steps.queued.get() == 0);
+        assert!(steps.exact(0.123456789));
+        assert!(steps.marker.get().is_none());
+        steps.clear();
+        assert!(steps.cursor().is_none());
+    }
+
+    #[test]
     fn a_playing_marker_only_compensates_for_a_picture_before_the_hit() {
         let steps = Steps::default();
         steps.marker.set(Some(0.6));
@@ -340,6 +398,20 @@ mod tests {
         assert_eq!(adjacent(&times, 0.51, true), Some(0.14));
     }
     #[test]
+    fn comparison_tolerance_does_not_extend_a_clip() {
+        let target = 0.999_999_85;
+        assert_eq!(match_frame(&[1.], target, 1.), None);
+        assert_eq!(match_frame(&[1.], target, 1.1), Some(1.));
+    }
+
+    #[test]
+    fn backward_crossing_requires_a_strictly_earlier_picture() {
+        assert_eq!(last_before(&[5.5], 5.), None);
+        assert_eq!(last_before(&[5., 5.5], 5.), None);
+        assert_eq!(last_before(&[4.5, 5., 5.5], 5.), Some(4.5));
+    }
+
+    #[test]
     fn crossing_skips_clips_with_only_overlapping_pictures() {
         let earlier = [0., 0.3, 0.9];
         let later = [0., 0.7, 1.2];
@@ -347,6 +419,37 @@ mod tests {
         assert_eq!(first_unseen(&later, 1.), Some(1.2));
         assert_eq!(first_unseen(&earlier, 0.9), Some(0.9));
         assert_eq!(first_unseen(&later, -4.0), Some(0.0));
+    }
+
+    #[test]
+    fn crossing_skips_unreadable_candidates_but_honors_cancellation() -> Result<()> {
+        use crate::model::{Archive, Config};
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        rusqlite::Connection::open(temp.path().join("index.db"))?.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','a.mp4',1,2),('gate','a.mp4',2,3);",
+        )?;
+        std::fs::write(temp.path().join("a.mp4"), b"fixture")?;
+        let clips = Archive::motion_reader(&cfg)?.clips(&cfg.camera[0], 1, 3)?;
+        let load = |clip: &Clip| {
+            ensure!(clip.start == 2., "Truncated");
+            Ok(Table {
+                clip: clip.clone(),
+                times: vec![0.125],
+            })
+        };
+        let (_, index, at) = first_later(&clips, 0, 1., &|| true, load)?.unwrap();
+        assert_eq!((index, at), (1, 0.125));
+        assert!(first_later(&clips[..1], 0, 1., &|| true, load)?.is_none());
+        let active = Cell::new(true);
+        assert!(first_later(&clips, 0, 1., &|| active.get(), |clip| {
+            assert!(active.replace(false));
+            load(clip)
+        })
+        .is_err());
+        Ok(())
     }
 
     #[test]
