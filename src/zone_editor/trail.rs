@@ -1,10 +1,11 @@
 //! An editor-local history of change masks, never frames. Use exactly the
 //! same checks for the original and the draft, even while moving a zone.
 use kestrel_wall::{
-    changes::{CompiledMask, Sample},
+    changes::{CompiledMask, Decision, Sample, Tracker},
     zones::{Settings, HEIGHT, WIDTH},
 };
 use std::{
+    cell::{Cell, Ref, RefCell},
     collections::VecDeque,
     time::{Duration, Instant},
 };
@@ -15,11 +16,14 @@ const LIMIT: usize = 101; // One poll every 300 ms, plus one boundary sample.
 struct Check {
     at: Instant,
     sample: Sample,
-    saved: bool,
+    index: usize,
+    restart: bool,
 }
 
 pub(super) struct Trail {
     saved: CompiledMask,
+    original_count: Cell<Option<usize>>,
+    scored: RefCell<Option<(Settings, Vec<Decision>)>>,
     recent: VecDeque<Check>,
     counts: Vec<u8>,
     held: bool,
@@ -30,6 +34,8 @@ impl Trail {
     pub fn new(saved: &Settings) -> Self {
         Self {
             saved: CompiledMask::new(saved),
+            original_count: Cell::new(None),
+            scored: RefCell::new(None),
             recent: VecDeque::new(),
             counts: vec![0; WIDTH * HEIGHT],
             held: false,
@@ -39,9 +45,30 @@ impl Trail {
 
     pub fn published(&mut self, settings: &Settings) {
         self.saved = CompiledMask::new(settings);
-        for check in &mut self.recent {
-            check.saved = self.saved.would_trigger(&check.sample);
+        self.original_count.set(None);
+    }
+
+    // The replay decoder bounds a clip to 91 frames. Keep original frame
+    // numbers and discontinuities so Next trigger agrees with the readout.
+    pub fn recorded<'a>(&mut self, samples: impl Iterator<Item = (Duration, Option<&'a Sample>)>) {
+        self.reset();
+        let origin = Instant::now();
+        let mut restart = true;
+        for (index, (offset, sample)) in samples.enumerate().take(LIMIT) {
+            if let Some(sample) = sample {
+                self.accumulate(sample, true);
+                self.recent.push_back(Check {
+                    at: origin + offset,
+                    sample: *sample,
+                    index,
+                    restart,
+                });
+                restart = false;
+            } else {
+                restart = true;
+            }
         }
+        self.held = !self.recent.is_empty();
     }
 
     pub fn held(&self) -> bool {
@@ -58,9 +85,15 @@ impl Trail {
     }
 
     fn reset(&mut self) {
+        self.invalidate();
         self.recent.clear();
         self.counts.fill(0);
         self.last_id = None;
+    }
+
+    fn invalidate(&self) {
+        self.scored.take();
+        self.original_count.set(None);
     }
 
     pub fn legacy_polls(&self) -> bool {
@@ -91,10 +124,15 @@ impl Trail {
             return;
         };
         self.evict(at, true);
+        self.invalidate();
         self.accumulate(&sample, true);
         self.recent.push_back(Check {
             at,
-            saved: self.saved.score(&sample).triggered,
+            index: 0,
+            restart: self.recent.back().is_some_and(|previous| {
+                previous.sample.current != sample.previous
+                    || at.saturating_duration_since(previous.at) > Duration::from_secs(3)
+            }),
             sample,
         });
     }
@@ -107,6 +145,7 @@ impl Trail {
                 .is_some_and(|c| at.saturating_duration_since(c.at) >= SPAN)
         {
             let old = self.recent.pop_front().unwrap();
+            self.invalidate();
             self.accumulate(&old.sample, false);
         }
     }
@@ -133,16 +172,82 @@ impl Trail {
         }
     }
 
+    fn evaluate(&self, mask: &CompiledMask) -> Vec<Decision> {
+        let mut tracker = Tracker::default();
+        let Some(first) = self.recent.front() else {
+            return vec![];
+        };
+        self.recent
+            .iter()
+            .map(|check| {
+                if check.restart {
+                    tracker.reset();
+                }
+                tracker.observe(
+                    mask,
+                    &check.sample,
+                    check.at.saturating_duration_since(first.at),
+                )
+            })
+            .collect()
+    }
+
+    // Scrubbing and jumping between frames must not rescore the clip or
+    // change the elapsed time of a motion streak.
+    fn scores(&self, settings: &Settings) -> Ref<'_, [Decision]> {
+        if self
+            .scored
+            .borrow()
+            .as_ref()
+            .is_none_or(|(s, _)| s != settings)
+        {
+            let decisions = self.evaluate(&CompiledMask::new(settings));
+            self.scored.replace(Some((settings.clone(), decisions)));
+        }
+        Ref::map(self.scored.borrow(), |scores| {
+            scores.as_ref().unwrap().1.as_slice()
+        })
+    }
+
+    pub fn decision(&self, settings: &Settings, index: Option<usize>) -> Option<Decision> {
+        let scores = self.scores(settings);
+        match index {
+            None => scores.last().copied(),
+            Some(i) => self
+                .recent
+                .iter()
+                .position(|c| c.index == i)
+                .map(|j| scores[j]),
+        }
+    }
+
+    pub fn next_hit(&self, settings: &Settings, index: usize) -> Option<usize> {
+        let scores = self.scores(settings);
+        let mut hits = self
+            .recent
+            .iter()
+            .zip(scores.iter())
+            .filter_map(|(c, d)| d.score.triggered.then_some(c.index));
+        hits.clone().find(|i| *i > index).or_else(|| hits.next())
+    }
+
     pub fn summary(&self, settings: &Settings) -> Option<(usize, usize, usize)> {
         if self.recent.is_empty() {
             return None;
         }
-        let draft = CompiledMask::new(settings);
-        let original = self.recent.iter().filter(|c| c.saved).count();
+        let original = self.original_count.get().unwrap_or_else(|| {
+            let count = self
+                .evaluate(&self.saved)
+                .iter()
+                .filter(|d| d.score.triggered)
+                .count();
+            self.original_count.set(Some(count));
+            count
+        });
         let after = self
-            .recent
+            .scores(settings)
             .iter()
-            .filter(|c| draft.would_trigger(&c.sample))
+            .filter(|d| d.score.triggered)
             .count();
         Some((original, after, self.recent.len()))
     }
@@ -163,11 +268,45 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_source_times_and_breaks_and_scrubbing_is_order_independent() {
+        let saved = Settings::default();
+        let mut draft = saved.clone();
+        draft.filters.minimum_ms = 500;
+        let mut trail = Trail::new(&saved);
+        let hit = sample();
+        let frames = [
+            (0, None),
+            (100, Some(&hit)),
+            (599, Some(&hit)),
+            (600, Some(&hit)),
+            (700, None),
+            (1500, Some(&hit)),
+            (2000, Some(&hit)),
+        ];
+        trail.recorded(
+            frames
+                .into_iter()
+                .map(|(ms, s)| (Duration::from_millis(ms), s)),
+        );
+        assert_eq!(trail.summary(&draft), Some((5, 2, 5)));
+        assert!(trail.decision(&draft, Some(3)).unwrap().score.triggered);
+        assert!(!trail.decision(&draft, Some(2)).unwrap().score.triggered);
+        assert!(trail.decision(&draft, Some(4)).is_none());
+        assert!(!trail.decision(&draft, Some(5)).unwrap().score.triggered);
+        assert_eq!(trail.next_hit(&draft, 3), Some(6));
+        assert_eq!(trail.next_hit(&draft, 6), Some(3));
+        draft.filters.minimum_ms = 501;
+        assert_eq!(trail.next_hit(&draft, 0), None);
+        assert_eq!(trail.summary(&draft), Some((5, 0, 5)));
+    }
+
+    #[test]
     fn rescore_the_same_checks_without_mutating_the_original() {
         let now = Instant::now();
         let mut trail = Trail::new(&Settings::default());
         let ignored = Settings {
             zones: vec![Zone {
+                sensitivity: None,
                 x: 0.,
                 y: 0.,
                 w: 0.5,

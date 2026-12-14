@@ -71,6 +71,16 @@ button.attention { background:#392922; border-color:#8a5632; }
 .draft-preview.triggered .dim { color:#81ebc1; }
 .draft-preview checkbutton label { color:#c2ccd8; font-size:13px; }
 .zone-panel scrolledwindow, .zone-panel viewport { background:#15191f; border:none; }
+.zone-panel spinbutton { background:#1e242c; border:1px solid #394250; border-radius:6px; color:#ecf0f6; box-shadow:none; }
+.zone-panel spinbutton entry { color:#ecf0f6; background:transparent; padding:2px 6px; }
+.zone-panel spinbutton button { color:#81ebc1; padding:5px 6px; }
+.zone-panel spinbutton button:hover { background:#2b3541; }
+.zone-panel spinbutton:disabled entry, .zone-panel spinbutton button:disabled { color:#8692a3; }
+.zone-panel spinbutton:focus { border-color:#81ebc1; }
+.zone-panel checkbutton check { background:#1b232c; border:1px solid #526573; border-radius:4px; color:#11231d; }
+.zone-panel checkbutton check:checked { background:#7ce6bb; border-color:#8cf2cb; }
+.zone-days button { min-width:20px; padding:5px 3px; }
+.zone-days button:checked { color:#81ebc1; background:#193a32; border-color:#378d73; }
 .zone-panel.compact { padding:10px 16px; }
 .app-header.compact { padding:0 8px; }
 .app-header.compact button.tab { padding:7px 9px; }

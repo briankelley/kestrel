@@ -120,6 +120,7 @@ fn transform(z: &Zone, (dx, dy): Point, corner: Option<Corner>) -> Zone {
         w,
         h,
         exclude: z.exclude,
+        sensitivity: z.sensitivity,
     }
 }
 
