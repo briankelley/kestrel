@@ -488,9 +488,7 @@ fn decode_to_row(
         codec @ ("h264" | "h265") => codec,
         _ => return None,
     };
-    let codec = kestrel_wall::mp4::video_codec(file)
-        .ok()?
-        .unwrap_or(fallback);
+    let codec = kestrel_wall::mp4::playback_codec(file).unwrap_or(fallback);
     if !working() {
         return None;
     }

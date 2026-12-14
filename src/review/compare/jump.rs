@@ -82,9 +82,7 @@ fn find_bookmark(
     let found = db.select_bookmark(cam, window, active, |clip, file| {
         // Nonempty legacy media can still be damaged. Prove the decoder
         // can produce a picture before leaving the ordered bookmark scan.
-        let Ok(file) = PlaybackFile::inspect(file) else {
-            return Ok(None);
-        };
+        let file = PlaybackFile::inspect(file);
         let playable = preview::first_frame(file.file(), cam, active);
         ensure!(active(), "Bookmark lookup canceled");
         if !current()? {
@@ -157,7 +155,7 @@ pub(super) fn checked_moment(
     let point = Point::other(camera, at, clip, clips)?;
     ensure!(active(), "Time search canceled");
     let file = db.open_clip_active(&point.clips[point.index], active)?;
-    Ok((point, PlaybackFile::inspect(file)?))
+    Ok((point, PlaybackFile::inspect(file)))
 }
 
 pub(super) struct Search {

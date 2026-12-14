@@ -1591,7 +1591,7 @@ impl Review {
             move |archive, active| {
                 archive
                     .open_clip_active(&clip, active)
-                    .and_then(PlaybackFile::inspect)
+                    .map(PlaybackFile::inspect)
             },
             move |file| {
                 if let Some(review) = weak.upgrade() {

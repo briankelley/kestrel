@@ -650,7 +650,7 @@ impl Review {
                 };
                 ensure!(active(), "Comparison canceled");
                 let file = archive.open_clip_active(&point.clips[point.index], active)?;
-                let file = PlaybackFile::inspect(file)?;
+                let file = PlaybackFile::inspect(file);
                 // Only a stepped pin justifies reading timestamps here. A
                 // different camera may have a different frame cadence.
                 if match_frame {
