@@ -38,7 +38,11 @@ impl Order {
         }
         if slots.len() == ids.len() {
             self.original.clone_from(&slots);
-            self.slots = slots;
+            // A load can finish during Arrange. Cancel restores the saved
+            // baseline while Done still commits exactly the visible draft.
+            if self.editing.is_none() {
+                self.slots = slots;
+            }
         }
     }
 
@@ -344,6 +348,22 @@ mod tests {
         assert_eq!(order.neighbor(None, -1), 2);
         assert_eq!(order.neighbor(Some(2), 1), 3);
         assert_eq!(order.neighbor(Some(1), -1), 3);
+    }
+
+    #[test]
+    fn late_restore_changes_the_cancel_baseline_without_touching_the_draft() {
+        for apply in [false, true] {
+            let mut order = Order::new(3);
+            order.editing = Some(Draft::default());
+            order.pick(0);
+            order.pick(1);
+            order.restore(&["a", "b", "c"].map(String::from), &["c"].map(String::from));
+            assert_eq!(order.slots, [1, 0, 2]);
+            assert_eq!(order.original, [2, 0, 1]);
+            order.finish(apply);
+            assert_eq!(order.slots, if apply { [1, 0, 2] } else { [2, 0, 1] });
+            assert_eq!(order.original, order.slots);
+        }
     }
 
     #[test]

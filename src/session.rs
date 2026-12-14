@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 fn name(config: &Path, display: &str) -> String {
+    let display = display
+        .strip_prefix("unix")
+        .filter(|s| s.starts_with(':'))
+        .unwrap_or(display);
     // X11's omitted screen and explicit screen zero name the same desktop.
     let display = display
         .strip_suffix(".0")
@@ -14,6 +18,10 @@ fn name(config: &Path, display: &str) -> String {
             })
         })
         .unwrap_or(display);
+    display_id(config, display.as_bytes())
+}
+
+fn display_id(config: &Path, display: &[u8]) -> String {
     let mut digest = Sha256::new();
     digest.update(config.as_os_str().as_encoded_bytes());
     digest.update([0]);
@@ -25,7 +33,7 @@ fn wayland_name(config: &Path, socket: &str, runtime: &Path) -> String {
     // Relative Wayland names are resolved under XDG_RUNTIME_DIR. Joining
     // an absolute socket name preserves its own runtime directory.
     let full = runtime.join(socket);
-    name(config, &full.to_string_lossy())
+    display_id(config, full.as_os_str().as_encoded_bytes())
 }
 
 // Registration happens before the first-run dialog. During its nested GTK
@@ -115,7 +123,14 @@ mod tests {
             wayland_name(path, "wayland-0", runtime),
             wayland_name(path, "wayland-1", runtime)
         );
+        assert_ne!(
+            wayland_name(path, "wayland:1", runtime),
+            wayland_name(path, "wayland:1.0", runtime)
+        );
         let id = name(path, ":0");
+        assert_eq!(id, name(path, "unix:0"));
+        assert_eq!(id, name(path, "unix:0.0"));
+        assert_ne!(id, name(path, "unix:0.1"));
         assert!(gio::Application::id_is_valid(&id));
         assert!(!id.contains("private-profile"));
         assert_ne!(id, name(Path::new("different-profile"), ":0"));

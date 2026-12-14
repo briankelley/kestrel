@@ -746,6 +746,10 @@ mod tests {
         assert!(!manual.observe_report(0, Some(edit), edit + 1, true, None, Instant::now()));
         assert!(manual.entries.is_empty());
         assert!(manual.observe_report(0, Some(edit + 1), edit + 1, true, None, Instant::now()));
+        let mut delayed = history::History::new(1);
+        delayed.schedule_changed(hours, AlertHours::default(), start + 1);
+        assert!(!delayed.observe_report(0, Some(start - 1), start + 2, true, None, Instant::now()));
+        assert!(delayed.observe_report(0, Some(start), start + 2, true, None, Instant::now()));
         let mut automatic = history::History::new(1);
         automatic.schedule_changed(hours, hours, start);
         assert!(automatic.observe_report(0, Some(start), start, true, None, Instant::now()));

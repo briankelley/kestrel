@@ -111,7 +111,7 @@ function setupComparison({$, api, cameraPath, segment, capture, verify, openEven
     let readingMedia = false;
     try {
       if (follow) {
-        const data = await api(cameraPath(camera) + "/events", {...options, body: {at, target}});
+        const data = await api(cameraPath(camera) + "/events", {...options, body: {at, target, keep: source.original}});
         if (request !== controller) return;
         const grants = await api("/cameras", {controller});
         if (request !== controller) return;
