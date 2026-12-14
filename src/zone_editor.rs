@@ -115,24 +115,45 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
-    pub(crate) fn load(path: PathBuf) -> Self {
+    pub(crate) fn load(path: PathBuf) -> anyhow::Result<Self> {
+        use std::time::{Duration, Instant};
+        const LIMIT: Duration = Duration::from_secs(2);
+        let start = Instant::now();
         // The save worker can outlive its editor. Wait here on the read
         // worker, before taking a baseline for either live or replay edits.
-        drop(
-            PUBLISHED
-                .wait_while(PENDING.lock().unwrap(), |paths| paths.contains(&path))
-                .unwrap(),
+        let (pending, _) = PUBLISHED
+            .wait_timeout_while(PENDING.lock().unwrap(), LIMIT, |paths| {
+                paths.contains(&path)
+            })
+            .unwrap();
+        anyhow::ensure!(
+            !pending.contains(&path),
+            "Motion settings are busy. Try again shortly."
         );
-        let loaded = zones::load(&path);
+        drop(pending);
+        // A different camera or another process may own the same directory
+        // lock. Both live and replay load on workers. Bound the wait so the
+        // caller can offer another attempt without installing a default.
+        let loaded = loop {
+            match zones::load(&path) {
+                Err(e) if zones::busy(&e) => {
+                    if start.elapsed() >= LIMIT {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                result => break result,
+            }
+        };
         let invalid_file = loaded.is_err();
         let settings = loaded.unwrap_or_default();
-        Self {
+        Ok(Self {
             path,
             original: settings.clone(),
             settings,
             invalid_file,
             ..Self::default()
-        }
+        })
     }
 
     fn snapshot(&self) -> anyhow::Result<Publication> {
@@ -586,7 +607,7 @@ impl Editor {
         let weak = Rc::downgrade(self);
         let retry_path = path.clone();
         let task = desktop_io::read(
-            move || Ok(Draft::load(path)),
+            move || Draft::load(path),
             move |result| {
                 let Some(editor) = weak.upgrade() else { return };
                 editor.loading.take();
@@ -1100,7 +1121,7 @@ mod tests {
         let path = temp.path().join("zones/test.toml");
         let context = glib::MainContext::new();
         context.with_thread_default(|| -> anyhow::Result<()> {
-            let mut draft = Draft::load(path.clone());
+            let mut draft = Draft::load(path.clone())?;
             draft.settings.sensitivity = 77;
             let snapshot = draft.snapshot()?;
             let (start, started) = sync_channel(1);
@@ -1126,12 +1147,12 @@ mod tests {
                 let _ = send.send(Draft::load(same_camera));
             });
             assert!(reopened.recv_timeout(Duration::from_millis(100)).is_err());
-            assert!(!Draft::load(temp.path().join("other.toml")).invalid_file);
+            assert!(!Draft::load(temp.path().join("other.toml"))?.invalid_file);
             context.spawn_local(async move {
                 let _ = release.send(());
             });
             assert_eq!(context.block_on(result)??, SaveOutcome::Saved);
-            let reopened = reopened.recv_timeout(Duration::from_secs(2))?;
+            let reopened = reopened.recv_timeout(Duration::from_secs(2))??;
             reader.join().unwrap();
             assert_eq!(reopened.settings.sensitivity, 77);
             assert_eq!(reopened.snapshot()?.save()?, SaveOutcome::Saved);
@@ -1145,7 +1166,7 @@ mod tests {
     fn visible_unsynced_publication_rebases_only_its_retry() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("zones/test.toml");
-        let mut draft = Draft::load(path.clone());
+        let mut draft = Draft::load(path.clone())?;
         draft.settings.sensitivity = 87;
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         draft.published(SaveOutcome::VisibleNotSynced);
@@ -1162,7 +1183,7 @@ mod tests {
         assert!(draft.needs_image());
         draft.settings.sensitivity += 1;
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
-        let mut newer = Draft::load(path);
+        let mut newer = Draft::load(path)?;
         newer.settings.sensitivity = 54;
         assert_eq!(newer.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
@@ -1170,10 +1191,34 @@ mod tests {
     }
 
     #[test]
+    fn busy_sibling_save_retries_without_installing_defaults() -> anyhow::Result<()> {
+        use std::{sync::mpsc::sync_channel, time::Duration};
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("other.toml");
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 76;
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        let lock = std::fs::File::open(tmp.path())?;
+        lock.lock()?;
+        let (send, result) = sync_channel(1);
+        let other = path.clone();
+        let reader = std::thread::spawn(move || send.send(Draft::load(other)).unwrap());
+        assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(lock);
+        let loaded = result.recv_timeout(Duration::from_secs(3))??;
+        reader.join().unwrap();
+        assert_eq!(loaded.original, draft.settings);
+        assert!(loaded.snapshot().is_ok());
+        std::fs::write(&path, "invalid")?;
+        assert!(Draft::load(path)?.snapshot().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_busy_save_preserves_the_draft_and_can_be_retried() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("zones/gate.toml");
-        let mut draft = Draft::load(path.clone());
+        let mut draft = Draft::load(path.clone())?;
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         draft.settings.sensitivity = 79;
         draft.press(Frame::fit((800, 450), 16. / 9.).unwrap(), (0., 0.), 1);
@@ -1194,14 +1239,14 @@ mod tests {
     fn old_drafts_cannot_replace_changes_from_another_editor() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("zones/gate.toml");
-        let mut first = Draft::load(path.clone());
-        let mut other = Draft::load(path.clone());
+        let mut first = Draft::load(path.clone())?;
+        let mut other = Draft::load(path.clone())?;
         first.settings.sensitivity = 24;
         other.settings.sensitivity = 75;
         assert_eq!(other.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(first.snapshot()?.save()?, SaveOutcome::Conflict);
         assert_eq!(zones::load(&path)?, other.settings);
-        let mut reopened = Draft::load(path.clone());
+        let mut reopened = Draft::load(path.clone())?;
         assert_eq!(reopened.original, other.settings);
         reopened.settings.sensitivity = 60;
         assert_eq!(reopened.snapshot()?.save()?, SaveOutcome::Saved);

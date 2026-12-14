@@ -236,6 +236,10 @@ impl Replay {
                 });
                 return;
             };
+            let Ok(draft) = draft.transpose() else {
+                r.state.set_text("Motion settings are busy. Close this window and try Test zones again.");
+                return;
+            };
             let mode = match (draft.is_some(), motion) {
                 (true, true) => "Save updates motion detection for this camera",
                 (true, false) => "Saved zones apply in motion mode",
