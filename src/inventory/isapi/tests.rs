@@ -1,0 +1,209 @@
+use super::*;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    thread,
+    time::{Duration, Instant},
+};
+
+fn camera(url: &str) -> Camera {
+    Camera {
+        id: "test".into(),
+        name: "Test".into(),
+        url: url.into(),
+        codec: "h264".into(),
+        force_square_pixels: false,
+    }
+}
+
+#[test]
+fn origin_and_channel_come_from_the_configured_private_stream() {
+    let cam = camera("rtsps://172.16.1.2:8554/ISAPI/Streaming/Channels/202/?key=hidden");
+    assert_eq!(portal(&cam).as_deref(), Some("https://172.16.1.2/"));
+    assert_eq!(channel(&cam), Some(202));
+    let cam = camera("rtsp://172.31.2.3/streaming/channels/101");
+    assert!(supported(&cam));
+    assert_eq!(portal(&cam).as_deref(), Some("http://172.31.2.3/"));
+    for host in [
+        "example.invalid",
+        "192.0.2.1",
+        "169.254.169.254",
+        "127.0.0.1",
+        "172.16.1.2@172.16.1.3",
+        "172.16.1.2:99:88",
+        "172.16.1.2:0",
+        "172.16.1.2:80@attacker.invalid",
+    ] {
+        let url = format!("rtsp://{host}/Streaming/Channels/101");
+        assert!(portal(&camera(&url)).is_none());
+        assert!(!supported(&camera(&url)));
+    }
+    for path in [
+        "video",
+        "Streaming/Channels/100",
+        "Streaming/Channels/+101",
+        "Streaming/Channels/102/extra",
+        "Streaming/Channels/../1",
+    ] {
+        assert!(!supported(&camera(&format!("rtsp://172.16.1.2/{path}"))));
+    }
+}
+
+const INFO: &str = r#"<DeviceInfo xmlns="urn:example"><serialNumber>HIDDEN</serialNumber><model>CAM-2</model><firmwareVersion>V2.3.4</firmwareVersion></DeviceInfo>"#;
+const STREAM: &str = "<StreamingChannel><id>202</id><Video><videoInputChannelID>2</videoInputChannelID><videoCodecType>H.265</videoCodecType><videoResolutionWidth>1920</videoResolutionWidth><videoResolutionHeight>1080</videoResolutionHeight></Video></StreamingChannel>";
+const MOTION: &str = "<MotionDetection><enabled>false</enabled><MotionDetectionLayout><sensitivityLevel>0</sensitivityLevel><Grid><columnGranularity>16</columnGranularity><rowGranularity>12</rowGranularity><gridMap>HIDDEN</gridMap></Grid></MotionDetectionLayout></MotionDetection>";
+const IMAGE: &str = "<ImageChannel><id>2</id><Color><brightnessLevel>50</brightnessLevel><saturationLevel>35</saturationLevel><contrastLevel>105</contrastLevel></Color><Sharpness><SharpnessLevel>40</SharpnessLevel></Sharpness><powerLineFrequency>60</powerLineFrequency><noSuchControl>HIDDEN</noSuchControl></ImageChannel>";
+
+#[test]
+fn only_approved_fields_and_matching_channels_are_reported() {
+    let reading = survey(202, |path| {
+        Ok(Some(
+            match path {
+                "System/deviceInfo" => INFO,
+                "Streaming/channels/202" => STREAM,
+                "System/Video/inputs/channels/2/motionDetection" => MOTION,
+                "Image/channels/2" => IMAGE,
+                _ => return Err("unexpected route"),
+            }
+            .into(),
+        ))
+    })
+    .unwrap();
+    let survey = reading.survey;
+    assert_eq!(survey.model, "CAM-2");
+    assert_eq!(survey.codec, "h265");
+    assert_eq!((survey.width, survey.height), (1920, 1080));
+    assert_eq!(
+        survey.motion,
+        Some(Motion {
+            enabled: false,
+            columns: 16,
+            rows: 12,
+            sensitivity: Some(0)
+        })
+    );
+    assert_eq!(survey.image, ["Color", "Sharpness", "PowerLineFrequency"]);
+    assert_eq!(
+        reading.levels,
+        [("Brightness", 50), ("Saturation", 35), ("Sharpness", 40)]
+    );
+    assert!(!serde_json::to_string(&survey).unwrap().contains("HIDDEN"));
+}
+
+#[test]
+fn partial_readings_and_wrong_channel_replies_stay_off_disk() {
+    let mut replies = [Some(INFO), Some(STREAM), None, None].into_iter();
+    let partial = survey(202, |_| Ok(replies.next().unwrap().map(str::to_owned))).unwrap();
+    assert!(partial.survey.motion.is_none() && partial.survey.image.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let mut full = [INFO, STREAM, MOTION, IMAGE].into_iter();
+    let full = survey(202, |_| Ok(full.next().map(str::to_owned))).unwrap();
+    let saved = save_complete(full, dir.path(), "fixture".into());
+    assert_eq!(saved.state, SaveState::Saved);
+    let partial = save_complete(partial, dir.path(), "fixture".into());
+    assert_eq!(partial.state, SaveState::Partial);
+    let folder = super::super::directory(dir.path(), false).unwrap().unwrap();
+    assert_eq!(
+        super::super::existing(&folder, "fixture").unwrap(),
+        Some(saved.survey)
+    );
+    for (a, b) in [
+        (STREAM.replace("202", "203"), IMAGE.into()),
+        (STREAM.replace(">2<", ">3<"), IMAGE.into()),
+        (STREAM.into(), IMAGE.replace(">2<", ">3<")),
+    ] {
+        let mut replies = [INFO.into(), a, MOTION.into(), b].into_iter();
+        assert_eq!(survey(202, |_| Ok(replies.next())).err(), Some(MISMATCH));
+    }
+}
+
+#[test]
+fn bad_input_stays_private_and_no_more_requests_follow_a_denial() {
+    let mut calls = 0;
+    let error = survey(101, |_| {
+        calls += 1;
+        Err("denied")
+    })
+    .err();
+    assert_eq!(error, Some("denied"));
+    assert_eq!(calls, 1);
+    for text in [
+        "<DeviceInfo>HIDDEN".to_string(),
+        "<!DOCTYPE DeviceInfo><DeviceInfo/>".to_string(),
+        format!("<DeviceInfo>{}</DeviceInfo>", "<n/>".repeat(4100)),
+    ] {
+        assert_eq!(xml(&text, "DeviceInfo").err(), Some(INVALID));
+    }
+}
+
+fn exchange(responses: Vec<String>) -> (Result<Option<String>>, Vec<String>) {
+    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!(
+        "http://{}/ISAPI/System/deviceInfo",
+        server.local_addr().unwrap()
+    );
+    server.set_nonblocking(true).unwrap();
+    let worker = thread::spawn(move || {
+        let mut requests = vec![];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for response in responses {
+            let mut client = loop {
+                if let Ok((client, _)) = server.accept() {
+                    break client;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(3));
+            };
+            client.set_nonblocking(false).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n") && data.len() < 4096 {
+                let mut buf = [0; 512];
+                let n = client.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                data.extend_from_slice(&buf[..n]);
+            }
+            requests.push(String::from_utf8(data).unwrap());
+            client.write_all(response.as_bytes()).unwrap();
+        }
+        requests
+    });
+    let reading = transport::get(&url, "fixture", "secret\\\"value");
+    (reading, worker.join().unwrap())
+}
+
+#[test]
+fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
+    let challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"test\", nonce=\"abc\", qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let ok = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{INFO}",
+        INFO.len()
+    );
+    let (result, requests) = exchange(vec![challenge.into(), ok]);
+    assert_eq!(result.as_ref().ok().and_then(|s| s.as_deref()), Some(INFO));
+    assert!(requests
+        .iter()
+        .all(|r| r.starts_with("GET /ISAPI/System/deviceInfo ") && !r.contains("secret")));
+    assert!(!requests[0].contains("Authorization:"));
+    assert!(requests[1].contains("Authorization: Digest "));
+    let basic = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nConnection: close\r\n\r\n";
+    assert!(exchange(vec![basic.into()])
+        .0
+        .unwrap_err()
+        .contains("denied"));
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: /other\r\nConnection: close\r\n\r\n";
+    assert!(exchange(vec![redirect.into()])
+        .0
+        .unwrap_err()
+        .contains("redirect"));
+}
+
+#[test]
+fn unsupported_logins_are_refused_before_process_launch() {
+    for (user, pw) in [("u:name", "pw"), ("user", "secret\nnext"), ("user\r", "pw")] {
+        let failure = transport::get("http://127.0.0.1:1/", user, pw).unwrap_err();
+        assert!(failure.contains("format") && !failure.contains("secret"));
+    }
+}

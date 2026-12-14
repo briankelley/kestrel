@@ -1,5 +1,7 @@
-//! Private, offline device observations. Never opens a camera or changes its
-//! settings. Camera motion data here is independent of the recorder's zones.
+//! Private device observations. Loading and importing surveys are offline.
+//! Only an explicit ISAPI refresh contacts a camera.
+pub mod isapi;
+
 use crate::model::{stream_identity, Camera};
 use anyhow::{anyhow, ensure, Context, Result};
 use nix::{
@@ -243,6 +245,10 @@ fn existing(folder: &File, id: &str) -> Result<Option<Survey>> {
 
 fn save(state: &Path, id: String, input: &Path) -> Result<()> {
     let survey = read::<Survey>(AT_FDCWD, input)?.context("Missing survey file")?;
+    publish(state, id, survey)
+}
+
+fn publish(state: &Path, id: String, survey: Survey) -> Result<()> {
     survey.validate()?;
     let document = Document {
         version: 1,
