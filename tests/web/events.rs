@@ -224,8 +224,22 @@ fn clip_budget_does_not_hide_the_next_unexamined_event() -> Result<()> {
             &[],
         )?
         .json()?;
-    assert_eq!(second["events"], legacy["events"]);
-    assert_eq!(second["events"].as_array().unwrap().len(), 7);
+    // The exact cursor also carries the four unexamined clips of the
+    // boundary event. The legacy cursor begins with the next whole event.
+    let continued = second["events"].as_array().unwrap();
+    assert_eq!(continued.len(), 8);
+    assert_eq!(&continued[1..], legacy["events"].as_array().unwrap());
+    let edge = rows.last().unwrap();
+    assert_eq!(continued[0]["id"], edge["id"]);
+    let mut all = edge["clips"].as_array().unwrap().clone();
+    all.extend_from_slice(continued[0]["clips"].as_array().unwrap());
+    all.sort_by(|a, b| {
+        a["start"]
+            .as_f64()
+            .unwrap()
+            .total_cmp(&b["start"].as_f64().unwrap())
+    });
+    assert_eq!(all, *rows[0]["clips"].as_array().unwrap());
     assert!(second["older"].is_null());
     Ok(())
 }

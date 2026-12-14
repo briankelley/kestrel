@@ -214,6 +214,24 @@ impl Panel {
                         ui.editable(true);
                         status
                     }
+                    Err(e) if e.is::<tokio::sync::TryAcquireError>() => {
+                        // Retain only the current selection. Old reads can
+                        // finish out of order and still own their worker.
+                        let weak = Rc::downgrade(&ui);
+                        glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(250),
+                            move || {
+                                if let Some(panel) = weak.upgrade() {
+                                    if panel.session.accepts(generation)
+                                        && panel.camera.active() == Some(active)
+                                    {
+                                        panel.load();
+                                    }
+                                }
+                            },
+                        );
+                        return;
+                    }
                     Err(_) => {
                         "Cannot verify settings. Check the recorder and reopen Object labels."
                             .to_owned()
@@ -387,6 +405,37 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
         (dialog, ui)
     };
     let (dialog, ui) = open();
+    let (started, pending) = std::sync::mpsc::channel();
+    let mut release = Vec::new();
+    for _ in 0..4 {
+        let (finish, wait) = std::sync::mpsc::channel();
+        release.push(finish);
+        let started = started.clone();
+        desktop_io::read(
+            move || {
+                started.send(())?;
+                wait.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            },
+            |_| {},
+        );
+    }
+    let mut count = 0;
+    spin(&mut || {
+        count += pending.try_iter().count();
+        count == 4
+    });
+    ui.camera.set_active(Some(1));
+    glib::MainContext::default().iteration(false);
+    ui.camera.set_active(Some(0));
+    let since = Instant::now();
+    spin(&mut || since.elapsed() > Duration::from_millis(100));
+    assert!(!ui.save.is_sensitive());
+    for waiter in release {
+        waiter.send(())?;
+    }
+    spin(&mut || ui.save.is_sensitive());
+    assert_eq!(ui.camera.active(), Some(0));
     ui.enabled.set_active(true);
     ui.threshold.set_value(55.);
     let body = dialog.child().unwrap();

@@ -368,13 +368,13 @@ impl Notebook {
         prompt.present();
     }
 
-    fn incident(&self, native: bool, span: Span) {
+    fn incident(&self, source: incident::Source, span: Span) {
         if let Some(parent) = self.window.upgrade() {
             super::incident_ui::show(
                 &parent,
                 self.cfg.clone(),
                 self.profile.clone(),
-                native,
+                source,
                 span.camera,
                 span.start,
                 span.end,
@@ -433,7 +433,7 @@ impl Notebook {
         let range = selected.clone();
         export.connect_clicked(move |_| {
             if let (Some(ui), Some(s)) = (weak.upgrade(), range()) {
-                ui.incident(native, s);
+                ui.incident(incident::Source::Current(native), s);
             }
         });
         if native {
@@ -579,17 +579,26 @@ impl Review {
                 #[weak]
                 ui,
                 move |_| {
-                    if let Some(Bookmark {
-                        camera: Some(i),
-                        start,
-                        end,
-                        ..
-                    }) = ui.current()
+                    if let Some(
+                        mark @ Bookmark {
+                            camera: Some(i),
+                            start,
+                            end,
+                            ..
+                        },
+                    ) = ui.current()
                     {
                         if let Some(w) = ui.window.upgrade() {
                             w.close();
                         }
-                        jump(i, Target::Bookmark { start, end });
+                        jump(
+                            i,
+                            Target::Bookmark {
+                                start,
+                                end,
+                                source: mark.source(),
+                            },
+                        );
                     }
                 }
             ));
@@ -597,14 +606,19 @@ impl Review {
                 #[weak]
                 ui,
                 move |_| {
-                    if let Some(Bookmark {
-                        camera: Some(camera),
-                        start,
-                        end,
-                        ..
-                    }) = ui.current()
+                    if let Some(
+                        mark @ Bookmark {
+                            camera: Some(camera),
+                            start,
+                            end,
+                            ..
+                        },
+                    ) = ui.current()
                     {
-                        ui.incident(true, Span { camera, start, end });
+                        ui.incident(
+                            incident::Source::Bookmark(mark.source()),
+                            Span { camera, start, end },
+                        );
                     }
                 }
             ));

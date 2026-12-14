@@ -1,6 +1,6 @@
 //! Hourly coverage describes the index. Reading a whole day's worth of media
 //! metadata just to draw a chart could wake a sleeping recording disk.
-use super::{Archive, Camera, Clip, DesktopFilter, Scan, TimeZone, DAY, HOUR};
+use super::{Archive, Camera, Clip, DesktopFilter, Scan, TimeZone, DAY, HOUR, VALID_BOUNDS};
 use anyhow::{ensure, Context, Result};
 use rusqlite::ToSql;
 use std::{collections::BTreeMap, ops::Range};
@@ -58,13 +58,11 @@ impl Archive {
         let Some(journal) = self.clip_journal(camera)? else {
             return Ok(None);
         };
-        let mut query = self.search.prepare_cached(
-            "SELECT path,start_time,end_time FROM recordings
-             WHERE camera=?1 AND end_time>?2 AND start_time<?3
-               AND typeof(start_time) IN ('integer','real')
-               AND typeof(end_time) IN ('integer','real')
+        let mut query = self.search.prepare_cached(&format!(
+            "SELECT path,start_time,end_time FROM recordings r
+             WHERE camera=?1 AND end_time>?2 AND start_time<?3 AND {VALID_BOUNDS}
              ORDER BY start_time,end_time DESC,path",
-        )?;
+        ))?;
         let mut rows = query.query((&camera.id, at, until))?;
         while let Some(row) = rows.next()? {
             ensure!(active(), "Day search canceled");
@@ -111,10 +109,8 @@ impl Archive {
             // has no camera_time index. Only the placeholder count varies.
             let list = vec!["?"; cameras.len()].join(",");
             let mut query = self.db.prepare_cached(&format!(
-                "SELECT camera,start_time,end_time FROM recordings
-                 WHERE end_time>? AND start_time<? AND camera IN ({list})
-                   AND typeof(start_time) IN ('integer','real')
-                   AND typeof(end_time) IN ('integer','real')
+                "SELECT camera,start_time,end_time FROM recordings r
+                 WHERE end_time>? AND start_time<? AND camera IN ({list}) AND {VALID_BOUNDS}
                  ORDER BY camera,start_time",
             ))?;
             let mut args: Vec<&dyn ToSql> = vec![&first.start, &last.end];
@@ -211,6 +207,7 @@ mod tests {
                ('gate','a',-10,12.75),('gate','b',10,20),('gate','c',10,14),
                ('gate','d',3590.5,3603.25),('gate','e',3590.5,3603.25),
                ('gate','f',86370,86460),('gate','bad',3,1),('gate','nil',NULL,6000),
+               ('gate','late',105,253402300801),('gate','early',-62135596801,150),
                ('other','long',-1,90000),('drive','whole',-1,90000),('gate','later',86400,86500);",
         )?;
         let ids = ["gate".to_owned(), "quiet".to_owned(), "drive".to_owned()];

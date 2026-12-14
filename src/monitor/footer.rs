@@ -74,11 +74,19 @@ fn strip_button(symbol: &str, title: &str, tip: &str) -> (Button, Label) {
     button.set_tooltip_text(Some(tip));
     let contents = row(6);
     contents.add(&icon(symbol, 17));
-    let text = Label::new(Some(title));
+    let text = Label::new(None);
+    set_caption(&button, &text, title);
     text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     contents.pack_start(&text, true, true, 0);
     button.add(&contents);
     (button, text)
+}
+
+fn set_caption(button: &Button, label: &Label, caption: &str) {
+    label.set_text(caption);
+    if let Some(accessible) = button.accessible() {
+        accessible.set_name(caption);
+    }
 }
 
 impl Footer {
@@ -160,7 +168,7 @@ impl Footer {
             None => ("Recorder unavailable".to_owned(), true),
         };
         if self.recorder_title.text().as_str() != title {
-            self.recorder_title.set_text(&title);
+            set_caption(&self.recorder, &self.recorder_title, &title);
         }
         style(&self.recorder, "signal", warning);
         style(
@@ -189,9 +197,9 @@ impl Footer {
                 }
                 let detail = format!("{name} · {}", age(now - time));
                 if self.latest_title.text().as_str() != detail {
-                    self.latest_title.set_text(&detail);
+                    set_caption(&self.latest, &self.latest_title, &detail);
                 }
-                let tip = format!("Last motion · {camera}\nOpen this moment in Events");
+                let tip = format!("Last detection · {camera}\nCheck Events for a recording. The clip may still be saving or unavailable.");
                 if self.latest.tooltip_text().as_deref() != Some(tip.as_str()) {
                     self.latest.set_tooltip_text(Some(&tip));
                 }
@@ -239,7 +247,11 @@ mod tests {
             "Capture paused · free motion buffer space",
             "Recorder unavailable · 50 pending",
         ] {
-            caption.set_text(message);
+            set_caption(&button, &caption, message);
+            assert_eq!(
+                button.accessible().unwrap().name().as_deref(),
+                Some(message)
+            );
             let (minimum, natural) = button.preferred_width();
             assert!(minimum > 0 && minimum < natural, "{minimum} vs {natural}");
             assert!(caption.is_ancestor(&button));

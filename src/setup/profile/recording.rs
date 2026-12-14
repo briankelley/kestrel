@@ -100,7 +100,7 @@ impl Plan {
         {
             cfg.store_identity = Some(location.identity()?);
         }
-        let available = check_destination(&location, current, &cfg)?;
+        let available = check_destination(&profile.path, &location, current, &cfg)?;
         let mut doc = profile.document()?;
         let root = doc.as_table_mut();
         if changed_folder {
@@ -179,6 +179,7 @@ impl Plan {
                 &self.data,
                 || {
                     check_destination(
+                        &self.profile.path,
                         &self.location,
                         self.profile
                             .config
@@ -196,7 +197,23 @@ impl Plan {
     }
 }
 
-fn check_destination(location: &Location, old: &Config, cfg: &Config) -> Result<u64> {
+fn check_destination(
+    profile: &std::path::Path,
+    location: &Location,
+    old: &Config,
+    cfg: &Config,
+) -> Result<u64> {
+    let mut keys = profile.as_os_str().to_owned();
+    keys.push(".web-keys");
+    for sidecar in [
+        kestrel_wall::accounts::resolved_directory(profile),
+        PathBuf::from(keys),
+    ] {
+        ensure!(
+            !location.root().starts_with(&sidecar) && !sidecar.starts_with(location.root()),
+            "Choose a recording folder separate from the private account and key folders."
+        );
+    }
     if cfg.store != old.store {
         return location.recheck(cfg);
     }
@@ -271,6 +288,23 @@ mod tests {
 
     fn plan(file: &std::path::Path, draft: &Draft) -> Result<Plan> {
         Plan::build(Arc::new(Profile::read(file)?), draft.clone(), |_| None)
+    }
+
+    #[test]
+    fn private_account_and_key_folders_are_not_recording_destinations() -> Result<()> {
+        let (_root, file, mut draft) = fixture()?;
+        for suffix in [".web-access", ".web-keys"] {
+            let mut path = file.as_os_str().to_owned();
+            path.push(suffix);
+            draft.path = path.into();
+            fs::DirBuilder::new().mode(0o700).create(&draft.path)?;
+            assert!(plan(&file, &draft)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("separate"));
+        }
+        Ok(())
     }
 
     #[test]

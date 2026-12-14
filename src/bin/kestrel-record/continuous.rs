@@ -130,6 +130,13 @@ impl Identity {
         (pending == self.pending_stamp(path, camera, start, end)).then_some(self)
     }
 
+    fn verify(&self, path: &Path, parent: &Metadata) -> Result<bool> {
+        let Some(info) = inspect(path)? else {
+            return Ok(false);
+        };
+        Ok(self.matches(&info, parent) && seal::verify(path, &info, &self.modified)?)
+    }
+
     fn matches(&self, file: &Metadata, parent: &Metadata) -> bool {
         file.is_file()
             && file.uid() == Uid::effective().as_raw()
@@ -228,7 +235,7 @@ impl Stage {
             let part = target(store, &self.path, &self.camera)
                 .context("Unexpected continuous fragment path")?
                 .with_extension("part");
-            Ok(inspect(&part)?.is_some_and(|info| self.identity.matches(&info, &parent)))
+            self.identity.verify(&part, &parent)
         };
         ensure!(
             self.identity.matches(&self.file.metadata()?, &parent),
@@ -319,20 +326,26 @@ impl Stage {
 
 // State 3 is a terminal dispute, not an in-flight retirement. A user may
 // protect a restored original without granting permission to expire it.
+// In state 2 a second hold may join a verified, already protected public
+// original. Leave its retirement pending until the final release.
 pub(super) fn restored(tx: &Transaction<'_>, store: &Store, id: i64) -> Result<bool> {
     let mut stmt = tx.prepare(
         "SELECT c.path,c.camera,c.bytes,c.inode,c.modified,c.directory_inode,
-       c.camera=r.camera AND c.start_time=r.start_time AND c.end_time=r.end_time AND c.bytes=r.bytes
+       c.camera=r.camera AND c.start_time=r.start_time AND c.end_time=r.end_time AND c.bytes=r.bytes,
+       c.state
        FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
        JOIN main.kestrel_continuous_clips c ON c.path=r.path
-       WHERE b.id=?1 AND c.state=3 AND r.end_time>b.start_time AND r.start_time<b.end_time",
+       WHERE b.id=?1 AND c.state IN (2,3) AND r.end_time>b.start_time AND r.start_time<b.end_time",
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
-        if !row.get::<_, bool>(6)? {
+        let path = row.get::<_, String>(0)?;
+        if !row.get::<_, bool>(6)?
+            || (row.get::<_, u8>(7)? == 2 && !events::active_hold(tx, &path)?)
+        {
             return Ok(false);
         }
-        let Some(file) = target(store, &row.get::<_, String>(0)?, &row.get::<_, String>(1)?) else {
+        let Some(file) = target(store, &path, &row.get::<_, String>(1)?) else {
             return Ok(false);
         };
         let identity = Identity {
@@ -941,13 +954,18 @@ mod tests {
         let file = part(&store, 0);
         fs::write(&file, b"clip")?;
         let stage = Stage::open(&store, CAMERA, &file)?;
+        stage.journal(&db, &store, 1., 2.)?;
         let modified = file.metadata()?.modified()?;
         fs::write(&file, b"edit")?;
         File::open(&file)?.set_modified(modified)?;
-        assert!(stage.publish(&db, &store, 1., 2.).is_err());
+        assert!(stage.complete(&db, &store, 1., 2.).is_err());
         assert_eq!(counts(&db)?, (0, 1));
         assert_eq!(fs::read(&file)?, b"edit");
         assert!(!file.with_extension("mp4").exists());
+        fs::write(&file, b"clip")?;
+        File::open(&file)?.set_modified(modified)?;
+        Stage::open(&store, CAMERA, &file)?.publish(&db, &store, 1., 2.)?;
+        assert_eq!(counts(&db)?, (1, 0));
         Ok(())
     }
 

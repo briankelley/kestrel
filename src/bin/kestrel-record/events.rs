@@ -23,7 +23,7 @@ use std::{
 #[cfg(test)]
 pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
     prepare_index(db, cfg, store)?;
-    Ok(limit.saturating_sub(replay(db, store, || Ok(true))?))
+    Ok(limit.saturating_sub(replay(db, store, || false, || Ok(()))?))
 }
 
 pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Result<()> {
@@ -69,11 +69,15 @@ pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Res
 pub(super) fn replay(
     db: &Connection,
     store: &Store,
-    mut service: impl FnMut() -> Result<bool>,
+    stopped: impl Fn() -> bool,
+    mut service: impl FnMut() -> Result<()>,
 ) -> Result<u64> {
-    super::continuous::recover_expiry(db, store, &mut service)?;
+    super::continuous::recover_expiry(db, store, &stopped, &mut service)?;
+    if stopped() {
+        return Ok(0);
+    }
     let reserved = if db.table_exists(Some("main"), "motion_clips")? {
-        recover_serviced(db, store, service)?
+        recover_serviced(db, store, stopped, service)?
     } else {
         // A rebuilt index can lack the old journal. Leave a clean continuous
         // archive free of motion tables and still account for unknown copies.
@@ -374,7 +378,7 @@ pub(super) fn save_from(
 
 enum Outcome {
     Published(u64),
-    Expired(u64),
+    Expired { removed: u64, reserved: u64 },
     Disputed(u64),
     Held,
 }
@@ -422,8 +426,35 @@ pub(super) fn retiring_directory(parent: &Path) -> Result<Option<fs::File>> {
     .then_some(dir))
 }
 
-// This is only for checksum reads on a single already identified file.
-// Never downgrade catalog, directory, metadata, sync or write failures.
+// A failed stat is distinct from an absent clip. In particular it cannot
+// authorize clearing two apparently missing names after a private move.
+pub(super) enum ClipInfo {
+    Present(fs::Metadata),
+    Missing,
+    Unreadable,
+}
+
+pub(super) fn clip_info(
+    metadata: io::Result<fs::Metadata>,
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> Result<ClipInfo> {
+    match metadata {
+        Ok(info) => Ok(ClipInfo::Present(info)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ClipInfo::Missing),
+        Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => {
+            let error = e.into();
+            if unreadable_clip(&error, store, tx)? {
+                return Ok(ClipInfo::Unreadable);
+            }
+            Err(error)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Only per-clip metadata and checksum reads can be deferred. Never
+// downgrade catalog, directory, sync or write failures.
 pub(super) fn unreadable_clip(
     error: &anyhow::Error,
     store: &Store,
@@ -887,6 +918,17 @@ fn finish_while(
     job: Completion<'_>,
     stopped: impl Fn() -> bool,
 ) -> Result<Outcome> {
+    finish_with_metadata(db, store, path, job, stopped, |p| fs::symlink_metadata(p))
+}
+
+fn finish_with_metadata(
+    db: &Connection,
+    store: &Store,
+    path: &str,
+    job: Completion<'_>,
+    stopped: impl Fn() -> bool,
+    metadata: impl Fn(&Path) -> io::Result<fs::Metadata>,
+) -> Result<Outcome> {
     let output = &store.media;
     let name = local_name(&store.root, path)?
         .context("Refusing to modify a file outside this event store")?;
@@ -921,6 +963,11 @@ fn finish_while(
     }
     let publication = if version.state == 0 {
         let intent = match Intent::read(&tx, path, 0) {
+            // Custom origin tables can lack a uniqueness constraint. Never
+            // choose between bindings, or block unrelated startup replays.
+            Err(rusqlite::Error::QueryReturnedMoreThanOneRow) if live.is_none() => {
+                return Ok(Outcome::Held);
+            }
             Err(
                 rusqlite::Error::InvalidColumnType(..)
                 | rusqlite::Error::FromSqlConversionFailure(..)
@@ -966,14 +1013,30 @@ fn finish_while(
     let target = output.join(name);
     let inaccessible = Cell::new(false);
     let identify = |p: &Path| -> Result<Identity> {
-        let m = match fs::symlink_metadata(p) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
-            // The final basename can fit when its .part name is one byte too long.
-            Err(e) if live.is_none() && e.raw_os_error() == Some(nix::libc::ENAMETOOLONG) => {
-                inaccessible.set(true);
-                return Ok(Identity::Changed);
+        let lookup = metadata(p);
+        // The final basename can fit when its .part name is one byte too long.
+        if live.is_none()
+            && lookup
+                .as_ref()
+                .is_err_and(|e| e.raw_os_error() == Some(nix::libc::ENAMETOOLONG))
+        {
+            inaccessible.set(true);
+            return Ok(Identity::Changed);
+        }
+        let m = if state == 2 {
+            match clip_info(lookup, store, &tx)? {
+                ClipInfo::Present(m) => m,
+                ClipInfo::Missing => return Ok(Identity::Missing),
+                ClipInfo::Unreadable => {
+                    inaccessible.set(true);
+                    return Ok(Identity::Changed);
+                }
             }
-            result => result?,
+        } else {
+            match lookup {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
+                result => result?,
+            }
         };
         if !m.is_file()
             || m.len() != bytes
@@ -1127,7 +1190,27 @@ fn finish_while(
             |r| r.get(0),
         )?;
         ensure!(gone, "Motion recording recreated during expiry");
-        Outcome::Expired(removed)
+        // Obstructed cleanup can leave a second link to the original.
+        // Its bytes were covered by the index until this retirement.
+        let reserved = if removed == 0 {
+            0
+        } else {
+            let stage = target.with_extension("part");
+            match fs::symlink_metadata(stage) {
+                Ok(m) if m.is_file() && m.ino() == inode && m.dev() == output.metadata()?.dev() => {
+                    m.len()
+                }
+                Ok(_) => 0,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(nix::libc::ENAMETOOLONG) =>
+                {
+                    0
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Outcome::Expired { removed, reserved }
     };
     tx.commit()?;
     Ok(outcome)
@@ -1135,13 +1218,14 @@ fn finish_while(
 
 #[cfg(test)]
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
-    recover_serviced(db, store, || Ok(true))
+    recover_serviced(db, store, || false, || Ok(()))
 }
 
 fn recover_serviced(
     db: &Connection,
     store: &Store,
-    mut service: impl FnMut() -> Result<bool>,
+    stopped: impl Fn() -> bool,
+    mut service: impl FnMut() -> Result<()>,
 ) -> Result<u64> {
     // Check every path once on startup, even when retention is off. Count
     // protected and malformed rows toward the same page limit as claims.
@@ -1152,9 +1236,10 @@ fn recover_serviced(
     let mut attempted = 0usize;
     let mut next = Some(i64::MIN);
     while let Some(first) = next.take() {
-        if !service()? {
+        if stopped() {
             return Ok(0);
         }
+        service()?;
         let mut paths = Vec::new();
         {
             let mut query = db.prepare_cached(
@@ -1191,11 +1276,14 @@ fn recover_serviced(
         }
         attempted += paths.len();
         for path in paths {
-            if matches!(
-                finish(db, store, &path, Completion::Recovery)?,
-                Outcome::Held
-            ) {
-                invalid += 1;
+            if stopped() {
+                return Ok(0);
+            }
+            match finish_while(db, store, &path, Completion::Recovery, &stopped) {
+                Err(e) if e.is::<ExpiryStopped>() => return Ok(0),
+                Err(e) => return Err(e),
+                Ok(Outcome::Held) => invalid += 1,
+                Ok(_) => (),
             }
         }
     }
@@ -1361,7 +1449,10 @@ impl Batch {
         let removed = match finish_while(db, store, path, Completion::Expiry, stopped) {
             Err(error) if error.is::<ExpiryStopped>() => return Ok(false),
             Err(error) => return Err(error),
-            Ok(Outcome::Expired(bytes)) => bytes,
+            Ok(Outcome::Expired { removed, reserved }) => {
+                self.reserved_bytes = self.reserved_bytes.saturating_add(reserved);
+                removed
+            }
             Ok(Outcome::Disputed(bytes)) => {
                 self.reserved_bytes = self
                     .reserved_bytes
@@ -1456,7 +1547,10 @@ impl Interrupted {
                 result => result?,
             };
             let removed = match outcome {
-                Outcome::Expired(bytes) => bytes,
+                Outcome::Expired { removed, reserved } => {
+                    batch.reserved_bytes = batch.reserved_bytes.saturating_add(reserved);
+                    removed
+                }
                 Outcome::Disputed(bytes) => {
                     batch.reserved_bytes = batch
                         .reserved_bytes
@@ -2784,6 +2878,40 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_custom_origins_hold_only_the_ambiguous_replay() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch("CREATE TABLE motion_origins(path TEXT, source TEXT NOT NULL)")?;
+        tables(&db)?;
+        db.execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
+        for i in 0..2 {
+            assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?).is_err());
+        }
+        db.execute_batch(
+            "DROP TRIGGER fail;
+            INSERT INTO motion_origins SELECT path,'other' FROM motion_clips WHERE start_time=0;",
+        )?;
+        for _ in 0..2 {
+            assert_eq!(prepare(&db, &cfg, &store, 100)?, 94);
+            assert_eq!(
+                db.query_one("SELECT start_time FROM recordings", [], |r| r
+                    .get::<_, f64>(0))?,
+                1.
+            );
+            assert_eq!(
+                db.query_one(
+                    "SELECT start_time FROM motion_clips WHERE state=0",
+                    [],
+                    |r| r.get::<_, f64>(0)
+                )?,
+                0.
+            );
+            assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_required_fields_are_held_without_blocking_neighbors() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
         for i in 0..6 {
@@ -2808,6 +2936,122 @@ mod tests {
                 fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
                 b"motion"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_io_failure_keeps_a_motion_claim_until_replay() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..2 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute("UPDATE motion_clips SET state=2", [])?;
+        persist_claims(&db)?;
+        let path = store.root.join("motion-clip-0.mp4");
+        let name = path.to_str().unwrap();
+        let failed = || io::Error::from_raw_os_error(nix::libc::EIO);
+        for step in [0, 1, 2] {
+            let calls = Cell::new(0);
+            let result = finish_with_metadata(
+                &db,
+                &store,
+                name,
+                Completion::Recovery,
+                || false,
+                |p| {
+                    if calls.replace(calls.get() + 1) == step {
+                        Err(failed())
+                    } else {
+                        fs::symlink_metadata(p)
+                    }
+                },
+            )?;
+            assert!(matches!(result, Outcome::Held));
+            assert_eq!(fs::read(&path)?, b"motion");
+            assert_eq!(
+                db.query_one(
+                    "SELECT count(*) FROM kestrel_motion_expiry JOIN recordings USING(path)",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                2
+            );
+        }
+        let next = store.root.join("motion-clip-1.mp4");
+        finish(&db, &store, next.to_str().unwrap(), Completion::Recovery)?;
+        assert!(!next.exists());
+        let moved = temp.path().join("moved");
+        assert!(finish_with_metadata(
+            &db,
+            &store,
+            name,
+            Completion::Recovery,
+            || false,
+            |_| {
+                fs::rename(&store.root, &moved)?;
+                Err(failed())
+            }
+        )
+        .is_err());
+        fs::rename(moved, &store.root)?;
+        recover(&db, &store)?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_shutdown_defers_the_current_hash_and_the_rest_of_each_claim_page() -> Result<()> {
+        for continuous in [false, true] {
+            for moved in [false, true] {
+                let (temp, cfg, store, db) = setup()?;
+                let mut files = Vec::new();
+                let bytes = vec![0x4d; 5 * 65536];
+                for i in 0..2 {
+                    if continuous {
+                        let stage = store.media.join(format!("continuous-gate-1-{i:08}.part"));
+                        fs::write(&stage, &bytes)?;
+                        crate::continuous::Stage::open(&store, "gate", &stage)?
+                            .publish(&db, &store, 1., 2.)?;
+                        files.push(stage.with_extension("mp4"));
+                    } else {
+                        let segment = source(temp.path(), i)?;
+                        fs::write(&segment.path, &bytes)?;
+                        save(&db, &store, &cfg.camera[0], &segment)?;
+                        files.push(store.media.join(format!("motion-clip-{i}.mp4")));
+                    }
+                }
+                let table = if continuous {
+                    "kestrel_continuous_clips"
+                } else {
+                    "motion_clips"
+                };
+                db.execute(&format!("UPDATE {table} SET state=2"), [])?;
+                persist_claims(&db)?;
+                let held = store
+                    .media
+                    .join(RETIRING)
+                    .join(files[0].file_name().unwrap());
+                let checks = Cell::new(0);
+                let stopped = || {
+                    if !db.is_autocommit() && held.exists() == moved {
+                        checks.set(checks.get() + 1);
+                    }
+                    checks.get() >= if moved { 2 } else { 3 }
+                };
+                replay(&db, &store, stopped, || {
+                    assert!(db.is_autocommit() && !stopped());
+                    Ok(())
+                })?;
+                assert!(stopped());
+                assert_eq!((files[0].exists(), held.exists()), (!moved, moved));
+                assert_eq!(fs::read(if moved { &held } else { &files[0] })?, bytes);
+                assert_eq!(fs::read(&files[1])?, bytes);
+                assert_eq!(db.query_one(&format!("SELECT count(*) FROM {table} JOIN recordings USING(path) WHERE state=2"),[],|r|r.get::<_,usize>(0))?,2);
+                replay(&db, &store, || false, || Ok(()))?;
+                assert!(!held.exists() && !files.iter().any(|p| p.exists()));
+                assert!(!db.prepare("SELECT 1 FROM recordings")?.exists([])?);
+            }
         }
         Ok(())
     }
@@ -3119,6 +3363,14 @@ mod tests {
             assert_eq!(fs::read(&duplicate)?, b"motion");
             assert_eq!(fs::read(&obstruction)?, b"untouched");
         }
+        fs::remove_file(obstruction)?;
+        let db = store.open_index()?;
+        let batch = Retention::default().expire(&db, &store, 100.)?;
+        assert_eq!((batch.processed, batch.removed_bytes), (2, 12));
+        assert_eq!(batch.reserved_bytes, 6);
+        assert!(!final_path.exists());
+        assert_eq!(fs::read(&duplicate)?, b"motion");
+        assert_eq!(prepare(&db, &cfg, &store, 100)?, 94);
         Ok(())
     }
 

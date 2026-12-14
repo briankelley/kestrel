@@ -59,6 +59,7 @@ enum Answer {
     Open(Point, PlaybackFile),
     Gap(Vec<Option<Nearby>>),
     EmptyBookmark,
+    StaleBookmark,
 }
 
 fn find_bookmark(
@@ -66,8 +67,12 @@ fn find_bookmark(
     cam: &Camera,
     camera: usize,
     window: std::ops::Range<f64>,
+    source: BookmarkSource,
     active: &dyn Fn() -> bool,
 ) -> Result<Answer> {
+    if db.bookmark_source()? != source {
+        return Ok(Answer::StaleBookmark);
+    }
     let start = window.start;
     let Some((clip, file)) = db.open_bookmark(cam, window, active)? else {
         return Ok(Answer::EmptyBookmark);
@@ -76,6 +81,9 @@ fn find_bookmark(
     let clips = db.comparison_clips_for(cam, at, &clip, active)?;
     let point = Point::other(camera, at, &clip, clips)?;
     ensure!(active(), "Bookmark lookup canceled");
+    if db.bookmark_source()? != source {
+        return Ok(Answer::StaleBookmark);
+    }
     Ok(Answer::Open(point, PlaybackFile::inspect(file)?))
 }
 
@@ -454,7 +462,7 @@ impl Search {
         self: &Rc<Self>,
         neighbor: Option<usize>,
         alert: Option<u8>,
-        bookmark: Option<std::ops::Range<f64>>,
+        bookmark: Option<(std::ops::Range<f64>, BookmarkSource)>,
     ) {
         if !self.go.is_sensitive() {
             return;
@@ -486,7 +494,7 @@ impl Search {
             &review.cfg,
             std::time::Duration::from_secs(10),
             move |db, active| match bookmark {
-                Some(window) => find_bookmark(db, &cam, camera, window, active),
+                Some((window, source)) => find_bookmark(db, &cam, camera, window, source, active),
                 None => find(db, &cam, camera, at as f64, chosen, active),
             },
             move |result| {
@@ -506,6 +514,7 @@ impl Search {
                     review.open_moment(point, file);
                 }
             }
+            Some(Answer::StaleBookmark) => self.note.set_text(STALE_BOOKMARK),
             Some(Answer::EmptyBookmark) => self
                 .note
                 .set_text("No recordings remain available in this bookmark."),
@@ -618,8 +627,8 @@ impl Review {
         dialog.clock.grab_focus();
         dialog.clock.select_region(0, -1);
         if dialog.target() == Some(at) {
-            if let Target::Bookmark { start, end } = target {
-                dialog.submit_at(None, None, Some(start..end));
+            if let Target::Bookmark { start, end, source } = target {
+                dialog.submit_at(None, None, Some((start..end, source)));
                 return;
             }
             // Recheck only an alert that could still be waiting on the
@@ -744,12 +753,57 @@ mod tests {
     }
 
     #[test]
+    fn saved_bookmark_cannot_jump_into_another_catalog_or_recorder_generation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = fixture(dir.path())?;
+        cfg.store = Some(dir.path().to_owned());
+        let index = dir.path().join("index.db");
+        rusqlite::Connection::open(&index)?.execute_batch(
+            "CREATE TABLE kestrel_bookmarks(id,camera,start_time,end_time,title,protected);
+             CREATE TABLE kestrel_protected(path,bookmark_id);
+             INSERT INTO kestrel_bookmarks VALUES(1,'gate',100.5,102,'Gate',0);",
+        )?;
+        let saved = Archive::motion_reader(&cfg)?
+            .bookmarks(&cfg.camera)?
+            .remove(0);
+        let lookup = |source| {
+            find_bookmark(
+                &Archive::motion_reader(&cfg)?,
+                &cfg.camera[0],
+                0,
+                saved.start..saved.end,
+                source,
+                &|| true,
+            )
+        };
+        assert!(matches!(lookup(saved.source())?, Answer::Open(..)));
+        let old = dir.path().join("old.db");
+        fs::rename(&index, &old)?;
+        fs::copy(old, &index)?;
+        assert!(matches!(lookup(saved.source())?, Answer::StaleBookmark));
+
+        let writer = rusqlite::Connection::open(&index)?;
+        writer.execute_batch(
+            "CREATE TABLE kestrel_notebook(id,generation);
+             INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+        )?;
+        let refreshed = Archive::motion_reader(&cfg)?
+            .bookmarks(&cfg.camera)?
+            .remove(0);
+        assert!(matches!(lookup(refreshed.source())?, Answer::Open(..)));
+        writer.execute_batch("UPDATE kestrel_notebook SET generation=randomblob(16)")?;
+        assert!(matches!(lookup(refreshed.source())?, Answer::StaleBookmark));
+        Ok(())
+    }
+
+    #[test]
     fn bookmark_uses_first_remaining_overlap_and_preserves_fractional_start() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cfg = fixture(dir.path())?;
         cfg.store = Some(dir.path().to_owned());
         let db = Archive::motion_reader(&cfg)?;
-        let lookup = |end| find_bookmark(&db, &cfg.camera[0], 0, 100.875..end, &|| true);
+        let source = db.bookmark_source()?;
+        let lookup = |end| find_bookmark(&db, &cfg.camera[0], 0, 100.875..end, source, &|| true);
         let Answer::Open(point, _) = lookup(109.)? else {
             panic!("The first clip is available");
         };
@@ -793,7 +847,14 @@ mod tests {
         assert_eq!((point.clips.len(), point.offset), (1, 1.));
         cfg.store = Some(dir.path().to_owned());
         let native = Archive::motion_reader(&cfg)?;
-        let Answer::Open(bookmark, _) = find_bookmark(&native, cam, 0, 100.25..100.5, &|| true)?
+        let Answer::Open(bookmark, _) = find_bookmark(
+            &native,
+            cam,
+            0,
+            100.25..100.5,
+            native.bookmark_source()?,
+            &|| true,
+        )?
         else {
             panic!("Crowded context should not hide the verified bookmark")
         };

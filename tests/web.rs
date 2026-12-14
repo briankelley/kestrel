@@ -1180,12 +1180,15 @@ fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
             .expect(404);
         query(json!({"at":103.75,"from":"c"}))?.expect(404);
         for bad in [
-            json!({"at":-62_135_596_801_i64,"from":"a"}),
-            json!({"at":253402300800_i64,"from":"a"}),
+            json!({"at":-8_640_000_000_001_i64,"from":"a"}),
+            json!({"at":8_640_000_000_000_i64,"from":"a"}),
             json!({"at":103.75,"from":"a","other":true}),
             json!({"at":103.75}),
         ] {
             query(bad)?.expect(422);
+        }
+        for when in [-62_135_596_801_i64, 253_402_300_800_i64] {
+            query(json!({"at":when,"from":"a"}))?.expect(if sample { 200 } else { 422 });
         }
         assert!(at(100.374)?["clip"].is_null());
         assert!(at(109.625)?["clip"].is_null());
@@ -1274,6 +1277,34 @@ fn imported_comparison_reaches_an_early_clip_and_skips_empty_files() -> Result<(
     )?;
     let list = follow(-10.)?.json()?;
     assert_eq!(list["events"][0]["clips"][0]["id"], *id);
+    // A playhead can be outside the calendar picker. It must remain
+    // usable for both comparison and opening the chosen recording.
+    db.execute_batch(
+        "UPDATE recordings SET start_time=253402300800,end_time=253402300802 WHERE camera='b';
+         UPDATE event SET start_time=253402300800,end_time=253402300802 WHERE id='early';",
+    )?;
+    let at = 253_402_300_800.25;
+    let comparison = query(at)?.json()?;
+    let target = &comparison["clip"]["id"];
+    assert!(target.is_string());
+    let opened = server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"at":at,"target":target})),
+            &[],
+        )?
+        .json()?;
+    assert_eq!(opened["events"][0]["clips"][0]["id"], *target);
+    server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"at":at})),
+            &[],
+        )?
+        .expect(422);
+    query(8_640_000_000_001.)?.expect(422);
     Ok(())
 }
 
@@ -1315,8 +1346,8 @@ fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> R
         json!({"at":110.5,"target":null}),
         json!({"at":110.5,"target":"malformed"}),
         json!({"at":110.5,"target":id,"keep":"malformed"}),
-        json!({"at":-62_135_596_801_i64,"target":id}),
-        json!({"at":253402300800_i64,"target":id}),
+        json!({"at":-8_640_000_000_001_i64,"target":id}),
+        json!({"at":8_640_000_000_000_i64,"target":id}),
     ] {
         query(&cookie, bad)?.expect(422);
     }
@@ -1553,6 +1584,106 @@ fn consecutive_empty_turns_keep_the_playing_pages_refresh_and_reverse_keys() -> 
         .expect(200);
     assert_eq!(turn(&refresh)?["events"], second["events"]);
     assert_eq!(turn(&reverse)?["events"], first["events"]);
+    Ok(())
+}
+
+#[test]
+fn imported_timeline_continues_inside_a_crowded_event_in_both_directions() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         INSERT INTO event VALUES('a','motion','dense',1,1026);
+         ALTER TABLE recordings RENAME TO old;
+         CREATE TABLE recordings AS SELECT * FROM old WHERE 0;
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<1025)
+         INSERT INTO recordings SELECT camera,path,i,i+1,bytes FROM old,n WHERE camera='a';",
+    )?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let turn = |query: Value| {
+        server
+            .request("POST /api/cameras/a/events", &session, Some(&query), &[])?
+            .json()
+    };
+    let first = server.get("/api/cameras/a/events", &session)?.json()?;
+    let check = |page: &Value, start: f64, count: usize| {
+        let clips = page["events"][0]["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), count);
+        assert_eq!(clips[0]["start"], start);
+        assert_eq!(page["events"][0]["id"], first["events"][0]["id"]);
+    };
+    check(&first, 514., 512);
+    assert!(first["older"]["cursor"].is_string());
+    // New arrivals above the boundary cannot shift the next page by one.
+    db.execute_batch(
+        "INSERT INTO recordings SELECT camera,path,1025.5,1026,bytes FROM old WHERE camera='a';",
+    )?;
+    let second = turn(json!({"older": first["older"]}))?;
+    check(&second, 2., 512);
+    let third = turn(json!({"older": second["older"]}))?;
+    check(&third, 1., 1);
+    assert!(third["older"].is_null());
+    let back = turn(json!({"newer": third["newer"]}))?;
+    assert_eq!(back["events"], second["events"]);
+    let back = turn(json!({"newer": back["newer"]}))?;
+    assert_eq!(back["events"], first["events"]);
+    let newest = turn(json!({"newer": back["newer"]}))?;
+    check(&newest, 1025.5, 1);
+    assert!(newest["newer"].is_null());
+    // Leaving the boundary event must resume ordinary event navigation.
+    db.execute_batch(
+        "INSERT INTO event VALUES('a','motion','earlier',-3,0);
+         INSERT INTO recordings SELECT camera,path,-3,-1,bytes FROM old WHERE camera='a';",
+    )?;
+    let first = server.get("/api/cameras/a/events", &session)?.json()?;
+    let next = turn(json!({"older": first["older"]}))?;
+    let last = turn(json!({"older": next["older"]}))?;
+    check(&last, 1., 2);
+    assert_eq!(last["events"][1]["start"], -3);
+    assert!(last["older"].is_null());
+    Ok(())
+}
+
+#[test]
+fn duplicated_tabs_keep_independent_bounded_paging_history() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<101)
+         INSERT INTO event SELECT 'a','motion',printf('%03d',i),101,106 FROM n;",
+    )?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let request = |tab: &str, data: Option<&Value>| {
+        let method = if data.is_some() { "POST" } else { "GET" };
+        server.request(
+            &format!("{method} /api/cameras/a/events"),
+            &session,
+            data,
+            &[("X-Kestrel-Tab", tab)],
+        )
+    };
+    let tab = &"a".repeat(32);
+    let other = &"b".repeat(32);
+    let first = request(tab, None)?.json()?;
+    let turn = json!({"older":first["older"]});
+    for _ in 0..3 {
+        assert_eq!(request(other, None)?.json()?["events"], first["events"]);
+    }
+    let second = request(tab, Some(&turn))?.json()?;
+    assert_eq!(second["events"].as_array().unwrap().len(), 50);
+    request(other, Some(&turn))?.expect(410);
+    request("malformed", None)?.expect(422);
+    for n in 0..8 {
+        request(&format!("{n:032x}"), None)?.expect(200);
+    }
+    request(tab, Some(&turn))?.expect(410);
     Ok(())
 }
 

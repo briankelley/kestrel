@@ -26,6 +26,7 @@ mod replay;
 mod timeline;
 pub use copies::Copies;
 pub(crate) use export::incident;
+pub(crate) use frames::frame_index_worker;
 use preview::{Previews, Scan};
 use reader::{Index, Reader, Selection};
 pub use replay::Replay;
@@ -171,10 +172,16 @@ fn retained_clip(clips: &[Clip], current: &Clip, offset: f64) -> Option<usize> {
     })
 }
 
+const STALE_BOOKMARK: &str = "The recording archive changed. Reopen Bookmarks to refresh the list.";
+
 #[derive(Clone, Copy)]
 pub enum Target {
     Alert(i64),
-    Bookmark { start: f64, end: f64 },
+    Bookmark {
+        start: f64,
+        end: f64,
+        source: BookmarkSource,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -849,19 +856,22 @@ impl Review {
             input.set_sensitive(!busy);
         }
     }
-    fn scan(&self, filters: Filters, preserve: bool) {
-        self.timeline.cancel_seek();
-        if self.scanning.borrow().is_some() || !self.open.get() {
-            return;
-        }
-        // A speculative slider value has not issued a read yet. Discard it
-        // even when the ensuing scan fails and the old feed stays visible.
+    fn cancel_event_seek(&self) {
+        // A speculative slider value has not issued a read yet. Restore
+        // the actual playhead before a refresh or a Test zones session.
         self.event_bar.cancel_seek();
         if self.event_bar.current().is_some() {
             if let Some(at) = self.motion_position() {
                 self.event_bar.position(at);
             }
         }
+    }
+    fn scan(&self, filters: Filters, preserve: bool) {
+        self.timeline.cancel_seek();
+        if self.scanning.borrow().is_some() || !self.open.get() {
+            return;
+        }
+        self.cancel_event_seek();
         self.retry.take();
         self.updating.set(true);
         self.which
@@ -2292,6 +2302,12 @@ mod tests {
         wait(&|| review.clip_list.get() == ClipList::Ready)?;
         // Before debounce, F5 discards an uncommitted slider position.
         review.scrub(105., false);
+        seek(800.);
+        review.prepare_replay();
+        assert_eq!(review.event_bar.scale.value(), 105.);
+        ctx.block_on(glib::timeout_future(Duration::from_millis(150)));
+        assert_eq!(review.event_bar.scale.value(), 105.);
+        assert!(review.player.borrow().paused);
         seek(800.);
         review.refresh();
         assert_eq!(review.event_bar.scale.value(), 105.);

@@ -83,12 +83,21 @@ pub fn configure(source: &gst::Element, config: &Config, cam: &Camera) {
 }
 
 pub fn play(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
-    start(pipeline, gst::State::Playing)
+    play_if(pipeline, || true).unwrap_or(Err(gst::StateChangeError))
+}
+
+/// Check demand after waiting for startup and immediately before opening
+/// the source. None means the caller declined this transition.
+pub fn play_if(
+    pipeline: &gst::Pipeline,
+    ready: impl FnOnce() -> bool,
+) -> Option<Result<gst::StateChangeSuccess, gst::StateChangeError>> {
+    start(pipeline, gst::State::Playing, ready)
 }
 
 /// Prepare a recording for seeking without playing its lead-in.
 pub fn preroll(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
-    start(pipeline, gst::State::Paused)
+    start(pipeline, gst::State::Paused, || true).unwrap_or(Err(gst::StateChangeError))
 }
 
 /// Give each decoder the process's existing CUDA context. On a multi-camera
@@ -97,12 +106,14 @@ pub fn preroll(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst:
 fn start(
     pipeline: &gst::Pipeline,
     state: gst::State,
-) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+    ready: impl FnOnce() -> bool,
+) -> Option<Result<gst::StateChangeSuccess, gst::StateChangeError>> {
     use std::sync::Mutex;
     const CUDA: &str = "gst.cuda.context";
     static ACTIVE: Mutex<Vec<glib::WeakRef<gst::Pipeline>>> = Mutex::new(Vec::new());
+    let transition = || ready().then(|| pipeline.set_state(state));
     let Ok(mut active) = ACTIVE.lock() else {
-        return pipeline.set_state(state);
+        return transition();
     };
     // A review pipeline may be restarted for every segment in a long event.
     active.retain(|p| p.upgrade().is_some_and(|live| &live != pipeline));
@@ -114,15 +125,15 @@ fn start(
         pipeline.set_context(&context);
         active.push(pipeline.downgrade());
         drop(active);
-        return pipeline.set_state(state);
+        return transition();
     }
     // Serialize only the first transition, when the decoder creates the
     // context. Never share the GL display, sinks, or camera-specific state.
-    let result = pipeline.set_state(state);
+    let result = transition()?;
     if result.is_ok() && pipeline.context(CUDA).is_some() {
         active.push(pipeline.downgrade());
     }
-    result
+    Some(result)
 }
 
 /// A live input can start partway through a group of pictures. Wait until a

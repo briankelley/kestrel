@@ -9,13 +9,13 @@ mod desktop;
 mod export;
 mod marks;
 mod notebook;
-pub use notebook::{Bookmark, Classifier};
+pub use notebook::{Bookmark, BookmarkSource, Classifier};
 mod page;
 mod preview;
 pub mod recording;
 pub use desktop::{Coverage, DesktopFilter, Overview, RecordingDay};
 pub use marks::{MARKED_ORIGINS, MAX_MARKS};
-pub use page::{EventKey, EventPage};
+pub use page::{ClipKey, EventKey, EventPage, Timeline};
 pub use preview::PreviewFrame;
 pub use recording::{RecordingMode, RecordingPolicy};
 use std::{
@@ -305,9 +305,10 @@ pub struct Clip {
     pub start: f64,
     pub end: f64,
     identity: Metadata,
-    journal: Option<(MotionKey, PlaybackStamp)>,
+    journal: Option<MotionKey>,
+    stamp: PlaybackStamp,
     trigger_ms: Box<[u32]>,
-    // Non-journaled recordings still require exact catalog membership on reopen.
+    // Non-motion recordings still require exact catalog membership on reopen.
     indexed: Option<(bool, String, String)>,
     // An imported incident may revisit thousands of unindexed rows. This
     // is only a lookup hint and never replaces the identity checks.
@@ -352,10 +353,9 @@ impl Clip {
         let b = other.metadata();
         self.path == other.path
             && self.start == other.start
-            && self.journal.as_ref().map(|(_, stamp)| stamp)
-                == other.journal.as_ref().map(|(_, stamp)| stamp)
-            && (!matches!(self.journal, Some((_, PlaybackStamp::Sealed(_))))
-                || seal::unchanged(a, b))
+            && self.journal.is_some() == other.journal.is_some()
+            && self.stamp == other.stamp
+            && (!matches!(self.stamp, PlaybackStamp::Sealed(_)) || seal::unchanged(a, b))
             && a.dev() == b.dev()
             && a.ino() == b.ino()
             && a.len() == b.len()
@@ -481,6 +481,19 @@ impl Moment {
         (first..253_402_300_800.0)
             .contains(&seconds)
             .then_some(Self(seconds, None))
+    }
+
+    /// Compare and Follow operate on an existing recording. Imported
+    /// playback accepts the full JavaScript Date range, even where the
+    /// civil calendar used for manually entering a Jump cannot represent it.
+    pub fn playhead(seconds: f64, imported: bool) -> Option<Self> {
+        if imported {
+            (-8_640_000_000_000.0..8_640_000_000_000.0)
+                .contains(&seconds)
+                .then_some(Self(seconds, None))
+        } else {
+            Self::precise(seconds)
+        }
     }
 
     pub fn following(self, target: &Clip) -> Self {
@@ -884,14 +897,14 @@ impl Archive {
                 // SQLite casts truncate toward zero. Floor the bucket for
                 // negative timestamps so it cannot span the Unix epoch.
                 format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
-                 FROM recordings WHERE typeof(start_time) IN ('integer','real')
-                   AND typeof(end_time) IN ('integer','real') AND end_time>start_time
-                   AND start_time>=-62135596800 AND end_time<=253402300800 {scope}
+                 FROM recordings r WHERE {} {scope}
                  GROUP BY camera, CAST(start_time/300 AS INTEGER)-(start_time<300*CAST(start_time/300 AS INTEGER))
-                 ORDER BY MIN(start_time) DESC {cap}")
+                 ORDER BY MIN(start_time) DESC {cap}", page::VALID_BOUNDS)
             }
             // Even a view or WITHOUT ROWID source has a stable content
             // key. Only indistinguishable duplicates need a position.
+            // Exclude events the browser cannot render before ordering.
+            // Within Date's range every integer also survives an f64 cursor.
             Listing::Imported if imported_page => format!(
                 "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
                  FROM (SELECT camera,label,start_time,COALESCE(end_time,start_time+10) AS end_time,id,
@@ -901,6 +914,7 @@ impl Archive {
                     AND typeof(start_time) IN ('integer','real')
                     AND typeof(end_time) IN ('integer','real','null')
                     AND (end_time IS NULL OR end_time>=start_time)
+                    AND start_time>=-8640000000000 AND COALESCE(end_time,start_time+10)<=8640000000000
                     AND typeof(id) IN ('text','null') AND typeof(label)='text')
                  WHERE 1 {window} ORDER BY {priority} start_time {direction},
                     id COLLATE BINARY {direction},{legacy_sort} {direction},
@@ -1174,18 +1188,64 @@ impl Archive {
             .optional()?)
     }
 
+    // An enrolled clip can be back at its public name while its retirement
+    // is still pending. Only the original sealed file can play there. Missing
+    // journal rows are reserved for older recordings and imported archives.
+    fn continuous_stamp(
+        &self,
+        path: &str,
+        camera: &str,
+        clip: &Clip,
+        file: &Metadata,
+    ) -> Result<Option<PlaybackStamp>> {
+        if !self.identity.native || !self.has_table("kestrel_continuous_clips")? {
+            return Ok(Some(PlaybackStamp::Legacy));
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT CASE WHEN c.camera=?2 AND c.start_time=?3 AND c.end_time=?4
+                   AND c.bytes=?5 AND c.inode=?6 AND c.directory_inode=?7 AND c.state IN (1,2,3)
+                   AND EXISTS(SELECT 1 FROM main.recordings r WHERE r.path=c.path
+                        AND r.camera=c.camera AND r.start_time=c.start_time
+                        AND r.end_time=c.end_time AND r.bytes=c.bytes)
+                 THEN c.modified END
+             FROM main.kestrel_continuous_clips c WHERE c.path=?1",
+        )?;
+        let enrolled = stmt
+            .query_row(
+                (
+                    path,
+                    camera,
+                    clip.start,
+                    clip.end,
+                    file.len(),
+                    file.ino(),
+                    self.identity.directory.1,
+                ),
+                |row| {
+                    Ok(row
+                        .get_ref(0)?
+                        .as_str()
+                        .ok()
+                        .and_then(|text| PlaybackStamp::parse(file, text))
+                        .filter(|stamp| matches!(stamp, PlaybackStamp::Sealed(_))))
+                },
+            )
+            .optional()?;
+        Ok(enrolled.unwrap_or(Some(PlaybackStamp::Legacy)))
+    }
+
     /// A recorded scene may only guide changes to the camera which made it.
     /// Older, imported or unbound clips still work as read-only practice.
     pub fn open_for_replay(&self, clip: &Clip, cam: &Camera) -> Result<(File, bool)> {
         ensure!(self.stream.is_none(), "Desktop archive required");
         let file = self.open_clip(clip)?;
-        if let Some((origin, stamp)) = &clip.journal {
+        if let Some(origin) = &clip.journal {
             if origin.camera == cam.id && self.has_table("motion_origins")? {
                 let key = MotionKey {
                     source: Some(stream_identity(cam)),
                     ..origin.clone()
                 };
-                let matches = self.published(&key, clip, &file.metadata()?, stamp)?;
+                let matches = self.published(&key, clip, &file.metadata()?, &clip.stamp)?;
                 return Ok((file, matches));
             }
         }
@@ -1199,7 +1259,7 @@ impl Archive {
             ensure!(
                 clip.journal
                     .as_ref()
-                    .is_some_and(|(key, _)| key.camera == stream.camera
+                    .is_some_and(|key| key.camera == stream.camera
                         && key.source.as_ref() == Some(&stream.source)),
                 "Clip does not belong to this stream"
             );
@@ -1213,7 +1273,9 @@ impl Archive {
                 && now.ino() == original.ino()
                 && now.len() == original.len()
                 && now.modified()? == original.modified()?
-                && (self.identity.native || seal::unchanged(original, &now)),
+                // Native desktop reads may span a rename. Browser handles
+                // bind the listed ctime even for metadata-only journals.
+                && ((self.identity.native && self.stream.is_none()) || seal::unchanged(original, &now)),
             "Recording changed after lookup"
         );
         Ok((file, now))
@@ -1252,13 +1314,13 @@ impl Archive {
         let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
         ensure!(running(), "Playback canceled");
         let (file, now) = self.open_candidate(clip)?;
-        if let Some((_, stamp)) = &clip.journal {
+        if matches!(clip.stamp, PlaybackStamp::Sealed(_)) {
             ensure!(self.identity.native, "Native archive required");
             // Only hash the requested file, never every match in an event
             // or a day. Check publication again after potentially slow I/O.
-            cache.verify(&file, &now, stamp, running)?;
+            cache.verify(&file, &now, &clip.stamp, running)?;
         }
-        self.check_publication(clip, &now)?;
+        self.check_publication(clip, &now, false)?;
         ensure!(
             seal::unchanged(&now, &file.metadata()?),
             "Recording changed while opening"
@@ -1282,11 +1344,11 @@ impl Archive {
             )?)
     }
 
-    fn check_publication(&self, clip: &Clip, now: &Metadata) -> Result<()> {
-        if let Some((key, stamp)) = &clip.journal {
+    fn check_publication(&self, clip: &Clip, now: &Metadata, final_check: bool) -> Result<()> {
+        if let Some(key) = &clip.journal {
             ensure!(
                 self.identity.native
-                    && self.published(key, clip, now, stamp)?
+                    && self.published(key, clip, now, &clip.stamp)?
                     && !self.disputed(&key.path)?,
                 "Motion clip is no longer published"
             );
@@ -1298,6 +1360,8 @@ impl Archive {
             ensure!(
                 self.identity.native == *native
                     && !self.disputed(path)?
+                    && self.continuous_stamp(path, camera, clip, now)?.as_ref()
+                        == Some(&clip.stamp)
                     && !(*native
                         && self.has_table("motion_clips")?
                         && self.db.query_row(
@@ -1305,17 +1369,35 @@ impl Archive {
                             [path],
                             |r| r.get::<_, bool>(0)
                         )?)
-                    && self.recording_member(camera, path, clip)?,
+                    && self.recording_member(camera, path, clip, final_check)?,
                 "Recording no longer belongs to this archive camera"
             );
         }
         Ok(())
     }
 
-    fn recording_member(&self, camera: &str, path: &str, clip: &Clip) -> Result<bool> {
+    fn recording_member(
+        &self,
+        camera: &str,
+        path: &str,
+        clip: &Clip,
+        final_check: bool,
+    ) -> Result<bool> {
         if let Some(batch) = &self.imported_selection {
-            if let Some(present) = batch.contains(&self.db, camera, path, clip)? {
-                return Ok(present);
+            // A view (e.g. WHERE expires > unixepoch()) or a virtual table
+            // can lose a recording without changing main.data_version.
+            if !final_check
+                || self
+                    .db
+                    .prepare_cached(
+                        "SELECT 1 FROM pragma_table_list('recordings')
+                 WHERE schema='main' AND type='table'",
+                    )?
+                    .exists([])?
+            {
+                if let Some(present) = batch.contains(&self.db, camera, path, clip)? {
+                    return Ok(present);
+                }
             }
         }
         if let Some(rowid) = clip.imported_rowid {
@@ -1345,7 +1427,7 @@ impl Archive {
     /// access to media. Reject any content change since the original lookup.
     pub fn recheck_publication(&self, clip: &Clip) -> Result<()> {
         let (file, now) = self.open_candidate(clip)?;
-        self.check_publication(clip, &now)?;
+        self.check_publication(clip, &now, true)?;
         ensure!(
             seal::unchanged(&clip.identity, &file.metadata()?),
             "Recording changed during export"
@@ -1544,34 +1626,44 @@ impl Archive {
             range.start.is_finite() && range.end.is_finite() && range.start < range.end,
             "Invalid incident window"
         );
+        // SQLite would sort every matching path before the first budget
+        // check. Insert only admitted clips, checking cancellation between
+        // insertions and again when delivering the ordered selection.
+        let mut admitted = std::collections::BTreeSet::new();
         self.scan_clips(
             camera,
             range,
             ClipScan::Incident,
             false,
-            active,
+            &active,
             |journal, row| {
-                if let Ok(indexed) = row.get_ref(0)?.as_str() {
+                let bytes = if let Ok(indexed) = row.get_ref(0)?.as_str() {
                     // The retained clip can own both the original SQL value and
                     // a root-prefixed playback path, plus its camera key.
-                    let size = indexed
+                    indexed
                         .len()
                         .saturating_mul(2)
                         .saturating_add(self.root.as_os_str().len() + 1)
-                        .saturating_add(camera.id.len());
-                    ensure!(charge(size), "Incident metadata budget exceeded");
-                }
+                        .saturating_add(camera.id.len())
+                } else {
+                    0 // Malformed rows still count against the row limit.
+                };
+                ensure!(charge(bytes), "Incident metadata budget exceeded");
                 // Coverage requires read access, but keep checksum verification
                 // for the actual copy. Incident files need no timeline marks.
                 if let Some(mut clip) = self.checked_media(camera, journal, false, row, false)? {
                     clip.imported_rowid = row.get(3)?;
                     if self.open_candidate(&clip).is_ok() {
-                        visit(clip);
+                        admitted.insert(export::Admitted(clip, admitted.len()));
                     }
                 }
                 Ok(None::<()>)
             },
         )?;
+        for export::Admitted(clip, _) in admitted {
+            ensure!(active(), "Archive scan canceled");
+            visit(clip);
+        }
         Ok(())
     }
 
@@ -1614,7 +1706,8 @@ impl Archive {
                 .exists([])?)
     }
 
-    /// Visit rows in recording order. Return early for a lookup that only
+    /// Except for incident admission, visit rows in recording order.
+    /// Return early for a lookup that only
     /// needs one surviving clip, without loading the rest of a long window.
     fn scan_clips<T>(
         &self,
@@ -1649,10 +1742,14 @@ impl Archive {
             ClipScan::Bookmark => &self.search,
             _ => &self.db,
         };
+        let order = match scan {
+            ClipScan::Incident => "",
+            _ => "ORDER BY r.start_time,r.end_time DESC,r.path",
+        };
         let mut query = connection.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time{hint} FROM recordings r
-             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 {filter}
-             ORDER BY r.start_time,r.end_time DESC,r.path"
+             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} {filter} {order}",
+            page::VALID_BOUNDS
         ))?;
         let mut rows = match &self.stream {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
@@ -1745,6 +1842,7 @@ impl Archive {
             end,
             identity,
             journal: None,
+            stamp: PlaybackStamp::Legacy,
             trigger_ms: Box::default(),
             indexed: None,
             imported_rowid: None,
@@ -1760,7 +1858,8 @@ impl Archive {
                     stamp: Some(stamp),
                     marks,
                 }) => {
-                    clip.journal = Some((key, stamp));
+                    clip.journal = Some(key);
+                    clip.stamp = stamp;
                     clip.trigger_ms = marks;
                 }
                 None if !motion && self.stream.is_none() => {}
@@ -1768,6 +1867,11 @@ impl Archive {
             }
         }
         if clip.journal.is_none() {
+            let Some(stamp) = self.continuous_stamp(&indexed, &cam.id, &clip, &clip.identity)?
+            else {
+                return Ok(None);
+            };
+            clip.stamp = stamp;
             clip.indexed = Some((self.identity.native, cam.id.clone(), indexed));
         }
         Ok(Some(clip))
@@ -1777,8 +1881,11 @@ impl Archive {
     }
     fn sample_clip(&self, cam: &Camera) -> Result<Clip> {
         let t: i64 = self.db.query_row(
-            "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings
-             WHERE camera=? AND end_time-start_time>8",
+            &format!(
+                "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
+             WHERE camera=? AND end_time-start_time>8 AND {}",
+                page::VALID_BOUNDS
+            ),
             [&cam.id],
             |r| r.get(0),
         )?;
@@ -2042,6 +2149,50 @@ mod tests {
             assert_eq!((event.exact_start, event.exact_end), (10.125, 20.375));
             assert_eq!(reader.events[1].start, -1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_and_comparison_skip_impossible_times_before_the_scan_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','good.mp4',100,110),
+                 ('gate','bad.mp4',105,253402300801),
+                 ('gate','bad.mp4',-62135596801,100),
+                 ('gate','early.mp4',-2,-1);",
+        )?;
+        for name in ["good.mp4", "bad.mp4", "early.mp4"] {
+            fs::write(temp.path().join(name), name)?;
+        }
+        let cam = &cfg.camera[0];
+        let reader = Archive::desktop(&cfg, false, true, None)?;
+        assert_eq!(reader.events.len(), 2);
+        assert_eq!(reader.group(cam, &reader.events[0])?.len(), 1);
+        assert_eq!(reader.group(cam, &reader.events[1])?[0].start, -2.);
+        assert_eq!(
+            reader
+                .first_in_hour(cam, 0., 3600., || true)?
+                .unwrap()
+                .start,
+            100.
+        );
+        assert!(reader.adjacent_clip(cam, 101., false, || true)?.is_none());
+        assert_eq!(
+            std::io::read_to_string(reader.sample_file(cam)?)?,
+            "good.mp4"
+        );
+        db.execute_batch(
+            "WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<513)
+             INSERT INTO recordings SELECT 'gate','bad.mp4',95,253402300801 FROM many;",
+        )?;
+        let compared = reader.comparison_clips(cam, 105., || true)?;
+        assert_eq!(compared.len(), 1);
+        assert_eq!(compared[0].start, 100.);
         Ok(())
     }
 
@@ -2497,6 +2648,89 @@ mod tests {
     }
 
     #[test]
+    fn incident_view_membership_can_expire_without_a_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        // Stand in for unixepoch() with a deterministic connection-local value.
+        db.execute_batch(
+            "CREATE TABLE originals(camera,path,start_time,end_time);
+             INSERT INTO originals VALUES ('gate','a.mp4',0,1),('gate','b.mp4',1,2);
+             CREATE VIEW recordings AS SELECT * FROM originals
+             WHERE path='a.mp4' OR (SELECT cache_size FROM pragma_cache_size)=42;",
+        )?;
+        for file in ["a.mp4", "b.mp4"] {
+            fs::write(dir.path().join(file), b"sample")?;
+        }
+        let mut reader = Archive::imported_reader(&cfg)?;
+        reader.db.pragma_update(None, "cache_size", 42)?;
+        let mut clips = Vec::new();
+        reader.visit_recordings(&cfg.camera[0], 0.0..2., || true, |c| clips.push(c))?;
+        assert_eq!(clips.len(), 2);
+        reader.prepare_export(&clips, || false)?;
+        reader.open_clip(&clips[0])?;
+        reader.recheck_publication(&clips[0])?;
+        let version = || {
+            reader
+                .db
+                .query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))
+        };
+        let before = version()?;
+        reader.db.pragma_update(None, "cache_size", 43)?;
+        assert_eq!(before, version()?);
+        assert_eq!(
+            reader
+                .db
+                .query_row("SELECT COUNT(*) FROM recordings", [], |r| r
+                    .get::<_, i64>(0))?,
+            1
+        );
+        assert!(reader.recheck_publication(&clips[1]).is_err());
+        reader.recheck_publication(&clips[0])?;
+        Ok(())
+    }
+
+    #[test]
+    fn incident_budget_stops_an_unindexed_import_before_any_sort() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             WITH RECURSIVE n(i) AS (VALUES(8192) UNION ALL SELECT i-1 FROM n WHERE i>1)
+             INSERT INTO recordings SELECT 'gate',i||'.mp4',0,1 FROM n;",
+        )?;
+        let mut reader = Archive::imported_reader(&cfg)?;
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        reader.db.progress_handler(
+            1024,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )?;
+        let err = reader
+            .visit_recordings_bounded(&cfg.camera[0], 0.0..1., || true, |_| false, |_| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("budget"));
+        let work = ticks.load(Ordering::Relaxed);
+        assert!(
+            work < 10,
+            "{work} progress ticks before the first budget check"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn incident_view_batches_membership_and_rechecks_after_a_catalog_change() -> Result<()> {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -2536,18 +2770,39 @@ mod tests {
                 false
             }),
         )?;
+        // The view is batched for opens. Its final checks must be exact.
         for clip in &clips {
             reader.open_clip(clip)?;
-            reader.recheck_publication(clip)?;
         }
         let work = ticks.load(Ordering::Relaxed);
-        eprintln!("48 view members required {work} SQLite progress ticks");
+        eprintln!("48 view opens required {work} SQLite progress ticks");
         assert!(work < 180, "Unexpected full scans, {work} progress ticks");
+        for clip in &clips {
+            reader.recheck_publication(clip)?;
+        }
         db.execute_batch("INSERT INTO originals VALUES('other','unrelated',5,7)")?;
         reader.recheck_publication(&clips[0])?;
         db.execute_batch("UPDATE originals SET path='clip-1.mp4 ' WHERE path='clip-1.mp4'")?;
         reader.recheck_publication(&clips[1])?;
         db.execute_batch("UPDATE originals SET end_time=1.25 WHERE path='clip-0.mp4'")?;
+        assert!(reader.recheck_publication(&clips[0]).is_err());
+
+        // The same selection on a shadowed-rowid table can still reuse a
+        // single membership scan for all final checks, until a real commit.
+        db.execute_batch(
+            "UPDATE originals SET end_time=1 WHERE path='clip-0.mp4';
+             DROP VIEW recordings;
+             CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE RTRIM,
+                                     start_time,end_time,_rowid_ TEXT);
+             INSERT INTO recordings SELECT *,NULL FROM originals;",
+        )?;
+        ticks.store(0, Ordering::Relaxed);
+        for clip in &clips {
+            reader.recheck_publication(clip)?;
+        }
+        let work = ticks.load(Ordering::Relaxed);
+        assert!(work < 180, "Table final checks used {work} progress ticks");
+        db.execute_batch("DELETE FROM recordings WHERE path='clip-0.mp4'")?;
         assert!(reader.recheck_publication(&clips[0]).is_err());
         Ok(())
     }
@@ -2758,6 +3013,19 @@ mod tests {
         assert_eq!(io::read_to_string(reader.open_clip(&found)?)?, "first.mp4");
         assert!(reader.clip_at(gate, 110., || true)?.is_none());
         assert!(reader.clip_at(replacement, 100., || true).is_err());
+        // A legacy journal has no digest. A handle issued before an in-place
+        // rewrite must fail even when the writer restores its mtime.
+        let path = temp.path().join("first.mp4");
+        let modified = path.metadata()?.modified()?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "other.mp4")?;
+        File::open(path)?.set_modified(modified)?;
+        assert!(reader.open_clip(&found).is_err());
+        assert!(web
+            .follow_page_clips(gate, 0, Moment::new(100).unwrap(), 512, &found, || true)?
+            .is_empty());
+        let found = reader.clip_at(gate, 100.25, || true)?.unwrap();
+        assert!(reader.open_clip(&found).is_ok());
         db.execute(
             "UPDATE motion_origins SET source=?1 WHERE path='first.mp4'",
             [stream_identity(replacement)],

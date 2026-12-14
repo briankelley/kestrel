@@ -21,6 +21,7 @@ struct Observation {
     time: u64,
     tick: Option<u64>,
     lit_until: Option<Instant>,
+    accepted: bool,
 }
 
 // Both processes use the same Linux monotonic clock. Keep the original
@@ -31,6 +32,7 @@ pub(super) struct Boundary {
     original: u64,
     through: u64,
     tick: u64,
+    automatic: bool,
 }
 
 impl Boundary {
@@ -39,6 +41,7 @@ impl Boundary {
             original: now,
             through: now,
             tick: glib::monotonic_time() as u64,
+            automatic: false,
         }
     }
 
@@ -48,7 +51,7 @@ impl Boundary {
 
     pub(super) fn allows(self, at: u64, tick: Option<u64>) -> bool {
         match tick {
-            Some(tick) => tick > self.tick && at > self.through,
+            Some(tick) => tick > self.tick && (self.automatic || at > self.through),
             None => at > self.original,
         }
     }
@@ -60,7 +63,8 @@ pub(super) struct History {
     pub entries: VecDeque<Alert>,
     pub generation: u64,
     until: Option<Instant>,
-    schedules: VecDeque<(u64, super::AlertHours)>,
+    schedules: VecDeque<(u64, u64, super::AlertHours)>,
+    current: super::AlertHours,
     muted_through: Option<Boundary>,
 }
 
@@ -73,6 +77,7 @@ impl History {
             generation: 0,
             until: None,
             schedules: VecDeque::new(),
+            current: super::AlertHours::default(),
             muted_through: None,
         }
     }
@@ -82,6 +87,7 @@ impl History {
             self.until = Some(clock + SNOOZE);
             for observed in &mut self.seen {
                 observed.lit_until = None;
+                observed.accepted = false;
             }
         } else {
             self.resume(now);
@@ -96,6 +102,11 @@ impl History {
     }
 
     pub fn remaining(&mut self, clock: Instant, now: u64) -> Duration {
+        self.remaining_at(clock, Duration::from_secs(now))
+    }
+
+    pub(super) fn remaining_at(&mut self, clock: Instant, wall: Duration) -> Duration {
+        let now = wall.as_secs();
         if let Some(until) = self.until {
             if clock < until {
                 return until - clock;
@@ -103,7 +114,8 @@ impl History {
             // The GTK loop may wake late. Place both cutoffs at expiry,
             // not at the next refresh. Manual Resume uses the click itself.
             let late = clock.duration_since(until);
-            let mut boundary = Boundary::new(now.saturating_sub(late.as_secs()));
+            let mut boundary = Boundary::new(wall.saturating_sub(late).as_secs());
+            boundary.automatic = true;
             boundary.tick = boundary
                 .tick
                 .saturating_sub(u64::try_from(late.as_micros()).unwrap_or(u64::MAX));
@@ -122,6 +134,7 @@ impl History {
 
     pub fn alert_changed(&mut self, camera: usize, now: u64) {
         self.seen[camera].lit_until = None;
+        self.seen[camera].accepted = false;
         self.enabled_after[camera] = Some(Boundary::new(now));
     }
 
@@ -133,16 +146,16 @@ impl History {
     ) {
         // A regular scheduled start remains inclusive. An edit that opens
         // a quiet window suppresses delayed reports through the edit second.
+        self.current = current;
         if previous == current {
             return;
         }
-        // One entry per second covers every still-eligible delayed hit.
-        // On repeated edits in one second keep the first previous value.
+        // Only edits inside the highlight window can affect a new hit.
+        // Keep detection order even across a backwards wall-clock step.
+        let tick = glib::monotonic_time() as u64;
         self.schedules
-            .retain(|&(end, _)| end <= now && now - end < HIGHLIGHT);
-        if self.schedules.back().is_none_or(|&(end, _)| end != now) {
-            self.schedules.push_back((now, previous));
-        }
+            .retain(|&(_, end, _)| tick.saturating_sub(end) < HIGHLIGHT * 1_000_000);
+        self.schedules.push_back((now, tick, previous));
         if !previous.allows(now) && current.allows(now) {
             self.muted_through = Some(Boundary::new(now));
         }
@@ -179,10 +192,12 @@ impl History {
         if order.is_some_and(|o| o.is_lt()) {
             return false;
         }
-        let age = tick.map_or(age, |t| {
-            age.max((glib::monotonic_time() as u64).saturating_sub(t) / 1_000_000)
-        });
-        if age >= HIGHLIGHT {
+        let age = tick.map_or_else(
+            || Duration::from_secs(age),
+            |t| Duration::from_micros((glib::monotonic_time() as u64).saturating_sub(t)),
+        );
+        let highlight = Duration::from_secs(HIGHLIGHT);
+        if age >= highlight {
             // Consume an expired identity even if the next wall-clock
             // sample makes its Unix timestamp appear recent again.
             if at >= seen.time || order.is_some_and(|o| o.is_gt()) {
@@ -190,6 +205,7 @@ impl History {
                     time: at,
                     tick: tick.or(seen.tick),
                     lit_until: None,
+                    accepted: false,
                 };
             }
             return false;
@@ -198,13 +214,15 @@ impl History {
             && self
                 .schedules
                 .iter()
-                .find(|(end, _)| at < *end)
-                .is_none_or(|(_, hours)| hours.allows(at))
+                .find(|&&(end, mark, _)| tick.map_or(at < end, |hit| hit < mark))
+                .map_or(self.current, |&(_, _, hours)| hours)
+                .allows(at)
             && cutoff.is_none_or(|b| b.allows(at, tick))
             && self.until.is_none()
             && self.muted_through.is_none_or(|b| b.allows(at, tick));
         let newer = order.is_some_and(|o| o.is_gt());
-        if at == seen.time && (!newer || seen.lit_until.is_some()) {
+        if at == seen.time && !newer {
+            seen.accepted &= accept;
             seen.lit_until = seen.lit_until.filter(|_| accept);
             seen.tick = tick.or(seen.tick);
             return seen.lit_until.is_some();
@@ -212,11 +230,19 @@ impl History {
         if !newer && at < seen.time && seen.time <= now {
             return false;
         }
-        let continuous = seen.lit_until.is_some() && at >= seen.time && at - seen.time < HIGHLIGHT;
+        // A delayed snapshot can arrive after the old light went out.
+        // Group from the previous accepted detection, independent of delivery.
+        let continuous = seen.accepted
+            && at >= seen.time
+            && tick.zip(seen.tick).map_or_else(
+                || at - seen.time < HIGHLIGHT,
+                |(new, old)| new.saturating_sub(old) < HIGHLIGHT * 1_000_000,
+            );
         *seen = Observation {
             time: at,
             tick,
-            lit_until: accept.then(|| clock + Duration::from_secs(HIGHLIGHT - age)),
+            lit_until: accept.then(|| clock + (highlight - age)),
+            accepted: accept,
         };
         if accept {
             let previous = continuous
@@ -364,7 +390,7 @@ mod tests {
                 Some(at),
                 now,
                 true,
-                Some(tick_base + at),
+                Some(tick_base - if at == 100 { 6_000_000 } else { 0 }),
                 start + Duration::from_secs(elapsed),
             )
         };
@@ -373,8 +399,8 @@ mod tests {
         assert!(!observe(100, 104, 2));
         assert!(!observe(100, 104, 3));
         assert!(observe(104, 104, 3));
-        assert!(!observe(104, 112, 4));
-        assert!(!observe(104, 105, 5));
+        assert!(observe(104, 112, 4));
+        assert!(!observe(104, 105, 11));
         assert_eq!(h.generation, 2);
     }
 
@@ -388,6 +414,63 @@ mod tests {
         let clock = Instant::now();
         assert!(!h.observe_report(1, Some(100), 101, true, Some(tick - 10_000_000), clock));
         assert!(h.observe_report(1, Some(101), 101, true, Some(tick), clock));
+    }
+
+    #[test]
+    fn fractional_age_and_grouping_follow_detections_not_delivery() {
+        let mut h = History::new(1);
+        let clock = Instant::now();
+        let tick = glib::monotonic_time() as u64;
+        assert!(h.observe_report(0, Some(100), 108, true, Some(tick - 7_150_000), clock));
+        assert!(h.seen[0].lit_until.unwrap() <= clock + Duration::from_millis(850));
+        assert!(h.observe_report(
+            0,
+            Some(107),
+            109,
+            true,
+            Some(tick - 50_000),
+            clock + Duration::from_secs(1)
+        ));
+        assert_eq!(h.entries.len(), 1);
+        assert_eq!((h.entries[0].start, h.entries[0].last), (100, 107));
+    }
+
+    #[test]
+    fn automatic_quiet_ends_before_the_first_late_heartbeat_second() {
+        let mut h = History::new(2);
+        let clock = Instant::now();
+        h.toggle(clock, 10);
+        let late = clock + SNOOZE + Duration::from_millis(200);
+        h.remaining_at(late, Duration::from_millis(911_050));
+        let mark = h.muted_through.unwrap().tick;
+        assert!(!h.observe_report(0, Some(910), 911, true, Some(mark - 1), late));
+        assert!(h.observe_report(0, Some(910), 911, true, Some(mark + 1), late));
+        assert!(h.observe(1, Some(911), 911, true));
+    }
+
+    #[test]
+    fn delayed_motion_observes_the_schedule_at_its_detection() {
+        use super::super::AlertHours;
+        let mut h = History::new(2);
+        let old = AlertHours::from(toml::Value::String("10:00-18:00".into()));
+        let next = AlertHours::from(toml::Value::String("10:01-18:00".into()));
+        let edit = glib::DateTime::from_local(2025, 1, 14, 10, 1, 2.)
+            .unwrap()
+            .to_unix() as u64;
+        h.schedule_changed(old, next, edit);
+        assert!(h.observe(0, Some(edit - 3), edit, true));
+        h.schedule_changed(next, AlertHours::default(), edit);
+        let tick = glib::monotonic_time() as u64;
+        let rolled = edit - 3600;
+        h.remaining(Instant::now(), rolled);
+        assert!(h.observe_report(
+            1,
+            Some(rolled + 1),
+            rolled + 1,
+            true,
+            Some(tick + 1),
+            Instant::now()
+        ));
     }
 
     #[test]

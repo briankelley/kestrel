@@ -113,6 +113,13 @@ fn frame_time(start: f64, end: f64, offset: f64) -> Option<f64> {
         .then(|| (start + offset).min(end.next_down()))
 }
 
+fn location_text(path: &std::path::Path) -> String {
+    match path.to_str() {
+        Some(text) => text.to_owned(),
+        None => gtk::gio::File::for_path(path).uri().to_string(),
+    }
+}
+
 // A file-manager URI is resolved again by a different process. Keep
 // the checked path selectable, without opening a possible replacement.
 pub(super) fn show_location(parent: &Window, path: &std::path::Path) {
@@ -132,7 +139,7 @@ pub(super) fn show_location(parent: &Window, path: &std::path::Path) {
     let location = gtk::Entry::new();
     location.set_editable(false);
     location.set_width_chars(54);
-    location.set_text(&path.to_string_lossy());
+    location.set_text(&location_text(path));
     if let Some(accessible) = location.accessible() {
         accessible.set_name("Saved folder path");
     }
@@ -471,6 +478,16 @@ impl Copies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copyable_location_keeps_non_utf8_bytes() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+        let path = Path::new(OsStr::from_bytes(b"/sample/bad \xff%20"));
+        let text = location_text(path);
+        assert!(text.starts_with("file:///"));
+        assert_eq!(gtk::gio::File::for_uri(&text).path().as_deref(), Some(path));
+        assert_eq!(location_text(Path::new("/a folder")), "/a folder");
+    }
+
     #[test]
     #[ignore = "requires a private GTK display"]
     fn saved_location_is_selectable_without_launching_a_path() {
