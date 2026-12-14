@@ -5,7 +5,7 @@ use kestrel_wall::{
     model::{Archive, Config},
 };
 
-use std::{cell::RefCell, rc::Weak};
+use std::{cell::RefCell, collections::HashMap, rc::Weak};
 
 // The write belongs to the viewer, not a particular mapping of the page.
 // Reopening Settings while the recorder replies must keep Apply locked.
@@ -14,6 +14,9 @@ pub(super) struct Session {
     applying: Cell<bool>,
     generation: Cell<u64>,
     current: RefCell<Weak<Panel>>,
+    // Rejections have no row in the catalog. Preserve them across page
+    // remaps until this camera's next Apply succeeds or replaces the result.
+    warnings: RefCell<HashMap<u32, &'static str>>,
 }
 
 impl Session {
@@ -37,11 +40,16 @@ impl Session {
             Ok(answer) => Some(answer.message()),
             Err(_) => Some("Recorder did not confirm the change."),
         };
+        if let Some(message) = warning {
+            self.warnings.borrow_mut().insert(active, message);
+        } else {
+            self.warnings.borrow_mut().remove(&active);
+        }
         let panel = self.current.borrow().upgrade();
         if let Some(panel) = &panel {
             // Read only after a reply or after the recorder has closed this
             // particular request. Reopening the panel cannot bypass the fence.
-            panel.load(warning.filter(|_| panel.camera.active() == Some(active)));
+            panel.load();
         }
         if warning.is_none() {
             Outcome::Saved
@@ -54,11 +62,10 @@ impl Session {
     }
 
     fn waiting(self: Rc<Self>, pending: desk::Pending, active: u32) -> Outcome {
-        let visible = self.current.borrow().upgrade().is_some_and(|p| {
+        if let Some(p) = self.current.borrow().upgrade() {
             p.message
                 .set_text("Waiting for the recorder to finish this change…");
-            p.message.is_mapped() && p.camera.active() == Some(active)
-        });
+        }
         // Keep the uncertain change visible and disable reapplication, but
         // never block the GTK loop or force a hung recorder to delay exit.
         glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
@@ -71,11 +78,9 @@ impl Session {
             );
             glib::ControlFlow::Break
         });
-        if visible {
-            Outcome::WarningShown
-        } else {
-            Outcome::WarningUnseen
-        }
+        // Seeing "Waiting" does not confirm a save. Keep Quit's explicit
+        // exit choice available until the recorder settles this exact edit.
+        Outcome::WarningUnseen
     }
 }
 
@@ -128,7 +133,7 @@ impl Panel {
             .set_sensitive(allow && self.enabled.is_active());
         self.save.set_sensitive(allow);
     }
-    fn load(self: &Rc<Self>, warning: Option<&'static str>) {
+    fn load(self: &Rc<Self>) {
         self.editable(false);
         let Some(generation) = self.session.begin_read() else {
             self.camera.set_sensitive(false);
@@ -136,9 +141,11 @@ impl Panel {
             return;
         };
         self.camera.set_sensitive(true);
-        let Some(i) = self.camera.active().map(|i| i as usize) else {
+        let Some(active) = self.camera.active() else {
             return;
         };
+        let warning = self.session.warnings.borrow().get(&active).copied();
+        let i = active as usize;
         self.enabled.set_active(false);
         self.threshold.set_value(45.);
         if !self.config.is_motion(&self.config.camera[i].id) {
@@ -198,7 +205,7 @@ impl Panel {
         let weak = Rc::downgrade(&ui);
         ui.camera.connect_changed(move |_| {
             if let Some(p) = weak.upgrade() {
-                p.load(None);
+                p.load();
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -232,7 +239,7 @@ impl Panel {
             };
             let session = p.session.clone();
             session.applying.set(true);
-            p.load(None);
+            p.load();
             desktop_io::save_for(
                 desktop_io::Setting::Detection(active),
                 move || desk::confirm(&cfg, &cmd),
@@ -243,8 +250,30 @@ impl Panel {
                 },
             );
         });
-        page.connect_map(move |_| ui.load(None));
+        page.connect_map(move |_| ui.load());
     }
+}
+
+#[test]
+fn rejected_apply_is_retained_per_camera_until_a_confirmed_retry() {
+    let session = Session::default();
+    session.complete(0, Ok(Answer::Unavailable));
+    session.complete(1, Ok(Answer::Failed));
+    assert_eq!(
+        session.warnings.borrow().get(&0),
+        Some(&Answer::Unavailable.message())
+    );
+    session.complete(0, Ok(Answer::Invalid));
+    assert_eq!(
+        session.warnings.borrow().get(&0),
+        Some(&Answer::Invalid.message())
+    );
+    session.complete(0, Ok(Answer::Saved));
+    assert_eq!(session.warnings.borrow().get(&0), None);
+    assert_eq!(
+        session.warnings.borrow().get(&1),
+        Some(&Answer::Failed.message())
+    );
 }
 
 #[test]
@@ -261,4 +290,83 @@ fn remapping_cannot_race_the_apply_or_its_followup_read() {
     let switched = session.begin_read().unwrap();
     assert!(!session.accepts(current));
     assert!(session.accepts(switched));
+}
+
+#[test]
+#[ignore = "requires a disposable GTK display and a delayed local recorder reply"]
+fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow::Result<()> {
+    use std::{
+        os::unix::fs::DirBuilderExt,
+        time::{Duration, Instant},
+    };
+    gtk::init()?;
+    let temp = tempfile::tempdir()?;
+    let mut cfg = Config::parse(
+        "[[camera]]\nid='gate'\nname='Gate'\nurl='rtsp://127.0.0.1/1'\ncodec='h264'\n\
+         [[camera]]\nid='door'\nname='Door'\nurl='rtsp://127.0.0.1/2'\ncodec='h264'",
+    )?;
+    let store = temp.path().join("store");
+    std::fs::DirBuilder::new().mode(0o700).create(&store)?;
+    cfg.store = Some(store.clone());
+    cfg.motion_only = true;
+    let cfg = Rc::new(cfg);
+    let db = rusqlite::Connection::open(store.join("index.db"))?;
+    db.execute_batch(
+        "CREATE TABLE recordings(camera,start_time,end_time,path);
+         CREATE TABLE kestrel_classifiers(camera,source,threshold,status,last_seen);",
+    )?;
+    let mut desk = desk::Desk::listen(&cfg)?;
+    let session = Rc::new(Session::default());
+    let spin = |done: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !done() {
+            assert!(Instant::now() < end);
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let open = || {
+        let dialog = Window::new(gtk::WindowType::Toplevel);
+        let body = col(8);
+        Panel::new(&body, cfg.clone(), 0, session.clone()).connect(&body);
+        dialog.add(&body);
+        dialog.show_all();
+        let ui = session.current.borrow().upgrade().unwrap();
+        spin(&mut || ui.save.is_sensitive());
+        (dialog, ui)
+    };
+    let (dialog, ui) = open();
+    ui.enabled.set_active(true);
+    ui.save.emit_clicked();
+    spin(&mut || !desktop_io::saving());
+    assert!(ui.message.is_mapped() && ui.message.text().contains("Waiting"));
+    let pending_warning = desktop_io::unconfirmed();
+    desk.next_edit(|_| Answer::Unavailable);
+    spin(&mut || ui.save.is_sensitive());
+    assert!(ui.message.text().contains(Answer::Unavailable.message()));
+    dialog.close();
+    drop(ui);
+    let (dialog, ui) = open();
+    let message = ui.message.text();
+    assert!(
+        pending_warning
+            && message.contains(Answer::Unavailable.message())
+            && message.contains("Off"),
+        "Quit warned = {pending_warning}, reopened message = {message}"
+    );
+    ui.camera.set_active(Some(1));
+    spin(&mut || ui.save.is_sensitive());
+    assert!(!ui.message.text().contains(Answer::Unavailable.message()));
+    ui.camera.set_active(Some(0));
+    spin(&mut || ui.save.is_sensitive());
+    assert!(ui.message.text().contains(Answer::Unavailable.message()));
+    ui.save.emit_clicked();
+    spin(&mut || {
+        desk.next_edit(|_| Answer::Saved);
+        ui.save.is_sensitive()
+    });
+    assert!(!desktop_io::unconfirmed());
+    assert!(!ui.message.text().contains(Answer::Unavailable.message()));
+    dialog.close();
+    Ok(())
 }
