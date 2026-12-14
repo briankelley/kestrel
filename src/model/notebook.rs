@@ -20,17 +20,41 @@ pub struct Classifier {
     pub last_seen: Option<i64>,
 }
 
+impl Classifier {
+    pub const NO_SAMPLES: &'static str =
+        "Object labels unavailable. This archive cannot supply motion samples.";
+
+    pub fn supports_samples(db: &rusqlite::Connection) -> bool {
+        super::marks::available(db)
+    }
+}
+
 impl Archive {
     pub fn classifier(&self, camera: &Camera) -> Result<Option<Classifier>> {
         ensure!(
             self.identity.native && self.stream.is_none(),
             "Native desktop required"
         );
-        Ok(self.db.query_row(
-            "SELECT threshold,substr(status,1,100),CAST(last_seen AS INTEGER) FROM kestrel_classifiers
-             WHERE camera=?1 AND source=?2",(&camera.id,stream_identity(camera)),|r|Ok(Classifier{
-              threshold:r.get(0)?,status:r.get(1)?,last_seen:r.get(2)?
-            })).optional()?)
+        let supported = Classifier::supports_samples(&self.db);
+        Ok(self
+            .db
+            .query_row(
+                "SELECT threshold,substr(status,1,100),CAST(last_seen AS INTEGER)
+             FROM main.kestrel_classifiers WHERE camera=?1 AND source=?2",
+                (&camera.id, stream_identity(camera)),
+                |r| {
+                    Ok(Classifier {
+                        threshold: r.get(0)?,
+                        status: if supported {
+                            r.get(1)?
+                        } else {
+                            Classifier::NO_SAMPLES.into()
+                        },
+                        last_seen: if supported { r.get(2)? } else { None },
+                    })
+                },
+            )
+            .optional()?)
     }
     pub fn bookmarks(&self, cameras: &[Camera]) -> Result<Vec<Bookmark>> {
         ensure!(
