@@ -361,6 +361,162 @@ class WebInteractions(unittest.TestCase):
                     b.querySelector(".camera-name").clientWidth >= 55;
             })"""), width)
 
+    def test_motion_bar_opens_allowed_live_feeds_and_drops_revoked_access(self):
+        page = self.page
+        self.zones = []
+        self.cameras[2]["live"] = False
+        statuses = [dict(id=str(i), state="watching", motion_ms=7900)
+                    for i in (0, 1, 2, 15, 99)]
+        page.route("**/api/activity", lambda r: r.fulfill(json=dict(cameras=statuses)))
+        page.clock.install()
+        page.set_viewport_size(dict(width=320, height=568))
+        page.reload()
+        page.wait_for_selector("#health.ready")
+        self.assertFalse(page.is_visible("#motion-bar"))
+        page.click("#show-activity")
+        page.wait_for_selector("#motion-links button:nth-child(3)")
+        links = page.locator("#motion-links button")
+        # Ignore ungranted and events-only IDs, even in a malformed response.
+        self.assertEqual(links.all_text_contents(), ["Camera 0", "Camera 1", "Camera 15"])
+        self.assertTrue(page.eval_on_selector_all("#motion-bar, #overview", """boxes =>
+            boxes.every(b => b.scrollWidth <= b.clientWidth)"""))
+        page.click("#activity-options")
+        page.uncheck("#activity-list label:first-child input")
+        page.click("#close-activity")
+        self.assertEqual(links.all_text_contents(), ["Camera 1", "Camera 15"])
+        links.last.click()
+        self.assertEqual(page.inner_text(".tile:visible .camera-name"), "Camera 15")
+        self.assertTrue(page.is_visible("#motion-options"))
+        self.assertTrue(page.locator("#focus-events").evaluate("e => e.hidden"))
+        self.assertEqual(self.calls["/api/cameras/15/events"], 0)
+        page.click("#motion-options")
+        page.uncheck("#show-motion-bar")
+        page.click("#close-activity")
+        self.assertFalse(page.is_visible("#motion-bar"))
+        self.assertEqual(links.count(), 0)
+        page.click("#back")
+        page.click("#activity-options")
+        page.check("#show-motion-bar")
+        page.click("#close-activity")
+        self.assertEqual(links.count(), 2)
+        page.route("**/api/activity", lambda r: r.fulfill(status=401))
+        page.clock.fast_forward(2200)
+        page.wait_for_selector("#account:enabled")
+        self.assertEqual(links.count(), 0)
+        self.assertEqual(page.text_content("#activity-list"), "")
+        self.assertFalse(page.is_visible("#motion-bar"))
+
+    def test_motion_sound_requires_opt_in_a_new_burst_and_a_visible_wall(self):
+        page = self.page
+        self.zones = []
+        self.cameras = self.cameras[:2]
+        statuses = [dict(id=str(i), state="watching", motion_ms=0) for i in range(2)]
+        page.route("**/api/activity", lambda r: r.fulfill(json=dict(cameras=statuses)))
+        page.add_init_script("""{
+            window.rings = 0;
+            window.AudioContext = class {
+                state = "running"; currentTime = 0;
+                async resume() {}
+                async close() { this.state = "closed"; }
+                createOscillator() {
+                    return {frequency:{}, connect(){}, start(){window.rings++}, stop(){}};
+                }
+                createGain() {
+                    return {connect(){}, gain:{setValueAtTime(){}, linearRampToValueAtTime(){},
+                                             exponentialRampToValueAtTime(){}}};
+                }
+            };
+        }""")
+        page.clock.install()
+        page.reload()
+        page.click("#show-activity")
+        page.wait_for_function("document.querySelector('#motion-count').textContent === 'Waiting for motion'")
+
+        def update(active, ms=2200):
+            for index, status in enumerate(statuses):
+                status["motion_ms"] = 7600 if index in active else 0
+            with page.expect_response("**/api/activity"):
+                page.clock.fast_forward(ms)
+            page.wait_for_function("n => document.querySelectorAll('#motion-links button').length === n",
+                                   arg=len(active))
+
+        update([0])
+        self.assertEqual(page.evaluate("rings"), 0)
+        page.click("#chime")
+        page.wait_for_selector('#chime[aria-pressed="true"]')
+        self.assertEqual(page.evaluate("rings"), 0)
+        update([0, 1])
+        self.assertEqual(page.evaluate("rings"), 1)
+        update([])
+        update([1])
+        self.assertEqual(page.evaluate("rings"), 1)
+        update([], 10000)
+        update([0, 1])
+        self.assertEqual(page.evaluate("rings"), 2)
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}))")
+        self.assertEqual(page.locator("#motion-links button").count(), 0)
+        self.assertEqual(page.get_attribute("#chime", "aria-pressed"), "false")
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}))")
+        page.wait_for_selector("#motion-links button")
+        self.assertEqual(page.evaluate("rings"), 2)
+
+    def test_motion_links_expire_even_while_the_recorder_is_slow(self):
+        self.zones = []
+        page = self.page
+        page.clock.install()
+        page.reload()
+        held = []
+        page.route("**/api/activity", held.append)
+        with page.expect_request("**/api/activity"):
+            page.click("#show-activity")
+        page.clock.fast_forward(1300)
+        held.pop().fulfill(json=dict(cameras=[
+            dict(id="0", state="watching", motion_ms=1000),
+            dict(id="1", state="watching", motion_ms=4900),
+        ]))
+        page.wait_for_selector("#motion-links button")
+        self.assertEqual(page.inner_text("#motion-links"), "Camera 1")
+        with page.expect_request("**/api/activity"):
+            page.clock.fast_forward(2200)
+        page.clock.fast_forward(1700)
+        self.assertEqual(page.locator("#motion-links button").count(), 0)
+        page.click("#show-activity")
+        held.pop().fulfill(json=dict(cameras=[dict(id="0", state="watching", motion_ms=8000)]))
+        self.assertFalse(page.is_visible("#motion-bar"))
+        self.assertEqual(page.locator("#motion-links button").count(), 0)
+
+    def test_data_saver_slows_previews_preserving_detail_for_zoom_and_zones(self):
+        page = self.page
+        self.cameras = [dict(self.cameras[0], zones=True)]
+        self.zones = []
+        page.clock.install()
+        page.reload()
+        path = "/api/cameras/0/preview.jpg"
+        page.wait_for_selector(".tile.ready")
+
+        def request(action, compact):
+            with page.expect_request(lambda r: r.url.endswith(path) and
+                                     (r.headers.get("x-kestrel-preview") == "tile") == compact):
+                action()
+
+        request(lambda: page.click("#data-saver"), True)
+        page.wait_for_function("!tiles[0].request")
+        count = self.calls[path]
+        page.clock.fast_forward(1600)
+        self.assertEqual(self.calls[path], count)
+        request(lambda: page.clock.fast_forward(1600), True)
+        request(lambda: page.click(".tile"), True)
+        request(lambda: page.click("#zoom-in"), False)
+        request(lambda: page.click("#zoom-reset"), True)
+        request(lambda: page.click("#edit"), False)
+        page.wait_for_selector("#include:enabled")
+        request(lambda: page.click("#cancel"), True)
+        page.click("#back")
+        self.assertEqual(page.get_attribute("#data-saver", "aria-pressed"), "true")
+        page.reload()
+        page.wait_for_selector("#health.ready")
+        self.assertEqual(page.get_attribute("#data-saver", "aria-pressed"), "false")
+
     def test_live_pan_captures_outside_the_tile_without_reopening_or_fetching(self):
         page = self.page
         page.set_viewport_size(dict(width=1280, height=800))

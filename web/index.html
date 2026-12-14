@@ -19,6 +19,9 @@
       <rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>
     </symbol>
     <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="saver" viewBox="0 0 24 24"><path d="M4 20v-2m5 2v-6m5 6V9m5 11V4M3 6l4 4 4-4M7 2v8"/></symbol>
+    <symbol id="muted" viewBox="0 0 24 24"><path d="M11 4 5 9H2v6h3l6 5ZM16 9l6 6m0-6-6 6"/></symbol>
+    <symbol id="audible" viewBox="0 0 24 24"><path d="M11 4 5 9H2v6h3l6 5ZM15 8q4 4 0 8m3-11q7 7 0 14"/></symbol>
     <symbol id="adjust" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
     <symbol id="leave" viewBox="0 0 24 24"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m6-13 5 5-5 5m5-5H9"/></symbol>
     <symbol id="left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
@@ -80,6 +83,16 @@
     </header>
     <p id="empty" class="empty" hidden>No cameras are available to this account.</p>
     <section id="live" aria-label="Camera wall" hidden>
+      <section id="motion-bar" aria-label="Live motion alerts" hidden>
+        <span id="motion-count" role="status"></span>
+        <div id="motion-links" aria-live="polite" aria-label="Cameras with recent motion" role="group"></div>
+        <button id="chime" aria-pressed="false" aria-label="Motion sound" title="Enable motion sound">
+          <svg aria-hidden="true"><use href="#muted"/></svg><span>Sound off</span>
+        </button>
+        <button id="motion-options" class="icon" aria-label="Motion settings" title="Motion settings" aria-haspopup="dialog">
+          <svg aria-hidden="true"><use href="#adjust"/></svg>
+        </button>
+      </section>
       <div class="workspace">
         <div id="wall"></div>
         <form id="editor" hidden>
@@ -131,6 +144,9 @@
           <button id="wall-down" class="icon" title="Scroll down (Shift + wheel)" aria-label="Scroll down" aria-controls="wall"><svg aria-hidden="true"><use href="#right"/></svg></button>
           <span>Shift + wheel to scroll</span>
         </div>
+        <button id="data-saver" aria-label="Data saver" aria-pressed="false" title="Use smaller, less frequent previews">
+          <svg aria-hidden="true"><use href="#saver"/></svg><span>Data saver</span>
+        </button>
         <div class="button-row" id="activity-controls" hidden>
           <button id="show-activity" aria-pressed="false" title="Show recorder status and recent motion on this wall">
             <svg aria-hidden="true"><use href="#activity"/></svg><span id="activity-label">Motion</span>
@@ -303,8 +319,13 @@
     </dialog>
     <dialog id="activity-dialog" aria-labelledby="activity-title">
       <h2 id="activity-title">Motion highlights</h2>
-      <p id="activity-help">Check recorder status and choose which cameras to highlight for eight seconds after motion. Choices reset on refresh or sign-out.</p>
-      <div id="activity-list"></div>
+      <div id="activity-scroll">
+        <div id="activity-help">
+          <label><input type="checkbox" id="show-motion-bar" checked>Show motion bar</label>
+          <p>Tap an alert to watch live. Sound is optional and plays at most once every 15 seconds. Selected cameras light up for eight seconds after motion.</p>
+        </div>
+        <div id="activity-list"></div>
+      </div>
       <button id="close-activity" class="primary" autofocus>Done</button>
     </dialog>
   </main>
@@ -322,6 +343,9 @@
       <span class="camera-name"></span>
       <small></small>
     </label>
+  </template>
+  <template id="motion-link">
+    <button><span class="camera-name"></span><svg aria-hidden="true"><use href="#right"/></svg></button>
   </template>
 </body>
 </html>

@@ -134,6 +134,29 @@ footer, .media-bar {
 #wall-paging svg { transform: rotate(90deg); }
 #wall-paging span { margin-inline: 6px 10px; }
 #recorder-warning { color: var(--warn); }
+#data-saver[aria-pressed=false] { background: transparent; border-color: transparent; }
+#motion-bar {
+  display: flex; flex: none; align-items: center; gap: 8px;
+  padding: 4px var(--gutter); border-bottom: 1px solid var(--line); background: #181d24;
+}
+#motion-count { font-size: 13px; color: var(--muted); flex: none; }
+#motion-count.active { color: var(--motion); font-weight: 600; }
+#motion-links {
+  display: flex; flex: 1; gap: 6px; overflow-x: auto;
+  padding: 4px; scrollbar-width: thin; overscroll-behavior-x: contain;
+  mask-image: linear-gradient(to right, var(--leading, black), black 24px,
+    black calc(100% - 24px), var(--trailing, black));
+}
+#motion-links.more-left { --leading: transparent; }
+#motion-links.more-right { --trailing: transparent; }
+#motion-links button {
+  flex: none; max-width: min(100%, 18em); border-color: #725a2b; color: var(--motion);
+  background: #3d3021; padding: 6px 9px;
+}
+#motion-links button:hover { background: #59472a; }
+#motion-links svg { width: 14px; }
+#motion-bar > button { flex: none; }
+#chime { font-size: 13px; min-width: 108px; }
 #activity-controls { gap: 4px; }
 #show-activity[aria-pressed=false] { background: transparent; border-color: transparent; }
 #show-activity[aria-pressed=true]:hover { background: #204436; color: var(--mint); }
@@ -145,13 +168,15 @@ dialog[open] {
 dialog::backdrop { background: #05070ad4; }
 dialog h2 { font-size: 18px; }
 #jump-dialog p, #activity-dialog p, #activity-list small { color: var(--muted); font-size: 13px; }
-#activity-list { overflow-y: auto; }
-#activity-list label {
+#activity-scroll { overflow-y: auto; }
+#activity-help { padding-bottom: 12px; }
+#activity-help p { line-height: 1.5; }
+#activity-scroll label {
   display: flex; align-items: center; gap: 10px; min-height: 44px;
   border-top: 1px solid var(--line); cursor: pointer; padding: 4px;
 }
 #activity-list label:has(input[hidden]) { cursor: default; }
-#activity-list input { width: 17px; height: 17px; min-height: 0; margin: 0; flex: none; cursor: pointer; }
+#activity-scroll input { width: 17px; height: 17px; min-height: 0; margin: 0; flex: none; cursor: pointer; }
 #activity-list small { margin-left: auto; text-align: right; max-width: 48%; flex: none; }
 #activity-list small.issue { color: var(--warn); }
 #health::before, .badge::before {
@@ -473,6 +498,8 @@ video.magnified:active { cursor: grabbing; }
 }
 
 @media (max-width: 850px) {
+  #data-saver span { display: none; }
+  #data-saver { width: 38px; padding: 0; flex: none; }
   #username, #logout span, #edit span, #focus-events span { display: none; }
   #logout, #edit, #focus-events { width: 38px; padding: 0; }
   #focus-bar { gap: 7px; }
@@ -517,6 +544,10 @@ video.magnified:active { cursor: grabbing; }
   #event-top { padding-block: 4px; }
 }
 @media (max-width: 580px) {
+  #motion-bar { gap: 4px; padding-block: 0; }
+  #motion-count { max-width: 46%; }
+  #chime { min-width: 38px; padding: 0; }
+  #chime span { display: none; }
   #wall-paging:not([hidden]) ~ #clock { display: none; }
   .brand span, #step { display: none; }
   header { gap: 6px; padding-inline: 8px; }
@@ -546,6 +577,7 @@ video.magnified:active { cursor: grabbing; }
   #app:fullscreen #back { width: 38px; padding-inline: 0; }
   #activity-controls:not([hidden]) ~ #clock { display: none; }
   #overview { gap: 4px; }
+  #overview-health { min-width: 0; overflow-wrap: anywhere; }
   #activity-dialog[open] { padding: 14px; }
 }
 @media (max-height: 480px) and (orientation: landscape) {
