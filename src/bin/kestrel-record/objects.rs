@@ -168,6 +168,19 @@ fn samples(packed: &[u8]) -> Vec<u32> {
     result
 }
 
+// An incomplete exchange can leave a late score on the socket. Discard it
+// before the cancellation check, even if no result will be delivered.
+fn exchange<W>(
+    worker: &mut Option<W>,
+    run: impl FnOnce(&mut W) -> Result<[u8; 3]>,
+) -> Option<[u8; 3]> {
+    let scores = run(worker.as_mut()?).ok();
+    if scores.is_none() {
+        *worker = None;
+    }
+    scores
+}
+
 type Reply = (Job, Option<[u8; 3]>);
 struct Queue {
     tx: SyncSender<Job>,
@@ -198,14 +211,13 @@ impl Queue {
                     if worker.is_none() && Instant::now() >= retry {
                         worker = service.start().ok();
                     }
-                    let scores = worker.as_mut().and_then(|w| job.analyze(w).ok());
+                    let scores = exchange(&mut worker, |w| job.analyze(w));
                     if !job.active() {
                         // Finishing an in-flight frame for a revoked job is
                         // neither a label nor a reason to pause other cameras.
                         continue;
                     }
                     if scores.is_none() && Instant::now() >= retry {
-                        worker = None;
                         retry = Instant::now() + Duration::from_secs(20);
                     }
                     if results.send((job, scores)).is_err() {
@@ -406,6 +418,26 @@ mod tests {
         cfg.camera[0].url.push('2');
         objects.reload(&db, &cfg);
         assert!(!objects.enabled.contains_key("a"));
+        Ok(())
+    }
+    #[test]
+    fn a_late_score_cannot_cross_between_revoked_and_active_jobs() -> Result<()> {
+        let (client, mut late) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+        let mut worker = Some(client);
+        let read = |stream: &mut UnixStream| -> Result<[u8; 3]> {
+            let mut score = [0; 3];
+            stream.read_exact(&mut score)?;
+            Ok(score)
+        };
+        assert!(exchange(&mut worker, read).is_none());
+        assert!(worker.is_none());
+        assert!(late.write_all(&[95, 0, 0]).is_err());
+        let (next, mut active) = UnixStream::pair()?;
+        worker = Some(next);
+        active.write_all(&[0, 87, 0])?;
+        assert_eq!(exchange(&mut worker, read), Some([0, 87, 0]));
+        assert!(worker.is_some());
         Ok(())
     }
     #[test]

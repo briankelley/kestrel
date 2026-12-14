@@ -5,7 +5,9 @@
 mod expiry;
 use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
-pub(super) use expiry::{expire, recover_expiry};
+#[cfg(test)]
+pub(super) use expiry::expire;
+pub(super) use expiry::{recover_expiry, Sweep};
 use kestrel_wall::mp4;
 use nix::{fcntl::OFlag, unistd::Uid};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -215,7 +217,7 @@ impl Stage {
     pub fn publish(self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<u64> {
         self.journal(db, store, start, end)?;
         ensure!(
-            finish(db, store, &self.path, Some(&self.identity))?,
+            finish(db, store, &self.path, Some((&self, start, end)))?,
             "Continuous publication conflict. Preserving files and journal"
         );
         Ok(self.identity.bytes)
@@ -270,7 +272,12 @@ fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
 
 // A conflict is held in the pending table for inspection. Do not silently
 // promote a replacement, remove its predecessor, or block other replays.
-fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -> Result<bool> {
+fn finish(
+    db: &Connection,
+    store: &Store,
+    path: &str,
+    live: Option<(&Stage, f64, f64)>,
+) -> Result<bool> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
     let pending = tx
@@ -313,7 +320,11 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -
     let Some(target) = target(store, path, &camera) else {
         return Ok(false);
     };
-    if !seal::present(&identity.modified) || live.is_some_and(|expected| expected != &identity) {
+    if !seal::present(&identity.modified)
+        || live.is_some_and(|(stage, from, to)| {
+            stage.identity != identity || stage.camera != camera || from != start || to != end
+        })
+    {
         return Ok(false);
     }
     let stage = target.with_extension("part");
@@ -480,6 +491,54 @@ mod tests {
         );
         assert_eq!(expire(&db, &store, CAMERA, 100.)?.processed, 0);
         assert_eq!(fs::read(file)?, b"clip");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_protection_is_repaired_before_crash_replay() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        crate::desk::tables(&db)?;
+        let (_, held) = claim(&db, &store, 0)?;
+        let (_, free) = claim(&db, &store, 1)?;
+        recover(&db, &store)?;
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,20,1)",
+            [CAMERA],
+        )?;
+        db.execute("UPDATE kestrel_continuous_clips SET state=2", [])?;
+        drop(db);
+        let db = store.open_index()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        assert_eq!(fs::read(held)?, b"clip");
+        assert!(!free.exists());
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM kestrel_protected", [], |r| r
+                .get::<_, u32>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_dispute_requires_unchanged_identity_in_state_three() -> Result<()> {
+        for trigger in [
+            "BEFORE UPDATE OF state ON kestrel_continuous_clips WHEN NEW.state=3 BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER UPDATE OF state ON kestrel_continuous_clips WHEN NEW.state=3 BEGIN UPDATE kestrel_continuous_clips SET end_time=30; END"] {
+            let (_temp,cfg,store,db)=setup()?;
+            events::prepare(&db,&cfg,&store,100)?;
+            let (_,file)=claim(&db,&store,0)?;
+            recover(&db,&store)?;
+            fs::write(&file,b"bad")?;
+            db.execute_batch(&format!("CREATE TEMP TRIGGER suppress {trigger};"))?;
+            assert!(expire(&db,&store,CAMERA,100.).is_err());
+            assert_eq!(db.query_one("SELECT state FROM kestrel_continuous_clips",[],|r| r.get::<_,u8>(0))?,2);
+            db.execute_batch("DROP TRIGGER suppress")?;
+            events::prepare(&db,&cfg,&store,100)?;
+            assert_eq!(db.query_one("SELECT state FROM kestrel_continuous_clips",[],|r| r.get::<_,u8>(0))?,3);
+            assert_eq!(fs::read(file)?,b"bad");
+        }
         Ok(())
     }
 
@@ -738,6 +797,40 @@ mod tests {
         events::prepare(&db, &cfg, &store, 100)?;
         assert!(!held.exists() && !first.exists());
         assert_eq!(fs::read(second)?, b"clip");
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn live_publication_requires_the_original_span_after_commit() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let file = part(&store, 0);
+        fs::write(&file, b"clip")?;
+        let stage = Stage::open(&store, CAMERA, &file)?;
+        stage.journal(&db, &store, 100., 101.)?;
+        let other = Connection::open(store.root.join("index.db"))?;
+        other.execute(
+            "UPDATE kestrel_continuous_pending SET start_time=200,end_time=201",
+            [],
+        )?;
+        assert!(!finish(
+            &db,
+            &store,
+            &stage.path,
+            Some((&stage, 100., 101.))
+        )?);
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(file)?, b"clip");
+        other.execute(
+            "UPDATE kestrel_continuous_pending SET start_time=100,end_time=101",
+            [],
+        )?;
+        assert!(finish(
+            &db,
+            &store,
+            &stage.path,
+            Some((&stage, 100., 101.))
+        )?);
         assert_eq!(counts(&db)?, (1, 0));
         Ok(())
     }

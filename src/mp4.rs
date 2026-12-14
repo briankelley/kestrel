@@ -108,14 +108,16 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// Read the first video track's sample format without seeking or reading
-/// encoded media. Matches the track addressed by qtdemux's video_0 pad.
+/// Read a single video track's sample format without seeking or reading
+/// encoded media. With multiple video tracks, physical track order need
+/// not match the demuxer's video_0 pad. Leave that choice to the caller.
 /// Missing, ambiguous and unsupported metadata yield `None`.
 pub fn video_codec(file: &File) -> anyhow::Result<Option<&'static str>> {
     let mut scan = Scan::new(file);
     let Some(mut movie) = scan.find(0..file.metadata()?.len(), b"moov")? else {
         return Ok(None);
     };
+    let mut video = None;
     for _ in 0..64 {
         let Some(child) = scan.next(&mut movie)? else {
             break;
@@ -137,11 +139,15 @@ pub fn video_codec(file: &File) -> anyhow::Result<Option<&'static str>> {
         if header[0] != 0 {
             return Ok(None);
         }
-        if &header[8..] == b"vide" {
-            return Ok(scan.description(media)?);
+        if &header[8..] == b"vide" && video.replace(media).is_some() {
+            return Ok(None);
         }
     }
-    Ok(None)
+    // A malformed tail or an exhausted scan budget could hide another track.
+    let Some(media) = video.filter(|_| movie.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(scan.description(media)?)
 }
 
 /// Read the movie duration without moving the caller's file position.
@@ -246,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn codec_skips_media_and_audio_then_uses_only_the_first_video_track() -> anyhow::Result<()> {
+    fn codec_skips_media_and_audio_for_a_single_video_track() -> anyhow::Result<()> {
         for (kind, expected) in [
             (b"avc1", "h264"),
             (b"avc3", "h264"),
@@ -257,7 +263,6 @@ mod tests {
             let mut input = atom(b"mdat", &fake);
             let mut tracks = track(b"soun", &[b"mp4a"]);
             tracks.extend(track(b"vide", &[kind]));
-            tracks.extend(track(b"vide", &[b"junk"]));
             input.extend(b"\0\0\0\x01moov");
             input.extend((16 + tracks.len() as u64).to_be_bytes());
             input.extend(tracks);
@@ -267,6 +272,23 @@ mod tests {
             codec(&atom(b"moov", &track(b"vide", &[b"avc1", b"avc3"])))?,
             Some("h264")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_video_tracks_and_incomplete_movie_walks_are_inconclusive() -> anyhow::Result<()> {
+        for extra in [b"hvc1", b"avc1", b"junk"] {
+            let mut tracks = track(b"vide", &[b"avc1"]);
+            tracks.extend(track(b"vide", &[extra]));
+            assert_eq!(codec(&atom(b"moov", &tracks))?, None);
+        }
+        let mut tracks = track(b"vide", &[b"avc1"]);
+        tracks.extend(atom(b"free", &[]).repeat(64));
+        tracks.extend(track(b"vide", &[b"hvc1"]));
+        assert_eq!(codec(&atom(b"moov", &tracks))?, None);
+        let mut malformed = track(b"vide", &[b"hvc1"]);
+        malformed.push(0);
+        assert_eq!(codec(&atom(b"moov", &malformed))?, None);
         Ok(())
     }
 

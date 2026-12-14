@@ -187,6 +187,15 @@ impl Wall {
             selection.set_no_show_all(true);
             overlay.add_overlay(&selection);
             overlay.set_overlay_pass_through(&selection, true);
+            let focus = col(0);
+            class(&focus, "arrange-focus");
+            focus.set_no_show_all(true);
+            overlay.add_overlay(&focus);
+            overlay.set_overlay_pass_through(&focus, true);
+            shell.connect_has_focus_notify(move |tile| focus.set_visible(tile.has_focus()));
+            if let Some(accessible) = shell.accessible() {
+                accessible.set_name(&cam.name);
+            }
             shell.add(&overlay);
             grid.attach(&shell, x, y, w, h);
             tiles.push(Tile {
@@ -498,10 +507,14 @@ impl Wall {
                             .set_text(&format!("{}   /   Sample unavailable", cam.name));
                         continue;
                     };
-                    sample
-                        .try_clone()
-                        .map_err(anyhow::Error::from)
-                        .and_then(|file| Feed::playback(&self.cfg, cam, file, t.zoom))
+                    let Ok(file) = sample.try_clone() else {
+                        t.waiting
+                            .set_text(&format!("{}   /   Cannot open sample. Retrying…", cam.name));
+                        t.waiting.show();
+                        t.retry = Instant::now() + Duration::from_secs(5);
+                        continue;
+                    };
+                    Feed::sample(&self.cfg, cam, file, t.zoom)
                 } else {
                     Feed::live(&self.cfg, cam, t.zoom)
                 };

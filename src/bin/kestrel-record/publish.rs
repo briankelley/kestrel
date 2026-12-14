@@ -37,7 +37,8 @@ fn indexed_bytes(db: &Connection) -> Result<u64> {
 // Share only the small observation. Never hold this lock over storage I/O.
 #[derive(Default)]
 struct StorageCache {
-    latest: Mutex<Option<(Instant, Storage)>>,
+    reading: Mutex<Option<(Instant, Storage)>>,
+    detached: AtomicBool,
     paused: AtomicBool,
 }
 
@@ -51,20 +52,22 @@ impl StorageCache {
             available_bytes,
             stale: false,
         };
-        if let Ok(mut previous) = self.latest.lock() {
+        if let Ok(mut previous) = self.reading.lock() {
             *previous = Some((Instant::now(), sample));
         }
         Ok(sample)
     }
 
     fn snapshot(&self) -> Option<Storage> {
-        let (time, mut sample) = (*self.latest.try_lock().ok()?)?;
-        sample.stale |= time.elapsed() >= STALE_AFTER;
+        let (time, mut sample) = (*self.reading.try_lock().ok()?)?;
+        // Mount loss is terminal for this writer. A measurement that was
+        // already in flight must never make the detached disk current again.
+        sample.stale |= self.detached.load(Ordering::Acquire) || time.elapsed() >= STALE_AFTER;
         Some(sample)
     }
 
     fn mark_stale(&self) {
-        if let Ok(mut previous) = self.latest.lock() {
+        if let Ok(mut previous) = self.reading.lock() {
             if let Some((_, sample)) = previous.as_mut() {
                 sample.stale = true;
             }
@@ -103,6 +106,7 @@ struct Total {
 struct Budget {
     total: Option<Total>,
     retention: events::Retention,
+    continuous: continuous::Sweep,
     camera_retention: std::collections::HashMap<String, events::Retention>,
 }
 
@@ -149,9 +153,22 @@ impl Budget {
         });
     }
 
+    #[cfg(test)]
     fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
+        self.expire_until(db, store, cutoff, &AtomicBool::new(false))
+    }
+
+    fn expire_until(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        cutoff: f64,
+        stop: &AtomicBool,
+    ) -> Result<usize> {
         let previous = self.take(db);
-        let batch = self.retention.expire(db, store, cutoff)?;
+        let batch = self
+            .retention
+            .expire_until(db, store, cutoff, None, || stop.load(Ordering::Relaxed))?;
         Ok(self.removed(db, previous, batch))
     }
 
@@ -162,6 +179,7 @@ impl Budget {
         self.total = None;
     }
 
+    #[cfg(test)]
     fn expire_cameras(
         &mut self,
         db: &Connection,
@@ -169,10 +187,27 @@ impl Budget {
         cfg: &Config,
         now: f64,
     ) -> Result<usize> {
+        self.expire_cameras_until(db, store, cfg, now, &AtomicBool::new(false))
+    }
+
+    fn expire_cameras_until(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        cfg: &Config,
+        now: f64,
+        stop: &AtomicBool,
+    ) -> Result<usize> {
+        let previous = self.take(db);
+        let retry = self.continuous.retry(db, store, stop)?;
+        let resumed = self.removed(db, previous, retry);
+        if resumed != 0 || stop.load(Ordering::Relaxed) {
+            return Ok(resumed);
+        }
         if cfg.recording.is_empty() {
             // Preserve expiry across cameras removed from older profiles.
             return match cfg.recording_default().retention_hours {
-                Some(hours) => self.expire(db, store, now - f64::from(hours) * 3600.),
+                Some(hours) => self.expire_until(db, store, now - f64::from(hours) * 3600., stop),
                 None => Ok(0),
             };
         }
@@ -189,9 +224,16 @@ impl Budget {
                 self.camera_retention
                     .entry(cam.id.clone())
                     .or_default()
-                    .expire_for(db, store, cutoff, Some(&cam.id))?
+                    .expire_until(db, store, cutoff, Some(&cam.id), || {
+                        stop.load(Ordering::Relaxed)
+                    })?
             } else {
-                continuous::expire(db, store, &cam.id, cutoff)?
+                let mut batch = self.continuous.expire(db, store, &cam.id, cutoff, stop)?;
+                // A committed but unreadable or disputed claim is not free space.
+                if batch.removed_bytes == 0 {
+                    batch.processed = 0;
+                }
+                batch
             };
             let count = self.removed(db, previous, batch);
             if count != 0 {
@@ -361,14 +403,18 @@ impl Failures {
     }
 }
 
+pub(super) enum Admission {
+    Queued(mpsc::Receiver<Finalized>),
+    Busy(Closed),
+}
+
 pub(super) enum Output {
     Continuous(Publisher),
     Motion(Publisher),
     Mixed(Publisher),
 }
 
-// Run bounded batches. At startup a backlog can exceed the entire budget.
-// Recheck the mount and the stop flag between batches before opening cameras.
+#[cfg(test)]
 fn maintain(
     db: &Connection,
     cfg: &Config,
@@ -378,11 +424,35 @@ fn maintain(
     storage: &StorageCache,
     budget: &mut Budget,
 ) -> Result<()> {
+    maintain_and_control(db, cfg, store, limit, stop, storage, (budget, None))
+}
+
+// Run bounded batches. At startup a backlog can exceed the entire budget.
+// Recheck the mount and the stop flag between batches before opening cameras.
+fn maintain_and_control(
+    db: &Connection,
+    cfg: &Config,
+    store: &Store,
+    limit: u64,
+    stop: &AtomicBool,
+    storage: &StorageCache,
+    state: (&mut Budget, Option<&mut super::desk::Control>),
+) -> Result<()> {
+    let (budget, mut control) = state;
     let as_of = now();
     while !stop.load(Ordering::Relaxed) {
         let mut measure = || -> Result<_> {
             store.verify_catalog(cfg, db)?;
-            let expired = budget.expire_cameras(db, store, cfg, as_of)?;
+            if let Some(control) = control.as_deref_mut() {
+                if control.tick(db, store, cfg) {
+                    budget.invalidate_pins();
+                    budget.continuous.revisit_holds();
+                }
+            }
+            let expired = budget.expire_cameras_until(db, store, cfg, as_of, stop)?;
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             let mut used = budget.used(db)?;
             if expired == 0 && used >= limit {
                 // Confirm the full index before reporting a budget stop. Avoid
@@ -390,11 +460,13 @@ fn maintain(
                 budget.total = None;
                 used = budget.used(db)?;
             }
-            Ok((storage.check(&store.media, used, limit)?, expired))
+            Ok(Some((storage.check(&store.media, used, limit)?, expired)))
         };
         // Keep a trustworthy last observation when the limit itself stops
         // capture. Only a failed verification or measurement invalidates it.
-        let (sample, expired) = measure().inspect_err(|_| storage.mark_stale())?;
+        let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
+            return Ok(());
+        };
         let Some(reason) = storage_limit(sample) else {
             if storage.paused.swap(false, Ordering::Release) {
                 eprintln!("Recording space available again. Resuming capture.");
@@ -412,9 +484,12 @@ fn maintain(
                     [],
                     |r| r.get::<_, bool>(0),
                 )?;
-            if storage.paused.load(Ordering::Acquire) || holds {
+            if storage.paused.load(Ordering::Acquire)
+                || holds
+                || budget.continuous.unfinished(db)?
+            {
                 if !storage.paused.swap(true, Ordering::Release) {
-                    eprintln!("{reason} Capture paused. Release protected footage or free space to resume.");
+                    eprintln!("{reason} Capture paused. Check open expiry claims, release protected footage or free space to resume.");
                 }
                 return Ok(());
             }
@@ -435,8 +510,16 @@ impl Publisher {
     ) -> Result<Self> {
         let storage = Arc::new(StorageCache::default());
         let mut budget = Budget::default();
-        maintain(&db, &cfg, &store, limit, &stop, &storage, &mut budget)?;
         let mut control = super::desk::Control::new(&db, &cfg);
+        maintain_and_control(
+            &db,
+            &cfg,
+            &store,
+            limit,
+            &stop,
+            &storage,
+            (&mut budget, Some(&mut control)),
+        )?;
         let checks = storage.clone();
         let failures = Arc::new(Failures::default());
         let report = failures.clone();
@@ -451,6 +534,7 @@ impl Publisher {
                 loop {
                     if !stop.load(Ordering::Relaxed) && control.tick(&index, &store, &cfg) {
                         budget.invalidate_pins();
+                        budget.continuous.revisit_holds();
                     }
                     let job = match jobs.recv_timeout(Duration::from_millis(150)) {
                         Ok(job) => job,
@@ -489,9 +573,15 @@ impl Publisher {
                                     .submit(&index, &store, &camera, &segment, file)
                             })
                             .with_context(|| format!("{}: cannot publish motion clip", camera.id)),
-                        Job::Maintain(_slot) => {
-                            maintain(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
-                        }
+                        Job::Maintain(_slot) => maintain_and_control(
+                            &index,
+                            &cfg,
+                            &store,
+                            limit,
+                            &stop,
+                            &checks,
+                            (&mut budget, Some(&mut control)),
+                        ),
                     };
                     if let Err(error) = result {
                         // Signal shutdown immediately. Keep the receiver alive
@@ -581,25 +671,29 @@ impl Output {
         })
     }
 
-    pub fn close(&self, camera: &str, closed: Closed) -> Result<mpsc::Receiver<Finalized>> {
+    #[cfg(test)]
+    pub fn occupy_slot(&self) -> impl Drop {
+        Slot::reserve(&self.writer().clips, MAX_CLIPS).unwrap()
+    }
+
+    pub fn close(&self, camera: &str, closed: Closed) -> Result<Admission> {
         let (Self::Continuous(writer) | Self::Mixed(writer)) = self else {
             bail!("Unexpected continuous recording");
         };
-        let slot = Slot::reserve(&writer.clips, MAX_CLIPS)
-            .context("Continuous writer backlog full. Preserving unfinished files")?;
+        let Some(slot) = Slot::reserve(&writer.clips, MAX_CLIPS) else {
+            return Ok(Admission::Busy(closed));
+        };
         let (reply, completed) = mpsc::sync_channel(1);
-        writer
-            .pending
-            .try_send(Job::Continuous {
-                camera: camera.into(),
-                closed,
-                reply,
-                slot,
-            })
-            .map_err(|_| {
-                anyhow::anyhow!("Continuous writer unavailable. Preserving unfinished files")
-            })?;
-        Ok(completed)
+        match writer.pending.try_send(Job::Continuous {
+            camera: camera.into(),
+            closed,
+            reply,
+            slot,
+        }) {
+            Ok(()) => Ok(Admission::Queued(completed)),
+            Err(TrySendError::Full(Job::Continuous { closed, .. })) => Ok(Admission::Busy(closed)),
+            Err(_) => bail!("Continuous writer unavailable. Preserving unfinished files"),
+        }
     }
 
     pub fn motion(&self) -> Result<&Publisher> {
@@ -612,9 +706,12 @@ impl Output {
     pub fn refresh(&self, cfg: &Config, store: &Store) -> Result<()> {
         // A queued maintenance job may be behind a blocked disk write.
         // Neither mode should keep capturing on a detached mount meanwhile.
-        store
-            .check_mount(cfg)
-            .inspect_err(|_| self.writer().storage.mark_stale())?;
+        store.check_mount(cfg).inspect_err(|_| {
+            self.writer()
+                .storage
+                .detached
+                .store(true, Ordering::Release)
+        })?;
         if !self.paused() && matches!(self, Self::Motion(_) | Self::Mixed(_)) {
             ensure!(
                 fs2::available_space(glib::user_runtime_dir())? > super::buffer::RESERVE,
@@ -698,7 +795,7 @@ mod tests {
             (empty.used_bytes, empty.budget_bytes, empty.stale),
             (0, 100, false)
         );
-        cache.latest.lock().unwrap().as_mut().unwrap().0 -= STALE_AFTER;
+        cache.reading.lock().unwrap().as_mut().unwrap().0 -= STALE_AFTER;
         assert!(cache.snapshot().unwrap().stale);
         // A valid reading is still current when the budget is exhausted.
         assert!(storage_limit(cache.check(temp.path(), 100, 100)?).is_some());
@@ -964,6 +1061,96 @@ mod tests {
         assert_eq!(
             std::fs::read(store.media.join("motion-segment-6.mp4"))?,
             vec![1; 6]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paused_capture_retries_an_unreadable_continuous_expiry() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.motion_only = false;
+        let mut policy = cfg.recording_default();
+        policy.retention_hours = Some(1);
+        cfg.recording.insert("garage".into(), policy);
+        events::prepare(&db, &cfg, &store, 100)?;
+        let staged = store.media.join("continuous-garage-1-00000001.part");
+        std::fs::write(&staged, b"video")?;
+        continuous::Stage::open(&store, "garage", &staged)?.publish(&db, &store, 5., 7.)?;
+        let file = staged.with_extension("mp4");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+        let cache = StorageCache::default();
+        let mut budget = Budget::default();
+        let stop = AtomicBool::new(false);
+        for _ in 0..2 {
+            maintain(&db, &cfg, &store, 54, &stop, &cache, &mut budget)?;
+            assert!(file.exists());
+            assert_eq!(cache.snapshot().unwrap().used_bytes, 55);
+            assert!(cache.paused.load(Ordering::Acquire));
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        maintain(&db, &cfg, &store, 54, &stop, &cache, &mut budget)?;
+        assert!(!file.exists());
+        let sample = cache.snapshot().unwrap();
+        assert_eq!(sample.used_bytes, 50);
+        assert_eq!(
+            cache.paused.load(Ordering::Acquire),
+            sample.available_bytes < RESERVE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_continuous_pages_are_bounded_and_eventually_reach_a_valid_clip() -> Result<()> {
+        let (_temp, mut cfg, store, mut db) = accounting_store()?;
+        cfg.motion_only = false;
+        let mut policy = cfg.recording_default();
+        policy.retention_hours = Some(1);
+        cfg.recording.insert("garage".into(), policy);
+        events::prepare(&db, &cfg, &store, 100)?;
+        let staged = store.media.join("continuous-garage-1-00000001.part");
+        std::fs::write(&staged, b"video")?;
+        continuous::Stage::open(&store, "garage", &staged)?.publish(&db, &store, 5., 7.)?;
+        let file = staged.with_extension("mp4");
+        db.execute("WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<1024)
+        INSERT INTO kestrel_continuous_clips
+         SELECT printf('%s/continuous-garage-1-%08d.mp4',?1,n+1),camera,1.,2.,bytes,inode,x'01',directory_inode,1
+          FROM ids CROSS JOIN kestrel_continuous_clips WHERE start_time=5",[store.root.to_str().unwrap()])?;
+        db.execute("INSERT INTO recordings SELECT camera,path,start_time,end_time,bytes FROM kestrel_continuous_clips WHERE start_time=1",[])?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        db.progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )?;
+        let mut budget = Budget::default();
+        for _ in 0..2 {
+            budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        }
+        db.progress_handler(0, None::<fn() -> bool>)?;
+        assert!(
+            calls.load(Ordering::Relaxed) < 10000,
+            "visited {} VM instructions",
+            calls.load(Ordering::Relaxed)
+        );
+        for _ in 0..33 {
+            if !file.exists() {
+                break;
+            }
+            budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+        }
+        assert!(!file.exists());
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM kestrel_continuous_clips", [], |r| {
+                r.get::<_, usize>(0)
+            })?,
+            1024
         );
         Ok(())
     }
@@ -1313,6 +1500,9 @@ mod tests {
         let error = output.refresh(&cfg, &store).unwrap_err();
         assert!(error.to_string().contains("mount changed"));
         assert!(output.storage().unwrap().stale);
+        // A previous measurement finishes after refresh observed the loss.
+        output.writer().storage.check(&store.media, 42, 1024)?;
+        assert!(output.storage().unwrap().stale);
         // The capture deadline may already have passed when finish starts.
         let sender = thread::spawn(move || {
             thread::sleep(Duration::from_millis(30));
@@ -1471,6 +1661,31 @@ mod tests {
         assert_eq!(p.maintenance.load(Ordering::Relaxed), 0);
         release.send(())?;
         p.finish(Instant::now() + Duration::from_secs(1))
+    }
+
+    #[test]
+    fn continuous_admission_preserves_the_close_and_distinguishes_writer_failure() -> Result<()> {
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        output.writer().request_maintenance()?;
+        let closed = Closed {
+            path: "waiting.part".into(),
+            fragment: Fragment {
+                timing: None,
+                opened: Instant::now(),
+            },
+            stamp: Some(Duration::from_secs(8)),
+            frame_ns: 42,
+        };
+        let Admission::Busy(closed) = output.close("a", closed)? else {
+            bail!("Full queue accepted clip")
+        };
+        assert_eq!(closed.stamp, Some(Duration::from_secs(8)));
+        assert_eq!(output.pending(), 0);
+        drop(jobs);
+        assert!(output.close("a", closed).is_err());
+        release.send(())?;
+        output.finish()
     }
 
     #[test]

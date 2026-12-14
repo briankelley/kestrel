@@ -112,6 +112,10 @@ impl Alerts {
         alerts
     }
 
+    pub(super) fn alert_changed(&self, camera: usize) {
+        self.history.borrow_mut().alert_changed(camera, now());
+    }
+
     pub fn observe(
         self: &Rc<Self>,
         camera: usize,

@@ -43,7 +43,9 @@ pub fn connect(
                     dragging: false,
                 }));
             } else {
-                press.set(None);
+                if matches!(event.button(), 1 | 3) {
+                    press.set(None);
+                }
                 immediate(event.button());
             }
         }
@@ -92,14 +94,16 @@ pub fn connect(
     });
     let press = pending.clone();
     surface.connect_scroll_event(move |_, event| {
-        press.set(None);
         let steps = match event.direction() {
             gdk::ScrollDirection::Up => 1.,
             gdk::ScrollDirection::Down => -1.,
             gdk::ScrollDirection::Smooth => -event.delta().1,
             _ => 0.,
         };
-        adjust(Adjustment::Scroll(steps, event.position()));
+        if steps != 0. {
+            press.set(None);
+            adjust(Adjustment::Scroll(steps, event.position()));
+        }
         Stop
     });
     let press = pending.clone();

@@ -183,14 +183,23 @@ fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
         "No filesystem UUID"
     };
     let free = plan.available as f64 / (1_u64 << 30) as f64;
+    let low = plan.available < kestrel_wall::RECORDING_RESERVE_BYTES;
     page.add(&text(
         &format!("{free:.1} GiB free  ·  10 GiB minimum  ·  {disk}"),
-        if plan.guarded() {
+        if low {
+            "zone-warning"
+        } else if plan.guarded() {
             "healthy"
         } else {
             "zone-copy"
         },
     ));
+    if low {
+        page.add(&text(
+            "You can keep recordings longer. Free space must recover before recording can resume.",
+            "zone-warning",
+        ));
+    }
     if plan.changed_folder {
         page.add(&text("Previous footage stays in its original folder. Check web access before using a different archive.", "zone-copy"));
     }
@@ -355,7 +364,9 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
         back.hide();
         next.set_sensitive(false);
         note.set_text("Saving. Closing this window won’t cancel the save.");
-        match super::save(&dialog, true, move || plan.save(approved)) {
+        match super::save(&dialog, super::Section::Recording, true, move || {
+            plan.save(approved)
+        }) {
             None => break,
             Some(Err(error)) => note.set_text(&error.to_string()),
             Some(Ok(saved)) => {

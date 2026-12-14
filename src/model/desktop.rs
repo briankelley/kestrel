@@ -148,6 +148,7 @@ impl Archive {
             let start = span.start as i64;
             scan.overview.seek.push((target > start).then_some(target));
             self.events.push(Event {
+                row: None,
                 id: None,
                 camera,
                 label: "motion".to_owned(),
@@ -189,7 +190,10 @@ impl Archive {
         while let Some(row) = rows.next()? {
             ensure!(active(), "Time search canceled");
             if let Some(clip) = self.checked_clip(camera, journal, false, row)? {
-                return Ok(Some(clip));
+                if self.open_clip_active(&clip, &active).is_ok() {
+                    return Ok(Some(clip));
+                }
+                ensure!(active(), "Archive scan canceled");
             }
         }
         Ok(None)

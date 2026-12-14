@@ -97,20 +97,26 @@ pub(super) fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+const RANGE: &str = " FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
+               WHERE b.id=?1 AND r.end_time>b.start_time AND r.start_time<b.end_time";
+
+fn overlapping(tx: &Transaction<'_>, id: i64) -> Result<Vec<String>> {
+    let paths = tx
+        .prepare(&format!(
+            "SELECT r.path {RANGE} ORDER BY r.path LIMIT 10001"
+        ))?
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(paths)
+}
+
 fn clips(
     tx: &Transaction<'_>,
     store: &Store,
     id: i64,
     protect: bool,
 ) -> Result<Option<Vec<String>>> {
-    let range = " FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
-               WHERE b.id=?1 AND r.end_time>b.start_time AND r.start_time<b.end_time";
-    let paths = tx
-        .prepare(&format!(
-            "SELECT r.path {range} ORDER BY r.path LIMIT 10001"
-        ))?
-        .query_map([id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let paths = overlapping(tx, id)?;
     if paths.is_empty() || paths.len() > 10000 {
         return Ok(None);
     }
@@ -123,7 +129,7 @@ fn clips(
         }
         let busy: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 {range} AND EXISTS(
+                "SELECT EXISTS(SELECT 1 {RANGE} AND EXISTS(
                     SELECT 1 FROM main.{table} m WHERE m.path=r.path
                     AND (m.state IS NULL OR m.state NOT IN ({allowed}))))"
             ),
@@ -139,7 +145,7 @@ fn clips(
     tx.execute(
         &format!(
             "INSERT INTO main.kestrel_protected(path,bookmark_id)
-                  SELECT r.path,b.id {range} ON CONFLICT(path,bookmark_id) DO NOTHING"
+                  SELECT r.path,b.id {RANGE} ON CONFLICT(path,bookmark_id) DO NOTHING"
         ),
         [id],
     )?;
@@ -152,16 +158,20 @@ fn verify_pins(
     tx: &Transaction<'_>,
     id: i64,
     protect: bool,
-    scope: (&str, f64, f64),
+    scope: (&str, f64, f64, Option<&str>),
     paths: &[String],
 ) -> Result<()> {
     let matches: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE id=?1 AND protected=?2
-               AND camera=?3 AND start_time=?4 AND end_time=?5)",
-        (id, protect, scope.0, scope.1, scope.2),
+               AND camera=?3 AND start_time=?4 AND end_time=?5 AND (?6 IS NULL OR title=?6))",
+        (id, protect, scope.0, scope.1, scope.2, scope.3),
         |r| r.get(0),
     )?;
-    ensure!(matches, "Bookmark protection changed during edit");
+    ensure!(matches, "Bookmark changed during edit");
+    ensure!(
+        !protect || overlapping(tx, id)? == paths,
+        "Bookmark coverage changed during edit"
+    );
     let mut stmt =
         tx.prepare("SELECT path FROM main.kestrel_protected WHERE bookmark_id=?1 ORDER BY path")?;
     let mut rows = stmt.query([id])?;
@@ -226,7 +236,7 @@ fn edit(
             let Some(paths) = clips(&tx, store, id, protect)? else {
                 return Ok(Answer::Missing);
             };
-            verify_pins(&tx, id, protect, (&cam.id, start, end), &paths)?;
+            verify_pins(&tx, id, protect, (&cam.id, start, end, Some(title)), &paths)?;
         }
         Action::Protect { id, protect, .. } => {
             let current: Option<(bool, String, f64, f64)> = tx
@@ -261,13 +271,20 @@ fn edit(
                     "Bookmark protection update suppressed"
                 );
             }
-            verify_pins(&tx, id, protect, (&camera, start, end), &paths)?;
+            verify_pins(&tx, id, protect, (&camera, start, end, None), &paths)?;
         }
         Action::Remove { id, .. } => {
             // Protected footage must be explicitly released before deletion.
             if tx.execute("DELETE FROM kestrel_bookmarks WHERE id=?1 AND protected=0 AND NOT EXISTS(SELECT 1 FROM kestrel_protected WHERE bookmark_id=?1)",[id])?!=1 {
                 return Ok(Answer::Missing);
             }
+            let gone: bool = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE id=?1)
+                AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE bookmark_id=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            ensure!(gone, "Bookmark removal reversed");
         }
         Action::Classify { camera, threshold } => {
             let Some(cam) = cfg.camera.get(camera) else {
@@ -287,6 +304,17 @@ fn edit(
             } else {
                 tx.execute("DELETE FROM kestrel_classifiers WHERE camera=?1", [&cam.id])?;
             }
+            let saved: Option<(String, u8)> = tx
+                .query_row(
+                    "SELECT source,threshold FROM main.kestrel_classifiers WHERE camera=?1",
+                    [&cam.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            ensure!(
+                saved == threshold.map(|value| (stream_identity(cam), value)),
+                "Classifier policy changed during edit"
+            );
         }
     }
     tx.commit()?;
@@ -509,6 +537,8 @@ mod tests {
             "UPDATE kestrel_protected SET path='a3' WHERE path='a1'",
             "UPDATE kestrel_bookmarks SET protected=0",
             "UPDATE kestrel_bookmarks SET end_time=99",
+            "UPDATE kestrel_bookmarks SET title='renamed'",
+            "UPDATE recordings SET start_time=19 WHERE path='a3'",
         ] {
             let (_temp, store, db, cfg) = fixture()?;
             db.execute_batch(&format!(
@@ -525,6 +555,59 @@ mod tests {
     }
 
     #[test]
+    fn recreated_bookmark_is_not_a_successful_removal() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        let apply = |command| edit(&db, &cfg, &store, command, false);
+        assert_eq!(apply(pin())?, Answer::Saved);
+        assert_eq!(
+            apply(Action::Protect {
+                id: 1,
+                protect: false
+            })?,
+            Answer::Saved
+        );
+        db.execute_batch("CREATE TEMP TRIGGER restore AFTER DELETE ON kestrel_bookmarks
+            BEGIN INSERT INTO kestrel_bookmarks VALUES (OLD.id,OLD.camera,OLD.title,OLD.start_time,OLD.end_time,OLD.protected); END;")?;
+        assert!(apply(Action::Remove { id: 1 }).is_err());
+        db.execute_batch("DROP TRIGGER restore")?;
+        assert_eq!(apply(Action::Remove { id: 1 })?, Answer::Saved);
+        assert_eq!(apply(Action::Remove { id: 1 })?, Answer::Missing);
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_saves_require_the_submitted_binding_and_threshold() -> Result<()> {
+        let (_temp, store, db, mut cfg) = fixture()?;
+        cfg.motion_only = true;
+        let classify = |threshold| {
+            edit(
+                &db,
+                &cfg,
+                &store,
+                Action::Classify {
+                    camera: 0,
+                    threshold,
+                },
+                true,
+            )
+        };
+        for effect in ["BEFORE INSERT ON kestrel_classifiers BEGIN SELECT RAISE(IGNORE); END",
+          "AFTER INSERT ON kestrel_classifiers BEGIN UPDATE kestrel_classifiers SET source='changed'; END",
+          "AFTER INSERT ON kestrel_classifiers BEGIN UPDATE kestrel_classifiers SET threshold=90; END"] {
+            db.execute_batch(&format!("CREATE TEMP TRIGGER alter_policy {effect};"))?;
+            assert!(classify(Some(60)).is_err());
+            db.execute_batch("DROP TRIGGER alter_policy;")?;
+        }
+        assert_eq!(classify(Some(60))?, Answer::Saved);
+        db.execute_batch("CREATE TEMP TRIGGER ignore_disable BEFORE DELETE ON kestrel_classifiers BEGIN SELECT RAISE(IGNORE); END;")?;
+        assert!(classify(None).is_err());
+        db.execute_batch("DROP TRIGGER ignore_disable")?;
+        assert_eq!(classify(None)?, Answer::Saved);
+        assert_eq!(classify(None)?, Answer::Saved);
+        Ok(())
+    }
+
+    #[test]
     fn suppressed_protection_changes_roll_back_the_entire_edit() -> Result<()> {
         let cases = [
             (
@@ -534,6 +617,10 @@ mod tests {
             (
                 false,
                 "BEFORE UPDATE ON kestrel_bookmarks BEGIN SELECT RAISE(IGNORE); END",
+            ),
+            (
+                true,
+                "AFTER UPDATE ON kestrel_bookmarks BEGIN UPDATE recordings SET start_time=19 WHERE path='a3'; END",
             ),
             (
                 true,

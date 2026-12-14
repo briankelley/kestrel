@@ -213,14 +213,7 @@ pub fn load_resolved(config: &Path) -> Result<Config> {
         .open(config)
         .context("Cannot open the camera configuration")?;
     ensure!(file.metadata()?.is_file(), "Choose a configuration file");
-    let mut text = String::new();
-    const MAX_CONFIG: u64 = 1024 * 1024;
-    file.take(MAX_CONFIG + 1).read_to_string(&mut text)?;
-    ensure!(
-        text.len() as u64 <= MAX_CONFIG,
-        "Camera configuration too large (maximum 1 MiB)"
-    );
-    Config::parse(&text)
+    Config::read_config(file)
 }
 
 fn private(info: &fs::Metadata) -> bool {
@@ -399,6 +392,17 @@ pub fn issue(
     output: &Path,
     rights: &[String; 3],
 ) -> Result<Change> {
+    issue_if_current(cfg, dir, name, output, rights, || true)
+}
+
+pub fn issue_if_current(
+    cfg: &Config,
+    dir: &Path,
+    name: &str,
+    output: &Path,
+    rights: &[String; 3],
+    current: impl FnOnce() -> bool,
+) -> Result<Change> {
     ensure!(
         valid_name(name),
         "Use a short alphanumeric account name with optional dashes or underscores"
@@ -422,8 +426,19 @@ pub fn issue(
         // Lock acquisition and the profile scan can both take time. Verify
         // the actual output path again immediately before publication.
         check_key()?;
+        ensure!(current(), "Camera configuration or key folder changed");
         verify_directory(dir, &locked)?;
-        profile.persist_noclobber(&target)?;
+        // The tempfile fallback may publish a second link that the reader
+        // refuses. Use the same no-replace rename as the recording store.
+        let (_, stage) = profile.into_parts();
+        nix::fcntl::renameat2(
+            nix::fcntl::AT_FDCWD,
+            stage.as_ref() as &Path,
+            nix::fcntl::AT_FDCWD,
+            &target,
+            nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+        )?;
+        let _ = stage.keep();
         drop(locked);
         Ok(outcome(profiles.sync_all()))
     })
@@ -438,6 +453,17 @@ pub fn update_checked(
     expected: &Account,
     output: &Path,
     rights: &[String; 3],
+) -> Result<Change> {
+    update_checked_if_current(cfg, dir, expected, output, rights, || true)
+}
+
+pub fn update_checked_if_current(
+    cfg: &Config,
+    dir: &Path,
+    expected: &Account,
+    output: &Path,
+    rights: &[String; 3],
+    current: impl FnOnce() -> bool,
 ) -> Result<Change> {
     const STALE: &str = "Web account changed. Refresh and select it again";
     ensure!(expected.valid && valid_name(&expected.username), STALE);
@@ -455,9 +481,10 @@ pub fn update_checked(
     // so an intervening revoke or change always wins.
     install_key(&profiles, output, &key, |check_key| {
         let locked = lock_current(dir, &profiles)?;
-        read_profiles(&locked)?;
+        scan_profiles(&locked, profile.path().file_name())?;
         ensure!(read(&path)?.1 == revision, STALE);
         check_key()?;
+        ensure!(current(), "Camera configuration or key folder changed");
         verify_directory(dir, &locked)?;
         profile.persist(&path)?;
         drop(locked);
@@ -639,11 +666,29 @@ fn read(path: &Path) -> Result<(Profile, [u8; 32])> {
 }
 
 fn read_profiles(profiles: &File) -> Result<Vec<(Profile, [u8; 32])>> {
+    scan_profiles(profiles, None)
+}
+
+fn scan_profiles(
+    profiles: &File,
+    stage: Option<&std::ffi::OsStr>,
+) -> Result<Vec<(Profile, [u8; 32])>> {
     let mut entries = Vec::new();
-    for (i, entry) in pinned(profiles).read_dir()?.enumerate() {
-        // Include unrelated files and staging names in the work bound.
-        ensure!(i < MAX_USERS * 8, "Too many web access directory entries");
+    let mut count = 0;
+    let mut stage = stage;
+    for entry in pinned(profiles).read_dir()? {
         let path = entry?.path();
+        // Skip our own private stage at most once. All unrelated names
+        // still count, and Issue counts its stage as the future profile.
+        if stage.is_some() && path.file_name() == stage {
+            stage = None;
+            continue;
+        }
+        count += 1;
+        ensure!(
+            count <= MAX_USERS * 8,
+            "Too many web access directory entries"
+        );
         if !path.extension().is_some_and(|ext| ext == "toml") {
             continue;
         }
@@ -829,6 +874,35 @@ camera = [
             &["a".into(), "b".into(), "a".into()],
         )?;
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn updating_at_the_directory_limit_excludes_its_private_stage() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        for i in 1..MAX_USERS * 8 {
+            fs::write(dir.join(format!("other-{i}")), "")?;
+        }
+        let selected = list(&cfg, &dir)?.remove(0);
+        let key = root.path().join("changed");
+        let rights = ["b".into(), String::new(), String::new()];
+        update_checked(&cfg, &dir, &selected, &key, &rights)?;
+        assert_eq!(list(&cfg, &dir)?[0].live, ["b"]);
+        assert!(issue(&cfg, &dir, "another", &root.path().join("extra"), &rights).is_err());
+        fs::write(dir.join("over"), "")?;
+        assert!(list(&cfg, &dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_and_desktop_reject_an_oversized_configuration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("config.toml");
+        let sample = include_str!("../cameras.example.toml");
+        fs::write(&path, format!("{sample}\n#{}", "x".repeat(1024 * 1024)))?;
+        assert!(Config::load(&path).is_err());
+        assert!(load_resolved(&path).is_err());
+        Ok(())
     }
 
     #[test]

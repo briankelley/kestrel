@@ -20,7 +20,7 @@ cargo build --locked
 /usr/bin/python3 tools/demo.py
 ```
 
-The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install all three programs in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
+The demo connects ten tiles to two local test sources. It binds only to loopback and removes its temporary files on exit. Use `tools/install-desktop.sh` to build an optimized version, install `kestrel` and `kestrel-record` in `~/.local/bin` and add Kestrel to the desktop menu. It adds no startup services.
 
 ## Connect cameras
 
@@ -119,11 +119,10 @@ If video arrives but no segment closes for a minute, Kestrel drains and reconnec
 
 [Advanced motion controls](docs/advanced-motion.md) include weekly schedules, independent sensitivity for each Watch area, minimum movement duration, minimum patch size and lighting suppression. [Optional GPU object labels](docs/object-labels.md) add person, vehicle and animal filters to **Events**.
 
-To keep only motion clips, put these settings before the first camera.
+To keep only motion clips, put this setting before the first camera.
 
 ```toml
 motion_only = true
-retention_hours = 72
 ```
 
 The recorder samples three small grayscale frames per second from the same RTSP connection. Repeated pixel changes trigger recording. It keeps the complete segments that overlap five seconds before and ten seconds after detected motion. Adjacent segments appear as one result in **Events**. The list loads in the background and builds previews for visible rows. Press **F5** to refresh. If a Frigate snapshot is also configured, use the source selector to switch archives.
@@ -233,21 +232,23 @@ Use **Alerts → Desktop notifications** for optional [motion notices and sound]
 
 Open **Alerts** in the bell panel for up to 60 recent highlights seen by this viewer. Movement less than eight seconds apart on one camera stays together for up to five minutes. The list holds still while you read it. Choose **Refresh** to see changes. **Quiet for 15 min** pauses highlights and new entries until you choose **Resume** or the timer ends. **Clear list** and quitting the viewer clear this history. Neither affects the recordings.
 
-Choose **Review** beside an alert to open the first observed second paused. For recent alerts Kestrel checks again every three seconds for up to 30 seconds while the recorder finishes saving. You can edit the time or press **Esc** to cancel. The alert clock reflects when the recorder detected movement. Use the blue motion marks to find the exact recorded burst.
+Choose **Review** beside an alert to open the first observed second paused. For recent alerts Kestrel checks again up to ten times, waiting three seconds after each unsuccessful lookup while the recorder finishes saving. You can edit the time or press **Esc** to cancel. The alert clock reflects when the recorder detected movement. Use the blue motion marks to find the exact recorded burst.
 
 ### Storage and recovery
 
-Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording never selects new clips for expiration. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
+Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. If the storage limit is reached, Kestrel pauses while protected footage or an interrupted continuous deletion can still free space. It retries unreadable claims and resumes only after confirming enough space is available. Otherwise it stops and needs a restart after space is freed. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording selects new clips for expiration only under a per-camera policy with a deletion deadline. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
-Automatic deletion is opt-in. Omit `retention_hours` to keep all event clips until recording stops at the storage limit. The folder default expires only motion clips. A per-camera override with **Delete** enabled can expire eligible continuous recordings too. Kestrel verifies file identity and protection before deleting. Imported media, unverified continuous files and protected clips are excluded.
+Automatic deletion is opt-in. The folder default expires only motion clips. Each per-camera override replaces that default and can also expire eligible continuous recordings. Omit `retention_hours` in a policy to disable automatic deletion for that policy. Omitting it at the top level leaves explicit camera deadlines in effect. Kestrel verifies file identity and protection before deleting. Imported media, unverified continuous files and protected clips are excluded.
 
 New recordings carry a SHA-256 checksum in the recorder journal. Kestrel checks the file contents before recovery or automatic deletion, even when the filename, size and modification time all match. If a checksum is missing or differs, Kestrel holds the file for inspection. Older indexed motion clips without checksums remain playable and count toward the storage limit. Automatic retention cannot free that space. Check the recorder log for held entries and verify available storage before upgrading. Interrupted writes from an earlier version should finish on that version before upgrading.
 
 For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
 
 ### Upgrades and rollback
+
+Update the viewer and recorder together. Bookmark and classifier changes use a local socket in the recording folder’s private `.kestrel-control` directory. Keep the directory private and run both programs as the same user.
 
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
 
@@ -259,7 +260,7 @@ Follow these steps to roll back.
 2. Restore a profile compatible with the older release. It may reject `motion_only`, `retention_hours` or `store_uuid`. Check the camera list, mounted disk, destination and recording limits before starting. If the old version cannot enforce the disk check or motion policy you need, stay on the newer version.
 3. Start only the matching older recorder. Verify a new clip from each expected camera plays and appears in the index. Footage missed while recording was stopped cannot be recovered.
 
-Use a local Linux filesystem with atomic no-overwrite renames. Leave the recorder’s private `.kestrel-expiring` directory in place. It holds files while the recorder verifies them before deletion. If a file or index entry conflicts with the journal, the recorder preserves the disputed files and reports the conflict in the `motion_disputes` table. Persistent I/O failures can still lose clips waiting in memory.
+Use a local Linux filesystem with atomic no-overwrite renames. Leave the recorder’s private `.kestrel-expiring` directory in place. It holds files while the recorder verifies them before deletion. The recorder preserves disputed files. Look for motion conflicts in `motion_disputes` and unresolved continuous publications in `kestrel_continuous_pending`. Persistent I/O failures can still lose clips waiting in memory.
 
 This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. Audio recording is unavailable. Optional object labels require local GPU setup and start disabled. A viewer and recorder running together each open a connection per camera.
 

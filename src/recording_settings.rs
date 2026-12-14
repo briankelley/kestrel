@@ -424,7 +424,9 @@ pub(crate) fn present(parent: &Window, config_path: &Path, cfg: &Config) {
         back.hide();
         save.set_sensitive(false);
         note.set_text("Saving. Closing this window won’t cancel the save.");
-        match setup::save(&dialog, true, move || source.save_policies(draft, approved)) {
+        match setup::save(&dialog, setup::Section::Recording, true, move || {
+            source.save_policies(draft, approved)
+        }) {
             None => break,
             Some(Err(error)) => note.set_text(&error.to_string()),
             Some(Ok(saved)) => {

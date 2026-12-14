@@ -23,7 +23,7 @@ mod motion;
 mod objects;
 #[path = "kestrel-record/publish.rs"]
 mod publish;
-use publish::{Closed, Finalized, Output};
+use publish::{Admission, Closed, Finalized, Output};
 #[path = "kestrel-record/store.rs"]
 mod store;
 #[path = "kestrel-record/timing.rs"]
@@ -216,6 +216,12 @@ impl InputActivity {
     }
 }
 
+struct WaitingClose {
+    closed: Closed,
+    since: Instant,
+    before_drain: bool,
+}
+
 struct PendingClose {
     reply: std::sync::mpsc::Receiver<Finalized>,
     before_drain: bool,
@@ -225,6 +231,7 @@ struct Capture {
     session: Arc<Session>,
     pipeline: gst::Pipeline,
     finalizing: Vec<PendingClose>,
+    waiting: Option<WaitingClose>,
     motion: Option<motion::Motion>,
     start: Option<f64>,
     fragments: HashMap<PathBuf, Fragment>,
@@ -411,6 +418,7 @@ impl Capture {
             session,
             pipeline: pipe,
             finalizing: vec![],
+            waiting: None,
             motion,
             start: None,
             fragments: HashMap::new(),
@@ -460,9 +468,30 @@ impl Capture {
         }
         self.drain();
     }
+    fn submit(&mut self, output: &Output, cam: &Camera, waiting: WaitingClose) -> Result<()> {
+        match output.close(&cam.id, waiting.closed)? {
+            Admission::Queued(reply) => self.finalizing.push(PendingClose {
+                reply,
+                before_drain: waiting.before_drain,
+            }),
+            Admission::Busy(closed) => {
+                // Keep exactly one refused fragment. Leave later messages
+                // on this input's bus and continue to poll the other cameras.
+                if waiting.since.elapsed() >= DRAIN_TIMEOUT {
+                    self.drain();
+                }
+                self.waiting = Some(WaitingClose { closed, ..waiting });
+            }
+        }
+        Ok(())
+    }
     fn poll(&mut self, output: &Output, cam: &Camera) -> Result<State> {
+        if let Some(waiting) = self.waiting.take() {
+            self.submit(output, cam, waiting)?;
+        }
         let bus = self.pipeline.bus().context("Missing message bus")?;
-        while let Some(m) = bus.pop() {
+        while self.waiting.is_none() {
+            let Some(m) = bus.pop() else { break };
             if self
                 .motion
                 .as_ref()
@@ -559,18 +588,20 @@ impl Capture {
                                 },
                             )?;
                         } else {
-                            self.finalizing.push(PendingClose {
-                                reply: output.close(
-                                    &cam.id,
-                                    Closed {
+                            self.submit(
+                                output,
+                                cam,
+                                WaitingClose {
+                                    closed: Closed {
                                         path,
                                         fragment,
                                         stamp,
                                         frame_ns,
                                     },
-                                )?,
-                                before_drain: self.drain_until.is_none(),
-                            });
+                                    before_drain: self.drain_until.is_none(),
+                                    since: Instant::now(),
+                                },
+                            )?;
                         }
                         // Forced EOS can close a stalled GOP. It does not
                         // demonstrate that the camera can split unaided.
@@ -632,6 +663,7 @@ impl Capture {
         Ok(State::drain_status(
             self.eos || self.activity.empty_drain(),
             !self.fragments.is_empty()
+                || self.waiting.is_some()
                 || !self.finalizing.is_empty()
                 || self.motion.as_ref().is_some_and(motion::Motion::pending),
             self.drain_until
@@ -719,7 +751,6 @@ fn main() -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
     let limit = events::prepare(&db, &cfg, &store, limit)?;
-    desk::tables(&db)?;
     // The optional covering index must not consume space needed for recovery.
     store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
     let mut sources = cfg
@@ -727,7 +758,7 @@ fn main() -> Result<()> {
         .iter()
         .map(|c| Source {
             cam: c.clone(),
-            zone_path: zones::camera_path(&path, c),
+            zone_path: zones::camera_path_resolved(&path, c),
             feed: None,
             session: None,
             retry: Instant::now(),
@@ -742,7 +773,7 @@ fn main() -> Result<()> {
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
     let output = Output::new(db, &cfg, store.clone(), lock.clone(), limit, stop.clone())?;
     // A status channel failure never interferes with recording.
-    let address = Address::new(&path, &cfg).ok();
+    let address = Address::from_resolved(&path, &cfg).ok();
     let status = address.as_ref().and_then(|a| a.listen().ok());
     let probes = if cfg.any_motion() {
         (0..sources.len())
@@ -861,7 +892,7 @@ fn main() -> Result<()> {
                     !f.activity.last().is_zero(),
                     f.eos,
                     f.fragments.len(),
-                    f.finalizing.len(),
+                    f.finalizing.len()+usize::from(f.waiting.is_some()),
                     f.motion.as_ref().is_some_and(motion::Motion::pending)
                 );
                 reason.get_or_insert_with(|| {
@@ -1365,7 +1396,7 @@ mod tests {
         fs::write(&first, b"first")?;
         // Keep the first publication waiting at the journal insertion.
         reader.execute_batch("BEGIN IMMEDIATE")?;
-        let blocked = output.close(
+        let Admission::Queued(blocked) = output.close(
             "first",
             Closed {
                 path: first.clone(),
@@ -1376,7 +1407,10 @@ mod tests {
                 stamp: Some(Duration::from_secs(1)),
                 frame_ns: 0,
             },
-        )?;
+        )?
+        else {
+            bail!("First job was refused")
+        };
         assert!(matches!(
             blocked.recv_timeout(Duration::from_millis(50)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -1406,11 +1440,21 @@ mod tests {
         // The second file does not yet exist. Even opening it on the poller
         // would fail this step. Both the deadline and status remain usable.
         capture.eos = true;
+        capture.drain_until = Some(Instant::now() + DRAIN_TIMEOUT);
+        let slots = (0..35).map(|_| output.occupy_slot()).collect::<Vec<_>>();
+        assert_eq!(capture.poll(&output, cam)?, State::Running);
+        assert_eq!(capture.waiting.as_ref().unwrap().closed.path, second);
+        assert_eq!(output.pending(), 36);
         capture.drain_until = Some(Instant::now());
         assert_eq!(
             capture.poll(&output, cam)?,
             State::TimedOut { unfinished: true }
         );
+        drop(slots);
+        // Retry with room before a fresh drain deadline.
+        capture.drain_until = Some(Instant::now() + DRAIN_TIMEOUT);
+        assert_eq!(capture.poll(&output, cam)?, State::Running);
+        assert!(capture.waiting.is_none());
         assert_eq!(output.pending(), 2);
         drop(capture);
         let mut movie = [0u8; 116];

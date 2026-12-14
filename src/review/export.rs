@@ -324,15 +324,15 @@ impl Request {
     }
 
     fn reserve(&self, parent: &File) -> Result<u64> {
-        let Some(store) = self.config.store.as_ref() else {
+        if self.config.store.is_none() {
             return Ok(0);
-        };
-        // UUID verifies the configured mount. The recording reserve applies
-        // on *any* shared device, including an ordinary home filesystem.
-        let dest = parent.metadata().map_err(|_| DESTINATION)?.dev();
-        match store.metadata() {
-            Ok(m) if m.dev() != dest => Ok(0),
-            // Do not spend the reserve if the store went away mid-copy.
+        }
+        // Only waive the reserve for a positively identified separate
+        // filesystem. An unmounted store can expose a different device.
+        match kestrel_wall::storage::Location::for_recorder(&self.config)
+            .and_then(|store| store.shares_volume(parent))
+        {
+            Ok(false) => Ok(0),
             _ => Ok(RECORDING_RESERVE_BYTES),
         }
     }
@@ -495,6 +495,18 @@ impl Request {
         }
         control.check()?;
         control.space(&stage.dir, 0, 0, self.reserve(&stage.dir)?)?;
+        // The probe can block while retention or an imported catalog
+        // retires a source. Recheck membership and file identity after it
+        // without hashing the entire selection for a third time.
+        control.check()?;
+        let latest = self.archive()?;
+        if !archive.same_archive(&latest) {
+            return Err(SOURCE);
+        }
+        for clip in &self.clips {
+            control.check()?;
+            latest.recheck_publication(clip).map_err(|_| SOURCE)?;
+        }
         // A rename during the space probe preserves the pinned directory
         // identity but may have moved it into a protected tree.
         let path = std::fs::read_link(format!("/proc/self/fd/{}", stage.parent.as_raw_fd()))
@@ -1068,6 +1080,41 @@ mod tests {
             Err(SPACE)
         );
         assert!(fixture.empty());
+    }
+
+    #[test]
+    fn publication_withdrawn_during_final_probe_discards_the_copy() {
+        for native in [false, true] {
+            let fixture = Fixture::new();
+            let request = fixture.request(native);
+            let mut control = ample();
+            control.available = Some(|_, dir, files| {
+                if files == 0 {
+                    let stage =
+                        fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+                    let db = Connection::open(
+                        stage.parent().unwrap().with_file_name("archive/index.db"),
+                    )
+                    .unwrap();
+                    db.execute_batch("DELETE FROM recordings; UPDATE motion_clips SET state=2;")
+                        .unwrap();
+                }
+                64 << 30
+            });
+            assert_eq!(request.save(&control), Err(SOURCE));
+            assert_eq!(control.copied.load(Ordering::Relaxed), 8);
+            assert!(fixture.empty());
+        }
+    }
+
+    #[test]
+    fn unverified_configured_mount_does_not_waive_reserve() {
+        let fixture = Fixture::new();
+        let mut request = fixture.request(false);
+        let parent = request.parent().unwrap();
+        request.config.store = Some(PathBuf::from("/proc"));
+        request.config.store_uuid = Some("00000000-0000-0000-0000-000000000000".into());
+        assert_eq!(request.reserve(&parent), Ok(RECORDING_RESERVE_BYTES));
     }
 
     #[test]

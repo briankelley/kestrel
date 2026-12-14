@@ -90,7 +90,7 @@ fn find(
     let at = requested.into();
     let (at, clip) = if let Some(nearby) = chosen {
         (nearby.at, nearby.clip)
-    } else if let Some(clip) = db.clip_at(cam, at, active)? {
+    } else if let Some(clip) = db.verified_clip_at(cam, at, active)? {
         (at, clip)
     } else {
         let mut choices = Vec::new();

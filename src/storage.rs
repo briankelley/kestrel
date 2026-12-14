@@ -61,6 +61,12 @@ impl Location {
         &self.root
     }
 
+    /// Compare pinned filesystem identities. On Btrfs the per-subvolume
+    /// device numbers can differ within one shared pool of free space.
+    pub fn shares_volume(&self, directory: &File) -> Result<bool> {
+        Ok(Volume::from_directory(&self.directory)? == Volume::from_directory(directory)?)
+    }
+
     pub fn media(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
     }
@@ -160,6 +166,7 @@ impl Location {
 
 // Linux btrfs subvolumes have an anonymous st_dev. Read only the mounted
 // filesystem's ID from the pinned directory, never the underlying raw disk.
+#[derive(PartialEq, Eq)]
 enum Volume {
     Device(u64),
     Btrfs(String),
@@ -252,14 +259,19 @@ fn unique_uuid(dir: &Path, matches: impl Fn(&Path) -> io::Result<bool>) -> Optio
         }
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
-        if valid_uuid(&name)
-            && entry.file_type().ok()?.is_symlink()
-            && matches(&entry.path()).ok()?
-        {
-            if found.is_some() {
-                return None;
+        if !valid_uuid(&name) || !entry.file_type().ok()?.is_symlink() {
+            continue;
+        }
+        match matches(&entry.path()) {
+            Ok(false) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+            Ok(true) => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(name);
             }
-            found = Some(name);
         }
     }
     found
@@ -375,6 +387,19 @@ mod tests {
         symlink("target", dir.join("c0-ffee"))?;
         assert_eq!(detect().as_deref(), Some("c0-ffee"));
         symlink("target", dir.join("de-ad"))?;
+        assert!(detect().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_skips_dangling_links_but_not_other_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("target"), b"")?;
+        symlink("target", dir.path().join("abcd"))?;
+        symlink("missing", dir.path().join("dcba"))?;
+        let detect = || unique_uuid(dir.path(), |p| Ok(p.metadata()?.is_file()));
+        assert_eq!(detect().as_deref(), Some("abcd"));
+        symlink("aabb", dir.path().join("aabb"))?;
         assert!(detect().is_none());
         Ok(())
     }

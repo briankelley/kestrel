@@ -2,7 +2,13 @@
 //! SQL or media here. Both processes authenticate the peer's Unix uid.
 use super::*;
 use crate::model::stream_identity;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +61,55 @@ impl Answer {
     }
 }
 
-fn address(cfg: &Config) -> Result<UnixAddr> {
+// The store remains private even before login and across separate service
+// and desktop sessions. A pathname socket there prevents foreign users
+// filling the accept queue before we can check peer credentials.
+struct Endpoint {
+    directory: File,
+    path: PathBuf,
+}
+impl Endpoint {
+    fn open(cfg: &Config, listen: bool) -> Result<Self> {
+        let location = crate::storage::Location::for_recorder(cfg)?;
+        let dir = location.media().join(".kestrel-control");
+        if listen {
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let directory = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
+            .open(&dir)?;
+        let info = directory.metadata()?;
+        ensure!(
+            info.uid() == Uid::effective().as_raw() && info.mode() & 0o777 == 0o700,
+            "Private control directory required"
+        );
+        // Keep the address below sun_path even for a long recording path.
+        let path = PathBuf::from(format!(
+            "/proc/self/fd/{}/{}",
+            directory.as_raw_fd(),
+            name(cfg)?
+        ));
+        Ok(Self { directory, path })
+    }
+
+    fn address(&self) -> Result<UnixAddr> {
+        Ok(UnixAddr::new(self.path.as_path())?)
+    }
+
+    fn client(cfg: &Config) -> Result<OwnedFd> {
+        let endpoint = Self::open(cfg, false)?;
+        let client = connected(&endpoint.address()?)?;
+        check_peer(&client)?;
+        Ok(client)
+    }
+}
+
+fn name(cfg: &Config) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(Uid::effective().as_raw().to_be_bytes());
     let path = cfg.store.as_ref().context("Recording is not configured")?;
@@ -67,33 +121,97 @@ fn address(cfg: &Config) -> Result<UnixAddr> {
         hash.update(&camera.id);
         hash.update(stream_identity(camera));
     }
-    Ok(UnixAddr::new_abstract(
-        format!("kestrel-desktop-v1-{:x}", hash.finalize()).as_bytes(),
-    )?)
+    Ok(format!("edit-v1-{:x}", hash.finalize()))
 }
 
-/// Run on a background thread. Losing a reply does not imply that a save
-/// failed. The caller must refresh before retrying an uncertain operation.
-pub fn change(cfg: &Config, action: &Action) -> Result<Answer> {
-    let client = connected(&address(cfg)?)?;
-    check_peer(&client)?;
+/// A timeout is not a cancellation. The recorder owns this connection
+/// through the end of the write transaction. A reply or close is a fence
+/// after which the viewer can safely reload the classifier policy.
+pub struct Pending(OwnedFd);
+pub enum Confirmation {
+    Done(Answer),
+    Pending(Pending),
+}
+
+impl Pending {
+    /// A single nonblocking receive. Never wait on storage or the recorder.
+    pub fn poll(&self) -> Option<Result<Answer>> {
+        let mut data = [0; 64];
+        match recv(self.0.as_raw_fd(), &mut data, MsgFlags::MSG_DONTWAIT) {
+            Ok(size) => Some(serde_json::from_slice(&data[..size]).map_err(Into::into)),
+            Err(Errno::EAGAIN | Errno::EINTR) => None,
+            Err(e) => Some(Err(e.into())),
+        }
+    }
+}
+
+pub fn confirm(cfg: &Config, action: &Action) -> Result<Confirmation> {
+    request(cfg, action, Duration::from_secs(4))
+}
+
+fn request(cfg: &Config, action: &Action, wait: Duration) -> Result<Confirmation> {
+    let client = Endpoint::client(cfg)?;
     let packet = serde_json::to_vec(action)?;
     ensure!(packet.len() <= MAX_PACKET, "Edit too long");
     let written = send(client.as_raw_fd(), &packet, MsgFlags::MSG_NOSIGNAL)?;
     ensure!(written == packet.len(), "Incomplete edit");
     let mut data = [0; 64];
-    let bytes = packet_until(&client, &mut data, Instant::now() + Duration::from_secs(4))?;
-    Ok(serde_json::from_slice(bytes)?)
+    match packet_until(&client, &mut data, Instant::now() + wait) {
+        Ok(bytes) => Ok(Confirmation::Done(serde_json::from_slice(bytes)?)),
+        Err(_) => Ok(Confirmation::Pending(Pending(client))),
+    }
+}
+
+/// Run on a background thread. Losing a reply does not imply a failed save.
+pub fn change(cfg: &Config, action: &Action) -> Result<Answer> {
+    match confirm(cfg, action)? {
+        Confirmation::Done(answer) => Ok(answer),
+        Confirmation::Pending(_) => anyhow::bail!("Recorder did not confirm the change"),
+    }
 }
 
 pub struct Desk {
     socket: OwnedFd,
+    endpoint: Endpoint,
+    inode: u64,
     waiting: VecDeque<(OwnedFd, Instant)>,
 }
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let path = &self.endpoint.path;
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.ino() == self.inode && m.file_type().is_socket())
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl Desk {
     pub fn listen(cfg: &Config) -> Result<Self> {
+        let endpoint = Endpoint::open(cfg, true)?;
+        // Only the listener holding this directory lock can retire a stale
+        // socket after a crash. Never follow links or remove a regular file.
+        endpoint.directory.try_lock()?;
+        match endpoint.path.symlink_metadata() {
+            Ok(m) => {
+                ensure!(
+                    m.file_type().is_socket() && m.uid() == Uid::effective().as_raw(),
+                    "Unexpected control socket"
+                );
+                fs::remove_file(&endpoint.path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        let socket = bound(&endpoint.address()?)?;
+        let inode = endpoint.path.symlink_metadata()?.ino();
         Ok(Self {
-            socket: bound(&address(cfg)?)?,
+            socket,
+            endpoint,
+            inode,
             waiting: VecDeque::new(),
         })
     }
@@ -135,6 +253,75 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture() -> Result<(tempfile::TempDir, Config)> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(
+            "[[camera]]\nid='cam'\nname='cam'\nurl='rtsp://127.0.0.1/live'\ncodec='h264'",
+        )?;
+        cfg.store = Some(temp.path().join("store"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(cfg.store.as_ref().unwrap())?;
+        Ok((temp, cfg))
+    }
+
+    #[test]
+    fn private_control_socket_reclaims_only_its_own_stale_socket() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (_temp, cfg) = fixture()?;
+        let endpoint = Endpoint::open(&cfg, true)?;
+        let stale = bound(&endpoint.address()?)?;
+        drop(stale);
+        let desk = Desk::listen(&cfg)?;
+        assert!(Desk::listen(&cfg).is_err());
+        assert!(Endpoint::client(&cfg).is_ok());
+        drop(desk);
+        assert!(!endpoint.path.exists());
+        let other = cfg.store.as_ref().unwrap().join("keep");
+        fs::write(&other, b"keep")?;
+        symlink(&other, &endpoint.path)?;
+        assert!(Desk::listen(&cfg).is_err());
+        assert_eq!(fs::read(&other)?, b"keep");
+        fs::remove_file(&endpoint.path)?;
+        endpoint
+            .directory
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        assert!(Desk::listen(&cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_timeout_preserves_the_same_edit_until_reply_or_cancellation() -> Result<()> {
+        let (_temp, cfg) = fixture()?;
+        for cancelled in [false, true] {
+            let mut desk = Desk::listen(&cfg)?;
+            let edit = Action::Classify {
+                camera: 0,
+                threshold: Some(55),
+            };
+            let Confirmation::Pending(pending) = request(&cfg, &edit, Duration::from_millis(10))?
+            else {
+                anyhow::bail!("Unprocessed change appeared complete");
+            };
+            assert!(pending.poll().is_none());
+            if !cancelled {
+                desk.next_edit(|action| {
+                    assert_eq!(action, edit);
+                    assert!(pending.poll().is_none());
+                    Answer::Saved
+                });
+            }
+            drop(desk);
+            let reply = pending.poll().context("Lost completion")?;
+            if cancelled {
+                assert!(reply.is_err());
+            } else {
+                assert_eq!(reply?, Answer::Saved);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn unbound_bookmark_edits_are_rejected() {
         for request in [
@@ -152,9 +339,12 @@ mod tests {
         let mut cfg = Config::parse(
             "[[camera]]\nid='cam'\nname='cam'\nurl='rtsp://127.0.0.1/live'\ncodec='h264'",
         )?;
-        cfg.store = Some(temp.path().to_owned());
+        cfg.store = Some(temp.path().join("long-store".repeat(14)));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(cfg.store.as_ref().unwrap())?;
         let mut desk = Desk::listen(&cfg)?;
-        let _silent = connected(&address(&cfg)?)?;
+        let _silent = Endpoint::client(&cfg)?;
         let edit = Action::Classify {
             camera: 0,
             threshold: Some(55),

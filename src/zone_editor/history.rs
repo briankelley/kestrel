@@ -15,8 +15,11 @@ pub(super) enum Change {
 pub(super) enum Slider {
     #[default]
     Idle,
-    Dragging(u8),
-    Cancelled,
+    Dragging {
+        start: u8,
+        button: u32,
+    },
+    Cancelled(u32),
 }
 
 impl Draft {
@@ -41,15 +44,19 @@ impl Draft {
     // A slider drag can emit dozens of values. Save a single change on
     // release, while individual keyboard adjustments are immediately undoable.
     fn slider_button(&mut self, button: u32, pressed: bool) {
-        if button != 1 {
-            return;
-        }
-        if pressed {
-            if matches!(self.slider, Slider::Idle) {
-                self.slider = Slider::Dragging(self.settings.sensitivity);
+        match (&self.slider, pressed) {
+            (Slider::Idle, true) if matches!(button, 1 | 2) => {
+                self.slider = Slider::Dragging {
+                    start: self.settings.sensitivity,
+                    button,
+                };
             }
-        } else {
-            self.finish_sensitivity();
+            (Slider::Dragging { button: owner, .. } | Slider::Cancelled(owner), false)
+                if *owner == button =>
+            {
+                self.finish_sensitivity()
+            }
+            _ => {}
         }
     }
 
@@ -58,7 +65,7 @@ impl Draft {
         match self.slider {
             // GTK continues to deliver pointer motion after Ctrl+Z until
             // the button comes up. Don't turn it into fresh keyboard edits.
-            Slider::Cancelled => return before,
+            Slider::Cancelled(_) => return before,
             Slider::Idle if before != amount => self.push(Change::Sensitivity(before)),
             _ => {}
         }
@@ -67,7 +74,7 @@ impl Draft {
     }
 
     fn finish_sensitivity(&mut self) {
-        if let Slider::Dragging(before) = std::mem::take(&mut self.slider) {
+        if let Slider::Dragging { start: before, .. } = std::mem::take(&mut self.slider) {
             if before != self.settings.sensitivity {
                 self.push(Change::Sensitivity(before));
             }
@@ -79,10 +86,10 @@ impl Draft {
             return;
         }
         match self.slider {
-            Slider::Cancelled => return,
-            Slider::Dragging(start) => {
+            Slider::Cancelled(_) => return,
+            Slider::Dragging { start, button } => {
                 self.settings.sensitivity = start;
-                self.slider = Slider::Cancelled;
+                self.slider = Slider::Cancelled(button);
                 return;
             }
             Slider::Idle => {}
@@ -232,16 +239,19 @@ mod tests {
 
     #[test]
     fn secondary_click_during_drag_does_not_split_the_undo_step() {
-        let mut d = Draft::default();
-        d.slider_button(1, true);
-        d.set_sensitivity(60);
-        d.slider_button(3, true);
-        d.slider_button(3, false);
-        d.set_sensitivity(75);
-        d.slider_button(1, false);
-        d.undo();
-        assert_eq!(d.settings.sensitivity, 50);
-        assert!(d.history.is_empty());
+        for (owner, other) in [(1, 3), (2, 1), (1, 2), (2, 3)] {
+            let mut d = Draft::default();
+            d.slider_button(owner, true);
+            d.set_sensitivity(60);
+            d.slider_button(other, true);
+            d.slider_button(other, false);
+            d.set_sensitivity(75);
+            d.slider_button(owner, false);
+            assert_eq!(d.history.len(), 1);
+            d.undo();
+            assert_eq!(d.settings.sensitivity, 50);
+            assert!(d.history.is_empty());
+        }
     }
 
     #[test]
