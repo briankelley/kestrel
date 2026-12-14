@@ -93,6 +93,13 @@ impl PlaybackFile {
         &self.file
     }
 
+    pub fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            codec: self.codec,
+        })
+    }
+
     fn compatible(&self, previous: Option<&str>) -> bool {
         self.codec.is_some() && self.codec == previous
     }
@@ -499,10 +506,9 @@ impl Feed {
         Ok(feed)
     }
 
-    pub fn sample(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+    pub fn sample(config: &Config, cam: &Camera, input: PlaybackFile, zoom: Zoom) -> Result<Self> {
         let slot = SAMPLE_SLOTS.try_acquire().context("Sample decoders busy")?;
-        // Sample wall tiles use the configured codec without probing on GTK.
-        Self::file_feed(config, cam, PlaybackFile { file, codec: None }, zoom, slot)
+        Self::file_feed(config, cam, input, zoom, slot)
     }
 
     fn file_feed(
@@ -1282,7 +1288,8 @@ mod tests {
         gst::init()?;
         let cfg = Config::parse(include_str!("../cameras.example.toml"))?;
         let mut cam = cfg.camera[0].clone();
-        cam.codec = "h264".to_owned();
+        // An offline wall can select a sample predating a codec change.
+        cam.codec = "h265".to_owned();
         let file = tempfile::tempfile()?;
         let create = gst::parse_launch(&format!(
             "videotestsrc num-buffers=3 ! video/x-raw,width=160,height=120,format=I420 ! x264enc threads=1 tune=zerolatency ! h264parse ! mp4mux ! filesink location=/proc/self/fd/{}",
@@ -1299,7 +1306,10 @@ mod tests {
         let done = eos(&create);
         create.set_state(gst::State::Null)?;
         done?;
-        let mut feed = Feed::sample(&cfg, &cam, file, Zoom::default())?;
+        let input = PlaybackFile::inspect(file)?;
+        let mut feed = Feed::sample(&cfg, &cam, input.try_clone()?, Zoom::default())?;
+        assert_eq!(feed.clip_codec, Some("h264"));
+        assert_eq!(cam.codec, "h265");
         feed.watch_picture(|| {});
         feed.start();
         let end = eos(feed.pipeline.upcast_ref())?;

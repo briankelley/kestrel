@@ -1,6 +1,6 @@
 use crate::{
     model::*,
-    video::*,
+    video::{PlaybackFile, *},
     widgets::*,
     zone_editor::Editor,
     zoom::{self, Zoom},
@@ -40,7 +40,7 @@ struct Tile {
     badge: BoxUi,
     name: Label,
     waiting: Label,
-    sample: Option<std::fs::File>,
+    sample: Option<PlaybackFile>,
     feed: Option<Feed>,
     zoom: Zoom,
     retry: Instant,
@@ -82,7 +82,7 @@ pub struct Wall {
 impl Wall {
     pub fn new(
         cfg: Rc<Config>,
-        mut samples: Vec<Option<std::fs::File>>,
+        mut samples: Vec<Option<PlaybackFile>>,
         screen: Rc<Screen>,
         config_path: PathBuf,
     ) -> Rc<Self> {

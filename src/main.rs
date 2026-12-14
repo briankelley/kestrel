@@ -87,11 +87,20 @@ fn is_default_profile(path: &std::path::Path, default: &std::path::Path) -> std:
         || matches!((path.canonicalize(), default.canonicalize()), (Ok(p), Ok(d)) if p == d))
 }
 
-fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<std::fs::File>>> {
+fn sample_files(
+    archive: &Archive,
+    cfg: &Config,
+) -> anyhow::Result<Vec<Option<video::PlaybackFile>>> {
+    // Inspect the verified files once at startup, before the GTK event loop.
     let clips: Vec<_> = cfg
         .camera
         .iter()
-        .map(|cam| archive.sample_file(cam).ok())
+        .map(|cam| {
+            archive
+                .sample_file(cam)
+                .and_then(video::PlaybackFile::inspect)
+                .ok()
+        })
         .collect();
     anyhow::ensure!(
         clips.iter().any(Option::is_some),
