@@ -367,6 +367,7 @@ async fn cameras(
     State(app): State<Shared>,
     Extension(user): Extension<access::Profile>,
 ) -> Json<Value> {
+    let motion = !app.sample && user.live.iter().any(|id| app.config.is_motion(id));
     let items: Vec<_> = app
         .config
         .camera
@@ -375,8 +376,12 @@ async fn cameras(
             let live = user.live.contains(&cam.id);
             let events = user.events.contains(&cam.id);
             (live || events).then(|| {
-                json!({"id":cam.id, "name":cam.name,"live":live,"events":events,
-            "zones":!app.sample && user.zones.contains(&cam.id)})
+                let mut item = json!({"id":cam.id, "name":cam.name,"live":live,"events":events,
+                    "zones":!app.sample && user.zones.contains(&cam.id)});
+                if live && motion && !app.config.is_motion(&cam.id) {
+                    item["motion"] = Value::Bool(false);
+                }
+                item
             })
         })
         .collect();
@@ -384,7 +389,7 @@ async fn cameras(
         "username": user.username,
         "cameras": items,
         "sample": app.sample,
-        "motion_only": !app.sample && !user.live.is_empty() && app.config.motion_only,
+        "motion_only": motion,
     }))
 }
 
@@ -490,7 +495,7 @@ async fn zone_test(
     Json(draft): Json<zones::Settings>,
 ) -> WebResult<Json<Value>> {
     let index = app.authorize(&user, &id, Permission::Zones)?;
-    if !app.config.motion_only {
+    if !app.config.is_motion(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
     let address = app.activity.clone().ok_or(StatusCode::NOT_FOUND)?;

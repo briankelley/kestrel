@@ -178,6 +178,7 @@ pub struct Editor {
     clear: Button,
     summary: Label,
     feedback: Label,
+    description: Label,
     sensitivity: gtk::Scale,
     trigger: Label,
     period: period::Controls,
@@ -337,6 +338,7 @@ impl Editor {
             "zone-copy",
         );
         body.add(&description);
+        let live_description = description.clone();
         panel.connect_size_allocate(move |panel, rect| {
             let small = rect.height() < 600;
             panel.set_spacing(if small { 6 } else { 10 });
@@ -386,6 +388,7 @@ impl Editor {
             clear,
             summary,
             feedback,
+            description: live_description,
             sensitivity,
             trigger,
             period,
@@ -520,6 +523,16 @@ impl Editor {
             glib::Propagation::Proceed
         });
         e
+    }
+
+    pub fn live_mode(&self, motion: bool) {
+        if !self.sample {
+            self.description.set_text(if motion {
+                "Saves take effect in a few seconds. Clips keep the full picture."
+            } else {
+                "Continuous recording. Saved zones apply in motion mode."
+            });
+        }
     }
 
     pub fn open(

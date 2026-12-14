@@ -192,7 +192,7 @@ fn main() -> anyhow::Result<()> {
     top.add(&wall.arrange.button);
     let replay = review::Replay::new(&window, (!samples).then(|| path.clone()));
     top.add(&replay.button);
-    let motion = !samples && cfg.store.is_some() && cfg.motion_only;
+    let motion = !samples && cfg.store.is_some() && cfg.any_motion();
     let monitor = {
         let panel = monitor::Monitor::new(&path, &cfg, samples);
         top.add(&panel.button);
@@ -390,14 +390,18 @@ fn main() -> anyhow::Result<()> {
     };
     {
         let open = navigate.clone();
-        let page = if cfg.motion_only {
-            "review"
-        } else {
-            "recordings"
-        };
-        monitor
-            .borrow()
-            .connect_history(move |i, at| open(page, Some((i, at))));
+        let config = cfg.clone();
+        monitor.borrow().connect_history(move |i, at| {
+            let Some(camera) = config.camera.get(i) else {
+                return;
+            };
+            let page = if config.is_motion(&camera.id) {
+                "review"
+            } else {
+                "recordings"
+            };
+            open(page, Some((i, at)));
+        });
     }
     {
         let open = navigate.clone();

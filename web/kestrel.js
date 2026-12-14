@@ -644,7 +644,7 @@ $("motion-options").onclick = $("activity-options").onclick = () => {
     row.querySelector(".camera-name").textContent = tile.camera.name;
     tile.statusLabel = row.querySelector("small");
     const check = row.querySelector("input");
-    check.hidden = !session.motion_only;
+    check.hidden = !session.motion_only || tile.camera.motion === false;
     check.checked = tile.highlight;
     check.onchange = () => {
       tile.highlight = check.checked;
@@ -1922,7 +1922,7 @@ function sameAccess(grants) {
     grants.motion_only === session.motion_only && Array.isArray(grants.cameras) &&
     grants.cameras.length === session.cameras.length &&
     session.cameras.every(old => grants.cameras.some(c => c?.id === old.id && c.name === old.name &&
-      old.events === c.events && old.live === c.live && old.zones === c.zones));
+      old.events === c.events && old.live === c.live && old.zones === c.zones && old.motion === c.motion));
 }
 
 function allowedEvents(grants, camera) {
@@ -2209,7 +2209,7 @@ async function testDraft(test) {
 }
 
 function syncZoneTest() {
-  const enabled = editor?.ready && session?.motion_only && !session.sample && focusTile?.camera.zones;
+  const enabled = editor?.ready && session?.motion_only && !session.sample && focusTile?.camera.zones && focusTile.camera.motion !== false;
   $("zone-test").hidden = !enabled;
   if (!enabled || editor.saving || viewBlocked() || !focusTile.bitmap) {
     clearTimeout(zoneTest?.timer);

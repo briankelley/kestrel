@@ -8,10 +8,12 @@ mod desktop;
 mod marks;
 mod page;
 mod preview;
+pub mod recording;
 pub use desktop::{Coverage, DesktopFilter, Overview, RecordingDay};
 pub use marks::{MARKED_ORIGINS, MAX_MARKS};
 pub use page::{EventKey, EventPage};
 pub use preview::PreviewFrame;
+pub use recording::{RecordingMode, RecordingPolicy};
 use std::{
     fs::{File, Metadata},
     os::{
@@ -38,6 +40,8 @@ pub struct Config {
     #[serde(default)]
     pub motion_only: bool,
     pub retention_hours: Option<u32>,
+    #[serde(default)]
+    pub recording: std::collections::BTreeMap<String, RecordingPolicy>,
     pub thumbnails: Option<PathBuf>,
     pub recordings: Option<PathBuf>,
 }
@@ -85,6 +89,13 @@ impl Config {
                 self.motion_only && (1..=8760).contains(&hours),
                 "Set motion_only and choose 1 to 8760 hours for event retention"
             );
+        }
+        for (id, policy) in &self.recording {
+            ensure!(
+                self.camera.iter().any(|c| &c.id == id),
+                "Unknown camera in recording settings."
+            );
+            policy.validate()?;
         }
         if let Some(uuid) = &self.store_uuid {
             ensure!(

@@ -237,6 +237,11 @@ impl Address {
             field(camera.id.as_bytes());
             field(camera.url.as_bytes());
         }
+        // Keep the address stable for profiles that predate overrides.
+        if !config.recording.is_empty() {
+            field(b"kestrel-camera-recording-v1");
+            field(&serde_json::to_vec(&config.recording)?);
+        }
         let key = format!("{:x}", hash.finalize());
         Ok(Self {
             addr: UnixAddr::new_abstract(format!("kestrel-activity-v1-{key}").as_bytes())?,
@@ -653,7 +658,13 @@ camera = [
         let day = derive(&cfg)?;
         assert_ne!(day, disk);
         cfg.retention_hours = Some(48);
-        assert_ne!(derive(&cfg)?, day);
+        let inherited = derive(&cfg)?;
+        assert_ne!(inherited, day);
+        let mut override_rule = cfg.recording_default();
+        override_rule.post_trigger_seconds = 30;
+        cfg.recording
+            .insert(cfg.camera[0].id.clone(), override_rule);
+        assert_ne!(derive(&cfg)?, inherited);
         Ok(())
     }
 

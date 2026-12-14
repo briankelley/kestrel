@@ -321,7 +321,7 @@ impl Capture {
             "h265" => "h265parse",
             _ => bail!("Unknown codec"),
         };
-        let analyze = if cfg.motion_only {
+        let analyze = if cfg.is_motion(&cam.id) {
             motion::branch(&cam.codec)
         } else {
             String::new()
@@ -339,7 +339,11 @@ impl Capture {
             cam,
         );
         stream::wait_for_keyframe(&pipe.by_name("parsed").context("Missing parser")?)?;
-        Self::start(pipe, cam, session, settings)
+        let mut capture = Self::start(pipe, cam, session, settings)?;
+        if let Some(motion) = &mut capture.motion {
+            motion.configure_buffer(cfg.policy(&cam.id));
+        }
+        Ok(capture)
     }
     fn start(
         pipe: gst::Pipeline,
@@ -735,9 +739,12 @@ fn main() -> Result<()> {
     // A status channel failure never interferes with recording.
     let address = Address::new(&path, &cfg).ok();
     let status = address.as_ref().and_then(|a| a.listen().ok());
-    let probes = if cfg.motion_only {
+    let probes = if cfg.any_motion() {
         (0..sources.len())
             .map(|i| {
+                if !cfg.is_motion(&sources[i].cam.id) {
+                    return None;
+                }
                 address
                     .as_ref()
                     .and_then(|a| a.probe(i).and_then(|p| p.listen()).ok())
@@ -794,7 +801,7 @@ fn main() -> Result<()> {
             }
             let connecting =
                 s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
-            if cfg.motion_only && (refresh || connecting) {
+            if (refresh || connecting) && cfg.is_motion(&s.cam.id) {
                 s.rules.reload(
                     &s.zone_path,
                     &s.cam.id,

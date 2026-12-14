@@ -69,6 +69,8 @@ pub fn viewer_revision<'a>(
             &cfg.recordings,
             &cfg.thumbnails,
             cfg.motion_only,
+            cfg.retention_hours,
+            &cfg.recording,
             cfg.allow_insecure_rtsp,
             &cfg.username,
             &cfg.password,

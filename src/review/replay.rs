@@ -195,7 +195,7 @@ impl Replay {
         }
         self.window.present();
         let weak = Rc::downgrade(self);
-        let motion = review.cfg.motion_only;
+        let motion = review.cfg.is_motion(&cam.id);
         let config = self.config.clone();
         self.reader.request_then(index, Some(decode::TIMEOUT), move |db, _| {
             ensure!(clip.end - start <= 30., "Long segment");
