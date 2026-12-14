@@ -101,7 +101,7 @@ impl Alerts {
         alerts.pause.connect_clicked(move |_| {
             if let Some(a) = weak.upgrade() {
                 a.history.borrow_mut().toggle(Instant::now(), now());
-                a.tick(now());
+                a.tick(super::wall_time());
             }
         });
         alerts
@@ -174,8 +174,8 @@ impl Alerts {
         self.list.show_all();
     }
 
-    pub fn tick(self: &Rc<Self>, now: u64) -> bool {
-        let remaining = self.history.borrow_mut().remaining(Instant::now(), now);
+    pub fn tick(self: &Rc<Self>, now: std::time::Duration) -> bool {
+        let remaining = self.history.borrow_mut().remaining_at(Instant::now(), now);
         let paused = !remaining.is_zero();
         if self.view.is_mapped() {
             let text = if paused {

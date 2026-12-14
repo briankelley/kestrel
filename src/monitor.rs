@@ -113,21 +113,17 @@ fn style(widget: &impl IsA<gtk::Widget>, name: &str, on: bool) {
 }
 
 fn now() -> u64 {
+    wall_time().as_secs()
+}
+
+fn wall_time() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
 }
 
-fn recent(status: Option<&CameraStatus>, now: u64, hours: AlertHours) -> bool {
-    let Some(s) = status else { return false };
-    s.state == State::Watching
-        && s.last_motion.is_some_and(|t| {
-            // When alerts resume, don't replay motion from quiet hours.
-            now.checked_sub(t)
-                .is_some_and(|age| age < history::HIGHLIGHT)
-                && hours.allows(t)
-        })
+fn detection(status: Option<&CameraStatus>) -> Option<u64> {
+    status.filter(|s| s.state == State::Watching)?.last_motion
 }
 
 fn timestamp(status: Option<&CameraStatus>, now: u64) -> String {
@@ -520,9 +516,10 @@ impl Monitor {
         if !self.recording {
             return;
         }
-        let now = now();
+        let wall_clock = wall_time();
+        let now = wall_clock.as_secs();
         let hours = self.alert_hours().unwrap_or_default();
-        let paused = self.alerts.as_ref().is_some_and(|a| a.tick(now));
+        let paused = self.alerts.as_ref().is_some_and(|a| a.tick(wall_clock));
         let quiet = paused || !hours.allows(now);
         if let Some(controls) = &self.schedule {
             if self.panel.is_visible() {
@@ -555,10 +552,8 @@ impl Monitor {
             let healthy = status.is_some() && problem.is_none();
             active += usize::from(healthy);
             let lit = self.alerts.as_ref().is_some_and(|a| {
-                let at = status
-                    .filter(|s| s.state == State::Watching)
-                    .and_then(|s| s.last_motion);
-                let enabled = !quiet && row.alert.is_active() && recent(status, now, hours);
+                let at = detection(status);
+                let enabled = !quiet && row.alert.is_active();
                 a.history.borrow_mut().observe_report(
                     i,
                     at,
@@ -704,13 +699,16 @@ mod tests {
             last_motion: Some(50),
             invalid_zones: false,
         };
-        let hours = AlertHours::default();
-        assert!(!recent(None, 50, hours));
-        assert!(!recent(Some(&status), 49, hours));
-        assert!(recent(Some(&status), 57, hours));
-        assert!(!recent(Some(&status), 58, hours));
+        let mut history = history::History::new(1);
+        let mut recent = |status, now| {
+            history.observe_report(0, detection(status), now, true, None, Instant::now())
+        };
+        assert!(!recent(None, 50));
+        assert!(!recent(Some(&status), 49));
+        assert!(recent(Some(&status), 57));
+        assert!(!recent(Some(&status), 58));
         status.state = State::Retry;
-        assert!(!recent(Some(&status), 50, hours));
+        assert_eq!(detection(Some(&status)), None);
     }
 
     #[test]
@@ -743,9 +741,23 @@ mod tests {
         assert!(automatic.observe_report(0, Some(start), start, true, None, Instant::now()));
         assert!(!hours.allows(start - 1));
         assert!(hours.allows(start));
-        assert!(!recent(Some(&status), start, hours));
+        assert!(!automatic.observe_report(
+            0,
+            detection(Some(&status)),
+            start,
+            true,
+            None,
+            Instant::now()
+        ));
         status.last_motion = Some(start);
-        assert!(recent(Some(&status), start + 7, hours));
+        assert!(automatic.observe_report(
+            0,
+            detection(Some(&status)),
+            start + 7,
+            true,
+            None,
+            Instant::now()
+        ));
         assert!(hours.allows(end - 1));
         assert!(!hours.allows(end));
     }
