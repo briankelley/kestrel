@@ -535,15 +535,23 @@ async fn events(
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
 ) -> WebResult<Json<Value>> {
-    list_events(app, catalog, user, id, EventPage::Latest).await
+    list_events(app, catalog, user, id, None).await
 }
 
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Search {
-    At { at: i64 },
+    At { at: i64, target: Option<String> },
     Older { older: EventKey },
     Newer { newer: EventKey },
+    OlderSaved { older: Reference },
+    NewerSaved { newer: Reference },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    cursor: String,
 }
 
 async fn find_events(
@@ -553,24 +561,7 @@ async fn find_events(
     Path(id): Path<String>,
     Json(search): Json<Search>,
 ) -> WebResult<Json<Value>> {
-    let page = match search {
-        Search::At { at } => {
-            EventPage::Near(Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?)
-        }
-        Search::Older { older } => EventPage::Older(older),
-        Search::Newer { newer } => EventPage::Newer(newer),
-    };
-    if let Some(key) = page.boundary() {
-        if !(0.0..253_402_300_800.0).contains(&key.start)
-            || key
-                .id
-                .as_ref()
-                .is_some_and(|id| !app.sample || id.len() > 4096)
-        {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
-        }
-    }
-    list_events(app, catalog, user, id, page).await
+    list_events(app, catalog, user, id, Some(search)).await
 }
 
 async fn list_events(
@@ -578,15 +569,69 @@ async fn list_events(
     catalog: Arc<media::Catalog>,
     user: access::Profile,
     id: String,
-    page: EventPage,
+    search: Option<Search>,
 ) -> WebResult<Json<Value>> {
     let index = app.authorize(&user, &id, Permission::Events)?;
+    enum Query {
+        Direct(EventPage),
+        Saved(Arc<media::SavedKey>, fn(EventKey) -> EventPage),
+    }
+    let mut target = None;
+    let query = match search {
+        None => Query::Direct(EventPage::Latest),
+        Some(Search::At {
+            at,
+            target: expected,
+        }) => {
+            if expected
+                .as_ref()
+                .is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            target = expected;
+            Query::Direct(EventPage::Near(
+                Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+            ))
+        }
+        Some(Search::Older { older }) => Query::Direct(EventPage::Older(older)),
+        Some(Search::Newer { newer }) => Query::Direct(EventPage::Newer(newer)),
+        Some(Search::OlderSaved { older }) => {
+            Query::Saved(catalog.cursor(index, &older.cursor)?, EventPage::Older)
+        }
+        Some(Search::NewerSaved { newer }) => {
+            Query::Saved(catalog.cursor(index, &newer.cursor)?, EventPage::Newer)
+        }
+    };
+    if let Query::Direct(page) = &query {
+        if let Some(key) = page.boundary() {
+            if !(0.0..253_402_300_800.0).contains(&key.start)
+                || key
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| !app.sample || id.len() > media::INLINE_ID)
+            {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+    }
     let permit = app.access.reader(&user)?;
     catalog
-        .list_before(Instant::now() + Duration::from_secs(10), move |active| {
-            let _permit = permit;
-            media::Page::build(&app.config, index, app.sample, &page, active)
-        })
+        .list_before(
+            Instant::now() + Duration::from_secs(10),
+            move |active| {
+                let _permit = permit;
+                let (page, refresh) = match query {
+                    Query::Direct(page) => (page, None),
+                    Query::Saved(key, direction) => (direction(key.read()?), Some(key)),
+                };
+                let mut result = media::Page::build(&app.config, index, app.sample, &page, active)?;
+                // Refresh resubmits the query for the displayed page.
+                result.cursors.extend(refresh);
+                Ok(result)
+            },
+            target,
+        )
         .await
         .map(Json)
 }

@@ -15,7 +15,10 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -26,6 +29,7 @@ pub(super) use quota::{Lease, Quota};
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
+pub(super) const INLINE_ID: usize = 4096;
 // More than enough for every possible burst in a 30-second recording.
 // Even a pathological page adds less than 400 KiB of integer pairs.
 const MAX_INTERVALS: usize = 32;
@@ -55,6 +59,50 @@ struct Handles {
     // A tab can inspect several other cameras while paused. Keep these
     // one-clip lookups separate so they never evict either playback page.
     comparisons: VecDeque<(String, Handle)>,
+    // Exactly two page generations, including pages with no playable files.
+    cursors: [Vec<Arc<SavedKey>>; 2],
+}
+
+// Imported identifiers can exceed the entire request body limit. Never
+// truncate the ordering key, or retain an arbitrarily large string per
+// session. Only oversized boundaries use an anonymous temporary file.
+// Both writing and reading run in the bounded archive worker.
+pub(super) struct SavedKey {
+    camera: usize,
+    token: String,
+    file: File,
+    length: usize,
+}
+
+impl SavedKey {
+    fn encode(camera: usize, key: Option<EventKey>, saved: &mut Vec<Arc<Self>>) -> Result<Value> {
+        let Some(key) = key else {
+            return Ok(Value::Null);
+        };
+        if key.id.as_ref().is_none_or(|id| id.len() <= INLINE_ID) {
+            return Ok(serde_json::to_value(key)?);
+        }
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("Cannot initialize cursor"))?;
+        let token = format!("{:x}", Sha256::digest(random));
+        let file = tempfile::tempfile()?;
+        let bytes = serde_json::to_vec(&key)?;
+        file.write_all_at(&bytes, 0)?;
+        let boundary = json!({"cursor":token});
+        saved.push(Arc::new(Self {
+            camera,
+            token,
+            file,
+            length: bytes.len(),
+        }));
+        Ok(boundary)
+    }
+
+    pub(super) fn read(&self) -> Result<EventKey> {
+        let mut bytes = vec![0; self.length];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
 }
 
 impl Handles {
@@ -164,8 +212,9 @@ impl Conversions {
 
 pub(super) struct Page {
     events: Vec<PendingEvent>,
-    older: Option<EventKey>,
-    newer: Option<EventKey>,
+    older: Value,
+    newer: Value,
+    pub(super) cursors: Vec<Arc<SavedKey>>,
 }
 
 struct PendingEvent {
@@ -293,10 +342,12 @@ impl Page {
                 ),
             ),
         };
+        let mut cursors = Vec::new();
         Ok(Self {
             events: events.into_iter().map(|(_, row)| row).collect(),
-            older,
-            newer,
+            older: SavedKey::encode(camera, older, &mut cursors)?,
+            newer: SavedKey::encode(camera, newer, &mut cursors)?,
+            cursors,
         })
     }
 }
@@ -314,8 +365,20 @@ impl Catalog {
         Ok(self.salt.get_or_init(|| salt))
     }
 
-    fn publish(&self, page: Page) -> Result<Value> {
-        let salt = self.salt()?;
+    pub(super) fn cursor(&self, camera: usize, token: &str) -> Result<Arc<SavedKey>, StatusCode> {
+        self.handles
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .cursors
+            .iter()
+            .flatten()
+            .find(|key| key.camera == camera && key.token == token)
+            .cloned()
+            .ok_or(StatusCode::GONE)
+    }
+
+    fn publish(&self, page: Page, target: Option<String>) -> Result<Value, StatusCode> {
+        let salt = self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut index = HashMap::new();
         let mut events = Vec::with_capacity(page.events.len());
         for mut event in page.events {
@@ -329,10 +392,19 @@ impl Catalog {
             event.row["clips"] = Value::Array(clips);
             events.push(event.row);
         }
-        self.handles
+        // Following a comparison must not evict the original clip if
+        // retention or another writer removed the target in the meantime.
+        if target.as_ref().is_some_and(|id| !index.contains_key(id)) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let mut handles = self
+            .handles
             .lock()
-            .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
-            .publish(index);
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        handles.publish(index);
+        handles.cursors.rotate_right(1);
+        handles.cursors[0] = page.cursors;
+        drop(handles);
         let mut body = json!({"older":page.older,"newer":page.newer});
         body["events"] = Value::Array(events);
         Ok(body)
@@ -357,10 +429,10 @@ impl Catalog {
         &self,
         deadline: Instant,
         build: impl FnOnce(&dyn Fn() -> bool) -> Result<Page> + Send + 'static,
+        target: Option<String>,
     ) -> Result<Value, StatusCode> {
         let page = Self::read_before(deadline, build).await?;
-        self.publish(page)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        self.publish(page, target)
     }
 
     pub(super) async fn comparison(
@@ -416,7 +488,8 @@ impl Catalog {
     #[cfg(test)]
     fn list(&self, cfg: &Config, camera: usize, sample: bool, at: Option<Moment>) -> Result<Value> {
         let page = at.map_or(EventPage::Latest, EventPage::Near);
-        self.publish(Page::build(cfg, camera, sample, &page, &|| true)?)
+        self.publish(Page::build(cfg, camera, sample, &page, &|| true)?, None)
+            .map_err(|_| anyhow::anyhow!("Archive unavailable"))
     }
 
     pub fn file(
@@ -567,12 +640,16 @@ mod tests {
         let (release, block) = std::sync::mpsc::channel();
         let job = tokio::spawn(async move {
             Catalog::default()
-                .list_before(Instant::now() + Duration::from_secs(5), move |_| {
-                    let _permit = permit;
-                    let _ = started.send(());
-                    block.recv_timeout(Duration::from_secs(5))?;
-                    anyhow::bail!("Synthetic read stopped")
-                })
+                .list_before(
+                    Instant::now() + Duration::from_secs(5),
+                    move |_| {
+                        let _permit = permit;
+                        let _ = started.send(());
+                        block.recv_timeout(Duration::from_secs(5))?;
+                        anyhow::bail!("Synthetic read stopped")
+                    },
+                    None,
+                )
                 .await
         });
         wait.await?;
@@ -1063,12 +1140,28 @@ mod tests {
         let catalog = Arc::new(Catalog::default());
         let initial = cfg.clone();
         let page = catalog
-            .list_before(Instant::now() + Duration::from_secs(3), move |active| {
-                Page::build(&initial, 0, true, &EventPage::Latest, active)
-            })
+            .list_before(
+                Instant::now() + Duration::from_secs(3),
+                move |active| Page::build(&initial, 0, true, &EventPage::Latest, active),
+                None,
+            )
             .await
             .unwrap();
         let id = page["events"][0]["clips"][0]["id"].as_str().unwrap();
+        // Even a full, successfully built page must not publish until a
+        // requested comparison target is found. Current and recent stay put.
+        let empty = Page {
+            events: vec![],
+            older: Value::Null,
+            newer: Value::Null,
+            cursors: vec![],
+        };
+        assert_eq!(
+            catalog.publish(empty, Some(id.to_owned())),
+            Err(StatusCode::CONFLICT)
+        );
+        assert!(catalog.handles.lock().unwrap().current.contains_key(id));
+        assert!(catalog.handles.lock().unwrap().recent.is_empty());
         for cancel in [true, false] {
             let worker = catalog.clone();
             let (entered, started) = tokio::sync::oneshot::channel();
@@ -1081,16 +1174,21 @@ mod tests {
             };
             let task = tokio::spawn(async move {
                 worker
-                    .list_before(Instant::now() + wait, move |active| {
-                        let _ = entered.send(());
-                        blocked.recv_timeout(Duration::from_secs(3))?;
-                        let _ = finished.send(active());
-                        Ok(Page {
-                            events: Vec::new(),
-                            older: None,
-                            newer: None,
-                        })
-                    })
+                    .list_before(
+                        Instant::now() + wait,
+                        move |active| {
+                            let _ = entered.send(());
+                            blocked.recv_timeout(Duration::from_secs(3))?;
+                            let _ = finished.send(active());
+                            Ok(Page {
+                                events: Vec::new(),
+                                older: Value::Null,
+                                newer: Value::Null,
+                                cursors: Vec::new(),
+                            })
+                        },
+                        None,
+                    )
                     .await
             });
             started.await?;

@@ -1122,6 +1122,17 @@ fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
         assert_eq!(clip["end"], 109.625);
         assert_eq!(at(109.624)?["clip"], *clip);
         let id = clip["id"].as_str().context("Missing handle")?;
+        let follow = |target: &str| {
+            server.request(
+                "POST /api/cameras/b/events",
+                &cookie,
+                Some(&json!({"at":103, "target":target})),
+                &[],
+            )
+        };
+        follow("invalid")?.expect(422);
+        follow(&"0".repeat(64))?.expect(409);
+        follow(id)?.expect(200);
         let path = format!("/api/cameras/b/clips/{id}");
         assert_eq!(server.get(&path, &cookie)?.expect(200).body, b"abcdefghij");
         server
@@ -1180,6 +1191,65 @@ fn comparison_handles_are_bounded_without_evicting_primary_playback() -> Result<
     server
         .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
         .expect(200);
+    Ok(())
+}
+
+#[test]
+fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+         INSERT INTO event SELECT 'a','motion',printf('%03d',i),101.125,106 FROM n;",
+    )?;
+    // The same prefix crosses the page boundary. Even a 64 KiB request
+    // cannot carry the larger ID and shortening either would skip rows.
+    let prefix = "050".to_owned() + &"x".repeat(4093);
+    let older = format!("{prefix}a");
+    let newer = format!("{prefix}b{}", "z".repeat(70_000));
+    db.execute("UPDATE event SET id=?1 WHERE id='051'", [&newer])?;
+    db.execute("UPDATE event SET id=?1 WHERE id='050'", [&older])?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let path = "/api/cameras/a/events";
+    let request = |session: &str, camera: &str, data: &Value| {
+        server.request(
+            &format!("POST /api/cameras/{camera}/events"),
+            session,
+            Some(data),
+            &[],
+        )
+    };
+    let first = server.get(path, &session)?.json()?;
+    assert_eq!(first["events"][49]["id"], newer);
+    let page = json!({"older":first["older"]});
+    assert!(page.to_string().len() < 120);
+    request(&server.login("reader", &key)?, "a", &page)?.expect(410);
+    request(&session, "b", &page)?.expect(410);
+    request(
+        &session,
+        "a",
+        &json!({"older":{"start":101.125, "id":older}}),
+    )?
+    .expect(422);
+    let second = request(&session, "a", &page)?.json()?;
+    assert_eq!(second["events"][0]["id"], older);
+    let previous = json!({"newer":second["newer"]});
+    assert!(previous.to_string().len() < 120);
+    let back = request(&session, "a", &previous)?.json()?;
+    assert_eq!(back["events"], first["events"]);
+    let refresh = json!({"older":back["older"]});
+    db.execute("DELETE FROM event WHERE id=?1", [&newer])?;
+    for _ in 0..3 {
+        assert_eq!(
+            request(&session, "a", &refresh)?.json()?["events"],
+            second["events"]
+        );
+    }
+    request(&session, "a", &page)?.expect(410);
     Ok(())
 }
 

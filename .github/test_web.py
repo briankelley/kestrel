@@ -294,15 +294,19 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(self.calls["/api/logout"], 2)
 
     def test_delayed_sign_out_cannot_clear_a_new_session(self):
-        page = self.page
+        page = self.login_page()
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": "a"*64}))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
         pending = []
         page.route("**/api/logout", pending.append)
         with page.expect_request("**/api/logout"):
             page.click("#logout")
         sibling = page.context.new_page()
         sibling.set_default_timeout(4000)
+        sibling.route("**/*", self.route)
         sibling.goto("http://kestrel.invalid/")
-        sibling.evaluate("signIn()")
         sibling.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": "c"*64}))
         sibling.fill("#account", "sample")
         sibling.fill("#key", "fixture")
@@ -1281,7 +1285,7 @@ class WebInteractions(unittest.TestCase):
             dict(id="unrelated", start=90, end=104), dict(target, motion=[[1250, 1250]])])]
         with page.expect_request("**/2/events") as search:
             page.click("#compare-open")
-        self.assertEqual(search.value.post_data_json, {"at": 103})
+        self.assertEqual(search.value.post_data_json, {"at": 103, "target": "other"})
         page.wait_for_function("""() => {
             const v = document.querySelector("video");
             return v.currentSrc.endsWith("/2/clips/other/compatible") && v.readyState >= 2 &&
@@ -1342,8 +1346,14 @@ class WebInteractions(unittest.TestCase):
                             clips=[dict(id="replacement", start=100.375, end=108.375)])]
         page.click("#compare-open")
         page.wait_for_selector("#compare-status:text('no longer listed')")
+        page.route("**/10/events", lambda r: r.fulfill(status=409))
+        page.click("#compare-retry")
+        page.wait_for_selector("#compare-open:enabled")
+        page.click("#compare-open")
+        page.wait_for_selector("#compare-status:text('no longer listed')")
         page.click("#compare-close")
         self.assertEqual(page.input_value("#camera"), "0")
+        self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/0/clips/test")
         self.assertTrue(page.locator("video").evaluate("v => v.currentSrc.endsWith('/0/clips/test')"))
         for path in ("2/clips/late", "6/clips/ends", "10/clips/replacement", "8/clips/short/compatible"):
             self.assertEqual(self.calls["/api/cameras/" + path], 0)

@@ -1724,6 +1724,8 @@ async function loadEvents({jump = false, turn = null} = {}) {
     if (["403", "404"].includes(error.message)) {
       stopEvents();
       eventsMessage("Camera access changed. Sign in again.");
+    } else if (error.message === "410") {
+      $("event-note").textContent = "This page expired. Return to the latest events.";
     } else if (refresh || turn) {
       $("event-note").textContent = turn ? "Couldn’t load that page. Try again." :
         "Couldn’t refresh. Showing the previous list.";
