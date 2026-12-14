@@ -274,8 +274,10 @@ impl Target {
             Ok(()) => false,
             // A lost reply can lead curl to resend a completed PUT. The
             // first write may have changed the revision before the 412.
-            // Recheck the same device, never issue another PUT here.
-            Err(transport::STALE | transport::FAILED) => true,
+            // A truncated transfer or malformed status XML (INVALID)
+            // can also follow a committed write. Recheck the same device
+            // without resubmitting or offering a transport downgrade.
+            Err(transport::STALE | transport::FAILED | INVALID) => true,
             Err(_) => return Err(UNCONFIRMED),
         };
         let after = self.reported(page.section).map_err(|_| UNCONFIRMED)?;
