@@ -41,7 +41,7 @@ pub struct Monitor {
     stack: gtk::Stack,
     streams: streams::Streams,
     recording: bool,
-    schedule: Option<schedule::Controls>,
+    schedule: Option<std::rc::Rc<schedule::Controls>>,
     health: Option<std::rc::Rc<health::Health>>,
     alerts: Option<std::rc::Rc<alerts::Alerts>>,
     quiet: bool,
@@ -355,7 +355,11 @@ impl Monitor {
                 history,
             });
         }
-        let schedule = (recording && cfg.motion_only).then(|| schedule::Controls::new(&content));
+        let schedule = alerts.as_ref().map(|a| {
+            let controls = std::rc::Rc::new(schedule::Controls::new(&content));
+            a.desktop.bind_schedule(&controls);
+            controls
+        });
         body.show_all();
         let weak = panel.downgrade();
         let tabs = stack.downgrade();
@@ -512,7 +516,7 @@ impl Monitor {
             .collect()
     }
     pub fn alert_hours(&self) -> Option<AlertHours> {
-        self.schedule.as_ref().map(schedule::Controls::hours)
+        self.schedule.as_deref().map(schedule::Controls::hours)
     }
     pub fn take_edits(&self) -> (Vec<String>, bool) {
         let alerts = self
@@ -524,7 +528,7 @@ impl Monitor {
         (
             alerts,
             self.schedule
-                .as_ref()
+                .as_deref()
                 .is_some_and(schedule::Controls::take_edit),
         )
     }
