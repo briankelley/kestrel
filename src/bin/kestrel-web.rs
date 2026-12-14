@@ -284,6 +284,35 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     res
 }
 
+const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(2);
+// Login checks include an optional wait for the account watcher. Keep
+// them separate from the requests made by already signed-in browsers.
+static SIGN_INS: Semaphore = Semaphore::const_new(4);
+static SESSION_CHECKS: Semaphore = Semaphore::const_new(16);
+
+async fn account_before<T: Send + 'static>(
+    slots: &'static Semaphore,
+    deadline: Instant,
+    check: impl FnOnce() -> WebResult<T> + Send + 'static,
+) -> WebResult<T> {
+    let permit = slots
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let result = open_before(deadline, move || {
+        let _permit = permit;
+        if Instant::now() >= deadline {
+            return Err(StatusCode::GATEWAY_TIMEOUT);
+        }
+        check()
+    })
+    .await?;
+    // The timer and a completed task may both be ready on the same poll.
+    if Instant::now() >= deadline {
+        return Err(StatusCode::GATEWAY_TIMEOUT);
+    }
+    Ok(result)
+}
+
 async fn authenticate(
     State(app): State<Shared>,
     mut req: Request,
@@ -296,13 +325,13 @@ async fn authenticate(
         )
     });
     let headers = app.origin.session(req.headers(), clip)?;
-    let (profile, catalog) = tokio::task::spawn_blocking(move || {
+    let deadline = Instant::now() + ACCOUNT_TIMEOUT;
+    let (profile, catalog) = account_before(&SESSION_CHECKS, deadline, move || {
         let (profile, catalog) = app.access.user(&headers)?;
         app.location.check()?;
         Ok::<_, StatusCode>((profile, catalog))
     })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    .await?;
     req.extensions_mut().insert(profile);
     req.extensions_mut().insert(catalog);
     Ok(next.run(req).await)
@@ -312,13 +341,17 @@ async fn login(
     State(app): State<Shared>,
     Json(data): Json<access::Credentials>,
 ) -> WebResult<Response> {
-    let cookie = tokio::task::spawn_blocking(move || {
-        let cookie = app.access.login(data)?;
-        app.location.check()?;
-        app.origin.issued(&cookie)
+    let deadline = Instant::now() + ACCOUNT_TIMEOUT;
+    let server = app.clone();
+    let checked = account_before(&SIGN_INS, deadline, move || {
+        let checked = server.access.check_login(data)?;
+        server.location.check()?;
+        Ok(checked)
     })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    .await?;
+    let cookie = app
+        .origin
+        .issued(&app.access.admit_login(checked, deadline)?)?;
     Ok((StatusCode::NO_CONTENT, cookie).into_response())
 }
 
