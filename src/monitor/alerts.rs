@@ -1,4 +1,4 @@
-use super::{field, history::History, now, style};
+use super::{field, history::History, notifications::Desktop, now, style};
 use crate::widgets::*;
 use gtk::{prelude::*, Button, Label};
 use kestrel_wall::model::Config;
@@ -10,7 +10,8 @@ use std::{
 
 pub(super) struct Alerts {
     pub view: gtk::Box,
-    pub history: RefCell<History>,
+    pub desktop: Rc<Desktop>,
+    history: RefCell<History>,
     names: Vec<String>,
     list: gtk::Box,
     summary: Label,
@@ -66,7 +67,9 @@ impl Alerts {
             note.set_xalign(0.);
             view.add(&note);
         }
+        let desktop = Desktop::new(&view, cfg.camera.len());
         let alerts = Rc::new(Self {
+            desktop,
             history: RefCell::new(History::new(cfg.camera.len())),
             names: cfg.camera.iter().map(|cam| cam.name.clone()).collect(),
             view,
@@ -101,10 +104,37 @@ impl Alerts {
         alerts.pause.connect_clicked(move |_| {
             if let Some(a) = weak.upgrade() {
                 a.history.borrow_mut().toggle(Instant::now(), now());
-                a.tick(now());
+                if a.tick(now()) {
+                    a.desktop.tick(now(), true);
+                }
             }
         });
         alerts
+    }
+
+    pub fn observe(
+        self: &Rc<Self>,
+        camera: usize,
+        at: Option<u64>,
+        now: u64,
+        enabled: bool,
+        selected: &gtk::CheckButton,
+    ) -> bool {
+        let mut history = self.history.borrow_mut();
+        let before = history.generation;
+        let lit = history.observe(camera, at, now, enabled);
+        if history.generation != before {
+            let hit = history.entries[0];
+            let weak = Rc::downgrade(self);
+            self.desktop.motion(camera, hit.last, selected, move || {
+                if let Some(alerts) = weak.upgrade() {
+                    if let Some(open) = alerts.open.get() {
+                        open(camera, hit.last as i64);
+                    }
+                }
+            });
+        }
+        lit
     }
 
     pub fn connect(&self, open: impl Fn(usize, i64) + 'static) {
