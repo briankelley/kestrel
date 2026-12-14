@@ -90,8 +90,11 @@ impl Log {
         });
         // A reconnect attempt is part of the current incident. Keep the
         // concrete error while the camera is trying to connect again.
-        if matches!(reason, Problem::Report(_)) || issue.reason == Problem::Connecting {
+        if issue.reason != reason
+            && (matches!(reason, Problem::Report(_)) || issue.reason == Problem::Connecting)
+        {
             issue.reason = reason;
+            issue.when = now;
         }
         issue.visible |=
             clock.saturating_duration_since(issue.started).as_secs() >= issue.reason.grace();
@@ -310,6 +313,26 @@ mod tests {
             storage: None,
             paused: None,
         }
+    }
+
+    #[test]
+    fn first_seen_follows_the_displayed_diagnosis_across_retries() {
+        let start = Instant::now();
+        let mut log = Log::new(1);
+        for (n, state) in [
+            (0, State::Connecting),
+            (6, State::Stalled),
+            (7, State::Retry),
+            (9, State::Stalled),
+            (10, State::Watching),
+        ] {
+            log.observe(Some(&report(state)), n, start + Duration::from_secs(n));
+        }
+        let (issue, end) = log.cleared[0];
+        assert_eq!(
+            (issue.reason, issue.when, end),
+            (Problem::Report("No frames"), 6, 10)
+        );
     }
 
     #[test]

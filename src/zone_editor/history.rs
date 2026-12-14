@@ -162,10 +162,9 @@ impl Editor {
                     return;
                 }
                 value.set_text(&amount.to_string());
-                editor.update_summary(&editor.draft.borrow().settings);
-                editor.filters.update(&editor.draft.borrow());
-                editor.update_undo();
-                editor.update_test();
+                // An offline sync retry is only valid for the exact draft
+                // already on disk. Recompute the Save action after edits.
+                editor.refresh();
             }
         });
     }
@@ -190,7 +189,7 @@ impl Editor {
     }
 
     pub fn undo(&self) {
-        if self.busy() {
+        if self.busy() || self.draft.borrow().confirmation.is_some() {
             return;
         }
         let amount = {

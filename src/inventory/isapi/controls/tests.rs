@@ -350,6 +350,7 @@ fn each_row_of_a_22_column_grid_keeps_its_two_padding_bits() {
 #[derive(Clone, Copy)]
 enum Offer {
     Normal,
+    RepairGop,
     Missing,
     Unavailable,
     Invalid,
@@ -406,7 +407,13 @@ fn accepting_plain_rtsp_does_not_grant_plain_settings_access() {
     assert!(target.offer_legacy_http(transport::FAILED));
     target.enable_legacy_http().unwrap();
     assert!(target.legacy_http());
-    assert_eq!(Some(target.origin.clone()), portal(&cfg.camera[0]));
+    assert_eq!(
+        Some(target.origin.clone()),
+        super::super::portal(&cfg.camera[0])
+    );
+    assert!(survey_origin(&cfg.camera[0])
+        .unwrap()
+        .starts_with("https://"));
     assert!(!target.offer_legacy_http(transport::FAILED));
     assert!(!new().legacy_http());
 
@@ -427,6 +434,10 @@ fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
         format!("http://{address}/"),
         format!("https://{address}/\nurl = http://{address}"),
     ] {
+        assert_eq!(
+            transport::page(&url, "user", "test", VerifiedHttps).err(),
+            Some(INVALID)
+        );
         assert_eq!(
             transport::put(&url, "user", "test", IMAGE, None, VerifiedHttps),
             Err(INVALID)
@@ -468,12 +479,11 @@ fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
     );
 }
 
-fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
-    let (stream, _) = listener.accept().unwrap();
+fn receive(stream: &mut BufReader<std::net::TcpStream>, request: &str) -> (String, String) {
     stream
+        .get_ref()
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut stream = BufReader::new(stream);
     let mut headers = String::new();
     while !headers.ends_with("\r\n\r\n") {
         assert!(stream.read_line(&mut headers).unwrap() > 0);
@@ -487,6 +497,13 @@ fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
         .unwrap_or(0);
     let mut body = vec![0; count];
     stream.read_exact(&mut body).unwrap();
+    (headers, String::from_utf8(body).unwrap())
+}
+
+fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
+    let (stream, _) = listener.accept().unwrap();
+    let mut stream = BufReader::new(stream);
+    let (headers, body) = receive(&mut stream, request);
     stream.get_mut().write_all(reply.as_bytes()).unwrap();
     if reply.starts_with("HTTP/1.1 412") {
         assert!(headers.contains("If-Match: \"rev1\"\r\n"));
@@ -494,7 +511,58 @@ fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
     if reply.starts_with("HTTP/1.1 200") {
         assert!(headers.contains("Authorization: Digest "));
     }
-    String::from_utf8(body).unwrap()
+    body
+}
+
+#[test]
+fn lost_reply_after_keep_alive_digest_counts_complete_puts() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let client = thread::spawn(move || {
+        transport::put(
+            &url,
+            "fixture",
+            "local-test",
+            IMAGE,
+            Some("\"rev1\""),
+            transport::WriteMode::LegacyHttp,
+        )
+    });
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let next = || {
+        while !client.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            if let Ok((socket, _)) = listener.accept() {
+                return Some(BufReader::new(socket));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
+    };
+    let mut stream = next().unwrap();
+    assert!(receive(&mut stream, "PUT / ").1.is_empty());
+    stream.get_mut().write_all(
+        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"fixture\", nonce=\"nonce\", algorithm=SHA-256, qop=\"auth\"\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+    ).unwrap();
+    let body = |mut stream| {
+        let (headers, text) = receive(&mut stream, "PUT / ");
+        assert!(headers.contains("Authorization: Digest "));
+        assert!(headers.contains("If-Match: \"rev1\"\r\n"));
+        assert_eq!(text, IMAGE);
+        // Close without a reply after receiving the complete settings.
+    };
+    body(stream);
+    let mut count = 1;
+    while let Some(stream) = next() {
+        body(stream);
+        count += 1;
+    }
+    assert!(client.join().unwrap().is_err());
+    // Some curl versions replay a PUT on a fresh connection if the
+    // authenticated request reused the challenge socket and got no reply.
+    eprintln!("Complete camera settings bodies received: {count}");
+    assert!((1..=2).contains(&count));
 }
 
 // Exercise the actual Digest exchange, including curl's initial empty PUT,
@@ -566,15 +634,18 @@ fn fixture<T>(
             );
             respond(&listener, request, &response)
         };
-        let read = |serial: &str, source: &str, controls: Offer| {
-            exchange(
-                "GET /ISAPI/System/deviceInfo ",
-                &format!("<DeviceInfo><serialNumber>{serial}</serialNumber></DeviceInfo>"),
-            );
-            exchange(&format!("GET /ISAPI/{endpoint} "), source);
-            let request = format!("GET /ISAPI/{endpoint}/capabilities ");
-            match controls {
+        let read =
+            |serial: &str, source: &str, controls: Offer| {
+                exchange(
+                    "GET /ISAPI/System/deviceInfo ",
+                    &format!("<DeviceInfo><serialNumber>{serial}</serialNumber></DeviceInfo>"),
+                );
+                exchange(&format!("GET /ISAPI/{endpoint} "), source);
+                let request = format!("GET /ISAPI/{endpoint}/capabilities ");
+                match controls {
                 Offer::Normal => exchange(&request, caps),
+                Offer::RepairGop => exchange(&request, &caps.replace("</Video>",
+                    r#"<GovLength min="1" max="4096"/></Video>"#)),
                 Offer::Invalid => exchange(&request, "<invalid"),
                 Offer::WrongChannel => exchange(&request, &caps.replacen("><", "><id>99</id><", 1)),
                 Offer::Missing => respond(
@@ -588,7 +659,7 @@ fn fixture<T>(
                     "HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                 ),
             };
-        };
+            };
         if let Behavior::ReloadVideo(codec, offer) = behavior {
             read("a", &original.replace(from, codec), offer);
             send.send(()).unwrap();
@@ -700,10 +771,11 @@ fn digest_video_readback_survives_withdrawn_capabilities_and_still_checks_timing
     assert!(result.verified());
     assert_eq!(page.codec(), Some("h265"));
     assert_eq!(page.editable().err(), Some(UNSUPPORTED));
-    assert!(simulate(Behavior::Video("5000", Offer::Missing))
-        .err()
-        .unwrap()
-        .contains("unsafe timing"));
+    let (after, result) = simulate(Behavior::Video("5000", Offer::Missing)).unwrap();
+    assert_eq!(after.codec(), Some("h265"));
+    assert_eq!(result.status, Readback::Verified);
+    assert!(!result.verified());
+    assert!(result.timing_warning.unwrap().contains("unsafe timing"));
 }
 
 #[test]
@@ -730,10 +802,16 @@ fn capabilities_outage_cannot_skip_verification_or_lower_pre_write_guards() {
 #[test]
 fn unsafe_effective_timing_survives_a_failed_capability_refresh() {
     for offer in [Offer::Unavailable, Offer::Invalid, Offer::WrongChannel] {
-        assert!(simulate(Behavior::Video("5000", offer))
-            .err()
+        let (page, confirmation) = simulate(Behavior::Video("5000", offer)).unwrap();
+        assert_eq!(page.codec(), Some("h265"));
+        assert!(!confirmation.verified());
+        assert!(confirmation
+            .timing_warning
             .unwrap()
             .contains("unsafe timing"));
+        assert!(page
+            .readings()
+            .contains(&("Keyframe interval", "5000".into())));
     }
 }
 
@@ -764,8 +842,24 @@ fn image_and_motion_reload_survive_a_capability_outage() {
 }
 
 #[test]
+fn unavailable_grid_edits_still_show_the_exact_reported_cells() {
+    let page = |source: String| Page::parse(Section::Motion, 101, [0; 32], source, None).unwrap();
+    let old = page(GRID.into());
+    let new = page(GRID.replace("807F4000", "407F4000"));
+    assert_eq!(old.readings(), new.readings());
+    assert!(old.reported_grid().unwrap().watched(0, 0));
+    let reported = new.reported_grid().unwrap();
+    assert!(!reported.watched(0, 0));
+    assert!(reported.watched(1, 0));
+    let mut draft = new.draft();
+    assert!(draft.grid.is_none());
+    draft.grid = old.reported_grid().cloned();
+    assert_eq!(new.edit(&draft), Err(INVALID));
+}
+
+#[test]
 fn video_reload_warns_about_unsafe_timing_after_the_put_reply_is_lost() {
-    for offer in [Offer::Normal, Offer::Unavailable] {
+    for offer in [Offer::Normal, Offer::Unavailable, Offer::RepairGop] {
         let page = fixture(Behavior::LostVideoReply(offer), |target, section, to| {
             let page = target.read(section)?;
             let mut draft = page.draft();
@@ -776,6 +870,19 @@ fn video_reload_warns_about_unsafe_timing_after_the_put_reply_is_lost() {
         .unwrap();
         assert_eq!(page.codec(), Some("h265"));
         assert!(page.timing_warning().unwrap().contains("unsafe timing"));
+        if matches!(offer, Offer::RepairGop) {
+            let mut draft = page.draft();
+            assert_eq!(draft.values, ["H.265", "2000", "5000"]);
+            assert!(page.fields()[2].replacement_only());
+            assert!(page.review(&draft).is_err());
+            draft.values[2] = "30".into();
+            assert_eq!(page.review(&draft), Ok(None));
+            assert!(page
+                .edit(&draft)
+                .unwrap()
+                .contains("<GovLength>30</GovLength>"));
+            continue;
+        }
         assert!(page
             .readings()
             .contains(&("Keyframe interval", "5000".into())));
@@ -899,6 +1006,37 @@ fn frame_rate_ranges_keep_hundredths_in_the_draft_and_xml() {
 }
 
 #[test]
+fn replace_unadvertised_keyframe_interval_only_by_explicit_valid_choice() {
+    let source = VIDEO.replace(">30<", ">5000<");
+    for allowed in [r#"min="1" max="4096""#, r#"opt="30,600""#] {
+        let caps = VIDEO_CAP.replace("</Video>", &format!("<GovLength {allowed}/></Video>"));
+        let page = parse(Section::Video, &source, &caps).unwrap();
+        let mut draft = page.draft();
+        assert_eq!(draft.values, ["H.264", "2000", "5000"]);
+        assert!(page.edit(&draft).is_err());
+        for invalid in ["4097", "600", "0", "030"] {
+            draft.values[2] = invalid.into();
+            assert!(page.edit(&draft).is_err());
+        }
+        draft.values[2] = "30".into();
+        assert_eq!(page.review(&draft), Ok(None));
+        assert_eq!(page.edit(&draft).unwrap(), VIDEO);
+    }
+    let caps = r#"<StreamingChannel><Video><GovLength min="1" max="101" step="5"/></Video></StreamingChannel>"#;
+    let page = parse(Section::Video, &source, caps).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "30".into();
+    assert_eq!(page.review(&draft), Err(INVALID));
+    draft.values[0] = "31".into();
+    assert_eq!(page.review(&draft), Ok(None));
+    for invalid in [r#"opt="""#, r#"opt="other""#, r#"min="1" max="8192""#] {
+        let caps =
+            format!("<StreamingChannel><Video><GovLength {invalid}/></Video></StreamingChannel>");
+        assert!(parse(Section::Video, &source, &caps).is_err());
+    }
+}
+
+#[test]
 fn range_endpoint_and_combined_timing_match_the_recorders_limits() {
     let video="<StreamingChannel><id>101</id><Video><videoInputChannelID>1</videoInputChannelID><maxFrameRate>1000</maxFrameRate><GovLength>31</GovLength></Video></StreamingChannel>";
     let caps = r#"<StreamingChannel><Video><maxFrameRate opt="500,1000,2000"/><GovLength min="1" max="4096" step="10"/></Video></StreamingChannel>"#;
@@ -923,7 +1061,9 @@ fn range_endpoint_and_combined_timing_match_the_recorders_limits() {
     draft.values[0] = "291".into();
     let body = page.edit(&draft).unwrap();
     let after = parse(Section::Video, &body.replace(">1000<", ">500<"), &fixed).unwrap();
-    assert!(page.readback(&draft, &after).is_err());
+    let effective = page.readback(&draft, &after).unwrap();
+    assert!(!effective.verified());
+    assert!(effective.timing_warning.unwrap().contains("unsafe timing"));
 }
 
 #[test]
@@ -958,9 +1098,16 @@ fn timing_changes_by_firmware_are_checked_even_after_a_codec_only_edit() {
     codec.values[0] = "H.265".into();
     let edited = page.edit(&codec).unwrap();
     let after = |xml: &str| parse(Section::Video, xml, caps).unwrap();
-    assert!(page
+    let dangerous = page
         .readback(&codec, &after(&edited.replace(">31<", ">300<")))
-        .is_err());
+        .unwrap();
+    assert!(!dangerous.verified());
+    assert!(dangerous.timing_warning.unwrap().contains("unsafe timing"));
+    let rejected = after(&source.replace(">31<", ">300<"));
+    let mismatch = page.readback(&codec, &rejected).unwrap();
+    assert_eq!(mismatch.status, Readback::Mismatch);
+    assert!(!mismatch.verified());
+    assert!(mismatch.timing_warning.unwrap().contains("unsafe timing"));
     let long = page
         .readback(&codec, &after(&edited.replace(">31<", ">151<")))
         .unwrap();
@@ -1131,7 +1278,9 @@ fn readback_assesses_timing_even_beyond_the_editor_bounds() {
         ("30000", "9000"),
         ("18446744073709551615", "18446744073709551615"),
     ] {
-        assert!(check(rate, frames).unwrap_err().contains("unsafe timing"));
+        let result = check(rate, frames).unwrap();
+        assert!(!result.verified());
+        assert!(result.timing_warning.unwrap().contains("unsafe timing"));
     }
     assert!(check("30000", "3001")
         .unwrap()

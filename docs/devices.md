@@ -14,11 +14,13 @@ Choose **Refresh details** and check the web address and port. Only choose **Use
 
 An approved survey asks one camera for its model, firmware, stream format, motion grid and image controls. Brightness, contrast, saturation and sharpness appear when reported. Those levels stay on screen for this visit. A complete survey saves the fields in the example below. An incomplete reading leaves the saved copy in place. Returning to **Streams** or closing the panel lets the read finish in the background.
 
-Opening **Device** reads the local snapshot. Only pressing **Refresh details** starts an ISAPI survey. The survey sends read-only requests and skips redirects. It requires `/usr/bin/curl`, a private IPv4 address in the stream URL and a channel path such as `/Streaming/Channels/101` or `/ISAPI/Streaming/Channels/102`. Kestrel uses HTTP on port 80 for RTSP and certificate-verified HTTPS on port 443 for RTSPS. The stream login is used for HTTP Digest authentication. Only refresh over HTTP on a trusted camera network. Cameras that require Basic authentication or custom ports can use the offline import below.
+If Kestrel cannot confirm a local save, it rereads the active snapshot for your next visit. The file may be visible even if a disk sync failed. Refresh again after resolving the storage problem.
 
-Use [**Camera controls**](camera-controls.md) to edit the camera’s image, stream and motion settings with a live preview. Changes require a separate confirmation.
+Opening **Device** reads the local snapshot. Only pressing **Refresh details** starts an ISAPI survey. The survey sends read-only requests, skips redirects and never changes the camera. It requires `/usr/bin/curl`, a private IPv4 address in the stream URL and a channel path such as `/Streaming/Channels/101` or `/ISAPI/Streaming/Channels/102`. For both RTSP and RTSPS streams, the survey requires HTTPS on port 443 with a trusted certificate valid for the camera’s IP address. It uses the stream login for Digest authentication and never falls back to HTTP. If the camera supports only HTTP, requires Basic authentication or uses a custom web port, use the offline import below.
 
-**Camera page** opens the camera’s home page in the default browser on this computer. It sends only the web address. Sign in separately if needed. The browser may remember the address. This button works with private IPv4 stream addresses even when the camera lacks ISAPI.
+Use [**Camera controls**](camera-controls.md) to edit the camera’s image, stream and motion settings with a live preview. Changes require a separate confirmation. Allowing legacy HTTP in that editor does not change how surveys connect.
+
+**Camera page** opens the camera’s home page in the default browser on this computer. It opens HTTP on port 80 for RTSP streams and HTTPS on port 443 for RTSPS streams. Kestrel sends only the web address. Sign in separately if needed. The browser may remember the address. This button works with private IPv4 stream addresses even when the camera lacks ISAPI. For a custom web port, enter the full camera web address directly in your browser.
 
 ## Import a survey
 

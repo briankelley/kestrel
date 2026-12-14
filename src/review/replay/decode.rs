@@ -104,7 +104,7 @@ impl Batch {
     fn observe_time(&mut self, time: f64) {
         // Mirror the recorder's drop-only sampler. The caps are a ceiling,
         // so learn the source cadence before treating a long gap as a pause.
-        let Some(&(last, _)) = self.samples.last().filter(|_| !self.previous.is_empty()) else {
+        let Some(&(last, _)) = self.samples.last() else {
             return;
         };
         let gap = time - last;
@@ -117,9 +117,10 @@ impl Batch {
         let steady = self
             .cadence
             .is_some_and(|prior| (gap - prior).abs() <= tolerance);
-        let variable = gap > limit
-            && self.cadence.is_some_and(|prior| prior > limit)
-            && (self.variable || (!steady && self.comparisons < 2));
+        let variable = self.cadence.is_some_and(|prior| {
+            (self.variable && (gap > limit || prior > limit))
+                || (prior > limit && !steady && self.comparisons < 2)
+        });
         if gap > limit && !steady && !variable {
             self.reset_comparisons();
         }
@@ -386,7 +387,17 @@ mod tests {
             );
             blocked.push(release);
         }
-        assert!(super::super::settings(&|| true, |_| Ok(())).is_err());
+        let busy = super::super::settings(&|| true, |_| Ok(None));
+        let result = super::super::replay_result(Ok(Some((vec![], "test".into(), busy))));
+        assert_eq!(result.err(), Some(super::super::BUSY));
+        assert_ne!(
+            super::super::replay_result(Ok(None)).err(),
+            Some(super::super::BUSY)
+        );
+        assert_ne!(
+            super::super::replay_result(Err(glib::FutureWithTimeoutError)).err(),
+            Some(super::super::BUSY)
+        );
         assert_eq!(isolated(&|| true, |_| Ok(18))?, 18);
         for release in blocked {
             release.send(())?;
@@ -492,6 +503,39 @@ mod tests {
                 .is_some_and(|s| s.score(&Settings::default()).triggered)));
         }
         Ok(())
+    }
+
+    #[test]
+    fn discont_resets_the_picture_without_forgetting_the_preceding_timestamp() {
+        for (times, reset, expected) in [
+            (vec![0., 1., 6., 11., 16., 21.], Some(6.), vec![16., 21.]),
+            (
+                vec![0., 2., 6., 8., 12., 14., 18.],
+                None,
+                vec![12., 14., 18.],
+            ),
+        ] {
+            let mut batch = Batch {
+                interval: Some(1. / 3.),
+                ..Default::default()
+            };
+            let mut scores = Vec::new();
+            for at in times {
+                if reset == Some(at) {
+                    batch.reset_comparisons();
+                }
+                batch.observe_time(at);
+                if !batch.previous.is_empty() {
+                    batch.comparisons = (batch.comparisons + 1).min(2);
+                }
+                batch.previous = vec![1];
+                batch.samples.push((at, None));
+                if batch.comparisons == 2 {
+                    scores.push(at);
+                }
+            }
+            assert_eq!(scores, expected);
+        }
     }
 
     #[test]

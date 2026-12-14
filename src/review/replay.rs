@@ -27,6 +27,17 @@ fn settings<T: Send + 'static>(
     super::isolated("replay-settings", DRAFT_READS.try_acquire()?, active, load)
 }
 
+const BUSY: &str = "Motion settings are busy. Close this window and try Test zones again.";
+type Decoded = (Vec<Frame>, String, anyhow::Result<Option<Draft>>);
+fn replay_result(
+    result: Result<Option<Decoded>, glib::FutureWithTimeoutError>,
+) -> Result<(Vec<Frame>, String, Option<Draft>), &'static str> {
+    let (frames,name,settings)=result
+        .map_err(|_|"Testing this segment timed out. Close this window and try again.")?
+        .ok_or("Couldn’t test this segment. Choose an available H.264 or H.265 recording up to 30 seconds long.")?;
+    Ok((frames, name, settings.map_err(|_| BUSY)?))
+}
+
 pub struct Replay {
     pub button: Button,
     config: Option<PathBuf>,
@@ -208,53 +219,57 @@ impl Replay {
         let weak = Rc::downgrade(self);
         let motion = review.cfg.is_motion(&cam.id);
         let config = self.config.clone();
-        self.reader.request_private_timed(index,&review.cfg,decode::TIMEOUT, move |db, active| {
-            ensure!(clip.end - start <= 30., "Long segment");
-            let (file, matched) = db.open_for_replay(&clip, &cam)?;
-            let (frames, cam) = decode::isolated(active, move |active| {
-                let frames = decode::analyze(&file, &cam, active)?;
-                ensure!(!frames.is_empty() && active(), "Empty replay");
-                Ok((frames, cam))
-            })?;
-            let (nearest, minute) = initial_frame(&frames, start, offset);
-            // Imported or unmatched footage is practice only. Do not wait
-            // on the settings pool or read anything from the profile.
-            let Some(path) = config.filter(|_| matched) else {
-                return Ok((frames, cam.name, None,nearest));
-            };
-            let (name, draft) = settings(active, move |active| {
-                let draft = (Config::resolve(&path).ok().as_ref() == Some(&path) && active())
-                    .then(|| Draft::load_at(zones::camera_path_resolved(&path, &cam), minute));
-                Ok((cam.name, draft))
-            })?;
-            Ok((frames, name, draft,nearest))
-        }, move |result| {
-            let Some(r) = weak.upgrade() else {return};
-            let Ok(Some((frames,name,draft,nearest)))=result else {
-                r.state.set_text(if result.is_err() {
-                    "Testing this segment timed out. Close this window and try again."
-                } else {
-                    "Couldn’t test this segment. Choose an available H.264 or H.265 recording up to 30 seconds long."
+        self.reader.request_private_timed(
+            index,
+            &review.cfg,
+            decode::TIMEOUT,
+            move |db, active| {
+                ensure!(clip.end - start <= 30., "Long segment");
+                let (file, matched) = db.open_for_replay(&clip, &cam)?;
+                let (frames, cam) = decode::isolated(active, move |active| {
+                    let frames = decode::analyze(&file, &cam, active)?;
+                    ensure!(!frames.is_empty() && active(), "Empty replay");
+                    Ok((frames, cam))
+                })?;
+                let (_, minute) = initial_frame(&frames, start, offset);
+                // Imported or unmatched footage is practice only. Do not wait
+                // on the settings pool or read anything from the profile.
+                let Some(path) = config.filter(|_| matched) else {
+                    return Ok((frames, cam.name, Ok(None)));
+                };
+                let name = cam.name.clone();
+                // A busy settings pool is independent of a successful decode.
+                let draft = settings(active, move |active| {
+                    (Config::resolve(&path).ok().as_ref() == Some(&path) && active())
+                        .then(|| Draft::load_at(zones::camera_path_resolved(&path, &cam), minute))
+                        .transpose()
                 });
-                return;
-            };
-            let Ok(draft) = draft.transpose() else {
-                r.state.set_text("Motion settings are busy. Close this window and try Test zones again.");
-                return;
-            };
-            let mode = match (draft.is_some(), motion) {
-                (true, true) => "Save updates motion detection for this camera",
-                (true, false) => "Saved zones apply in motion mode",
-                (false, _) => "Practice only    ·    Starts with default zones",
-            };
-            r.heading.set_text(&format!("{stamp}    ·    {mode}"));
-            let session=Session::new(&r,frames,start,motion,draft.is_none());
-            r.state.hide();
-            r.body.pack_start(&session.view,true,true,0);
-            session.view.show_all();
-            session.begin(&name, nearest, draft.unwrap_or_default());
-            r.session.replace(Some(session));
-        });
+                Ok((frames, name, draft))
+            },
+            move |result| {
+                let Some(r) = weak.upgrade() else { return };
+                let (frames, name, draft) = match replay_result(result) {
+                    Ok(data) => data,
+                    Err(message) => {
+                        r.state.set_text(message);
+                        return;
+                    }
+                };
+                let mode = match (draft.is_some(), motion) {
+                    (true, true) => "Save updates motion detection for this camera",
+                    (true, false) => "Saved zones apply in motion mode",
+                    (false, _) => "Practice only    ·    Starts with default zones",
+                };
+                r.heading.set_text(&format!("{stamp}    ·    {mode}"));
+                let (nearest, _) = initial_frame(&frames, start, offset);
+                let session = Session::new(&r, frames, start, motion, draft.is_none());
+                r.state.hide();
+                r.body.pack_start(&session.view, true, true, 0);
+                session.view.show_all();
+                session.begin(&name, nearest, draft.unwrap_or_default());
+                r.session.replace(Some(session));
+            },
+        );
     }
 }
 

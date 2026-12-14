@@ -126,6 +126,10 @@ impl StorageCache {
     }
 }
 
+fn can_resume_saves(sample: Storage) -> bool {
+    !sample.stale && storage_limit(sample).is_none()
+}
+
 fn storage_limit(s: Storage) -> Option<String> {
     let mut reasons = Vec::new();
     if s.used_bytes >= s.budget_bytes {
@@ -360,6 +364,7 @@ impl Budget {
     }
 
     fn removed(&mut self, db: &Connection, previous: Option<Total>, batch: events::Batch) -> usize {
+        self.reserved_bytes = self.reserved_bytes.saturating_add(batch.reserved_bytes);
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
             total.local_changes = db.total_changes();
@@ -453,6 +458,9 @@ impl Closed {
                 wall + length.as_secs_f64(),
             )?))
         } else {
+            // Report at the mux close, even if drain times out before
+            // admission or the camera never receives the writer's reply.
+            eprintln!("{camera}: preserving an untimed continuous fragment without a timing receipt. Automatic indexing cannot recover this file.");
             None
         };
         Ok(Self { receipt })
@@ -610,17 +618,17 @@ fn maintain_batch(
     let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
         return Ok(false);
     };
-    if expired > 0 && budget.clips.load(Ordering::Relaxed) > 0 {
-        return Ok(true);
-    }
+    let queued = budget.clips.load(Ordering::Relaxed) > 0;
     let Some(reason) = storage_limit(sample) else {
         if storage.resume(cfg.any_motion(), || {
             fs2::available_space(glib::user_runtime_dir())
         }) {
             eprintln!("Recording space available again. Resuming capture.");
         }
-        return Ok(false);
+        return Ok(expired > 0 && queued);
     };
+    // Never yield to pending saves until both limits have been checked.
+    // The worker keeps maintenance first while the observation is unsafe.
     if expired == 0 {
         // A bounded page can end inside a long held prefix.
         // Give the desk a turn before continuing under storage pressure.
@@ -761,7 +769,13 @@ impl Publisher {
                             maintain_batch(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
                                 .map(|more| {
                                     if more {
-                                        resume_after_saves(&mut ready, &jobs, slot);
+                                        // A save may arrive after the pressure check. Only
+                                        // yield to it on a verified, in-budget observation.
+                                        if checks.snapshot().is_some_and(can_resume_saves) {
+                                            resume_after_saves(&mut ready, &jobs, slot);
+                                        } else {
+                                            ready.push_front(Job::Maintain(slot));
+                                        }
                                     }
                                 })
                         }
@@ -965,7 +979,15 @@ mod tests {
             stale: false,
         };
         assert!(storage_limit(sample).is_none());
+        assert!(can_resume_saves(sample));
+        assert!(!can_resume_saves(Storage {
+            stale: true,
+            ..sample
+        }));
         sample.available_bytes -= 1;
+        // Even a productive expiry page must not yield to queued saves
+        // when it only removed an index entry and the disk is still low.
+        assert!(!can_resume_saves(sample));
         let low = storage_limit(sample).unwrap();
         assert!(
             low.contains("free-space reserve") && low.contains(&sample.available_bytes.to_string())
@@ -976,6 +998,7 @@ mod tests {
         assert!(both.contains("Recording budget") && both.contains("free-space reserve"));
         sample.available_bytes = RESERVE;
         sample.used_bytes = 49;
+        assert!(!can_resume_saves(sample));
         let budget = storage_limit(sample).unwrap();
         assert!(budget.contains("49 bytes indexed") && budget.contains("limit 40 bytes"));
         assert!(budget.contains("KESTREL_LIMIT_GIB") && !budget.contains("free-space reserve"));
@@ -2033,6 +2056,27 @@ mod tests {
     }
 
     #[test]
+    fn disputed_files_still_reduce_the_effective_runtime_limit() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        let mut budget = Budget::default();
+        cfg.retention_hours = Some(1);
+        insert(&mut budget, &db, &cfg, &store, 1)?;
+        std::fs::write(store.media.join("motion-segment-1.mp4"), b"edited")?;
+        let cache = StorageCache::default();
+        let stop = AtomicBool::new(false);
+        maintain_batch(&db, &cfg, &store, 100, &stop, &cache, &mut budget)?;
+        assert_eq!(cache.snapshot().unwrap().budget_bytes, 94);
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
+        budget.total = None;
+        let result = maintain_batch(&db, &cfg, &store, 100, &stop, &cache, &mut budget);
+        let sample = cache.snapshot().unwrap();
+        assert_eq!(result.is_ok(), sample.available_bytes >= RESERVE);
+        assert_eq!(sample.budget_bytes, 94);
+        assert_eq!(events::prepare(&db, &cfg, &store, 100)?, 94);
+        Ok(())
+    }
+
+    #[test]
     fn partial_expiry_and_publication_failure_discard_the_previous_count() -> Result<()> {
         let (_temp, cfg, store, db) = accounting_store()?;
         let mut budget = Budget::default();
@@ -2557,6 +2601,38 @@ mod tests {
             (1., 9.)
         );
         assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"queued");
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_untimed_close_leaves_the_stage_without_a_receipt_or_index() -> Result<()> {
+        use continuous::handoff::{Deferred, Handoffs};
+        let (_temp, _cfg, store, db) = accounting_store()?;
+        let path = store.media.join("continuous-a-1-00000000.part");
+        std::fs::write(&path, b"untimed")?;
+        let closed = Closed::prepare(
+            &store,
+            "a",
+            &path,
+            Fragment {
+                timing: None,
+                opened: Instant::now(),
+            },
+            None,
+            0,
+        )?;
+        assert!(closed.receipt.is_none());
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        let mut deferred = Deferred::new(Arc::new(Handoffs::default()), Some(closed));
+        assert!(!deferred.flush(&output, "a")?);
+        assert!(deferred.flush(&output, "a")?);
+        assert!(jobs.try_recv().is_err());
+        release.send(())?;
+        output.finish()?;
+        continuous::recover(&db, &store)?;
+        assert_eq!(std::fs::read(path)?, b"untimed");
+        assert_eq!(indexed_bytes(&db)?, 50);
         Ok(())
     }
 

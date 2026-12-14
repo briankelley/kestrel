@@ -349,10 +349,7 @@ impl Sweep {
         store: &Store,
         stopped: impl Fn(usize) -> bool,
     ) -> Result<events::Batch> {
-        let mut batch = events::Batch {
-            processed: 0,
-            removed_bytes: 0,
-        };
+        let mut batch = events::Batch::default();
         if !db.table_exists(Some("main"), "kestrel_continuous_clips")? {
             return Ok(batch);
         }
@@ -430,10 +427,7 @@ impl Sweep {
                 break;
             }
         }
-        let mut batch = events::Batch {
-            processed: 0,
-            removed_bytes: 0,
-        };
+        let mut batch = events::Batch::default();
         let mut cursor = (end, id);
         for (rowid, claim) in claims {
             if stopped(batch.processed) {
