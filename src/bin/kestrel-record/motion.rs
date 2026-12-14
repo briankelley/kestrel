@@ -51,7 +51,7 @@ struct Detector {
     hits: VecDeque<Duration>,
     last_frame: Option<Instant>,
     analyzed_through: Option<Duration>,
-    last_motion: Option<u64>,
+    last_motion: Option<(u64, u64)>,
     settings: Settings,
     mask: CompiledMask,
 }
@@ -278,7 +278,7 @@ impl Detector {
         self.comparison_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if self.comparisons == 2 && self.mask.score(&self.changes).triggered {
             self.hits.push_back(time);
-            self.last_motion = Some(super::now() as u64);
+            self.last_motion = Some((super::now() as u64, glib::monotonic_time() as u64));
             if self.hits.len() > MAX_MARKS {
                 self.hits.pop_front();
             }
@@ -564,7 +564,7 @@ impl Motion {
         Ok(())
     }
 
-    pub fn last_motion(&self) -> Option<u64> {
+    pub fn last_motion(&self) -> Option<(u64, u64)> {
         self.detector.lock().ok()?.last_motion
     }
 
