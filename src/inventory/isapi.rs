@@ -118,14 +118,18 @@ fn number(root: Node<'_, '_>, key: &str) -> Result<u16> {
     value(root, key).and_then(|v| v.parse().ok()).ok_or(INVALID)
 }
 
+fn motion_enabled(text: &str) -> Option<bool> {
+    match text {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn grid(input: &str) -> Option<Motion> {
     let doc = xml(input, "MotionDetection").ok()?;
     let root = doc.root_element();
-    let enabled = match value(root, "enabled")? {
-        "true" | "1" => true,
-        "false" | "0" => false,
-        _ => return None,
-    };
+    let enabled = motion_enabled(value(root, "enabled")?)?;
     // Older ISAPI devices nest the grid in MotionDetectionLayout.
     let area = root
         .descendants()

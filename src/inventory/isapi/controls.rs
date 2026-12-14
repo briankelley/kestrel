@@ -19,7 +19,9 @@ mod tests;
 pub use fields::{Field, Limits};
 pub use grid::Grid;
 
-const BUSY: &str = "Cannot reserve this camera for editing. Close other editors and reload.";
+/// The reservation failed before any camera request. The draft is safe to retry.
+pub const BUSY: &str =
+    "Camera controls are busy. Your edits are still here. Try Apply again shortly.";
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
 const CONFIG: &str = "Camera setup changed or unavailable. Reopen Kestrel to use the latest setup.";
 const UNCONFIRMED: &str =
@@ -217,7 +219,14 @@ impl Target {
     }
 
     pub fn read(&self, section: Section) -> Result<Page> {
-        self.reported(section)?.editable()
+        let page = self.reported(section)?;
+        // Reload Video must settle the preview codec even when firmware
+        // offers no further edits. Submission always requires editable fields.
+        if section == Section::Video {
+            Ok(page)
+        } else {
+            page.editable()
+        }
     }
 
     // After a write the device may no longer offer that setting. Its
@@ -235,7 +244,8 @@ impl Target {
             &format!("{}ISAPI/{path}/capabilities", self.origin),
             &self.user,
             &self.password,
-        )?;
+        )
+        .unwrap_or_default();
         let mut page = Page::parse(section, self.id, fingerprint, source.text, capabilities)?;
         page.revision = source.revision;
         Ok(page)
@@ -247,7 +257,7 @@ impl Target {
     pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Confirmation)> {
         let body = page.edit(draft)?;
         let _reservation = self.reserve()?;
-        let latest = self.read(page.section)?;
+        let latest = self.reported(page.section)?.editable()?;
         if page.fingerprint != latest.fingerprint
             || page.id != latest.id
             || page.source != latest.source
@@ -348,18 +358,20 @@ impl Page {
         let grid = (section == Section::Motion)
             .then(|| Grid::parse(root))
             .flatten();
-        let (fields, editable_grid) = if let Some(text) = &capabilities {
-            let caps = xml(text, section.root())?;
+        // Only a valid capability document for this channel grants edits.
+        // An outage or invalid document never invalidates the settings we
+        // already verified, including the effective codec and timing pair.
+        let controls = capabilities.as_deref().and_then(|text| {
+            let caps = xml(text, section.root()).ok()?;
             let support = caps.root_element();
-            section.verify(support, id, true)?;
+            section.verify(support, id, true).ok()?;
             let fields = fields::discover(section, root, support);
             let editable_grid = grid.is_some()
                 && at(support, grid::MASK).is_some()
                 && patch_range(root, grid::MASK).is_some();
-            (fields, editable_grid)
-        } else {
-            (Vec::new(), false)
-        };
+            Some((fields, editable_grid))
+        });
+        let (fields, editable_grid) = controls.unwrap_or_default();
         Ok(Self {
             section,
             id,
