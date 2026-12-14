@@ -284,6 +284,14 @@ impl Budget {
         Ok(0)
     }
 
+    fn scanning_motion(&self) -> bool {
+        self.retention.scanning()
+            || self
+                .camera_retention
+                .values()
+                .any(events::Retention::scanning)
+    }
+
     fn removed(&mut self, db: &Connection, previous: Option<Total>, batch: events::Batch) -> usize {
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
@@ -495,7 +503,7 @@ fn maintain_and_control(
                 return Ok(None);
             }
             let mut used = budget.used(db)?;
-            if expired == 0 && used >= limit {
+            if expired == 0 && used >= limit && !budget.scanning_motion() {
                 // Confirm the full index before reporting a budget stop. Avoid
                 // rescanning between productive backlog batches.
                 budget.total = None;
@@ -517,6 +525,11 @@ fn maintain_and_control(
             return Ok(());
         };
         if expired == 0 {
+            // A bounded motion page can end inside a long held prefix.
+            // Give the desk a turn before continuing under storage pressure.
+            if budget.scanning_motion() {
+                continue;
+            }
             // A protected store must still accept release requests through
             // its only writer. Keep the control loop and mount checks alive
             // while the camera pipelines drain. Resume only on a fresh,
@@ -527,7 +540,11 @@ fn maintain_and_control(
                     [],
                     |r| r.get::<_, bool>(0),
                 )?;
-            if storage.pause().is_some() || holds || budget.continuous.unfinished(db)? {
+            if storage.pause().is_some()
+                || holds
+                || events::Interrupted::unfinished(db)?
+                || budget.continuous.unfinished(db)?
+            {
                 if !storage.paused.swap(true, Ordering::Release) {
                     eprintln!("{reason} Capture paused. Check open expiry claims, release protected footage or free space to resume.");
                 }
@@ -551,6 +568,25 @@ impl Publisher {
         let storage = Arc::new(StorageCache::default());
         let mut budget = Budget::default();
         let mut control = super::desk::Control::new(&db, &cfg);
+        // Keep the same authenticated listener through recovery and normal
+        // operation. No camera can start until recovery and accounting finish.
+        let limit = if stop.load(Ordering::Relaxed) {
+            limit
+        } else {
+            let limit = events::replay(&db, &store, limit, || {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                store.verify_catalog(&cfg, &db)?;
+                control.tick(&db, &store, &cfg);
+                Ok(true)
+            })?;
+            // Never compete with journal recovery for index build space.
+            if !stop.load(Ordering::Relaxed) {
+                super::store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
+            }
+            limit
+        };
         maintain_and_control(
             &db,
             &cfg,
@@ -1167,6 +1203,48 @@ mod tests {
     }
 
     #[test]
+    fn released_unreadable_motion_claim_waits_while_other_clips_expire() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = Budget::default();
+        for n in [5, 6] {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+        }
+        let file = store.media.join("motion-segment-5.mp4");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time IN (5,6);
+             INSERT INTO kestrel_motion_expiry
+             SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+             FROM motion_clips WHERE state=2 ORDER BY start_time;
+             INSERT INTO kestrel_protected SELECT path,1 FROM motion_clips WHERE state=2;",
+        )?;
+        events::recover(&db, &store)?;
+        db.execute_batch("DELETE FROM kestrel_protected")?;
+        let cache = StorageCache::default();
+        let stop = AtomicBool::new(false);
+        maintain(&db, &cfg, &store, 54, &stop, &cache, &mut budget)?;
+        assert!(cache.paused.load(Ordering::Acquire));
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 55);
+        assert!(file.exists());
+        assert!(!store.media.join("motion-segment-6.mp4").exists());
+        events::recover(&db, &store)?;
+        assert_eq!(
+            db.query_one("SELECT start_time FROM kestrel_motion_expiry", [], |r| r
+                .get::<_, f64>(0))?,
+            5.
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        maintain(&db, &cfg, &store, 54, &stop, &cache, &mut budget)?;
+        assert!(!file.exists());
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
+        Ok(())
+    }
+
+    #[test]
     fn paused_capture_retries_an_unreadable_continuous_expiry() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         if nix::unistd::Uid::effective().is_root() {
@@ -1201,6 +1279,142 @@ mod tests {
             cache.paused.load(Ordering::Acquire),
             sample.available_bytes < RESERVE
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_accepts_release_before_the_next_continuous_claim_page() -> Result<()> {
+        use kestrel_wall::activity::desk::{change, Action, Answer};
+
+        let (_temp, cfg, store, db) = accounting_store()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<64)
+             INSERT INTO kestrel_continuous_clips
+             SELECT 'unknown-'||i,'garage',1.,2.,1,1,x'01',1,2 FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<64)
+             INSERT INTO motion_clips SELECT 'held-'||i,'garage',1.,2.,1,1,x'01',2 FROM n;
+             INSERT INTO kestrel_bookmarks VALUES(1,'garage','Test',5,7,1);",
+        )?;
+        let staged = store.media.join("continuous-garage-1-00000001.part");
+        std::fs::write(&staged, b"video")?;
+        continuous::Stage::open(&store, "garage", &staged)?.publish(&db, &store, 5., 7.)?;
+        let file = staged.with_extension("mp4");
+        db.execute_batch(
+            "UPDATE kestrel_continuous_clips SET state=2 WHERE start_time=5;
+             INSERT INTO kestrel_protected SELECT path,2 FROM motion_clips WHERE state=2;",
+        )?;
+        events::prepare_index(&db, &cfg, &store)?;
+        assert!(events::protected(
+            &db,
+            store.root.join(file.file_name().unwrap()).to_str().unwrap()
+        )?);
+        let mut control = super::super::desk::Control::new(&db, &cfg);
+        let mut turns = 0;
+        events::replay(&db, &store, 100, || {
+            turns += 1;
+            if turns == 2 {
+                // Deliver a real authenticated request after the first page
+                // and before the last, while the recording is still pinned.
+                assert!(file.exists());
+                let client = cfg.clone();
+                let reply = thread::spawn(move || {
+                    change(
+                        &client,
+                        &Action::Protect {
+                            id: 1,
+                            protect: false,
+                        },
+                    )
+                });
+                let until = Instant::now() + Duration::from_secs(3);
+                while !reply.is_finished() {
+                    assert!(Instant::now() < until);
+                    control.tick(&db, &store, &cfg);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(reply.join().unwrap()?, Answer::Saved);
+            }
+            Ok(true)
+        })?;
+        assert!(turns >= 6);
+        assert!(!file.exists());
+        assert_eq!(
+            db.query_one(
+                "SELECT count(*) FROM kestrel_continuous_clips WHERE state=2",
+                [],
+                |r| r.get::<_, usize>(0)
+            )?,
+            64
+        );
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_clips WHERE state=2", [], |r| r
+                .get::<_, usize>(0))?,
+            64
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tied_motion_prefixes_yield_even_when_every_row_is_pinned_or_invalid() -> Result<()> {
+        for per_camera in [false, true] {
+            let (_temp, mut cfg, store, mut db) = accounting_store()?;
+            cfg.retention_hours = Some(1);
+            if per_camera {
+                cfg.recording.insert("gate".into(), cfg.recording_default());
+            }
+            events::prepare(&db, &cfg, &store, 100)?;
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+                 INSERT INTO motion_clips
+                 SELECT printf('%s/motion-skip-%d.mp4',?1,i),'gate',5,6,1,1,x'01',1 FROM n",
+                [store.root.to_str().unwrap()],
+            )?;
+            db.execute_batch(
+                "INSERT INTO kestrel_protected SELECT path,1 FROM motion_clips WHERE rowid%2=0;",
+            )?;
+            let mut budget = Budget::default();
+            insert(&mut budget, &db, &cfg, &store, 5)?;
+            let file = store.media.join("motion-segment-5.mp4");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )?;
+            for _ in 0..2 {
+                budget.expire_cameras(&db, &store, &cfg, 7200.)?;
+            }
+            db.progress_handler(0, None::<fn() -> bool>)?;
+            assert!(
+                calls.load(Ordering::Relaxed) < 10000,
+                "visited {} VM instructions",
+                calls.load(Ordering::Relaxed)
+            );
+            assert!(file.exists());
+            let storage = StorageCache::default();
+            let stop = AtomicBool::new(false);
+            for _ in 0..65 {
+                maintain(&db, &cfg, &store, 54, &stop, &storage, &mut budget)?;
+                if !file.exists() {
+                    break;
+                }
+                assert!(storage.paused.load(Ordering::Acquire));
+            }
+            assert!(!file.exists());
+            assert_eq!(budget.used(&db)?, 50);
+            assert_eq!(
+                db.query_one(
+                    "SELECT count(*) FROM motion_clips WHERE camera='gate'",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                2048
+            );
+        }
         Ok(())
     }
 
