@@ -5,17 +5,17 @@ use anyhow::Result;
 use std::{
     cell::{OnceCell, RefCell},
     fs::File,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 pub(super) struct Index {
     pub events: Vec<Event>,
     pub overview: Overview,
     identity: ArchiveIdentity,
-    // Reuse the exact directory and database pinned by the scan. Only the
-    // reader thread locks this, including when the UI is changing archives.
-    archive: Arc<Mutex<Archive>>,
+    // Retain the original directory and catalog while private readers
+    // reopen and verify their identities, preventing inode reuse.
+    _pin: Archive,
 }
 
 impl Index {
@@ -24,7 +24,7 @@ impl Index {
             events: std::mem::take(&mut archive.events),
             overview: std::mem::take(&mut archive.overview),
             identity: archive.identity(),
-            archive: Arc::new(Mutex::new(archive)),
+            _pin: archive,
         }
     }
 
@@ -33,41 +33,13 @@ impl Index {
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
-
 #[derive(Default)]
 pub(super) struct Reader {
-    jobs: RefCell<Option<mpsc::Sender<Job>>>,
     pending: RefCell<Option<glib::JoinHandle<()>>>,
     private_slots: OnceCell<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Reader {
-    fn spawn() -> std::io::Result<mpsc::Sender<Job>> {
-        let (jobs, mut work) = mpsc::channel::<Job>(1);
-        std::thread::Builder::new()
-            .name("playback-reader".into())
-            .spawn(move || {
-                while let Some(job) = work.blocking_recv() {
-                    job();
-                }
-            })?;
-        Ok(jobs)
-    }
-
-    // Thread creation can fail transiently. Keep only a live worker so a
-    // later selection can recover without closing the viewer.
-    fn sender(
-        &self,
-        start: impl FnOnce() -> std::io::Result<mpsc::Sender<Job>>,
-    ) -> Option<mpsc::Sender<Job>> {
-        let mut jobs = self.jobs.borrow_mut();
-        if jobs.as_ref().is_none_or(mpsc::Sender::is_closed) {
-            *jobs = start().ok();
-        }
-        jobs.clone()
-    }
-
     pub fn cancel(&self) {
         if let Some(task) = self.pending.take() {
             task.abort();
@@ -80,32 +52,8 @@ impl Reader {
         self.pending.replace(Some(wait));
     }
 
-    /// Only the latest selection or seek may update playback. Closing its
-    /// reply also lets the worker skip obsolete jobs queued behind slow I/O.
-    #[cfg(test)]
-    pub fn request<T: Send + 'static>(
-        &self,
-        index: &Index,
-        read: impl FnOnce(&Archive) -> Result<T> + Send + 'static,
-        done: impl FnOnce(Option<T>) + 'static,
-    ) {
-        self.request_active(index, move |db, _| read(db), done);
-    }
-
-    /// A multi-camera lookup may still be holding the pinned archive when
-    /// the user returns to the result list. Stop between rows and cameras.
-    pub fn request_active<T: Send + 'static>(
-        &self,
-        index: &Index,
-        read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
-        done: impl FnOnce(Option<T>) + 'static,
-    ) {
-        self.request_then(index, None, read, |value, _| Ok(value), done);
-    }
-
-    /// Timed operations can block in a checksum read or in decoder
-    /// teardown. Never put either on the shared queue or hold its mutex.
-    /// Keep the slot until teardown actually finishes, even after timeout.
+    /// Each reader has two slots. A dismissed operation can still be
+    /// blocked on disk or in decoder teardown, leaving one slot for retry.
     pub fn request_private<T: Send + 'static>(
         &self,
         index: &Index,
@@ -146,7 +94,6 @@ impl Reader {
                 std::thread::Builder::new()
                     .name("private-archive".into())
                     .spawn(move || {
-                        let _slot = slot;
                         let active = || !reply.is_closed();
                         if !active() {
                             return;
@@ -161,6 +108,8 @@ impl Reader {
                             move || pending.strong_count() == 0,
                             |db| read(db, &active),
                         );
+                        drop(db);
+                        drop(slot);
                         if active() {
                             let _ = reply.send(value.ok());
                         }
@@ -178,58 +127,6 @@ impl Reader {
                 Ok(None) if started.elapsed() >= timeout => Err(glib::FutureWithTimeoutError),
                 other => other,
             });
-        });
-        self.pending.replace(Some(task));
-    }
-
-    /// Verify against the pinned index, then release it before CPU work.
-    pub fn request_then<T: Send + 'static, U: Send + 'static>(
-        &self,
-        index: &Index,
-        timeout: Option<std::time::Duration>,
-        read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
-        process: impl FnOnce(T, &dyn Fn() -> bool) -> Result<U> + Send + 'static,
-        done: impl FnOnce(Option<U>) + 'static,
-    ) {
-        self.cancel();
-        let archive = index.archive.clone();
-        let (reply, result) = oneshot::channel();
-        // SQLite needs a 'static progress callback. Its weak reference
-        // expires as soon as the waiting task times out or is dismissed.
-        let interest = Arc::new(());
-        let pending = Arc::downgrade(&interest);
-        let job = Box::new(move || {
-            let active = || !reply.is_closed();
-            if !active() {
-                return;
-            }
-            let value = {
-                let Ok(mut db) = archive.lock() else {
-                    return;
-                };
-                if !active() {
-                    return;
-                }
-                db.desktop_read(move || pending.strong_count() == 0, |db| read(db, &active))
-                    .ok()
-            };
-            if active() {
-                let result = value.and_then(|value| process(value, &active).ok());
-                let _ = reply.send(result);
-            }
-        });
-        let jobs = self.sender(Self::spawn);
-        let task = glib::MainContext::ref_thread_default().spawn_local(async move {
-            let wait = async move {
-                let _interest = interest;
-                jobs?.send(job).await.ok()?;
-                result.await.ok().flatten()
-            };
-            let value = match timeout {
-                Some(limit) => glib::future_with_timeout(limit, wait).await.ok().flatten(),
-                None => wait.await,
-            };
-            done(value);
         });
         self.pending.replace(Some(task));
     }
@@ -491,9 +388,11 @@ mod tests {
                 let _ = timeout.send(());
             }));
             let (send, refresh) = oneshot::channel();
-            reader.request(
+            reader.request_private(
                 &index,
-                |_| Ok(42),
+                &cfg,
+                Duration::from_secs(2),
+                |_, _| Ok(42),
                 move |result| {
                     let _ = send.send(result);
                 },
@@ -554,7 +453,7 @@ mod tests {
             );
             ctx.iteration(false);
             running.recv_timeout(Duration::from_secs(2))?;
-            assert!(index.archive.try_lock().is_ok());
+            assert!(index.identity.reopen_desktop(&cfg).is_ok());
             assert_eq!(ctx.block_on(rx)?, Err(glib::FutureWithTimeoutError));
             let (tx, rx) = oneshot::channel();
             reader.request_private(
@@ -576,24 +475,35 @@ mod tests {
     }
 
     #[test]
-    fn reader_retries_after_startup_failure_or_worker_exit() {
-        let reader = Reader::default();
-        assert!(reader
-            .sender(|| Err(std::io::ErrorKind::WouldBlock.into()))
-            .is_none());
-        let (sender, receiver) = mpsc::channel(1);
-        let original = reader.sender(|| Ok(sender)).unwrap();
-        let reused = reader.sender(|| panic!("Worker already running")).unwrap();
-        assert!(reused.same_channel(&original));
-        drop(receiver);
-        let recovered = reader.sender(Reader::spawn).unwrap();
-        assert!(!recovered.is_closed() && !recovered.same_channel(&original));
+    fn a_finished_request_releases_its_slot_before_notification() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let index = Index::new(Archive::open(&cfg)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            reader.private_slots.set(gate.clone()).unwrap();
+            let (send, result) = oneshot::channel();
+            reader.request_private(
+                &index,
+                &cfg,
+                Duration::from_secs(2),
+                |_, _| Ok(42),
+                move |value| {
+                    let _ = send.send((value, gate.available_permits()));
+                },
+            );
+            assert_eq!(ctx.block_on(result)?, (Some(42), 1));
+            Ok(())
+        })?
     }
 
     #[test]
     fn a_stalled_decoder_releases_the_index_and_cannot_delay_the_timeout() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let index = Index::new(Archive::open(&fixture(temp.path())?)?);
+        let cfg = fixture(temp.path())?;
+        let index = Index::new(Archive::open(&cfg)?);
         let ctx = glib::MainContext::new();
         ctx.with_thread_default(|| -> Result<()> {
             let reader = Reader::default();
@@ -601,15 +511,15 @@ mod tests {
             let (release, wait) = sync_channel(1);
             let (finished, observed) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
-            reader.request_then(
+            reader.request_private(
                 &index,
-                Some(Duration::from_millis(100)),
-                |_, _| Ok(1),
-                move |value, active| {
+                &cfg,
+                Duration::from_millis(100),
+                move |_, active| {
                     started.send(())?;
                     wait.recv_timeout(Duration::from_secs(3))?;
                     finished.send(active())?;
-                    Ok(value)
+                    Ok(1)
                 },
                 move |result| {
                     let _ = tx.send(result);
@@ -617,7 +527,7 @@ mod tests {
             );
             ctx.iteration(false);
             running.recv_timeout(Duration::from_secs(2))?;
-            assert!(index.archive.try_lock().is_ok());
+            assert!(index.identity.reopen_desktop(&cfg).is_ok());
             assert_eq!(ctx.block_on(rx)?, None);
             release.send(())?;
             assert!(!observed.recv_timeout(Duration::from_secs(2))?);
@@ -628,7 +538,8 @@ mod tests {
     #[test]
     fn blocked_reader_only_delivers_the_latest_request() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let index = Index::new(Archive::open(&fixture(temp.path())?)?);
+        let cfg = fixture(temp.path())?;
+        let index = Index::new(Archive::open(&cfg)?);
         let context = glib::MainContext::new();
         context.with_thread_default(|| -> Result<()> {
             let reader = Reader::default();
@@ -641,8 +552,10 @@ mod tests {
                 let replies = replies.clone();
                 move |result| replies.borrow_mut().push(result)
             };
-            reader.request_active(
+            reader.request_private(
                 &index,
+                &cfg,
+                Duration::from_secs(2),
                 move |_, active| {
                     let before = active();
                     started.send(())?;
@@ -656,15 +569,17 @@ mod tests {
             running.recv_timeout(Duration::from_secs(2))?;
             for i in 2..=4 {
                 let ran = ran.clone();
-                reader.request(
+                reader.request_private(
                     &index,
-                    move |_| {
+                    &cfg,
+                    Duration::from_secs(2),
+                    move |_, _| {
                         ran.send(i)?;
                         Ok(i)
                     },
                     record(),
                 );
-                context.iteration(false);
+                // Supersede queued requests before the next GTK dispatch.
                 if i == 3 {
                     reader.cancel();
                 }
@@ -680,7 +595,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(replies.take(), [Some(4)]);
-            assert_eq!(observed.try_recv()?, (true, false));
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(2))?,
+                (true, false)
+            );
             assert_eq!(jobs.try_iter().collect::<Vec<_>>(), [4]);
             Ok(())
         })?

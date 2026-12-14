@@ -297,6 +297,8 @@ pub struct Review {
     deferred_decoder: Cell<bool>,
     retry: RefCell<Option<(Filters, bool)>>,
     scan_gate: Arc<tokio::sync::Semaphore>,
+    import_gate: Arc<tokio::sync::Semaphore>,
+    native_unavailable: Cell<bool>,
     preview_gate: Arc<tokio::sync::Semaphore>,
     grid_filters: RefCell<Option<Filters>>,
     context: Cell<Option<usize>>,
@@ -528,6 +530,8 @@ impl Review {
             deferred_decoder: Cell::new(false),
             retry: RefCell::default(),
             scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            import_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            native_unavailable: Cell::new(false),
             preview_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             grid_filters: RefCell::new(None),
             context: Cell::new(None),
@@ -780,7 +784,11 @@ impl Review {
         }
         self.hours.set_active(Some(filters.hour.unwrap_or(0)));
         self.updating.set(false);
-        let gate = self.scan_gate.clone();
+        let gate = if filters.native == Some(false) {
+            self.import_gate.clone()
+        } else {
+            self.scan_gate.clone()
+        };
         let weak = self.weak.clone();
         let cfg = self.cfg.clone();
         let footage = self.footage;
@@ -863,10 +871,15 @@ impl Review {
         };
         self.updating.set(true);
         self.source.remove_all();
+        // An explicit import skips the native disk. Keep its last status.
+        if filters.native != Some(false) || !scan.imported {
+            self.native_unavailable
+                .set(scan.native_unavailable || (scan.use_native && archive.is_none()));
+        }
         if scan.native || scan.use_native {
             self.source.append(
                 Some("native"),
-                if scan.native_unavailable || (scan.use_native && archive.is_none()) {
+                if self.native_unavailable.get() {
                     "Kestrel unavailable"
                 } else if self.footage {
                     "Kestrel"
