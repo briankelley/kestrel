@@ -61,6 +61,14 @@ impl Archive {
             .optional()?)
     }
     pub fn bookmarks(&self, cameras: &[Camera]) -> Result<Vec<Bookmark>> {
+        Ok(self.bookmark_snapshot(cameras)?.1)
+    }
+
+    /// Creation needs the same catalog binding even when the list is empty.
+    pub fn bookmark_snapshot(
+        &self,
+        cameras: &[Camera],
+    ) -> Result<(Option<[u8; 16]>, Vec<Bookmark>)> {
         ensure!(
             self.identity.native && self.stream.is_none(),
             "Native desktop required"
@@ -104,7 +112,7 @@ impl Archive {
                 camera_id: name.to_owned(),
             });
         }
-        Ok(list)
+        Ok((generation, list))
     }
 
     /// Resolve the saved interval at playback time. Retention can remove a

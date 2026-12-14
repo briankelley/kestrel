@@ -198,8 +198,11 @@ fn edit(
 ) -> Result<Answer> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     // The dialog can outlive the recorder. Compare the original selection
-    // inside the same writer transaction that releases the pins.
-    if let Action::Protect { generation, .. } | Action::Remove { generation, .. } = &action {
+    // inside the same writer transaction that creates or releases the pins.
+    if let Action::Bookmark { generation, .. }
+    | Action::Protect { generation, .. }
+    | Action::Remove { generation, .. } = &action
+    {
         if *generation != notebook_generation(&tx)? {
             return Ok(Answer::Changed);
         }
@@ -211,6 +214,7 @@ fn edit(
             end,
             title,
             protect,
+            ..
         } => {
             let Some(cam) = cfg.camera.get(camera) else {
                 return Ok(Answer::Invalid);
@@ -393,8 +397,9 @@ mod tests {
         tables(&db)?;
         Ok((temp, store, db, cfg))
     }
-    fn pin() -> Action {
+    fn pin(db: &Connection) -> Action {
         Action::Bookmark {
+            generation: notebook_generation(db).unwrap(),
             camera: 0,
             start: 7.,
             end: 20.,
@@ -406,8 +411,12 @@ mod tests {
     fn confirmations_cannot_cross_a_catalog_replacement() -> Result<()> {
         use kestrel_wall::{activity::desk::change, model::Archive};
         let (_temp, store, db, cfg) = fixture()?;
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
-        let mut plain = pin();
+        let create = pin(&db);
+        let (generation, empty) = Archive::motion_reader(&cfg)?.bookmark_snapshot(&cfg.camera)?;
+        assert!(empty.is_empty());
+        assert_eq!(generation, Some(notebook_generation(&db)?));
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let mut plain = pin(&db);
         if let Action::Bookmark { protect, .. } = &mut plain {
             *protect = false;
         }
@@ -448,6 +457,7 @@ mod tests {
             }
             request.join().unwrap()
         };
+        assert_eq!(send(create)?, Answer::Changed);
         assert_eq!(send(release)?, Answer::Changed);
         assert_eq!(send(protect)?, Answer::Changed);
         assert_eq!(send(remove)?, Answer::Changed);
@@ -482,7 +492,7 @@ mod tests {
     fn ranges_are_half_open_and_each_bookmark_holds_its_own_files() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
         for _ in 0..2 {
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
         }
         let count = || {
             db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| {
@@ -547,7 +557,7 @@ mod tests {
             db.execute_batch(&format!(
                 "CREATE TEMP TRIGGER disrupt AFTER INSERT ON kestrel_protected BEGIN {effect}; END"
             ))?;
-            assert!(edit(&db, &cfg, &store, pin(), false).is_err());
+            assert!(edit(&db, &cfg, &store, pin(&db), false).is_err());
             assert_eq!(
                 db.query_row("SELECT COUNT(*) FROM kestrel_bookmarks", [], |r| r
                     .get::<_, usize>(0))?,
@@ -561,7 +571,7 @@ mod tests {
     fn recreated_bookmark_is_not_a_successful_removal() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
         let apply = |command| edit(&db, &cfg, &store, command, false);
-        assert_eq!(apply(pin())?, Answer::Saved);
+        assert_eq!(apply(pin(&db))?, Answer::Saved);
         assert_eq!(
             apply(Action::Protect {
                 id: 1,
@@ -736,8 +746,8 @@ mod tests {
                     },
                 )
             };
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
             if enable {
                 assert_eq!(toggle(false)?, Answer::Saved);
             }
@@ -768,7 +778,7 @@ mod tests {
                 false,
             )
         };
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
         db.execute("DELETE FROM kestrel_protected WHERE path='a1'", [])?;
         assert_eq!(toggle(true)?, Answer::Saved);
         assert_eq!(
@@ -810,12 +820,12 @@ mod tests {
         let file = path.with_extension("mp4");
         let time = file.metadata()?.modified()?;
         db.execute("UPDATE kestrel_continuous_clips SET state=2", [])?;
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Missing);
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Missing);
         db.execute("UPDATE kestrel_continuous_clips SET state=3", [])?;
         for (bytes, answer) in [(b"swap", Answer::Missing), (b"clip", Answer::Saved)] {
             std::fs::write(&file, bytes)?;
             std::fs::File::open(&file)?.set_modified(time)?;
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, answer);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, answer);
         }
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
@@ -828,7 +838,7 @@ mod tests {
     fn no_partial_hold_of_retiring_clips() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
         db.execute("INSERT INTO motion_clips VALUES('a1',2)", [])?;
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Missing);
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Missing);
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM kestrel_bookmarks", [], |r| r
                 .get::<_, i32>(0))?,

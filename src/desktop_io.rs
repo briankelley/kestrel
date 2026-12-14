@@ -50,6 +50,7 @@ pub enum Setting {
     Camera(String, kestrel_wall::inventory::isapi::controls::Section),
     Recording,
     Detection(u32),
+    Bookmarks,
     Login,
     Zones(std::path::PathBuf),
 }
