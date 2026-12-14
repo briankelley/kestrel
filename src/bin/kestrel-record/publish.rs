@@ -407,6 +407,7 @@ enum Job {
 }
 
 pub(super) struct Publisher {
+    classifiers: super::objects::Shutdown,
     pending: SyncSender<Job>,
     clips: Arc<AtomicUsize>,
     maintenance: Arc<AtomicUsize>,
@@ -587,6 +588,7 @@ impl Publisher {
             }
             limit
         };
+        let classifiers = control.objects.shutdown.clone();
         maintain_and_control(
             &db,
             &cfg,
@@ -671,6 +673,7 @@ impl Publisher {
                 }
             })?;
         Ok(Self {
+            classifiers,
             pending,
             storage,
             failures,
@@ -713,8 +716,17 @@ impl Publisher {
 
     fn finish(self, deadline: Instant) -> Result<()> {
         drop(self.pending);
-        while !self.worker.is_finished() {
+        loop {
+            let reaped = self.classifiers.cancel_and_reap();
+            if self.worker.is_finished() && reaped {
+                break;
+            }
             if Instant::now() >= deadline {
+                if self.worker.is_finished() && !reaped {
+                    return self
+                        .failures
+                        .result(Err(anyhow::anyhow!("Classifier shutdown timed out")));
+                }
                 let count = self.clips.load(Ordering::Relaxed);
                 return self.failures.result(Err(anyhow::anyhow!(
                     "Recording writer timed out ({count} pending). Check the store for incomplete clips."
@@ -1769,6 +1781,7 @@ mod tests {
             let _ = hold.recv();
         });
         let p = Publisher {
+            classifiers: Default::default(),
             pending,
             worker,
             failures: Arc::default(),
@@ -1777,6 +1790,29 @@ mod tests {
             maintenance: Arc::default(),
         };
         (p, jobs, release)
+    }
+
+    #[test]
+    fn finish_cancels_and_reaps_a_classifier_blocked_in_inference() -> Result<()> {
+        let (publisher, _jobs, release) = held_queue(1);
+        let (pid, reader) = publisher.classifiers.stalled_worker()?;
+        let child = std::path::PathBuf::from(format!("/proc/{pid}"));
+        release.send(())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !publisher.worker.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Finishing the writer alone never interrupted inference.
+        assert!(child.exists() && !reader.is_finished());
+        publisher.finish(deadline)?;
+        assert!(
+            !child.exists(),
+            "Classifier child still running or unreaped"
+        );
+        assert!(reader.join().unwrap().is_err());
+        assert!(Instant::now() < deadline);
+        Ok(())
     }
 
     fn segment() -> Segment {
