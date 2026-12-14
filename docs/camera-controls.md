@@ -34,9 +34,17 @@ Kestrel checks the serial number just before sending the page and includes an HT
 
 Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. Kestrel can verify a value even if the camera no longer offers it for editing. For example, a camera may report H265 after you select H.265.
 
-**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. If the reply is stale, missing, truncated or unreadable, Kestrel tries to read the same camera again. A refreshed page shows what the camera now reports, and the save stays unconfirmed. Check those settings and any recording warning before trying again. If the page is unavailable, choose **Reload**. Kestrel does not roll back camera changes.
+**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. If the reply is stale, missing, truncated or unreadable, or the camera returns an ambiguous HTTP error, Kestrel tries to read the same camera again. A refreshed page shows what the camera now reports, and the save stays unconfirmed. Check those settings and any recording warning before trying again. If the page is unavailable, choose **Reload**. Kestrel does not roll back camera changes.
+
+If the camera accepts a change but reports different values, Kestrel shows the settings it read back and flags the mismatch. Check the actual codec, keyframe interval and motion grid before applying more changes.
 
 **Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
+
+### Closing while a save is pending
+
+**Close** or **Esc** returns to the wall while the save continues. Use **Ctrl+Q** to quit Kestrel. If the save is still pending after five seconds, **Exit viewer** cancels a change that is still being checked. If sending has already started, Kestrel closes the window and allows up to 20 seconds in the background for the request and readback to finish.
+
+A camera can still process an earlier request after a timeout or forced exit. A quick reload can show the old settings before the change takes effect. Keep the device at the same address, wait for it to finish processing and verify its settings before editing again.
 
 ## Changing video settings
 
