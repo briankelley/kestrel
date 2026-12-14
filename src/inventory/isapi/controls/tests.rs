@@ -385,6 +385,8 @@ enum Behavior {
     Accept,
     ReplaceLate,
     Conditional,
+    ConditionalReplaced,
+    ReplayVideo,
     Ignore,
     Replace,
     Edited,
@@ -603,7 +605,10 @@ fn fixture<T>(
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     target.origin = format!("http://{}/", listener.local_addr().unwrap());
     let (section, endpoint, original, caps, from, to) = match behavior {
-        Behavior::Video(..) | Behavior::ReloadVideo(..) | Behavior::LostVideoReply(_) => (
+        Behavior::Video(..)
+        | Behavior::ReloadVideo(..)
+        | Behavior::LostVideoReply(_)
+        | Behavior::ReplayVideo => (
             Section::Video,
             "Streaming/channels/101",
             VIDEO,
@@ -633,14 +638,54 @@ fn fixture<T>(
     let guard = matches!(behavior, Behavior::BeforeWrite(_)).then(|| listener.try_clone().unwrap());
     let (send, done) = mpsc::channel();
     thread::spawn(move || {
+        let replay = std::cell::Cell::<Option<(String, String)>>::default();
         let exchange = |request: &str, reply: &str| {
             let challenge="HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"fixture\", nonce=\"nonce\", algorithm=SHA-256, qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-            assert!(respond(&listener, request, challenge).is_empty());
+            if matches!(behavior, Behavior::ReplayVideo) && request.starts_with("PUT ") {
+                let mut socket = BufReader::new(listener.accept().unwrap().0);
+                assert!(receive(&mut socket, request).1.is_empty());
+                socket
+                    .get_mut()
+                    .write_all(
+                        challenge
+                            .replace("Connection: close", "Connection: keep-alive")
+                            .as_bytes(),
+                    )
+                    .unwrap();
+                let (headers, body) = receive(&mut socket, request);
+                assert!(headers.contains("Authorization: Digest "));
+                assert!(headers.contains("If-Match: \"rev1\"\r\n"));
+                // Commit the settings, then drop the connection before replying.
+                replay.set(Some((request.to_owned(), body.clone())));
+                return body;
+            }
+            if let Some((put, committed)) = replay.take() {
+                let mut socket = BufReader::new(listener.accept().unwrap().0);
+                let (headers, body) = receive(&mut socket, "");
+                if headers.starts_with(&put) {
+                    assert!(headers.contains("If-Match: \"rev1\"\r\n"));
+                    assert!(headers.contains("Authorization: Digest "));
+                    assert_eq!(body, committed);
+                    socket.get_mut().write_all(b"HTTP/1.1 412 Precondition Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    drop(socket);
+                    eprintln!("Rejected a replayed PUT after committing the first body");
+                    assert!(respond(&listener, request, challenge).is_empty());
+                } else {
+                    // Curl versions without replay proceed straight to readback.
+                    assert!(headers.starts_with(request) && body.is_empty());
+                    socket.get_mut().write_all(challenge.as_bytes()).unwrap();
+                }
+            } else {
+                assert!(respond(&listener, request, challenge).is_empty());
+            }
             if matches!(behavior, Behavior::LostVideoReply(_)) && request.starts_with("PUT ") {
                 // Read the whole PUT, then close without an HTTP reply.
                 return respond(&listener, request, "");
             }
-            let conditional = matches!(behavior, Behavior::Conditional);
+            let conditional = matches!(
+                behavior,
+                Behavior::Conditional | Behavior::ConditionalReplaced | Behavior::ReplayVideo
+            );
             let status = if conditional && request.starts_with("PUT ") {
                 "412 Precondition Failed"
             } else {
@@ -721,8 +766,13 @@ fn fixture<T>(
                     format!("<ResponseStatus><statusCode>{code}</statusCode></ResponseStatus>");
                 let received = exchange(&format!("PUT /ISAPI/{endpoint} "), &reply);
                 assert_eq!(received, updated);
-                if code == 1 && !matches!(behavior, Behavior::Conditional) {
+                if code == 1 {
                     match behavior {
+                        Behavior::ReplayVideo => {
+                            let reported = updated.replace(">30<", ">5000<");
+                            read("a", &reported, Offer::Unavailable);
+                        }
+                        Behavior::ConditionalReplaced => read("b", &updated, Offer::Normal),
                         Behavior::ReadOnly(offer) => read("a", &updated, offer),
                         Behavior::WrongDevice => read("b", &updated, Offer::Unavailable),
                         Behavior::WrongPage => {
@@ -733,7 +783,8 @@ fn fixture<T>(
                         Behavior::LostVideoReply(offer) => {
                             let reported =
                                 updated.replace("H.265", "H265").replace(">30<", ">5000<");
-                            read("a", &reported, offer);
+                            read("a", &reported, offer); // Immediate readback.
+                            read("a", &reported, offer); // Manual reload.
                         }
                         Behavior::Video(interval, offer) => {
                             let reported = updated
@@ -775,17 +826,30 @@ fn digest_put_requires_unchanged_origin_and_verified_readback() {
     let (page, result) = simulate(Behavior::Accept).unwrap();
     assert_eq!(page.draft().values, ["45"]);
     assert!(result.verified());
-    for failure in [
-        Behavior::Replace,
-        Behavior::Edited,
-        Behavior::ReplaceLate,
-        Behavior::Conditional,
-    ] {
+    for failure in [Behavior::Replace, Behavior::Edited, Behavior::ReplaceLate] {
         assert_eq!(simulate(failure).err(), Some(CHANGED));
     }
-    for failure in [Behavior::Ignore, Behavior::Reject] {
+    for failure in [
+        Behavior::Ignore,
+        Behavior::Reject,
+        Behavior::ConditionalReplaced,
+    ] {
         assert_eq!(simulate(failure).err(), Some(UNCONFIRMED));
     }
+}
+
+#[test]
+fn a_stale_put_reads_the_same_camera_without_claiming_success() {
+    let (page, status) = simulate(Behavior::Conditional).unwrap();
+    assert_eq!(page.draft().values, ["30"]);
+    assert_eq!(status.status, Readback::Unconfirmed);
+    assert!(!status.verified());
+
+    let (page, status) = simulate(Behavior::ReplayVideo).unwrap();
+    assert_eq!(page.codec(), Some("h265"));
+    assert_eq!(status.status, Readback::Unconfirmed);
+    assert!(!status.verified());
+    assert!(status.timing_warning.unwrap().contains("unsafe timing"));
 }
 
 #[test]
@@ -881,13 +945,17 @@ fn unavailable_grid_edits_still_show_the_exact_reported_cells() {
 }
 
 #[test]
-fn video_reload_warns_about_unsafe_timing_after_the_put_reply_is_lost() {
+fn video_readback_warns_about_unsafe_timing_after_the_put_reply_is_lost() {
     for offer in [Offer::Normal, Offer::Unavailable, Offer::RepairGop] {
         let page = fixture(Behavior::LostVideoReply(offer), |target, section, to| {
             let page = target.read(section)?;
             let mut draft = page.draft();
             draft.values[0] = to.into();
-            assert_eq!(target.apply(&page, &draft).err(), Some(UNCONFIRMED));
+            let (reported, status) = target.apply(&page, &draft)?;
+            assert_eq!(status.status, Readback::Unconfirmed);
+            assert!(!status.verified());
+            assert!(status.timing_warning.unwrap().contains("unsafe timing"));
+            assert_eq!(reported.codec(), Some("h265"));
             target.read(section)
         })
         .unwrap();

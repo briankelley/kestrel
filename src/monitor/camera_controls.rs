@@ -721,6 +721,8 @@ impl Panel {
                             .is_ok_and(Target::legacy_http);
                         let codec = codec && panel.encoding.get() == Encoding::Restart;
                         let text = match (readback.status, codec) {
+                            (Readback::Unconfirmed, true) => "The camera may have changed. Check the refreshed encoding and Camera setup before restarting the viewer and recorder.",
+                            (Readback::Unconfirmed, false) => "The save is unconfirmed. The camera may have changed. Check these refreshed settings before trying again.",
                             (Readback::Mismatch, _) => "The requested values did not match. Check the reported settings.",
                             (Readback::Verified | Readback::Adjusted, true) if legacy => "HTTP reported the new encoding. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Verified, false) if legacy => "HTTP readback matches. Camera identity is unverified.",
