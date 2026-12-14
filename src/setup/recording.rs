@@ -180,14 +180,23 @@ fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
         "No filesystem UUID"
     };
     let free = plan.available as f64 / (1_u64 << 30) as f64;
+    let low = plan.available < kestrel_wall::RECORDING_RESERVE_BYTES;
     page.add(&text(
         &format!("{free:.1} GiB free  ·  10 GiB minimum  ·  {disk}"),
-        if plan.guarded() {
+        if low {
+            "zone-warning"
+        } else if plan.guarded() {
             "healthy"
         } else {
             "zone-copy"
         },
     ));
+    if low {
+        page.add(&text(
+            "You can keep recordings longer. Free space must recover before recording can resume.",
+            "zone-warning",
+        ));
+    }
     if plan.changed_folder {
         page.add(&text("Previous footage stays in its original folder. Check web access before using a different archive.", "zone-copy"));
     }

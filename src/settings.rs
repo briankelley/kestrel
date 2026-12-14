@@ -92,6 +92,7 @@ fn startup(section: &gtk::Box, profile: Profile, saving: Rc<Cell<bool>>) {
                         if confirmed {
                             if let Some(check) = control.upgrade() {
                                 check.set_sensitive(true);
+                                status.style_context().remove_class("zone-warning");
                                 status.set_text(if enabled {
                                     "The wall will open after your next desktop sign-in."
                                 } else {
@@ -104,6 +105,7 @@ fn startup(section: &gtk::Box, profile: Profile, saving: Rc<Cell<bool>>) {
                             return Outcome::WarningUnseen;
                         };
                         check.set_active(actual);
+                        check.set_sensitive(true);
                         class(&status, "zone-warning");
                         status.set_text("Couldn’t confirm the change. Check Startup Applications.");
                         Outcome::WarningShown
