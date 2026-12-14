@@ -131,13 +131,19 @@ impl Alerts {
         if history.generation != before {
             let hit = history.entries[0];
             let weak = Rc::downgrade(self);
-            self.desktop.motion(camera, hit.last, selected, move || {
-                if let Some(alerts) = weak.upgrade() {
-                    if let Some(open) = alerts.open.get() {
-                        open(camera, hit.last as i64);
+            self.desktop.motion(
+                camera,
+                hit.last,
+                timing.0.filter(|&t| t != 0),
+                selected,
+                move || {
+                    if let Some(alerts) = weak.upgrade() {
+                        if let Some(open) = alerts.open.get() {
+                            open(camera, hit.last as i64);
+                        }
                     }
-                }
-            });
+                },
+            );
         }
         lit
     }
