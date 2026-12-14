@@ -206,13 +206,17 @@ If an archive moves, the recorder leaves motion entries that still reference the
 
 Automatic deletion is opt-in. To expire eligible motion clips after three days, set `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
 
-New recordings carry a SHA-256 checksum in the recorder journal. Kestrel checks the file contents before recovery or automatic deletion, even when the filename, size and modification time all match. If a checksum is missing or differs, Kestrel holds the file for inspection. Older indexed motion clips without checksums remain playable and count toward the storage limit. Automatic retention cannot free that space. Check the recorder log for held entries and verify available storage before upgrading. Interrupted writes from an earlier version should finish on that version before upgrading.
+Turning off automatic deletion stops new claims. Kestrel finishes an interrupted motion deletion only when the recording still matches the clip version and cutoff saved in `kestrel_motion_expiry`. It holds corrected entries, malformed rows and older deletion requests without that evidence for inspection. Indexed clips still count toward the budget.
 
-For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
+New recordings carry a SHA-256 checksum in the recorder journal. For interrupted motion writes, Kestrel also checks the original recording times, camera and stream binding before publishing the clip. Kestrel checks the file contents before recovery or automatic deletion, even when the filename, size and modification time all match. If a checksum is missing or differs, Kestrel holds the file for inspection. Older indexed motion clips without checksums remain playable and count toward the storage limit. Automatic retention cannot free that space. Check the recorder log for held entries and verify available storage before upgrading. Interrupted writes from an earlier version should finish on that version before upgrading.
+
+For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous_pending` before renaming the file. On restart it finishes publication only if the directory, file and index still match the pending entry. New pending entries also bind the recording times and camera to the file checksum. Older sealed entries can still finish recovery, but their original timing cannot be independently verified. Conflicting entries stay in the table for inspection. Unfinished continuous files outside the index can use disk space beyond the configured budget.
 
 ### Upgrades and rollback
 
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
+
+Avoid downgrading with pending or held deletions. Older recorders can miss the checks that preserved those files.
 
 Follow these steps to roll back.
 
