@@ -1,6 +1,8 @@
-//! Close a continuous fragment on the storage worker. Only an explicit,
-//! synced intent allows restart to finish a rename or publish a recording.
+//! Seal closed continuous fragments on the muxer thread, then publish on
+//! the storage worker. Only a synced intent authorizes recovery on restart.
 //! Unknown .part and .mp4 files are never discovered by scanning filenames.
+#[path = "continuous/handoff.rs"]
+pub(crate) mod handoff;
 use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::mp4;
@@ -78,7 +80,8 @@ fn target(store: &Store, path: &str, camera: &str) -> Option<PathBuf> {
     .then(|| store.media.join(name))
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct Identity {
     bytes: u64,
     inode: u64,
@@ -137,7 +140,6 @@ impl Identity {
 
 pub(super) struct Stage {
     file: File,
-    sealed: Metadata,
     path: String,
     camera: String,
     identity: Identity,
@@ -180,7 +182,6 @@ impl Stage {
         );
         Ok(Self {
             file,
-            sealed: info,
             path: path.to_owned(),
             camera: camera.to_owned(),
             identity,
@@ -224,6 +225,21 @@ impl Stage {
             &pending,
             self.identity.directory,
         );
+        let intact = || {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending
+                WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4
+                  AND bytes=?5 AND inode=?6 AND modified=?7 AND directory_inode=?8)
+             AND NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+                intent,
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        // An interruption after commit but before receipt retirement can
+        // leave the exact same pending claim in both places.
+        if intact()? {
+            return Ok(());
+        }
         let inserted = tx.execute(
             "INSERT INTO main.kestrel_continuous_pending
                 (path,camera,start_time,end_time,bytes,inode,modified,directory_inode)
@@ -233,24 +249,21 @@ impl Stage {
         )?;
         // SQLite's change count excludes AFTER triggers. A different row
         // could claim this file with a different time or identity on replay.
-        let intact: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending
-                WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4
-                  AND bytes=?5 AND inode=?6 AND modified=?7 AND directory_inode=?8)
-             AND NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
-            intent,
-            |row| row.get(0),
-        )?;
         ensure!(
-            inserted == 1 && intact,
+            inserted == 1 && intact()?,
             "Continuous journal insert suppressed, changed or path occupied"
         );
         tx.commit()?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn publish(self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<u64> {
         self.journal(db, store, start, end)?;
+        self.complete(db, store, start, end)
+    }
+
+    fn complete(self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<u64> {
         ensure!(
             finish(db, store, &self.path, Some((&self, start, end)))?,
             "Continuous publication conflict. Preserving files and journal"
@@ -332,10 +345,8 @@ fn finish(
     match (inspect(&stage)?, inspect(&target)?) {
         (Some(file), None) if identity.matches(&file, &parent) => {
             // A stage can change in place after sealing, even before a live rename.
-            // The open file pins the original inode. Reuse the checksum only
-            // while every identity field including ctime is still unchanged.
-            let cached = live.is_some_and(|(staged, _, _)| seal::unchanged(&staged.sealed, &file));
-            if !cached && !seal::verify(&stage, &file, &identity.modified)? {
+            // File systems may coalesce ctime updates in a single tick.
+            if !seal::verify(&stage, &file, &identity.modified)? {
                 return Ok(false);
             }
             store.check_catalog(&tx)?;
@@ -384,6 +395,7 @@ fn finish(
 }
 
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<()> {
+    handoff::recover(db, store)?;
     match journal(db)? {
         Journal::Absent => return Ok(()),
         Journal::Present => (),
@@ -422,7 +434,7 @@ mod tests {
 
     const CAMERA: &str = "motion-gate_2";
 
-    fn setup() -> Result<(tempfile::TempDir, Config, Store, Connection)> {
+    pub(super) fn setup() -> Result<(tempfile::TempDir, Config, Store, Connection)> {
         let tmp = tempfile::tempdir()?;
         let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
         cfg.store = Some(tmp.path().join("store"));
