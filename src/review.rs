@@ -122,7 +122,7 @@ fn retained_clip(clips: &[Clip], current: &Clip, offset: f64) -> Option<usize> {
 #[derive(Clone, Copy)]
 pub enum Target {
     Alert(i64),
-    Bookmark(f64),
+    Bookmark { start: f64, end: f64 },
 }
 
 #[derive(Clone, Default)]

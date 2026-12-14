@@ -1038,14 +1038,24 @@ impl Archive {
         camera: &Camera,
         range: std::ops::Range<f64>,
         active: impl Fn() -> bool,
-        visit: impl FnMut(Clip),
+        mut visit: impl FnMut(Clip),
     ) -> Result<()> {
         ensure!(self.stream.is_none(), "Desktop archive required");
         ensure!(
             range.start.is_finite() && range.end.is_finite() && range.start < range.end,
             "Invalid incident window"
         );
-        self.visit_clips(camera, range, false, false, active, visit)
+        self.scan_clips(camera, range, false, active, |journal, row| {
+            // Coverage requires read access, but keep checksum verification
+            // for the actual copy. Incident files need no timeline marks.
+            if let Some(clip) = self.checked_media(camera, journal, false, row, false)? {
+                if self.open_candidate(&clip).is_ok() {
+                    visit(clip);
+                }
+            }
+            Ok(None::<()>)
+        })?;
+        Ok(())
     }
 
     fn visit_clips(
@@ -1057,9 +1067,28 @@ impl Archive {
         active: impl Fn() -> bool,
         mut visit: impl FnMut(Clip),
     ) -> Result<()> {
+        self.scan_clips(cam, range, grouped, active, |journal, row| {
+            if let Some(clip) = self.checked_clip(cam, journal, motion, row)? {
+                visit(clip);
+            }
+            Ok(None::<()>)
+        })?;
+        Ok(())
+    }
+
+    /// Visit rows in recording order. Return early for a lookup that only
+    /// needs one surviving clip, without loading the rest of a long window.
+    fn scan_clips<T>(
+        &self,
+        cam: &Camera,
+        range: std::ops::Range<f64>,
+        grouped: bool,
+        active: impl Fn() -> bool,
+        mut select: impl FnMut(bool, &rusqlite::Row<'_>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let (from, to) = (range.start, range.end);
         let Some(journal) = self.clip_journal(cam)? else {
-            return Ok(());
+            return Ok(None);
         };
         // In the library each segment belongs to exactly one five-minute group.
         // Events need every overlapping segment, including one already in progress.
@@ -1082,11 +1111,11 @@ impl Archive {
             // Check before opening each file, even during a long series of
             // missing or replaced recordings that never reach the visitor.
             ensure!(active(), "Archive scan canceled");
-            if let Some(clip) = self.checked_clip(cam, journal, motion, row)? {
-                visit(clip);
+            if let Some(value) = select(journal, row)? {
+                return Ok(Some(value));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn clip_journal(&self, cam: &Camera) -> Result<Option<bool>> {
@@ -1344,6 +1373,42 @@ mod tests {
     }
 
     #[test]
+    fn incident_coverage_skips_unreadable_files_but_rechecks_selected_files() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        cfg.recordings = cfg.store.clone();
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        let db = Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','hidden.mp4',1,2),('gate','ok.mp4',2,3);",
+        )?;
+        let hidden = dir.path().join("hidden.mp4");
+        let visible = dir.path().join("ok.mp4");
+        fs::write(&hidden, "hidden")?;
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000))?;
+        // A privileged test runner may be able to read mode-000 files.
+        let privileged = File::open(&hidden).is_ok();
+        for archive in [
+            Archive::motion_reader(&cfg)?,
+            Archive::imported_reader(&cfg)?,
+        ] {
+            fs::write(&visible, "ok")?;
+            let mut clips = Vec::new();
+            archive.visit_recordings(&cfg.camera[0], 1.0..3., || true, |clip| clips.push(clip))?;
+            assert_eq!(clips.len(), 1 + usize::from(privileged));
+            let clip = clips.last().unwrap();
+            assert_eq!(clip.path, visible);
+            archive.open_clip(clip)?;
+            fs::write(&visible, "replacement")?;
+            assert!(archive.open_clip(clip).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn web_motion_binds_each_camera_and_source_before_grouping_and_on_reopen() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -1408,6 +1473,13 @@ mod tests {
         let times: Vec<_> = local.iter().flat_map(Clip::motion_times).collect();
         assert_eq!(times, [100.1, 101.]);
         assert_eq!(local.len(), 4);
+        let mut incident = Vec::new();
+        desktop.visit_recordings(gate, 100.0..130., || true, |c| incident.push(c))?;
+        assert_eq!(incident.len(), local.len());
+        for (original, exported) in local.iter().zip(incident) {
+            assert!(exported.same_recording(original));
+            assert!(exported.motion_times().next().is_none());
+        }
         for clip in &local {
             let (_, matched) = desktop.open_for_replay(clip, gate)?;
             assert_eq!(

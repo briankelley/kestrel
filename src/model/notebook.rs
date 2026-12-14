@@ -1,7 +1,8 @@
 //! Read only desktop annotations on the same native recording disk.
-use super::{stream_identity, Archive, Camera};
+use super::{stream_identity, Archive, Camera, Clip};
 use anyhow::{ensure, Result};
 use rusqlite::OptionalExtension;
+use std::{fs::File, ops::Range};
 
 #[derive(Clone, Debug)]
 pub struct Bookmark {
@@ -10,7 +11,6 @@ pub struct Bookmark {
     pub camera: Option<usize>,
     pub camera_id: String,
     pub pinned: usize,
-    pub playable: Option<f64>,
     pub start: f64,
     pub end: f64,
     pub title: String,
@@ -59,9 +59,7 @@ impl Archive {
             "SELECT id,camera,start_time,end_time,substr(title,1,120),protected,
             (SELECT COUNT(*) FROM recordings r WHERE r.camera=b.camera AND
                 r.end_time>b.start_time AND r.start_time<b.end_time),
-            (SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=b.id),
-            (SELECT MIN(MAX(r.start_time,b.start_time)) FROM recordings r WHERE r.camera=b.camera AND
-                r.end_time>b.start_time AND r.start_time<b.end_time)
+            (SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=b.id)
             FROM kestrel_bookmarks b ORDER BY id DESC",
         )?;
         let mut rows = statement.query([])?;
@@ -79,11 +77,37 @@ impl Archive {
                 protected: r.get(5)?,
                 clips: r.get(6)?,
                 pinned: r.get(7)?,
-                playable: r.get(8)?,
                 camera_id: name.to_owned(),
             });
         }
         Ok(list)
+    }
+
+    /// Resolve the saved interval at playback time. Retention can remove a
+    /// file or its row while the notebook is open. Check candidates in order
+    /// without hashing every recording while merely listing bookmarks.
+    pub fn open_bookmark(
+        &self,
+        camera: &Camera,
+        window: Range<f64>,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<(Clip, File)>> {
+        ensure!(
+            self.identity.native && self.stream.is_none(),
+            "Native desktop required"
+        );
+        ensure!(
+            window.start.is_finite() && window.end.is_finite() && window.start < window.end,
+            "Invalid bookmark window"
+        );
+        self.scan_clips(camera, window, false, &active, |journal, row| {
+            let Some(clip) = self.checked_media(camera, journal, false, row, false)? else {
+                return Ok(None);
+            };
+            let file = self.open_clip_active(&clip, &active);
+            ensure!(active(), "Bookmark lookup canceled");
+            Ok(file.ok().map(|file| (clip, file)))
+        })
     }
 }
 
@@ -94,7 +118,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn keep_retired_holds_visible_and_jump_to_first_actual_overlap() -> Result<()> {
+    fn keep_retired_holds_visible_and_resolve_overlap_only_when_opened() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
         cfg.store = Some(dir.path().to_owned());
@@ -102,20 +126,37 @@ mod tests {
         db.execute_batch("CREATE TABLE recordings(camera,start_time,end_time,path);
             CREATE TABLE kestrel_protected(path,bookmark_id);
             CREATE TABLE kestrel_bookmarks(id,camera,title,start_time,end_time,protected);
-            INSERT INTO recordings VALUES ('gate',11.25,15,'a'),('gate',15,16,'b'),('gate',19,21,'c'),
+            INSERT INTO recordings VALUES ('gate',11.25,15,'a.mp4'),('gate',15,16,'b.mp4'),('gate',19,21,'c.mp4'),
                 ('old',11,14,'d');
             INSERT INTO kestrel_protected VALUES ('d',2);
             INSERT INTO kestrel_bookmarks VALUES (1,'gate','Arrived',10,15,0),
                 (2,'old','Old camera',11,12,1),(3,'gate','Left',15.5,19,0),(4,'gate','Expired',16,19,0);")?;
-        let items = Archive::motion_reader(&cfg)?.bookmarks(&cfg.camera)?;
+        for name in ["a.mp4", "b.mp4", "c.mp4"] {
+            std::fs::write(dir.path().join(name), name)?;
+        }
+        let archive = Archive::motion_reader(&cfg)?;
+        let items = archive.bookmarks(&cfg.camera)?;
+        let first = |entry: &Bookmark| -> Result<Option<f64>> {
+            Ok(archive
+                .open_bookmark(&cfg.camera[0], entry.start..entry.end, || true)?
+                .map(|(clip, _)| entry.start.max(clip.start)))
+        };
         assert_eq!(items.len(), 4);
-        assert_eq!(items[0].playable, None);
-        assert_eq!(items[1].playable, Some(15.5));
+        assert_eq!(items[0].clips, 0);
+        assert_eq!(first(&items[0])?, None);
+        assert_eq!(first(&items[1])?, Some(15.5));
         assert_eq!(
             (items[2].camera, items[2].pinned, items[2].protected),
             (None, 1, true)
         );
-        assert_eq!((items[3].playable, items[3].clips), (Some(11.25), 1));
+        assert_eq!((first(&items[3])?, items[3].clips), (Some(11.25), 1));
+        db.execute("DELETE FROM recordings WHERE path='a.mp4'", [])?;
+        assert_eq!(first(&items[3])?, None);
+        let camera = &cfg.camera[0];
+        assert!(archive.open_bookmark(camera, 10.0..19., || false).is_err());
+        assert!(Archive::stream_reader(&cfg, 0)?
+            .open_bookmark(camera, 10.0..19., || true)
+            .is_err());
         Ok(())
     }
 }
