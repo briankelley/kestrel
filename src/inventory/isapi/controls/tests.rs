@@ -1,0 +1,282 @@
+use super::*;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+const IMAGE: &str = r#"<ImageChannel xmlns="urn:test">
+    <id>1</id><Color><brightnessLevel unit="pct"> 30 </brightnessLevel><contrastLevel>70</contrastLevel></Color>
+    <!-- preserve \slashes\ and "quotes" -->
+    <Extension mode="1">A &amp; B</Extension>
+</ImageChannel>"#;
+const CAP: &str = r#"<ImageChannel xmlns="urn:test"><Color><brightnessLevel min="0" max="100" step="5"/></Color></ImageChannel>"#;
+const GRID: &str = r#"<MotionDetection><enabled>false</enabled><regionType>grid</regionType>
+<Grid><rowGranularity>2</rowGranularity><columnGranularity>10</columnGranularity></Grid>
+<MotionDetectionLayout><sensitivityLevel>40</sensitivityLevel><layout>
+<gridMap>807F4000</gridMap></layout></MotionDetectionLayout></MotionDetection>"#;
+const GRID_CAP: &str = r#"<MotionDetection><enabled opt="true,false"/><MotionDetectionLayout>
+<sensitivityLevel min="0" max="100" step="20"/><layout><gridMap/></layout></MotionDetectionLayout></MotionDetection>"#;
+
+fn parse(section: Section, xml: &str, caps: &str) -> Result<Page> {
+    Page::parse(section, 101, [0; 32], xml.to_owned(), caps.to_owned())
+}
+
+#[test]
+fn image_patches_only_the_authorized_scalar_and_preserves_unknown_xml() {
+    let page = parse(Section::Image, IMAGE, CAP).unwrap();
+    assert_eq!(page.fields().len(), 1);
+    let mut draft = page.draft();
+    assert!(page.edit(&draft).is_err());
+    for invalid in [
+        "99",
+        "105",
+        "-1",
+        "0<evil/>",
+        "50\n",
+        "0005",
+        "9999999999999",
+    ] {
+        draft.values[0] = invalid.to_owned();
+        assert!(page.edit(&draft).is_err());
+    }
+    draft.values[0] = "45".into();
+    assert_eq!(page.edit(&draft).unwrap(), IMAGE.replace(" 30 ", " 45 "));
+    draft.values.push("20".into());
+    assert!(page.edit(&draft).is_err());
+}
+
+#[test]
+fn unsafe_and_unrelated_settings_are_not_editable() {
+    for bad in [
+        IMAGE.replace("<id>1", "<id>2"),
+        IMAGE.replace("<id>", "<id>1</id><id>"),
+        IMAGE.replace("<Color>", "<Color/><Color>"),
+        IMAGE.replace("<Color>", "<Color xmlns='urn:foreign'>"),
+        IMAGE.replace(" 30 ", "<tag>30</tag>"),
+        format!("<!DOCTYPE x [<!ENTITY a 'hello'>]>{IMAGE}"),
+    ] {
+        assert!(parse(Section::Image, &bad, CAP).is_err());
+    }
+    assert!(parse(
+        Section::Image,
+        IMAGE,
+        &CAP.replace("step=\"5\"", "step=\"0\"")
+    )
+    .is_err());
+    assert!(parse(Section::Image, IMAGE, &CAP.replace("100", "4294967295")).is_err());
+    assert!(parse(Section::Image, IMAGE, "<MotionDetection/>").is_err());
+    assert!(parse(
+        Section::Image,
+        IMAGE,
+        &CAP.replace("<Color>", "<id>2</id><Color>")
+    )
+    .is_err());
+}
+
+#[test]
+fn unsupported_choices_and_unsafe_uris_are_excluded() {
+    let data="<ImageChannel><id>1</id><IrcutFilter><IrcutFilterType>auto</IrcutFilterType></IrcutFilter><Shutter><ShutterLevel>1/60</ShutterLevel></Shutter></ImageChannel>";
+    let caps = r#"<ImageChannel><IrcutFilter><IrcutFilterType opt="auto,day,night,schedule,&lt;bad&gt;"/></IrcutFilter><Shutter><ShutterLevel opt="1/60,1/3,1/0"/></Shutter></ImageChannel>"#;
+    let page = parse(Section::Image, data, caps).unwrap();
+    let mut draft = page.draft();
+    assert_eq!(draft.values, ["1/60", "auto"]);
+    draft.values[1] = "night".into();
+    assert_eq!(page.edit(&draft).unwrap(), data.replace("auto", "night"));
+    for invalid in ["schedule", "<bad>", "http://127.0.0.1"] {
+        draft.values[1] = invalid.into();
+        assert!(page.edit(&draft).is_err());
+    }
+}
+
+#[test]
+fn video_validates_channel_and_paired_resolution() {
+    let video="<StreamingChannel><id>101</id><Video><videoInputChannelID>1</videoInputChannelID><videoCodecType>H.264</videoCodecType><videoResolutionWidth>1280</videoResolutionWidth><videoResolutionHeight>720</videoResolutionHeight></Video></StreamingChannel>";
+    let caps = r#"<StreamingChannel><Video><videoResolutionWidth opt="1280,1920"/><videoResolutionHeight opt="720,1080"/><videoCodecType opt="H.264,H.265,MJPEG"/></Video></StreamingChannel>"#;
+    let page = parse(Section::Video, video, caps).unwrap();
+    let mut draft = page.draft();
+    assert_eq!(draft.values, ["1280x720", "H.264"]);
+    draft.values[0] = "1920x720".into();
+    assert!(page.edit(&draft).is_err());
+    draft.values[0] = "1920x1080".into();
+    draft.values[1] = "H.265".into();
+    assert_eq!(
+        page.edit(&draft).unwrap(),
+        video
+            .replace("1280", "1920")
+            .replace("720", "1080")
+            .replace("H.264", "H.265")
+    );
+    assert!(parse(Section::Video, &video.replace(">1<", ">2<"), caps).is_err());
+    let malformed = parse(Section::Video, video, &caps.replace(",1080", "")).unwrap();
+    assert_eq!(malformed.draft().values, ["H.264"]);
+}
+
+#[test]
+fn motion_grid_starts_at_upper_left_and_preserves_padding_at_right() {
+    let page = parse(Section::Motion, GRID, GRID_CAP).unwrap();
+    let mut draft = page.draft();
+    let grid = draft.grid.as_mut().unwrap();
+    assert_eq!(grid.count(), 3);
+    assert!(grid.watched(0, 0));
+    assert!(grid.watched(9, 0));
+    assert!(grid.watched(1, 1));
+    assert!(!grid.watched(10, 0));
+    grid.set(10, 0, false);
+    grid.set(9, 0, false);
+    grid.set(8, 1, true);
+    draft.values[0] = "true".into();
+    draft.values[1] = "60".into();
+    let changed = page.edit(&draft).unwrap();
+    assert_eq!(
+        changed,
+        GRID.replace("false", "true")
+            .replace(">40<", ">60<")
+            .replace("807F4000", "803F4080")
+    );
+    let after = parse(Section::Motion, &changed, GRID_CAP).unwrap();
+    assert!(page.verified(&draft, &after));
+    assert!(!page.verified(&draft, &page));
+    for bad in ["80", "807F40EF00", "GG7F4000", "807F40é"] {
+        let partial = parse(Section::Motion, &GRID.replace("807F4000", bad), GRID_CAP).unwrap();
+        assert!(partial.grid.is_none());
+        assert!(partial.edit(&draft).is_err());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Behavior {
+    Accept,
+    Ignore,
+    Replace,
+    Edited,
+    Reject,
+}
+
+const PROFILE: &str = r#"
+username="demo"
+password="local-test"
+[[camera]]
+id="sample"
+name="Test"
+codec="h264"
+url="rtsps://192.168.4.1/Streaming/Channels/101"
+"#;
+
+fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
+    let (stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert!(stream.read_line(&mut headers).unwrap() > 0);
+    }
+    assert!(headers.starts_with(request));
+    assert!(!headers.contains("local-test"));
+    let count = headers
+        .lines()
+        .find_map(|s| s.strip_prefix("Content-Length: "))
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(0);
+    let mut body = vec![0; count];
+    stream.read_exact(&mut body).unwrap();
+    stream.get_mut().write_all(reply.as_bytes()).unwrap();
+    if reply.starts_with("HTTP/1.1 200") {
+        assert!(headers.contains("Authorization: Digest "));
+    }
+    String::from_utf8(body).unwrap()
+}
+
+// Exercise the actual Digest exchange, including curl's initial empty PUT,
+// in a synthetic private profile. Production origins cannot target loopback.
+fn simulate(behavior: Behavior) -> Result<Page> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.toml");
+    std::fs::write(&path, PROFILE).unwrap();
+    let mut target = Target::new(&path, &Config::parse(PROFILE).unwrap(), 0).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    target.origin = format!("http://{}/", listener.local_addr().unwrap());
+    let (send, done) = mpsc::channel();
+    thread::spawn(move || {
+        let exchange = |request: &str, reply: &str| {
+            let challenge="HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"fixture\", nonce=\"nonce\", algorithm=SHA-256, qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            assert!(respond(&listener, request, challenge).is_empty());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            respond(&listener, request, &response)
+        };
+        let read = |serial: &str, image: &str| {
+            exchange(
+                "GET /ISAPI/System/deviceInfo ",
+                &format!("<DeviceInfo><serialNumber>{serial}</serialNumber></DeviceInfo>"),
+            );
+            exchange("GET /ISAPI/Image/channels/1 ", image);
+            exchange("GET /ISAPI/Image/channels/1/capabilities ", CAP);
+        };
+        read("a", IMAGE);
+        let updated = IMAGE.replace(" 30 ", " 45 ");
+        match behavior {
+            Behavior::Replace => read("b", IMAGE),
+            Behavior::Edited => read("a", &updated),
+            _ => {
+                read("a", IMAGE);
+                let code = if matches!(behavior, Behavior::Reject) {
+                    4
+                } else {
+                    1
+                };
+                let reply =
+                    format!("<ResponseStatus><statusCode>{code}</statusCode></ResponseStatus>");
+                let received = exchange("PUT /ISAPI/Image/channels/1 ", &reply);
+                assert_eq!(received, updated);
+                if code == 1 {
+                    read(
+                        "a",
+                        if matches!(behavior, Behavior::Accept) {
+                            &updated
+                        } else {
+                            IMAGE
+                        },
+                    );
+                }
+            }
+        }
+        send.send(()).unwrap();
+    });
+    let page = target.read(Section::Image).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "45".into();
+    let result = target.apply(&page, &draft);
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    result
+}
+
+#[test]
+fn digest_put_requires_unchanged_origin_and_verified_readback() {
+    assert_eq!(simulate(Behavior::Accept).unwrap().draft().values, ["45"]);
+    for failure in [Behavior::Replace, Behavior::Edited] {
+        assert_eq!(simulate(failure).err(), Some(CHANGED));
+    }
+    for failure in [Behavior::Ignore, Behavior::Reject] {
+        assert_eq!(simulate(failure).err(), Some(UNCONFIRMED));
+    }
+}
+
+#[test]
+fn changed_profile_or_missing_credentials_stop_before_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.toml");
+    let mut cfg = Config::parse(PROFILE).unwrap();
+    let target = Target::new(&path, &cfg, 0).unwrap();
+    std::fs::write(&path, PROFILE.replace("local-test", "changed")).unwrap();
+    assert_eq!(target.check().err(), Some(CONFIG));
+    cfg.password.clear();
+    assert!(Target::new(&path, &cfg, 0).is_err());
+    assert!(transport::put("", "demo", "demo", "@file").is_err());
+}

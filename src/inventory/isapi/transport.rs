@@ -29,7 +29,47 @@ fn settings(url: &str, user: &str, password: &str) -> Result<String> {
 }
 
 pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String>> {
-    let config = settings(url, user, password)?;
+    request(url, user, password, None)
+}
+
+pub(super) fn put(url: &str, user: &str, password: &str, body: &str) -> Result<()> {
+    if user.is_empty()
+        || password.is_empty()
+        || body.len() > MAX_XML
+        || !body
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('<')
+        || body.contains('\0')
+    {
+        return Err(super::INVALID);
+    }
+    let reply = request(url, user, password, Some(body))?.ok_or(FAILED)?;
+    if !reply.trim().is_empty() {
+        let status = super::xml(&reply, "ResponseStatus")?;
+        if super::number(status.root_element(), "statusCode")? != 1 {
+            return Err("The camera rejected these changes.");
+        }
+    }
+    Ok(())
+}
+
+fn request(url: &str, user: &str, password: &str, body: Option<&str>) -> Result<Option<String>> {
+    let mut config = settings(url, user, password)?;
+    if let Some(xml) = body {
+        // Keep the entire document off argv. Quote for curl's config grammar,
+        // including embedded newlines, so XML cannot supply curl directives.
+        let data = xml
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t");
+        config.push_str(
+            "request = \"PUT\"\nheader = \"Content-Type: application/xml; charset=UTF-8\"\n",
+        );
+        config.push_str(&format!("data-binary = \"{data}\"\n"));
+    }
     let mut curl = Command::new("/usr/bin/curl")
         .env_clear()
         .args([
@@ -77,6 +117,7 @@ pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String
     }
     let suffix = response.len().checked_sub(4).ok_or(FAILED)?;
     match &response[suffix..] {
+        b"\n204" if body.is_some() && suffix == 0 => Ok(Some(String::new())),
         b"\n200" => {
             response.truncate(suffix);
             String::from_utf8(response)
