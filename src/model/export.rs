@@ -3,9 +3,9 @@
 use super::{Archive, Clip};
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
-use std::{cell::Cell, collections::HashSet};
+use std::{cell::Cell, collections::HashMap};
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Eq, Hash, PartialEq)]
 struct Entry {
     camera: String,
     path: String,
@@ -27,7 +27,7 @@ impl Entry {
 }
 
 pub(super) struct Membership {
-    entries: HashSet<Entry>,
+    entries: HashMap<Entry, Cell<Option<i64>>>,
     version: Cell<Option<i64>>,
 }
 
@@ -38,18 +38,18 @@ impl Membership {
         camera: &str,
         path: &str,
         clip: &Clip,
-    ) -> Result<bool> {
-        if !self
+    ) -> Result<Option<bool>> {
+        let Some(observed) = self
             .entries
-            .contains(&Entry::new(camera, path, clip.start, clip.end))
-        {
-            return Ok(false);
-        }
+            .get(&Entry::new(camera, path, clip.start, clip.end))
+        else {
+            return Ok(None);
+        };
         // The connection is read-only. A commit by another writer
         // invalidates the whole set. Never hold a transaction across file I/O.
         let version: i64 = db.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
         if self.version.get() != Some(version) {
-            let mut needed: HashSet<_> = self.entries.iter().collect();
+            let mut remaining = self.entries.len();
             let mut query =
                 db.prepare_cached("SELECT camera,path,start_time,end_time FROM recordings")?;
             let mut rows = query.query([])?;
@@ -62,15 +62,19 @@ impl Membership {
                 ) else {
                     continue;
                 };
-                needed.remove(&Entry::new(camera, path, start, end));
-                if needed.is_empty() {
-                    self.version.set(Some(version));
-                    return Ok(true);
+                if let Some(seen) = self.entries.get(&Entry::new(camera, path, start, end)) {
+                    if seen.replace(Some(version)) != Some(version) {
+                        remaining -= 1;
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
                 }
             }
-            anyhow::bail!("An imported recording left the selected archive");
+            // A failed or interrupted scan never publishes partial results.
+            self.version.set(Some(version));
         }
-        Ok(true)
+        Ok(Some(observed.get() == Some(version)))
     }
 }
 
@@ -91,7 +95,7 @@ impl Archive {
         if clips.iter().all(|clip| clip.imported_rowid.is_some()) && self.import_has_rowid()? {
             return Ok(());
         }
-        let mut entries = HashSet::with_capacity(clips.len());
+        let mut entries = HashMap::with_capacity(clips.len());
         for clip in clips {
             let (native, camera, path) = clip
                 .indexed
@@ -101,7 +105,10 @@ impl Archive {
                 !native && clip.journal.is_none(),
                 "Expected imported recording"
             );
-            entries.insert(Entry::new(camera, path, clip.start, clip.end));
+            entries.insert(
+                Entry::new(camera, path, clip.start, clip.end),
+                Cell::new(None),
+            );
         }
         self.imported_selection = Some(Membership {
             entries,

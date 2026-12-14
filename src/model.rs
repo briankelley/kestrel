@@ -1122,8 +1122,8 @@ impl Archive {
 
     fn recording_member(&self, camera: &str, path: &str, clip: &Clip) -> Result<bool> {
         if let Some(batch) = &self.imported_selection {
-            if batch.contains(&self.db, camera, path, clip)? {
-                return Ok(true);
+            if let Some(present) = batch.contains(&self.db, camera, path, clip)? {
+                return Ok(present);
             }
         }
         if let Some(rowid) = clip.imported_rowid {
