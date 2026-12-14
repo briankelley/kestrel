@@ -114,7 +114,8 @@ impl Plan {
         );
         let new_expiry = cfg.retention_hours.is_some_and(|hours| {
             changed_folder || current.retention_hours.is_none_or(|old| hours < old)
-        });
+        }) || changed_folder
+            && cfg.recording.values().any(|p| p.retention_hours.is_some());
         Ok(Self {
             profile,
             location,
