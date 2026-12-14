@@ -57,6 +57,8 @@ struct Control {
     copied: AtomicU64,
     result: OnceLock<Status>,
     #[cfg(test)]
+    lead_frames: AtomicU64,
+    #[cfg(test)]
     available: Option<fn(&Control, &File, usize) -> u64>,
 }
 

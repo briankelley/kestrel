@@ -13,15 +13,25 @@ struct Fixture {
 }
 
 fn sample(path: &Path, codec: &str, pattern: &str, rate: u8) -> anyhow::Result<()> {
+    sample_length(path, codec, pattern, rate, 20)
+}
+
+fn sample_length(
+    path: &Path,
+    codec: &str,
+    pattern: &str,
+    rate: u8,
+    frames: u32,
+) -> anyhow::Result<()> {
     gst::init()?;
     let encoder = if codec == "h264" {
         "x264enc threads=1"
     } else {
         "x265enc option-string=pools=none:frame-threads=1"
     };
-    let spec=format!("videotestsrc num-buffers=20 pattern={pattern} ! \
+    let spec=format!("videotestsrc num-buffers={frames} pattern={pattern} ! \
         video/x-raw,width=160,height=90,format=I420,framerate={rate}/1 ! \
-        {encoder} tune=zerolatency speed-preset=ultrafast ! {codec}parse ! mp4mux ! filesink name=dest");
+        {encoder} key-int-max=10 tune=zerolatency speed-preset=ultrafast ! {codec}parse ! mp4mux ! filesink name=dest");
     let pipe = gst::parse_launch(&spec)?
         .downcast::<gst::Pipeline>()
         .unwrap();
@@ -95,6 +105,30 @@ impl Fixture {
         )
         .unwrap()
     }
+}
+
+#[test]
+fn late_excerpt_starts_near_the_selected_keyframe_and_uses_original_timestamps(
+) -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    sample_length(&f.media.join("late.mp4"), "h264", "ball", 10, 150)?;
+    f.add("gate", "late.mp4", 1., 16.)?;
+    let mut spec = f.spec(false);
+    spec.window = 13.25..14.25;
+    let state = ample();
+    let Status::Complete(dir) = spec.save(&state).unwrap() else {
+        anyhow::bail!("Missing export");
+    };
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    let movie = &report["compilation"];
+    assert_eq!(movie["frames"], 10);
+    let chapter = &movie["chapters"][0];
+    assert_eq!(chapter["first_frame_utc"], utc(13.3).unwrap());
+    assert_eq!(chapter["last_frame_utc"], utc(14.2).unwrap());
+    let lead = state.control.lead_frames.load(Ordering::Relaxed);
+    eprintln!("Decoded {lead} earlier frames");
+    assert!(lead <= 10, "Decoded {lead} earlier frames before excerpt");
+    Ok(())
 }
 
 #[test]

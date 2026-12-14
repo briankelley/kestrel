@@ -211,6 +211,42 @@ impl Pipe {
         self.0.bus().ok_or(UNAVAILABLE)
     }
 
+    // Start on or before the excerpt. Never invent a frame on a
+    // fractional boundary. The sample loop still uses source stream time.
+    fn play_excerpt(&self, bus: &gst::Bus, offset: f64, writer: &Encoder<'_>) -> Result<()> {
+        if offset >= 1.0 {
+            let start = Instant::now();
+            self.0.set_state(gst::State::Paused).map_err(|_| DECODE)?;
+            loop {
+                writer.check()?;
+                if start.elapsed() >= WAIT {
+                    return Err(DECODE);
+                }
+                if let Some(event) = bus.timed_pop_filtered(
+                    gst::ClockTime::from_mseconds(25),
+                    &[
+                        gst::MessageType::Error,
+                        gst::MessageType::Eos,
+                        gst::MessageType::AsyncDone,
+                    ],
+                ) {
+                    if event.type_() != gst::MessageType::AsyncDone {
+                        return Err(DECODE);
+                    }
+                    break;
+                }
+            }
+            let target = gst::ClockTime::try_from_seconds_f64(offset).map_err(|_| DECODE)?;
+            // Some imports have no usable seek index. If a seek is
+            // rejected the normal sequential decode remains available.
+            let _ = self.0.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
+                target,
+            );
+        }
+        self.play()
+    }
+
     fn play(&self) -> Result<()> {
         self.0
             .set_state(gst::State::Playing)
@@ -418,8 +454,8 @@ fn excerpt(
     );
     let output = pipe.node("decoded")?;
     let bus = pipe.bus()?;
-    pipe.play()?;
     let clip = &chapter.part.clip;
+    pipe.play_excerpt(&bus, chapter.span.start - clip.start, writer)?;
     let mut last_received = Instant::now();
     let mut first = None;
     let mut previous = None;
@@ -463,6 +499,10 @@ fn excerpt(
         let at = clip.start + offset;
         if at >= chapter.span.end {
             break;
+        }
+        #[cfg(test)]
+        if at < chapter.span.start {
+            writer.control.lead_frames.fetch_add(1, Ordering::Relaxed);
         }
         if at < chapter.span.start || previous.is_some_and(|t| at - t < 0.099_99) {
             continue;
