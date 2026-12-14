@@ -688,7 +688,12 @@ pub fn current(dir: &Path, expected: &Account) -> Result<Option<KeyDigest>> {
     }
 }
 
-fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<Change> {
+fn remove(
+    dir: &Path,
+    name: &str,
+    expected: Option<&Account>,
+    active: impl Fn() -> Result<()>,
+) -> Result<Change> {
     ensure!(valid_name(name), "Invalid account name");
     let profiles = lock_directory(dir)?;
     if expected.is_some() {
@@ -704,6 +709,7 @@ fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<Change> 
             "Web account changed. Refresh and select it again"
         );
     }
+    active()?;
     verify_directory(dir, &profiles)?;
     fs::remove_file(path)?;
     Ok(outcome(profiles.sync_all()))
@@ -711,7 +717,7 @@ fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<Change> 
 
 /// The CLI can revoke a named profile without a readable camera config.
 pub fn revoke(dir: &Path, name: &str) -> Result<Change> {
-    remove(dir, name, None)
+    remove(dir, name, None, || Ok(()))
 }
 
 /// The command line accepts the original concrete config name even if the
@@ -736,19 +742,31 @@ fn remove_config(config: &Path, name: &str, expected: Option<&Account>) -> Resul
         .custom_flags(OFlag::O_DIRECTORY.bits())
         .open(parent)?;
     let base = pinned(&directory);
-    ensure!(fs::read_link(&base)? == parent, CONCRETE);
     let target = base.join(absolute.file_name().context(CONCRETE)?);
-    match target.symlink_metadata() {
-        Ok(meta) => ensure!(meta.is_file(), CONCRETE),
-        Err(e) if e.kind() == ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
-    }
-    remove(&resolved_directory(&target), name, expected)
+    let active = || {
+        // Checking the leaf through /proc only proves it is still in the
+        // pinned parent. A restore may have retired that entire directory.
+        ensure!(fs::read_link(&base)? == parent, CONCRETE);
+        let pinned = directory.metadata()?;
+        let live = parent.symlink_metadata()?;
+        ensure!(
+            (live.dev(), live.ino()) == (pinned.dev(), pinned.ino()),
+            CONCRETE
+        );
+        match target.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_file(), CONCRETE),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    };
+    active()?;
+    remove(&resolved_directory(&target), name, expected, active)
 }
 
 /// Remove the selected account only if it is unchanged since listing.
 pub fn revoke_checked(dir: &Path, expected: &Account) -> Result<Change> {
-    remove(dir, &expected.username, Some(expected))
+    remove(dir, &expected.username, Some(expected), || Ok(()))
 }
 
 #[cfg(test)]
@@ -778,6 +796,30 @@ camera = [
             &["a".into(), "b".into(), "a".into()],
         )?;
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn retired_configuration_parent_blocks_an_in_flight_revoke() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("config");
+        let retired = root.path().join("retired");
+        fs::create_dir(&parent)?;
+        let (cfg, dir) = issue_test_account(&parent)?;
+        let selected = list(&cfg, &dir)?.remove(0);
+        let pinned_parent = File::open(&parent)?;
+        let base = pinned(&pinned_parent);
+        let target = base.join(dir.file_name().unwrap());
+        fs::rename(&parent, &retired)?;
+        fs::create_dir(&parent)?;
+        issue_test_account(&parent)?;
+        assert!(remove(&target, "reader", Some(&selected), || {
+            ensure!(fs::read_link(&base)? == parent, "retired");
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(list(&cfg, &target)?.len(), 1);
+        assert_eq!(list(&cfg, &dir)?.len(), 1);
+        Ok(())
     }
 
     #[test]
