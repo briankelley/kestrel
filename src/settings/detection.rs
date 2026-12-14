@@ -29,6 +29,51 @@ impl Session {
     fn accepts(&self, generation: u64) -> bool {
         !self.applying.get() && self.generation.get() == generation
     }
+
+    fn complete(&self, active: u32, reply: anyhow::Result<Answer>) -> Outcome {
+        self.applying.set(false);
+        let warning = match reply {
+            Ok(Answer::Saved) => None,
+            Ok(answer) => Some(answer.message()),
+            Err(_) => Some("Recorder did not confirm the change."),
+        };
+        let panel = self.current.borrow().upgrade();
+        if let Some(panel) = &panel {
+            // Read only after a reply or after the recorder has closed this
+            // particular request. Reopening the panel cannot bypass the fence.
+            panel.load(warning.filter(|_| panel.camera.active() == Some(active)));
+        }
+        if warning.is_none() {
+            Outcome::Saved
+        } else if panel.is_some_and(|p| p.message.is_mapped() && p.camera.active() == Some(active))
+        {
+            Outcome::WarningShown
+        } else {
+            Outcome::WarningUnseen
+        }
+    }
+
+    fn waiting(self: Rc<Self>, pending: desk::Pending, active: u32) -> Outcome {
+        let visible = self.current.borrow().upgrade().is_some_and(|p| {
+            p.message
+                .set_text("Waiting for the recorder to finish this change…");
+            p.message.is_mapped() && p.camera.active() == Some(active)
+        });
+        // Keep the uncertain change visible and disable reapplication, but
+        // never block the GTK loop or force a hung recorder to delay exit.
+        glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+            let Some(reply) = pending.poll() else {
+                return glib::ControlFlow::Continue;
+            };
+            self.complete(active, reply);
+            glib::ControlFlow::Break
+        });
+        if visible {
+            Outcome::WarningShown
+        } else {
+            Outcome::WarningUnseen
+        }
+    }
 }
 
 pub(super) struct Panel {
@@ -186,29 +231,11 @@ impl Panel {
             session.applying.set(true);
             p.load(None);
             desktop_io::save(
-                move || desk::change(&cfg, &cmd),
-                move |reply| {
-                    session.applying.set(false);
-                    let warning = match reply {
-                        Ok(Answer::Saved) => None,
-                        Ok(answer) => Some(answer.message()),
-                        Err(_) => Some("Recorder did not confirm the change."),
-                    };
-                    let panel = session.current.borrow().upgrade();
-                    if let Some(panel) = &panel {
-                        // A lost reply can follow a successful commit. Only
-                        // the fresh archive read may re-enable editing.
-                        panel.load(warning.filter(|_| panel.camera.active() == Some(active)));
-                    }
-                    if warning.is_none() {
-                        Outcome::Saved
-                    } else if panel
-                        .is_some_and(|p| p.message.is_mapped() && p.camera.active() == Some(active))
-                    {
-                        Outcome::WarningShown
-                    } else {
-                        Outcome::WarningUnseen
-                    }
+                move || desk::confirm(&cfg, &cmd),
+                move |reply| match reply {
+                    Ok(desk::Confirmation::Pending(request)) => session.waiting(request, active),
+                    Ok(desk::Confirmation::Done(answer)) => session.complete(active, Ok(answer)),
+                    Err(error) => session.complete(active, Err(error)),
                 },
             );
         });
