@@ -843,6 +843,11 @@ mod tests {
             // A second hold needs its own release before the clip can expire.
             db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(2,'gate','Second',5,6,1)")?;
             super::super::desk::tables(&db)?;
+            let generation = db.query_row(
+                "SELECT generation FROM kestrel_notebook WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
             let stop = Arc::new(AtomicBool::new(!startup));
             let output = Output::new(db, &cfg, store.clone(), lock, 54, stop.clone())?;
             let check = || -> Result<()> {
@@ -865,7 +870,14 @@ mod tests {
             for id in [1, 2] {
                 assert_eq!(std::fs::read(&path)?, vec![1; 5]);
                 assert_eq!(
-                    change(&cfg, &Action::Protect { id, protect: false })?,
+                    change(
+                        &cfg,
+                        &Action::Protect {
+                            id,
+                            generation,
+                            protect: false
+                        }
+                    )?,
                     Answer::Saved
                 );
                 // Success on the desk is insufficient to start recording.

@@ -16,10 +16,12 @@ pub enum Action {
     },
     Protect {
         id: i64,
+        generation: [u8; 16],
         protect: bool,
     },
     Remove {
         id: i64,
+        generation: [u8; 16],
     },
     Classify {
         camera: usize,
@@ -31,6 +33,7 @@ pub enum Action {
 pub enum Answer {
     Saved,
     Missing,
+    Changed,
     Unavailable,
     Invalid,
     Failed,
@@ -40,6 +43,9 @@ impl Answer {
         match self {
             Self::Saved => "Saved.",
             Self::Missing => "This selection is no longer available. Refresh the list.",
+            Self::Changed => {
+                "The recorder or archive changed. Review the updated list before trying again."
+            }
             Self::Unavailable => {
                 "The GPU worker or model is unavailable. Check the local installation."
             }
@@ -129,6 +135,17 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unbound_bookmark_edits_are_rejected() {
+        for request in [
+            r#"{"Protect":{"id":1,"protect":false}}"#,
+            r#"{"Remove":{"id":1}}"#,
+            r#"{"Protect":{"id":1,"protect":true,"generation":[0]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Action>(request).is_err());
+        }
+    }
+
     #[test]
     fn command_requires_its_own_profile_and_a_silent_peer_never_blocks() -> Result<()> {
         let temp = tempfile::tempdir()?;

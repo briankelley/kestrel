@@ -162,6 +162,8 @@ In **Recordings** or **Events**, open a result and choose **Bookmarks** or press
 
 Choose a saved bookmark and **Review** to open the first remaining recording in that range. **Protect** adds a hold. **Release** removes that bookmark’s hold, so overdue clips can expire immediately unless another bookmark still protects them. **Remove** deletes only the bookmark. The recorder must be running to make these changes. Imported archives support export only.
 
+If the recorder restarts or the recording disk changes while **Bookmarks** is open, Kestrel rejects changes to the old list and loads it again. Check the refreshed bookmark before protecting, releasing or removing it.
+
 Choose **Export incident** beside playback or a saved bookmark to [create a multi-camera incident](docs/incident.md) with a chronological video, offline review page, checksums, and complete original clips. Edge clips can extend beyond the selected time. Save a copy on another disk for long-term safekeeping.
 
 ### Keep a recording
