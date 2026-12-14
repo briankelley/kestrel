@@ -125,6 +125,14 @@ impl Mask {
         self.refresh();
     }
 
+    pub fn cancel_drag(&self) -> bool {
+        if self.drag.take().is_none() {
+            return false;
+        }
+        self.surface.queue_draw();
+        true
+    }
+
     pub fn preview(&self, aspect: Option<f64>) {
         if self.aspect.replace(aspect) != aspect {
             self.drag.set(None);
