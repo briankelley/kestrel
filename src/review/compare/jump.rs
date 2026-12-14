@@ -246,43 +246,83 @@ impl Search {
             retry: Cell::default(),
             resume: Cell::new(false),
         });
-        s.date
-            .connect_day_selected(glib::clone!(@weak s => move |_| s.changed()));
-        s.date
-            .connect_month_changed(glib::clone!(@weak s => move |_| s.changed()));
-        s.clock
-            .connect_changed(glib::clone!(@weak s => move |_| s.changed()));
-        s.camera
-            .connect_changed(glib::clone!(@weak s => move |_| s.changed()));
-        s.offset
-            .connect_changed(glib::clone!(@weak s => move |_| s.reset()));
-        s.clock
-            .connect_activate(glib::clone!(@weak s => move |_| s.submit(None, None)));
-        s.go.connect_clicked(glib::clone!(@weak s => move |_| s.submit(None, None)));
+        s.date.connect_day_selected(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.changed()
+        ));
+        s.date.connect_month_changed(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.changed()
+        ));
+        s.clock.connect_changed(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.changed()
+        ));
+        s.camera.connect_changed(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.changed()
+        ));
+        s.offset.connect_changed(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.reset()
+        ));
+        s.clock.connect_activate(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.submit(None, None)
+        ));
+        s.go.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.submit(None, None)
+        ));
         for (i, button) in s.neighbors.iter().enumerate() {
-            button.connect_clicked(glib::clone!(@weak s => move |_| s.submit(Some(i), None)));
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                s,
+                move |_| s.submit(Some(i), None)
+            ));
         }
-        cancel.connect_clicked(glib::clone!(@weak s => move |_| s.cancel()));
-        s.window.connect_delete_event(
-            glib::clone!(@weak s => @default-return glib::Propagation::Stop, move |_, _| {
+        cancel.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.cancel()
+        ));
+        s.window.connect_delete_event(glib::clone!(
+            #[weak]
+            s,
+            #[upgrade_or]
+            glib::Propagation::Stop,
+            move |_, _| {
                 s.cancel();
                 glib::Propagation::Stop
-            }),
-        );
-        s.window.connect_key_press_event(
-            glib::clone!(@weak s => @default-return glib::Propagation::Proceed, move |w, event| {
+            }
+        ));
+        s.window.connect_key_press_event(glib::clone!(
+            #[weak]
+            s,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |w, event| {
                 use gdk::keys::constants as key;
                 match event.keyval() {
                     key::Escape => s.cancel(),
                     key::q | key::Q if event.state().contains(gdk::ModifierType::CONTROL_MASK) => {
                         s.hide();
-                        if let Some(parent) = w.transient_for() { parent.close(); }
+                        if let Some(parent) = w.transient_for() {
+                            parent.close();
+                        }
                     }
                     _ => return glib::Propagation::Proceed,
                 }
                 glib::Propagation::Stop
-            }),
-        );
+            }
+        ));
         s
     }
 

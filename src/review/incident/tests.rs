@@ -32,7 +32,7 @@ fn sample_length(
     let spec=format!("videotestsrc num-buffers={frames} pattern={pattern} ! \
         video/x-raw,width=160,height=90,format=I420,framerate={rate}/1 ! \
         {encoder} key-int-max=10 tune=zerolatency speed-preset=ultrafast ! {codec}parse ! mp4mux ! filesink name=dest");
-    let pipe = gst::parse_launch(&spec)?
+    let pipe = gst::parse::launch(&spec)?
         .downcast::<gst::Pipeline>()
         .unwrap();
     pipe.by_name("dest")

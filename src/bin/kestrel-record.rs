@@ -372,7 +372,7 @@ impl Capture {
         let writer = recording_branch(&cam.codec);
         let desc =
             format!("{source} ! {parse} name=parsed ! queue name=ingress ! {analyze}{writer}");
-        let pipe = gst::parse_launch(&desc)?
+        let pipe = gst::parse::launch(&desc)?
             .downcast::<gst::Pipeline>()
             .ok()
             .context("Missing pipeline")?;
@@ -1451,7 +1451,7 @@ mod tests {
             Some(gst::ResourceError::NotFound),
             Some(gst::ResourceError::NotAuthorized),
         ] {
-            let pipe = gst::parse_launch(
+            let pipe = gst::parse::launch(
                 "appsrc name=source is-live=true ! queue name=ingress ! \
                  splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux",
             )?
@@ -1520,7 +1520,7 @@ mod tests {
         let store = lease.store.clone();
         let peer = Session::new(&store, &lease._lock);
         let mut slot = Some(lease.clone());
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "videotestsrc is-live=true ! video/x-raw,width=160,height=90,framerate=5/1 ! \
              queue name=ingress ! filesink name=writer sync=false async=false",
         )?
@@ -1591,7 +1591,7 @@ mod tests {
         let cam = &cfg.camera[0];
         let lease = session(&cfg, temp.path())?;
         let (output, reader) = continuous(&lease)?;
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
         )?.downcast::<gst::Pipeline>().unwrap();
         let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
@@ -1670,7 +1670,7 @@ mod tests {
         let cam = &cfg.camera[0];
         let lease = session(&cfg, temp.path())?;
         let (output, _reader) = continuous(&lease)?;
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false",
         )?.downcast::<gst::Pipeline>().unwrap();
         let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
@@ -1767,7 +1767,7 @@ mod tests {
         movie[28..32].copy_from_slice(&1000u32.to_be_bytes());
         movie[32..36].copy_from_slice(&1250u32.to_be_bytes());
         fs::write(&second, movie)?;
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false",
         )?.downcast::<gst::Pipeline>().unwrap();
         let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
@@ -1834,7 +1834,7 @@ mod tests {
 
     fn record_single_frame(cam: &Camera, lease: Arc<Session>) -> Result<()> {
         let writer = recording_branch("h264");
-        let pipe = gst::parse_launch(&format!(
+        let pipe = gst::parse::launch(&format!(
             "videotestsrc num-buffers=1 ! video/x-raw,width=160,height=90,framerate=10/1 ! \
              x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
              queue name=ingress ! {writer}"
@@ -1890,7 +1890,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let writer = recording_branch(codec);
         let count = 10 + 10 * fps + 3;
-        let pipe = gst::parse_launch(&format!(
+        let pipe = gst::parse::launch(&format!(
             "videotestsrc num-buffers={count} pattern=ball ! \
              video/x-raw,width=160,height=90,framerate={fps}/1,format=I420 ! \
              {encoder} speed-preset=ultrafast key-int-max=10 ! {codec}parse name=parsed ! {writer}"
@@ -1953,7 +1953,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
         let cam = &cfg.camera[1];
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "videotestsrc num-buffers=7 ! video/x-raw,width=160,height=90,framerate=5/1 ! \
              x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
              queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
@@ -1991,7 +1991,7 @@ mod tests {
         if !restart {
             // The old receipt does not prevent opening the replacement
             // pipeline, and its retries must continue with that feed active.
-            let pipe = gst::parse_launch(
+            let pipe = gst::parse::launch(
                 "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
             )?.downcast::<gst::Pipeline>().unwrap();
             source.session = Some(lease.clone());
@@ -2044,7 +2044,7 @@ mod tests {
         // The raw ID plus a current timestamp would exceed NAME_MAX.
         cfg.camera[1].id = "x".repeat(212);
         let cam = &cfg.camera[1];
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "videotestsrc num-buffers=7 ! video/x-raw,width=160,height=90,framerate=5/1 ! \
              x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
              queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
@@ -2091,7 +2091,7 @@ mod tests {
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
         let cam = &cfg.camera[1];
         // Keyframes every two minutes. The first fragment stays open until EOS.
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "videotestsrc name=source is-live=true ! video/x-raw,width=160,height=90,framerate=10/1 ! \
              x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1200 option-string=scenecut=0 ! h264parse ! \
              queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux max-size-time=10000000000"

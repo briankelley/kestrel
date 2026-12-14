@@ -570,33 +570,72 @@ impl Review {
             }
             group.add(&actions);
             ui.body.add(&group);
-            ui.chosen
-                .connect_changed(glib::clone!(@weak ui => move |_|ui.show_mark()));
-            ui.play.connect_clicked(glib::clone!(@weak ui => move |_| {
-                if let Some(Bookmark{camera:Some(i),start,end,..})=ui.current(){
-                    if let Some(w)=ui.window.upgrade(){w.close();}
-                    jump(i,Target::Bookmark{start,end});
+            ui.chosen.connect_changed(glib::clone!(
+                #[weak]
+                ui,
+                move |_| ui.show_mark()
+            ));
+            ui.play.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(Bookmark {
+                        camera: Some(i),
+                        start,
+                        end,
+                        ..
+                    }) = ui.current()
+                    {
+                        if let Some(w) = ui.window.upgrade() {
+                            w.close();
+                        }
+                        jump(i, Target::Bookmark { start, end });
+                    }
                 }
-            }));
-            ui.export.connect_clicked(glib::clone!(@weak ui => move |_|{
-                if let Some(Bookmark{camera:Some(camera),start,end,..})=ui.current(){
-                    ui.incident(true,Span{camera,start,end});
+            ));
+            ui.export.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(Bookmark {
+                        camera: Some(camera),
+                        start,
+                        end,
+                        ..
+                    }) = ui.current()
+                    {
+                        ui.incident(true, Span { camera, start, end });
+                    }
                 }
-            }));
-            ui.protect
-                .connect_clicked(glib::clone!(@weak ui => move |_| {
-                    if let Some(b)=ui.current(){
-                        if b.protected {ui.confirm(&b,false);}
-                        else if let Some(generation)=b.generation {
-                            ui.change(Action::Protect{id:b.id,generation,protect:true});
+            ));
+            ui.protect.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(b) = ui.current() {
+                        if b.protected {
+                            ui.confirm(&b, false);
+                        } else if let Some(generation) = b.generation {
+                            ui.change(Action::Protect {
+                                id: b.id,
+                                generation,
+                                protect: true,
+                            });
                         } else {
-                            ui.refresh(None,"Update the recorder to edit existing bookmarks.");
+                            ui.refresh(None, "Update the recorder to edit existing bookmarks.");
                         }
                     }
-                }));
-            ui.remove.connect_clicked(glib::clone!(@weak ui => move |_|{
-                if let Some(b)=ui.current(){ui.confirm(&b,true);}
-            }));
+                }
+            ));
+            ui.remove.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(b) = ui.current() {
+                        ui.confirm(&b, true);
+                    }
+                }
+            ));
             ui.refresh(
                 None,
                 "Protecting a bookmark keeps the full clips that overlap it.",

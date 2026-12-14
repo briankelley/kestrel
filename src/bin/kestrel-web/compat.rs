@@ -143,7 +143,7 @@ fn transcode(
     };
     // mp4mux's faststart mode uses a temporary file. Feed the normal, seekable
     // muxer a memfd instead. No source locations or credentials enter this graph.
-    let pipeline = gst::parse_launch(&format!(
+    let pipeline = gst::parse::launch(&format!(
         "filesrc name=input ! qtdemux name=demux demux.video_0 ! {codec}parse ! \
          video/x-{codec},width=(int)[1,8192],height=(int)[1,4320] ! {decoder} ! \
          video/x-raw ! {aspect} videorate drop-only=true max-rate=30 ! \
@@ -252,7 +252,7 @@ mod tests {
             "x264enc threads=1"
         };
         let movie = anonymous_file()?;
-        let pipeline = gst::parse_launch(&format!(
+        let pipeline = gst::parse::launch(&format!(
             "videotestsrc num-buffers={frames} pattern=white ! \
              video/x-raw,format=I420,width=320,height=240,framerate=5/1,pixel-aspect-ratio=4/3 ! \
              {encoder} tune=zerolatency speed-preset=ultrafast ! {codec}parse ! mp4mux ! \
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(movie.metadata()?.nlink(), 0);
         assert_eq!(movie.stream_position()?, 0);
         assert!(movie.write_at(&[0], 0).is_err());
-        let play = gst::parse_launch(
+        let play = gst::parse::launch(
             "filesrc name=input ! qtdemux name=demux demux.video_0 ! h264parse ! \
              avdec_h264 max-threads=1 ! video/x-raw,width=1280,height=720,pixel-aspect-ratio=1/1 ! \
              videoconvert ! video/x-raw,format=GRAY8 ! fakesink name=frame sync=false",
@@ -378,7 +378,7 @@ mod tests {
     fn output_limit_and_timeout_stop_the_pipeline() -> Result<()> {
         gst::init()?;
         let output = anonymous_file()?;
-        let pipeline = gst::parse_launch(
+        let pipeline = gst::parse::launch(
             "fakesrc num-buffers=17 sizetype=fixed sizemax=1048576 ! fdsink name=output sync=false",
         )?
         .downcast::<gst::Pipeline>()
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(pipeline.current_state(), gst::State::Null);
         assert_eq!(output.metadata()?.len(), MAX_OUTPUT as u64);
 
-        let live = gst::parse_launch("videotestsrc is-live=true ! fakesink")?
+        let live = gst::parse::launch("videotestsrc is-live=true ! fakesink")?
             .downcast::<gst::Pipeline>()
             .unwrap();
         assert!(play(&live, Instant::now() + Duration::from_millis(20)).is_err());

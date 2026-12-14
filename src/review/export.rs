@@ -1181,7 +1181,7 @@ mod tests {
         gst::init().unwrap();
         let f = Fixture::new();
         let source = f.config.store.as_ref().unwrap().join("private-1.mp4");
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse::launch(
             "videotestsrc num-buffers=10 pattern=blink ! \
              video/x-raw,width=160,height=90,framerate=5/1,format=I420 ! \
              x265enc option-string=pools=none:frame-threads=1 tune=zerolatency speed-preset=ultrafast ! \

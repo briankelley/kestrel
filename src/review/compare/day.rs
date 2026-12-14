@@ -153,29 +153,60 @@ impl Day {
             resume: Cell::new(false),
             checking: Cell::new(false),
         });
-        s.alternate
-            .connect_clicked(glib::clone!(@weak s => move |_| {
+        s.alternate.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| {
                 if let Some((camera, at, until)) = s.offered.take() {
                     s.choose(camera, at, until);
                 }
-            }));
-        earlier.connect_clicked(glib::clone!(@weak s => move |_| s.step(-1)));
-        later.connect_clicked(glib::clone!(@weak s => move |_| s.step(1)));
-        refresh.connect_clicked(glib::clone!(@weak s => move |_| s.step(0)));
-        today.connect_clicked(glib::clone!(@weak s => move |_| {
-            if let Some(date) = DateTime::now_local().ok().as_ref().and_then(date_only) {
-                s.load(date);
             }
-        }));
-        close.connect_clicked(glib::clone!(@weak s => move |_| s.cancel()));
-        s.window.connect_delete_event(
-            glib::clone!(@weak s => @default-return glib::Propagation::Stop, move |_,_| {
+        ));
+        earlier.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.step(-1)
+        ));
+        later.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.step(1)
+        ));
+        refresh.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.step(0)
+        ));
+        today.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| {
+                if let Some(date) = DateTime::now_local().ok().as_ref().and_then(date_only) {
+                    s.load(date);
+                }
+            }
+        ));
+        close.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.cancel()
+        ));
+        s.window.connect_delete_event(glib::clone!(
+            #[weak]
+            s,
+            #[upgrade_or]
+            glib::Propagation::Stop,
+            move |_, _| {
                 s.cancel();
                 glib::Propagation::Stop
-            }),
-        );
-        s.window.connect_key_press_event(
-            glib::clone!(@weak s => @default-return glib::Propagation::Proceed, move |w, e| {
+            }
+        ));
+        s.window.connect_key_press_event(glib::clone!(
+            #[weak]
+            s,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |w, e| {
                 use gdk::keys::constants as key;
                 match e.keyval() {
                     key::Escape => s.cancel(),
@@ -184,13 +215,15 @@ impl Day {
                     key::F5 => s.step(0),
                     key::q | key::Q if e.state().contains(gdk::ModifierType::CONTROL_MASK) => {
                         s.hide();
-                        if let Some(parent) = w.transient_for() { parent.close(); }
+                        if let Some(parent) = w.transient_for() {
+                            parent.close();
+                        }
                     }
                     _ => return glib::Propagation::Proceed,
                 }
                 glib::Propagation::Stop
-            }),
-        );
+            }
+        ));
         s
     }
 
@@ -310,22 +343,48 @@ impl Day {
                         a.set_name(&message);
                     }
                     let hover = message.clone();
-                    b.connect_enter_notify_event(glib::clone!(@weak self as s => @default-return glib::Propagation::Proceed, move |_,_| {
-                        if !s.checking.get() {s.detail.set_text(&hover);}
-                        glib::Propagation::Proceed
-                    }));
-                    b.connect_leave_notify_event(glib::clone!(@weak self as s => @default-return glib::Propagation::Proceed, move |b,_| {
-                        if !s.checking.get() && !b.has_focus() {s.detail.set_text(TIP);}
-                        glib::Propagation::Proceed
-                    }));
-                    b.connect_focus_in_event(glib::clone!(@weak self as s => @default-return glib::Propagation::Proceed, move |_,_| {
-                        if !s.checking.get() {s.detail.set_text(&message);}
-                        glib::Propagation::Proceed
-                    }));
+                    b.connect_enter_notify_event(glib::clone!(
+                        #[weak(rename_to = s)]
+                        self,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            if !s.checking.get() {
+                                s.detail.set_text(&hover);
+                            }
+                            glib::Propagation::Proceed
+                        }
+                    ));
+                    b.connect_leave_notify_event(glib::clone!(
+                        #[weak(rename_to = s)]
+                        self,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |b, _| {
+                            if !s.checking.get() && !b.has_focus() {
+                                s.detail.set_text(TIP);
+                            }
+                            glib::Propagation::Proceed
+                        }
+                    ));
+                    b.connect_focus_in_event(glib::clone!(
+                        #[weak(rename_to = s)]
+                        self,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            if !s.checking.get() {
+                                s.detail.set_text(&message);
+                            }
+                            glib::Propagation::Proceed
+                        }
+                    ));
                     let until = hour.end as f64;
-                    b.connect_clicked(
-                        glib::clone!(@weak self as s => move |_| s.choose(camera,at,until)),
-                    );
+                    b.connect_clicked(glib::clone!(
+                        #[weak(rename_to = s)]
+                        self,
+                        move |_| s.choose(camera, at, until)
+                    ));
                 } else {
                     b.set_sensitive(false);
                 }

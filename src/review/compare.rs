@@ -308,8 +308,11 @@ impl Compare {
     }
 
     pub fn connect(&self, review: &Rc<Review>) {
-        self.chart
-            .connect_clicked(glib::clone!(@weak review => move |_| review.show_day()));
+        self.chart.connect_clicked(glib::clone!(
+            #[weak]
+            review,
+            move |_| review.show_day()
+        ));
         for button in [&self.jump, &self.change_time] {
             let weak = Rc::downgrade(review);
             button.connect_clicked(move |_| {

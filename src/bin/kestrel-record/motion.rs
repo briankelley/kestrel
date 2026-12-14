@@ -766,7 +766,7 @@ mod tests {
     fn blocked_analysis_keeps_mux_lossless_and_restarts_on_a_clean_keyframe() -> Result<()> {
         use std::sync::mpsc;
         gst::init()?;
-        let pipe=gst::parse_launch(&format!(
+        let pipe=gst::parse::launch(&format!(
             "appsrc name=source format=time is-live=true ! tee name=encoded \
              encoded. ! {ANALYSIS_QUEUE} ! identity name=decoded ! fakesink name=analysis sync=false async=false \
              encoded. ! fakesink name=mux sync=false async=false"
@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn sample_queue_takes_a_slow_burst_and_stays_bounded() -> Result<()> {
         gst::init()?;
-        let pipe = gst::parse_launch(&format!(
+        let pipe = gst::parse::launch(&format!(
             "fakesrc num-buffers=3 format=time sizetype=fixed sizemax=1 datarate=1 ! \
              {SAMPLE_QUEUE} name=samples ! fakesink name=tail async=false sync=false"
         ))?
@@ -1661,7 +1661,7 @@ mod tests {
         let feed = |cam: &Camera, name: &str| -> Result<Capture> {
             // The idle appsrc supplies a real asynchronous EOS path. Drive
             // the mux notifications explicitly to model malformed clocks.
-            let pipe = gst::parse_launch(
+            let pipe = gst::parse::launch(
                 "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
             )?.downcast::<gst::Pipeline>().unwrap();
             let mut capture =
@@ -2095,7 +2095,7 @@ mod tests {
         gst::init().unwrap();
         let motion = synthetic();
         let caps = stream::motion_caps(false);
-        let pipe = gst::parse_launch(&format!(
+        let pipe = gst::parse::launch(&format!(
             "videorate name=motion_rate drop-only=true ! {caps} ! \
              videoscale ! videoconvert ! fakesink name=detector sync=false async=false",
         ))

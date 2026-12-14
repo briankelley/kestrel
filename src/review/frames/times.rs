@@ -62,7 +62,7 @@ fn index(
 fn demux(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
     let started = Instant::now();
     ensure!(active(), "Cancelled");
-    let pipeline = gst::parse_launch(
+    let pipeline = gst::parse::launch(
         "filesrc name=input ! qtdemux name=m m.video_0 ! \
          fakesink name=packets enable-last-sample=false sync=false async=false",
     )?
@@ -146,7 +146,7 @@ fn presentation_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<u64
 pub(in crate::review) fn fixture() -> Result<File> {
     gst::init()?;
     let file = tempfile::tempfile_in("/dev/shm")?;
-    let pipeline = gst::parse_launch(
+    let pipeline = gst::parse::launch(
         "videotestsrc num-buffers=50 pattern=ball ! \
              video/x-raw,width=160,height=90,framerate=25/1,format=I420 ! \
              x264enc threads=1 bframes=3 b-adapt=false key-int-max=25 ! \
@@ -198,7 +198,7 @@ mod tests {
             let result = index(&file, &active, move |file, active| {
                 // Hold a streaming thread in a pad probe while NULL waits.
                 let pipeline =
-                    gst::parse_launch("filesrc name=src ! fakesink name=out sync=false")?
+                    gst::parse::launch("filesrc name=src ! fakesink name=out sync=false")?
                         .downcast::<gst::Pipeline>()
                         .unwrap();
                 pipeline

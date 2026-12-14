@@ -341,7 +341,7 @@ mod tests {
         gst::init()?;
         let dir = tempfile::tempdir_in("/dev/shm")?;
         for reserve in [0, u64::MAX] {
-            let pipe = gst::parse_launch(
+            let pipe = gst::parse::launch(
                 "videotestsrc num-buffers=8 ! video/x-raw,width=160,height=90,framerate=4/1 ! \
                  x264enc tune=zerolatency speed-preset=ultrafast key-int-max=2 ! h264parse ! \
                  splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux max-size-time=1000000000",

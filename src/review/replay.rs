@@ -96,35 +96,59 @@ impl Replay {
             session: RefCell::default(),
             resume: RefCell::default(),
         });
-        close.connect_clicked(glib::clone!(@weak r => move |_| r.close(false)));
-        r.window.connect_delete_event(
-            glib::clone!(@weak r => @default-return glib::Propagation::Stop,move |_,_| {
+        close.connect_clicked(glib::clone!(
+            #[weak]
+            r,
+            move |_| r.close(false)
+        ));
+        r.window.connect_delete_event(glib::clone!(
+            #[weak]
+            r,
+            #[upgrade_or]
+            glib::Propagation::Stop,
+            move |_, _| {
                 r.close(false);
                 glib::Propagation::Stop
-            }),
-        );
-        r.window.connect_key_press_event(glib::clone!(@weak r => @default-return glib::Propagation::Proceed,move |w,e| {
-            use gdk::keys::constants as key;
-            let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
-            let session = r.session.borrow().clone();
-            match (e.keyval(),session) {
-                (key::Escape,Some(s)) if s.editor.escape() => (),
-                (key::Escape,_) => r.close(false),
-                (key::q|key::Q,_) if ctrl => {
-                    r.resume.take();
-                    r.close(false);
-                    if let Some(parent) = w.transient_for() {parent.close();}
-                }
-                (key::s|key::S,_) if ctrl => r.close(true),
-                _ if w.focused_widget().is_some_and(|f| f.is::<gtk::Entry>()) => return glib::Propagation::Proceed,
-                (key::z|key::Z,Some(s)) if ctrl => s.editor.undo(),
-                (key::comma,Some(s)) => s.step(-1),
-                (key::period,Some(s)) => s.step(1),
-                (key::space,Some(s)) if !w.focused_widget().is_some_and(|f| f.is::<gtk::ToggleButton>() || f.is::<Button>()) => s.toggle(),
-                _ => return glib::Propagation::Proceed,
             }
-            glib::Propagation::Stop
-        }));
+        ));
+        r.window.connect_key_press_event(glib::clone!(
+            #[weak]
+            r,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |w, e| {
+                use gdk::keys::constants as key;
+                let ctrl = e.state().contains(gdk::ModifierType::CONTROL_MASK);
+                let session = r.session.borrow().clone();
+                match (e.keyval(), session) {
+                    (key::Escape, Some(s)) if s.editor.escape() => (),
+                    (key::Escape, _) => r.close(false),
+                    (key::q | key::Q, _) if ctrl => {
+                        r.resume.take();
+                        r.close(false);
+                        if let Some(parent) = w.transient_for() {
+                            parent.close();
+                        }
+                    }
+                    (key::s | key::S, _) if ctrl => r.close(true),
+                    _ if w.focused_widget().is_some_and(|f| f.is::<gtk::Entry>()) => {
+                        return glib::Propagation::Proceed
+                    }
+                    (key::z | key::Z, Some(s)) if ctrl => s.editor.undo(),
+                    (key::comma, Some(s)) => s.step(-1),
+                    (key::period, Some(s)) => s.step(1),
+                    (key::space, Some(s))
+                        if !w
+                            .focused_widget()
+                            .is_some_and(|f| f.is::<gtk::ToggleButton>() || f.is::<Button>()) =>
+                    {
+                        s.toggle()
+                    }
+                    _ => return glib::Propagation::Proceed,
+                }
+                glib::Propagation::Stop
+            }
+        ));
         r
     }
 
@@ -349,38 +373,64 @@ impl Session {
             timer: RefCell::default(),
         });
         for (button, save) in [(&s.editor.cancel, false), (&s.editor.save, true)] {
-            button.connect_clicked(glib::clone!(@weak owner => move |_| owner.close(save)));
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                owner,
+                move |_| owner.close(save)
+            ));
         }
-        s.picture.connect_draw(
-            glib::clone!(@weak s => @default-return glib::Propagation::Proceed, move |_,cr| {
-                cr.set_source_rgb(0.02,0.03,0.045);
-                let _=cr.paint();
-                if let Some(image)=s.still.borrow().as_ref() {
-                    s.editor.paint_still(cr,image);
+        s.picture.connect_draw(glib::clone!(
+            #[weak]
+            s,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, cr| {
+                cr.set_source_rgb(0.02, 0.03, 0.045);
+                let _ = cr.paint();
+                if let Some(image) = s.still.borrow().as_ref() {
+                    s.editor.paint_still(cr, image);
                 }
                 glib::Propagation::Stop
-            }),
-        );
+            }
+        ));
         for (b, delta) in [(&prev, -1), (&next, 1)] {
-            b.connect_clicked(glib::clone!(@weak s => move |_| s.step(delta)));
+            b.connect_clicked(glib::clone!(
+                #[weak]
+                s,
+                move |_| s.step(delta)
+            ));
         }
-        s.play
-            .connect_clicked(glib::clone!(@weak s => move |_| s.toggle()));
-        s.seek
-            .connect_value_changed(glib::clone!(@weak s => move |_| {
+        s.play.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.toggle()
+        ));
+        s.seek.connect_value_changed(glib::clone!(
+            #[weak]
+            s,
+            move |_| {
                 // A manual seek invalidates the current playback clock.
                 if s.timer.borrow().is_some() {
                     s.stop();
                 }
                 s.show();
-            }));
-        s.seek.connect_button_press_event(
-            glib::clone!(@weak s => @default-return glib::Propagation::Proceed, move |_,_| {
+            }
+        ));
+        s.seek.connect_button_press_event(glib::clone!(
+            #[weak]
+            s,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, _| {
                 s.stop();
                 glib::Propagation::Proceed
-            }),
-        );
-        hit.connect_clicked(glib::clone!(@weak s => move |_| s.next_hit()));
+            }
+        ));
+        hit.connect_clicked(glib::clone!(
+            #[weak]
+            s,
+            move |_| s.next_hit()
+        ));
         s
     }
 

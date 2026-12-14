@@ -148,22 +148,58 @@ impl Editor {
 
     pub(super) fn connect_filters(self: &Rc<Self>) {
         let ui = &self.filters;
-        ui.own.connect_toggled(glib::clone!(@weak self as editor => move |b| {
-            editor.change_filter(|d| d.set_override(b.is_active().then_some(d.settings.sensitivity)));
-        }));
-        ui.amount
-            .connect_value_changed(glib::clone!(@weak self as editor => move |b| {
+        ui.own.connect_toggled(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |b| {
+                editor.change_filter(|d| {
+                    d.set_override(b.is_active().then_some(d.settings.sensitivity))
+                });
+            }
+        ));
+        ui.amount.connect_value_changed(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |b| {
                 editor.change_filter(|d| d.set_override(Some(b.value_as_int() as u8)));
-            }));
-        ui.duration.connect_value_changed(glib::clone!(@weak self as editor => move |b| {
-            editor.change_filter(|d| d.set_filters(Filters {minimum_ms:(b.value()*1000.).round() as u16, ..d.settings.filters}));
-        }));
-        ui.area.connect_value_changed(glib::clone!(@weak self as editor => move |b| {
-            editor.change_filter(|d| d.set_filters(Filters {minimum_area:b.value_as_int() as u16, ..d.settings.filters}));
-        }));
-        ui.flashes.connect_toggled(glib::clone!(@weak self as editor => move |b| {
-            editor.change_filter(|d| d.set_filters(Filters {suppress_flashes:b.is_active(), ..d.settings.filters}));
-        }));
+            }
+        ));
+        ui.duration.connect_value_changed(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |b| {
+                editor.change_filter(|d| {
+                    d.set_filters(Filters {
+                        minimum_ms: (b.value() * 1000.).round() as u16,
+                        ..d.settings.filters
+                    })
+                });
+            }
+        ));
+        ui.area.connect_value_changed(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |b| {
+                editor.change_filter(|d| {
+                    d.set_filters(Filters {
+                        minimum_area: b.value_as_int() as u16,
+                        ..d.settings.filters
+                    })
+                });
+            }
+        ));
+        ui.flashes.connect_toggled(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |b| {
+                editor.change_filter(|d| {
+                    d.set_filters(Filters {
+                        suppress_flashes: b.is_active(),
+                        ..d.settings.filters
+                    })
+                });
+            }
+        ));
     }
 }
 

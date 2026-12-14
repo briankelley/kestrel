@@ -1035,7 +1035,7 @@ fn a_stream_change_hides_old_clips_even_with_a_cached_handle() -> Result<()> {
 fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     let f = Fixture::new()?;
     gst::init()?;
-    let pipe = gst::parse_launch(
+    let pipe = gst::parse::launch(
         "videotestsrc pattern=black num-buffers=12 ! video/x-raw,format=I420,width=1280,height=720,framerate=6/1 ! \
          x264enc tune=zerolatency speed-preset=ultrafast threads=2 ! h264parse ! mp4mux ! filesink name=out",
     )?.downcast::<gst::Pipeline>().unwrap();

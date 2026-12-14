@@ -364,7 +364,7 @@ fn decode_to_row(
     } else {
         ""
     };
-    let pipeline = gst::parse_launch(&format!(
+    let pipeline = gst::parse::launch(&format!(
         "filesrc name=input ! qtdemux name=demux demux.video_0 ! {decoder} max-threads=1 ! {square} \
          videoscale add-borders=true ! video/x-raw,width={WIDTH},height={HEIGHT},pixel-aspect-ratio=1/1 ! \
          videoconvert ! video/x-raw,format=RGB ! fakesink name=frame"
@@ -792,7 +792,7 @@ mod tests {
         } else {
             "x264enc threads=1"
         };
-        let pipeline = gst::parse_launch(&format!(
+        let pipeline = gst::parse::launch(&format!(
             "{source} ! video/x-raw,format=I420,width=160,height=120 ! \
              {encoder} key-int-max=5 tune=zerolatency speed-preset=ultrafast ! \
              {codec}parse name=parsed ! mp4mux ! filesink name=file"
