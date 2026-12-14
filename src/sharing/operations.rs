@@ -348,7 +348,8 @@ mod tests {
         };
         let result = perform(&path, &cfg, issue, &reload, |_| {
             assert_eq!(reload.available_permits(), 0);
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(result.users.unwrap().len(), 1);
         assert_eq!(reload.available_permits(), 1);
     }

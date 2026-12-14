@@ -26,6 +26,7 @@ struct Row {
     status: Label,
     last: Label,
     alert: CheckButton,
+    edited: std::rc::Rc<std::cell::Cell<bool>>,
     history: Button,
 }
 
@@ -315,10 +316,13 @@ impl Monitor {
             line.add(&status);
             let last = field("—", 12);
             let alert = CheckButton::new();
+            let edited = std::rc::Rc::new(std::cell::Cell::new(false));
             if let Some(alerts) = &alerts {
                 let index = rows.len();
                 let weak = std::rc::Rc::downgrade(alerts);
+                let touched = edited.clone();
                 alert.connect_toggled(move |_| {
+                    touched.set(true);
                     if let Some(alerts) = weak.upgrade() {
                         alerts.history.borrow_mut().alert_changed(index, now());
                     }
@@ -349,6 +353,7 @@ impl Monitor {
                 status,
                 last,
                 alert,
+                edited,
                 history,
             });
         }
@@ -488,11 +493,25 @@ impl Monitor {
     pub fn alert_hours(&self) -> Option<AlertHours> {
         self.schedule.as_ref().map(schedule::Controls::hours)
     }
-    pub fn restore(&self, keys: &[String], hours: AlertHours) {
+    pub fn take_edits(&self) -> (Vec<String>, bool) {
+        let alerts = self
+            .rows
+            .iter()
+            .filter(|r| r.edited.take())
+            .map(|r| r.key.clone())
+            .collect();
+        (
+            alerts,
+            self.schedule
+                .as_ref()
+                .is_some_and(schedule::Controls::take_edit),
+        )
+    }
+    pub fn restore(&self, keys: &[String], hours: Option<AlertHours>) {
         for r in &self.rows {
             r.alert.set_active(keys.contains(&r.key));
         }
-        if let Some(controls) = &self.schedule {
+        if let (Some(controls), Some(hours)) = (&self.schedule, hours) {
             controls.restore(hours);
         }
     }

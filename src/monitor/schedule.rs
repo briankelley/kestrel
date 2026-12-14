@@ -143,6 +143,7 @@ pub(super) struct Controls {
     start: Entry,
     end: Entry,
     valid: Cell<AlertHours>,
+    edited: std::rc::Rc<Cell<bool>>,
     note: Label,
 }
 
@@ -177,10 +178,21 @@ impl Controls {
             start,
             end,
             valid: Cell::new(INITIAL),
+            edited: Default::default(),
             note,
         };
         controls.restore(AlertHours::default());
+        let edited = controls.edited.clone();
+        controls.mode.connect_changed(move |_| edited.set(true));
+        for field in [&controls.start, &controls.end] {
+            let edited = controls.edited.clone();
+            field.connect_changed(move |_| edited.set(true));
+        }
         controls
+    }
+
+    pub fn take_edit(&self) -> bool {
+        self.edited.take()
     }
 
     pub fn restore(&self, hours: AlertHours) {

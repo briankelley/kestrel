@@ -176,7 +176,10 @@ impl Login {
             }
         }
         sync(&dir)?;
-        ensure!(self.enabled_at(&target)? == enable, "Sign-in setting changed during save");
+        ensure!(
+            self.enabled_at(&target)? == enable,
+            "Sign-in setting changed during save"
+        );
         check_folder()
     }
 }

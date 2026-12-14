@@ -1032,19 +1032,34 @@ mod tests {
         ctx.with_thread_default(|| -> Result<()> {
             if ready {
                 let feed = Feed {
-                    transform: None, gl_update: None, picture: None,
-                    zoom: Rc::new(Cell::new(ZoomState { zoom: Zoom::default(), editing: false })),
-                    viewport_revision: 0, square_pixels: false,
-                    clip: Some(file), playback_slot: Some(slot), trim: None,
-                    sink: pipeline.by_name("output").unwrap(), pipeline,
+                    transform: None,
+                    gl_update: None,
+                    picture: None,
+                    zoom: Rc::new(Cell::new(ZoomState {
+                        zoom: Zoom::default(),
+                        editing: false,
+                    })),
+                    viewport_revision: 0,
+                    square_pixels: false,
+                    clip: Some(file),
+                    playback_slot: Some(slot),
+                    trim: None,
+                    sink: pipeline.by_name("output").unwrap(),
+                    pipeline,
                     widget: gtk::DrawingArea::new().upcast(),
-                    hw: false, watch: None, live: false, frames: 0,
-                    counter: next_counter(), last: Instant::now(), state: Health::Waiting,
+                    hw: false,
+                    watch: None,
+                    live: false,
+                    frames: 0,
+                    counter: next_counter(),
+                    last: Instant::now(),
+                    state: Health::Waiting,
                 };
                 let parked = feed.park();
                 assert!(Path::new(&descriptor).exists());
                 release.send(())?;
-                let mut parked = ctx.block_on(glib::future_with_timeout(Duration::from_secs(3), parked))??;
+                let mut parked =
+                    ctx.block_on(glib::future_with_timeout(Duration::from_secs(3), parked))??;
                 assert_eq!(parked.pipeline.current_state(), gst::State::Ready);
                 assert!(parked.clip.is_none());
                 assert!(!Path::new(&descriptor).exists());
