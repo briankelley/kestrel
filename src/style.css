@@ -86,6 +86,9 @@ button.attention { background:#392922; border-color:#8a5632; }
 .sharing { background:#15191f; color:#edf1f7; border:1px solid #45525f; }
 .sharing viewport { background:#15191f; border:none; }
 .sharing .grant-row { padding:3px 0; border-bottom:1px solid #282e37; }
+.camera-control spinbutton { background:#1e242c; color:#ecf0f6; border:1px solid #343d49; border-radius:6px; }
+.camera-control spinbutton button { background:#272f39; color:#ecf0f6; }
+.camera-control spinbutton button:hover { background:#35414d; }
 .sharing entry { border:1px solid #394250; border-radius:6px; padding:3px 9px; background:#1e242c; color:#ecf0f6; }
 .sharing entry:focus { border-color:#65dcb2; }
 .sharing checkbutton check { border:1px solid #526573; border-radius:4px; background:#1b232c; color:#11231d; }

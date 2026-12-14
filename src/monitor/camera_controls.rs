@@ -1,0 +1,682 @@
+//! Camera settings are staged locally until the operator confirms one page.
+//! The recorder and Kestrel's own motion settings have independent lifetimes.
+use crate::{
+    desktop_io::{self, Outcome},
+    model::Config,
+    video::{Feed, Health},
+    widgets::*,
+};
+use gtk::{gdk, prelude::*, Button, Label, ResponseType, Window};
+use kestrel_wall::inventory::isapi::controls::{Draft, Field, Limits, Page, Section, Target};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
+
+mod mask;
+
+fn copy(text: &str, style: &str) -> Label {
+    let value = label(text, style);
+    value.set_xalign(0.);
+    value.set_line_wrap(true);
+    value.set_max_width_chars(40);
+    value
+}
+
+fn action(icon: &str, text: &str, tip: &str) -> Button {
+    let result = button(icon, text, tip);
+    result.set_can_focus(true);
+    result
+}
+
+struct Edits {
+    page: Page,
+    values: Vec<String>,
+}
+
+struct Panel {
+    window: glib::WeakRef<Window>,
+    target: Result<Target, &'static str>,
+    config: Config,
+    index: usize,
+    section: Cell<Section>,
+    busy: Cell<bool>,
+    saving: Cell<bool>,
+    tabs: Vec<(Section, Button)>,
+    status: Label,
+    hint: Label,
+    reload: Button,
+    reset: Button,
+    apply: Button,
+    scroll: gtk::ScrolledWindow,
+    form: gtk::Box,
+    edit: RefCell<Option<Edits>>,
+    preview: gtk::Overlay,
+    feed: RefCell<Option<Feed>>,
+    health: Label,
+    mask: mask::Mask,
+}
+
+impl Panel {
+    fn draft(&self) -> Option<Draft> {
+        let edit = self.edit.borrow();
+        let edit = edit.as_ref()?;
+        Some(Draft {
+            values: edit.values.clone(),
+            grid: self.mask.grid.borrow().clone(),
+        })
+    }
+
+    fn dirty(&self) -> bool {
+        self.draft().is_some_and(|d| {
+            self.edit
+                .borrow()
+                .as_ref()
+                .is_some_and(|edit| d != edit.page.draft())
+        })
+    }
+
+    fn changed(&self) {
+        let dirty = self.dirty();
+        self.reset.set_sensitive(dirty && !self.busy.get());
+        self.apply.set_sensitive(dirty && !self.busy.get());
+        if self.edit.borrow().is_some() && !self.busy.get() {
+            self.message(
+                if dirty {
+                    "Unsaved changes on this page"
+                } else {
+                    "Settings match the camera."
+                },
+                false,
+            );
+        }
+    }
+
+    fn message(&self, text: &str, warning: bool) {
+        self.status.set_text(text);
+        super::style(&self.status, "signal", warning);
+    }
+
+    fn busy(&self, busy: bool) {
+        self.busy.set(busy);
+        for (section, tab) in &self.tabs {
+            active(tab, *section == self.section.get());
+            tab.set_sensitive(!busy);
+        }
+        self.reload.set_sensitive(!busy);
+        self.form.set_sensitive(!busy);
+        self.mask.surface.set_sensitive(!busy);
+        self.changed();
+    }
+
+    fn load(self: &Rc<Self>, section: Section) {
+        if self.busy.get() {
+            return;
+        }
+        self.section.set(section);
+        self.edit.take();
+        self.mask.load(None);
+        for child in self.form.children() {
+            self.form.remove(&child);
+        }
+        self.hint.set_text(match section {
+            Section::Image => "Adjust picture and lighting. Apply changes to see them in the live preview.",
+            Section::Video => "Stream changes can interrupt live video and recording for all viewers.",
+            Section::Motion => "The camera uses this grid for its motion events. Kestrel’s recording zones stay separate.",
+        });
+        self.busy(true);
+        self.message("Reading camera settings…", false);
+        let target = self.target.clone();
+        let weak = Rc::downgrade(self);
+        desktop_io::read(
+            move || Ok(target.and_then(|t| t.read(section))),
+            move |result| {
+                let Some(panel) = weak.upgrade() else { return };
+                panel.busy(false);
+                match result.unwrap_or(Err("Camera settings are busy. Try again shortly.")) {
+                    Ok(page) => {
+                        panel.start_preview();
+                        panel.display(page);
+                    }
+                    Err(message) => panel.message(message, true),
+                }
+            },
+        );
+    }
+
+    fn start_preview(&self) {
+        if self
+            .feed
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|f| matches!(f.check(), Health::Waiting | Health::Running))
+        {
+            return;
+        }
+        if let Some(feed) = self.feed.take() {
+            self.preview.remove(&feed.widget);
+        }
+        self.health.set_text("Connecting to camera…");
+        match Feed::preview(&self.config, &self.config.camera[self.index]) {
+            Ok(mut feed) => {
+                self.preview.add(&feed.widget);
+                feed.widget.show_all();
+                feed.start();
+                self.feed.replace(Some(feed));
+            }
+            Err(_) => self
+                .health
+                .set_text("Preview unavailable. Reload to reconnect."),
+        }
+    }
+
+    fn tick(&self) {
+        let mut feed = self.feed.borrow_mut();
+        let Some(feed) = feed.as_mut() else { return };
+        let state = feed.check();
+        self.mask.preview(feed.editing_aspect());
+        let text = match state {
+            Health::Running => "●   Live preview",
+            Health::Waiting => "Connecting to camera…",
+            Health::Unauthorized => "Preview login failed",
+            _ => "Preview unavailable. Reload to reconnect.",
+        };
+        if self.health.text().as_str() != text {
+            self.health.set_text(text);
+            super::style(&self.health, "healthy", state == Health::Running);
+        }
+    }
+
+    fn display(self: &Rc<Self>, page: Page) {
+        for child in self.form.children() {
+            self.form.remove(&child);
+        }
+        let draft = page.draft();
+        self.mask.load(draft.grid);
+        for (i, field) in page.fields().iter().enumerate() {
+            self.add_field(i, field);
+        }
+        if self.section.get() == Section::Motion {
+            if self.mask.grid.borrow().is_some() {
+                self.form
+                    .add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                self.form.add(&self.mask.tools);
+            } else {
+                self.form.add(&copy(
+                    "This camera did not report a supported motion grid.",
+                    "signal",
+                ));
+            }
+        }
+        self.edit.replace(Some(Edits {
+            page,
+            values: draft.values,
+        }));
+        self.form.show_all();
+        self.scroll.vadjustment().set_value(0.);
+        self.changed();
+    }
+
+    fn set(&self, i: usize, text: String) {
+        if let Some(value) = self
+            .edit
+            .borrow_mut()
+            .as_mut()
+            .and_then(|edit| edit.values.get_mut(i))
+        {
+            *value = text;
+        }
+        self.changed();
+    }
+
+    fn add_field(self: &Rc<Self>, i: usize, field: &Field) {
+        let line = row(10);
+        let name = copy(field.label, "zone-copy");
+        name.set_width_chars(15);
+        name.set_max_width_chars(16);
+        line.add(&name);
+        let weak = Rc::downgrade(self);
+        match &field.limits {
+            Limits::Options(options) => {
+                let combo = gtk::ComboBoxText::new();
+                let mut selected = None;
+                for (index, text) in options.iter().enumerate() {
+                    combo.append(Some(text), &field.display(text));
+                    if text == field.current() {
+                        selected = Some(index as u32);
+                    }
+                }
+                combo.set_active(selected);
+                combo.set_sensitive(options.len() > 1);
+                if let Some(a) = combo.accessible() {
+                    a.set_name(field.label);
+                }
+                combo.connect_changed(move |combo| {
+                    if let (Some(panel), Some(id)) = (weak.upgrade(), combo.active_id()) {
+                        panel.set(i, id.to_string());
+                    }
+                });
+                line.pack_start(&combo, true, true, 0);
+            }
+            Limits::Range { min, max, step } => {
+                let (lo, hi, by) = (f64::from(*min), f64::from(*max), f64::from(*step));
+                let Ok(current) = field.current().parse::<f64>() else {
+                    return;
+                };
+                if hi > 600. {
+                    let spin = gtk::SpinButton::with_range(lo, hi, by);
+                    spin.set_numeric(true);
+                    spin.set_snap_to_ticks(true);
+                    spin.set_value(current);
+                    if let Some(a) = spin.accessible() {
+                        a.set_name(field.label);
+                    }
+                    spin.connect_value_changed(move |spin| {
+                        if let Some(p) = weak.upgrade() {
+                            p.set(i, spin.value_as_int().to_string());
+                        }
+                    });
+                    line.pack_start(&spin, true, true, 0);
+                } else {
+                    // Index the advertised steps. GTK pointer drags otherwise
+                    // produce arbitrary values between supported positions.
+                    let scale = gtk::Scale::with_range(
+                        gtk::Orientation::Horizontal,
+                        0.,
+                        ((hi - lo) / by).floor(),
+                        1.,
+                    );
+                    scale.set_digits(0);
+                    scale.set_draw_value(false);
+                    scale.set_round_digits(0);
+                    scale.set_value((current - lo) / by);
+                    scale.set_size_request(95, 32);
+                    if let Some(a) = scale.accessible() {
+                        a.set_name(field.label);
+                    }
+                    let count = label(field.current(), "footstrong");
+                    count.set_width_chars(3);
+                    line.pack_start(&scale, true, true, 0);
+                    line.add(&count);
+                    scale.connect_value_changed(move |scale| {
+                        let n = (lo + scale.value().round() * by) as u32;
+                        count.set_text(&n.to_string());
+                        if let Some(p) = weak.upgrade() {
+                            p.set(i, n.to_string());
+                        }
+                    });
+                }
+            }
+        }
+        self.form.add(&line);
+    }
+
+    fn discard(self: &Rc<Self>, proceed: impl Fn(&Rc<Self>) + 'static) {
+        if self.dirty() {
+            self.confirm(
+                "Discard your changes?",
+                "Your edits have not been sent to the camera.",
+                "Discard",
+                proceed,
+            )
+        } else {
+            proceed(self)
+        }
+    }
+
+    fn confirm(
+        self: &Rc<Self>,
+        title: &str,
+        text: &str,
+        verb: &str,
+        proceed: impl Fn(&Rc<Self>) + 'static,
+    ) {
+        let Some(parent) = self.window.upgrade() else {
+            return;
+        };
+        let dialog = gtk::Dialog::new();
+        dialog.set_modal(true);
+        dialog.set_transient_for(Some(&parent));
+        dialog.set_destroy_with_parent(true);
+        dialog.set_position(gtk::WindowPosition::CenterOnParent);
+        dialog.set_decorated(false);
+        class(&dialog, "sharing");
+        let body = dialog.content_area();
+        body.set_border_width(18);
+        body.set_spacing(12);
+        let heading = copy(title, "heading");
+        heading.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+        heading.set_lines(3);
+        heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        body.add(&heading);
+        let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_max_content_height(320);
+        scroll.set_propagate_natural_height(true);
+        let details = copy(text, "zone-copy");
+        details.set_max_width_chars(56);
+        details.set_width_chars(48);
+        scroll.add(&details);
+        body.add(&scroll);
+        let cancel = dialog.add_button("Cancel", ResponseType::Cancel);
+        class(&cancel, "outline");
+        class(&dialog.add_button(verb, ResponseType::Accept), "primary");
+        dialog.set_default_response(ResponseType::Cancel);
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(move |d, response| {
+            if response != ResponseType::DeleteEvent {
+                d.close();
+            }
+            if response == ResponseType::Accept {
+                if let Some(p) = weak.upgrade() {
+                    proceed(&p);
+                }
+            }
+        });
+        dialog.show_all();
+        cancel.grab_focus();
+    }
+
+    fn review(self: &Rc<Self>) {
+        if self.busy.get() || !self.dirty() {
+            return;
+        }
+        let Some(draft) = self.draft() else { return };
+        let edit = self.edit.borrow();
+        let Some(edit) = edit.as_ref() else { return };
+        let mut changes = Vec::new();
+        let mut codec = false;
+        for (field, new) in edit.page.fields().iter().zip(&draft.values) {
+            if field.current() != new {
+                codec |= field.codec();
+                changes.push(format!(
+                    "{}    {} → {}",
+                    field.label,
+                    field.display(field.current()),
+                    field.display(new)
+                ));
+            }
+        }
+        let previous = edit.page.draft();
+        if let (Some(old), Some(new)) = (previous.grid, draft.grid.as_ref()) {
+            if &old != new {
+                changes.push(format!(
+                    "Grid changed    {} → {} cells watched",
+                    old.count(),
+                    new.count()
+                ));
+            }
+        }
+        if self.section.get() == Section::Video {
+            changes.push("\nThe stream may restart and interrupt recording.".into());
+            if codec {
+                changes.push("Match the new encoding in Camera setup and restart the viewer and recorder to restore video.".into());
+            }
+        }
+        let name = &self.config.camera[self.index].name;
+        let title = format!("Apply changes to {name}?");
+        self.confirm(
+            &title,
+            &changes.join("\n"),
+            "Apply to camera",
+            move |panel| panel.save(draft.clone(), codec),
+        );
+    }
+
+    fn save(self: &Rc<Self>, draft: Draft, codec: bool) {
+        // Only send the exact draft the operator just reviewed.
+        if self.busy.get() || self.draft().as_ref() != Some(&draft) {
+            return;
+        }
+        let Some(edit) = self.edit.take() else { return };
+        let target = self.target.clone();
+        self.saving.set(true);
+        self.busy(true);
+        self.message("Applying changes and checking the camera…", false);
+        let weak = Rc::downgrade(self);
+        desktop_io::save(
+            move || Ok(target.and_then(|t| t.apply(&edit.page, &draft))),
+            move |result| {
+                let answer = result.unwrap_or(Err(
+                    "Could not confirm the save. Reload the camera settings.",
+                ));
+                let Some(panel) = weak.upgrade() else {
+                    return if answer.is_ok() {
+                        Outcome::Saved
+                    } else {
+                        Outcome::WarningUnseen
+                    };
+                };
+                panel.saving.set(false);
+                panel.busy(false);
+                match answer {
+                    Ok(page) => {
+                        panel.display(page);
+                        let text = if codec {
+                            "Encoding verified. Update Camera setup and restart the viewer and recorder."
+                        } else {
+                            "Applied and verified on the camera."
+                        };
+                        panel.message(text, codec);
+                        Outcome::Saved
+                    }
+                    Err(message) => {
+                        // A failed readback may still follow a successful write.
+                        // Never let an old draft be submitted a second time.
+                        for child in panel.form.children() {
+                            panel.form.remove(&child);
+                        }
+                        panel.mask.load(None);
+                        panel.message(message, true);
+                        Outcome::WarningShown
+                    }
+                }
+            },
+        );
+    }
+}
+
+pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usize) {
+    let Some(camera) = cfg.camera.get(index) else {
+        return;
+    };
+    let window = Window::new(gtk::WindowType::Toplevel);
+    window.set_title("Kestrel · Camera controls");
+    window.set_transient_for(Some(parent));
+    window.set_destroy_with_parent(true);
+    window.set_modal(true);
+    window.set_decorated(false);
+    window.set_type_hint(gdk::WindowTypeHint::Dialog);
+    window.set_position(gtk::WindowPosition::CenterOnParent);
+    let width = (parent.allocated_width() - 48).clamp(850, 1240);
+    let height = (parent.allocated_height() - 56).clamp(475, 760);
+    window.set_default_size(width, height);
+    class(&window, "sharing");
+    class(&window, "camera-control");
+    let body = col(14);
+    body.set_border_width(18);
+    let header = row(10);
+    header.add(&icon("settings", 22));
+    header.add(&label("Camera controls", "heading"));
+    header.add(&divider());
+    let name = label(&camera.name, "zone-camera");
+    name.set_tooltip_text(Some(&camera.name));
+    name.set_single_line_mode(true);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    name.set_max_width_chars(24);
+    header.add(&name);
+    spacer(&header);
+    let tabs = vec![
+        (
+            Section::Image,
+            action(
+                "camera",
+                "Image",
+                "Picture, exposure and day or night settings",
+            ),
+        ),
+        (
+            Section::Video,
+            action("pulse", "Video", "Stream encoding and resolution"),
+        ),
+        (
+            Section::Motion,
+            action("zones", "Motion", "Set the camera’s detection grid"),
+        ),
+    ];
+    for (_, button) in &tabs {
+        header.add(button);
+    }
+    header.add(&divider());
+    let close = action("close", "Close  ·  Esc", "Return to Kestrel");
+    class(&close, "outline");
+    header.add(&close);
+    body.add(&header);
+    body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let work = row(18);
+    let left = col(10);
+    let preview = gtk::Overlay::new();
+    class(&preview, "tile");
+    let mask = mask::Mask::new();
+    preview.add_overlay(&mask.surface);
+    left.pack_start(&preview, true, true, 0);
+    let health = copy("Waiting for camera settings…", "dim");
+    left.add(&health);
+    work.pack_start(&left, true, true, 0);
+    let right = col(12);
+    right.set_size_request(366, -1);
+    let hint = copy("", "zone-copy");
+    right.add(&hint);
+    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    let form = col(10);
+    form.set_margin_end(12);
+    scroll.add(&form);
+    right.pack_start(&scroll, true, true, 0);
+    work.add(&right);
+    body.pack_start(&work, true, true, 0);
+    body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let footer = row(10);
+    let status = copy("", "dim");
+    status.set_max_width_chars(64);
+    footer.pack_start(&status, true, true, 0);
+    let reload = action(
+        "pulse",
+        "Reload",
+        "Read the current values from this camera",
+    );
+    let reset = action("undo", "Reset edits", "Restore this page’s original values");
+    let apply = action("check", "Apply…", "Review the changes before sending them");
+    class(&reload, "outline");
+    class(&reset, "outline");
+    class(&apply, "primary");
+    for button in [&reload, &reset, &apply] {
+        footer.add(button);
+    }
+    body.add(&footer);
+    window.add(&body);
+    let panel = Rc::new(Panel {
+        window: window.downgrade(),
+        target: Target::new(config_path, cfg, index),
+        config: cfg.clone(),
+        index,
+        section: Cell::new(Section::Image),
+        busy: Cell::default(),
+        saving: Cell::default(),
+        tabs,
+        status,
+        hint,
+        reset,
+        reload,
+        apply,
+        form,
+        scroll,
+        edit: RefCell::default(),
+        preview,
+        feed: RefCell::default(),
+        health,
+        mask,
+    });
+    mask::Mask::connect(&panel);
+    for &(section, ref tab) in &panel.tabs {
+        let weak = Rc::downgrade(&panel);
+        tab.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                if p.section.get() != section {
+                    p.discard(move |p| p.load(section));
+                }
+            }
+        });
+    }
+    let weak = Rc::downgrade(&panel);
+    panel.reset.connect_clicked(move |_| {
+        if let Some(p) = weak.upgrade() {
+            if let Some(edit) = p.edit.take() {
+                p.display(edit.page);
+            }
+        }
+    });
+    let weak = Rc::downgrade(&panel);
+    panel.reload.connect_clicked(move |_| {
+        if let Some(p) = weak.upgrade() {
+            p.discard(|p| p.load(p.section.get()));
+        }
+    });
+    let weak = Rc::downgrade(&panel);
+    panel.apply.connect_clicked(move |_| {
+        if let Some(p) = weak.upgrade() {
+            p.review();
+        }
+    });
+    let weak = window.downgrade();
+    close.connect_clicked(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.close();
+        }
+    });
+    let parent = parent.downgrade();
+    window.connect_key_press_event(move |window, e| {
+        use gdk::keys::constants as key;
+        if e.keyval() == key::Escape {
+            window.close();
+        } else if e.state().contains(gdk::ModifierType::CONTROL_MASK)
+            && matches!(e.keyval(), key::q | key::Q)
+        {
+            if let Some(parent) = parent.upgrade() {
+                parent.close();
+            }
+        } else {
+            return glib::Propagation::Proceed;
+        }
+        glib::Propagation::Stop
+    });
+    let weak = Rc::downgrade(&panel);
+    glib::timeout_add_local(Duration::from_millis(240), move || {
+        let Some(panel) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        panel.tick();
+        glib::ControlFlow::Continue
+    });
+    window.show_all();
+    window.present();
+    panel.load(Section::Image);
+    window.connect_delete_event(move |_, _| {
+        if panel.saving.get() {
+            panel.message("Waiting for the camera to confirm the save…", false);
+            return glib::Propagation::Stop;
+        }
+        if panel.dirty() {
+            panel.discard(|p| {
+                p.edit.take();
+                if let Some(w) = p.window.upgrade() {
+                    w.close();
+                }
+            });
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+}

@@ -1,4 +1,4 @@
-//! Opening Cameras loads local snapshots. Only Refresh contacts a device.
+//! Opening Cameras loads local snapshots. Refresh and controls contact a device.
 use crate::{model::Config, widgets::*};
 use gtk::{prelude::*, Button, Label, Stack};
 use kestrel_wall::inventory::{
@@ -145,11 +145,9 @@ impl Card {
                     "Live refresh requires an ISAPI stream on a private IPv4 address."
                 }
                 None if camera.url.starts_with("rtsps:") => {
-                    "Read-only survey over HTTPS using this stream’s login."
+                    "Survey and controls use HTTPS and this stream’s login."
                 }
-                None => {
-                    "Uses HTTP Digest and this stream’s login. Only refresh on a trusted network."
-                }
+                None => "Uses HTTP Digest and this stream’s login. Use only on a trusted network.",
             },
             false,
         );
@@ -432,9 +430,15 @@ pub(super) fn attach(
         "Camera page",
         "Open this camera in the default browser without sending a login",
     );
-    class(&read, "primary");
+    let controls = button(
+        "settings",
+        "Camera controls",
+        "Edit picture, stream and motion settings on this device",
+    );
+    class(&controls, "primary");
+    class(&read, "outline");
     class(&open, "outline");
-    for action in [&read, &open] {
+    for action in [&controls, &read, &open] {
         action.set_can_focus(true);
         action.set_no_show_all(true);
         actions.add(action);
@@ -451,8 +455,8 @@ pub(super) fn attach(
     if let Some(accessible) = page_error.accessible() {
         accessible.set_role(gtk::atk::Role::Alert);
     }
-    actions.add(&messages);
     detail.add(&actions);
+    detail.add(&messages);
     stack.add_named(&detail, "device");
     let display = Rc::new(Card {
         name,
@@ -471,6 +475,25 @@ pub(super) fn attach(
         motion,
         image,
     });
+    {
+        let card = display.clone();
+        let panel = panel.downgrade();
+        let path = path.to_owned();
+        let cfg = cfg.clone();
+        controls.connect_clicked(move |_| {
+            let (Some(panel), Some(i)) = (panel.upgrade(), card.selected.get()) else {
+                return;
+            };
+            let Some(parent) = panel
+                .toplevel()
+                .and_then(|w| w.downcast::<gtk::Window>().ok())
+            else {
+                return;
+            };
+            panel.popdown();
+            super::camera_controls::show(&parent, &path, &cfg, i);
+        });
+    }
     let card = display.clone();
     detail.connect_unmap(move |_| {
         card.reset_page();
@@ -484,6 +507,7 @@ pub(super) fn attach(
         let camera = cfg.camera[i].clone();
         let read = read.clone();
         let open = open.clone();
+        let controls = controls.clone();
         let surveys = surveys.clone();
         let back = back.downgrade();
         let adjustment = scroll.vadjustment();
@@ -492,6 +516,7 @@ pub(super) fn attach(
                 return;
             };
             if let Some(data) = surveys.borrow().get(i) {
+                controls.set_visible(isapi::supported(&camera));
                 read.set_visible(isapi::supported(&camera));
                 open.set_visible(isapi::portal(&camera).is_some());
                 display.select(i, &camera, data.as_ref());

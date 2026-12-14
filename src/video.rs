@@ -293,6 +293,17 @@ impl Feed {
         Self::new(config, cam, None, zoom, true)
     }
 
+    // Modal previews can be opened again before a previous RTSP teardown
+    // finishes. Bound these independently of archive playback and never
+    // wait for a stalled decoder on the GTK thread.
+    pub fn preview(config: &Config, cam: &Camera) -> Result<Self> {
+        static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let slot = PREVIEWS.try_acquire().context("Preview decoders busy")?;
+        let mut feed = Self::live(config, cam, Zoom::default())?;
+        feed.playback_slot = Some(slot);
+        Ok(feed)
+    }
+
     pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
         let slot = PLAYBACK_SLOTS
             .try_acquire()
