@@ -1318,6 +1318,17 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#compare:enabled")
         return page
 
+    def seek_comparison_frame(self, seconds):
+        self.page.locator("video").evaluate("(v, t) => v.currentTime = t", seconds)
+        # Compare can still be enabled for the old frame until the browser
+        # delivers the seeking event. A shortcut during the seek is ignored.
+        self.page.wait_for_function("""t => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/0/clips/test") && v.paused && !v.seeking &&
+                v.readyState >= 2 && v.currentTime === t;
+        }""", arg=seconds)
+        self.page.wait_for_selector("#compare:enabled")
+
     def test_small_screen_playback_controls_and_jump_dialog_do_not_overlap(self):
         page = self.page
         self.video = synthetic_clip()
@@ -1385,8 +1396,7 @@ class WebInteractions(unittest.TestCase):
         page.set_viewport_size(dict(width=390, height=844))
         self.start_comparison_fixture()
         page.click("#inspect-in")
-        page.locator("video").evaluate("v => v.currentTime = 3.125")
-        page.wait_for_selector("#compare:enabled")
+        self.seek_comparison_frame(3.125)
         held = []
         page.route("**/api/cameras", held.append, times=1)
         calls = self.calls.copy()
@@ -1468,8 +1478,7 @@ class WebInteractions(unittest.TestCase):
         page.route("**/2/clips/other/compatible", self.serve_video)
         page.click("#inspect-in")
         page.select_option("#speed", "0.5")
-        page.locator("video").evaluate("v => v.currentTime = 3.125")
-        page.wait_for_selector("#compare:enabled")
+        self.seek_comparison_frame(3.125)
         page.focus("#compare")
         with page.expect_request("**/2/compare") as lookup:
             page.keyboard.press("c")
