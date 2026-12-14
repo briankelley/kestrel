@@ -49,6 +49,8 @@ jobs:
         run: cargo doc --locked --no-deps --all-features
       - name: Tests
         run: cargo test --locked
+      - name: Verify repeated-hour selection in the incident dialog
+        run: xvfb-run -a cargo test --locked --bin kestrel gtk_occurrence_keeps_explicit_offset_on_trimming -- --ignored
       - name: Build the viewer and recorder
         run: cargo build --locked
       - name: Verify desktop playback and timeline input on a private display
