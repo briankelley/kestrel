@@ -620,6 +620,121 @@ fn split_native_event_survives_retention_and_growth() -> Result<()> {
 }
 
 #[test]
+fn removed_native_edge_preserves_both_sides_of_a_split_after_retention() -> Result<()> {
+    use kestrel_wall::seal;
+
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch("BEGIN")?;
+    for t in [110., 120., 130.] {
+        record(&f, &db, t, "a")?;
+    }
+    // A pre-digest recording at 110 will outlive both sealed neighbors.
+    for name in ["private-a.mp4", "entry-120.mp4", "entry-130.mp4"] {
+        let path = f.store.join(name);
+        let file = fs::File::open(&path)?;
+        db.execute(
+            "UPDATE motion_clips SET modified=?1 WHERE path=?2",
+            (
+                seal::create(&file, &file.metadata()?)?,
+                path.to_str().unwrap(),
+            ),
+        )?;
+    }
+    for i in 0..510 {
+        record(&f, &db, 300. + f64::from(i), "a")?;
+    }
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let turn = |data: Value| server.request(POST, &cookie, Some(&data), &[])?.json();
+    let first = server.get(PATH, &cookie)?.json()?;
+    assert_eq!(first["events"][1]["clips"][0]["start"], 120.);
+    assert_eq!(first["events"][1]["clips"][1]["start"], 130.);
+
+    // Model the recorder's committed removals at cutoff 131, including
+    // the on-disk files. The newer recording at 130 is not due yet.
+    let mut due = db.prepare(
+        "SELECT path,modified FROM motion_clips WHERE camera='a' AND end_time<131 ORDER BY start_time",
+    )?;
+    let expired = due
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    db.execute_batch("BEGIN")?;
+    for (path, stamp) in expired {
+        if seal::present(&stamp) {
+            for table in ["recordings", "motion_clips", "motion_origins"] {
+                db.execute(&format!("DELETE FROM {table} WHERE path=?1"), [&path])?;
+            }
+            fs::remove_file(path)?;
+        }
+    }
+    db.execute_batch("COMMIT")?;
+    let older = turn(json!({"older":first["older"]}))?;
+    assert_eq!(older["events"][0]["start"], 110);
+    let id = older["events"][0]["clips"][0]["id"]
+        .as_str()
+        .context("missing legacy recording")?;
+    assert_eq!(
+        server
+            .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
+            .expect(200)
+            .body,
+        b"clip"
+    );
+    let newer = turn(json!({"newer":older["newer"]}))?;
+    assert_eq!(newer["events"].as_array().unwrap().len(), 2);
+    assert_eq!(newer["events"][1]["start"], 130);
+    assert_eq!(
+        turn(json!({"older":newer["older"]}))?["events"],
+        older["events"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_replacement_at_the_native_edge_does_not_inherit_its_tuple() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch("BEGIN")?;
+    for start in 101..=613 {
+        record(&f, &db, f64::from(start), "a")?;
+    }
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let turn = |data: Value| server.request(POST, &cookie, Some(&data), &[])?.json();
+    let first = turn(json!({"newer":{"start":0}}))?;
+    assert_eq!(first["events"][0]["clips"][511]["start"], 611.);
+    // The group still spans the cut. A shorter replacement sorts before
+    // the old tuple, and a longer one sorts after it on the reverse turn.
+    let replace = |end: i64| -> Result<()> {
+        for table in ["motion_clips", "recordings"] {
+            db.execute(
+                &format!("UPDATE {table} SET end_time=?1 WHERE start_time=611"),
+                [end],
+            )?;
+        }
+        Ok(())
+    };
+    replace(620)?;
+    let newer = turn(json!({"newer":first["newer"]}))?;
+    let clips = &newer["events"][0]["clips"];
+    assert_eq!(clips.as_array().unwrap().len(), 3);
+    assert_eq!(clips[0]["end"], 620.);
+    replace(622)?;
+    let older = turn(json!({"older":newer["older"]}))?;
+    let clips = &older["events"][0]["clips"];
+    assert_eq!(clips.as_array().unwrap().len(), 512);
+    assert_eq!(clips[511]["end"], 622.);
+    Ok(())
+}
+
+#[test]
 fn imported_comparison_reserves_overlap_before_the_event_cap() -> Result<()> {
     let f = Fixture::new()?;
     let db = Connection::open(f.store.join("index.db"))?;
