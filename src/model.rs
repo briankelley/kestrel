@@ -74,13 +74,13 @@ impl Config {
     pub(crate) fn read_config(file: File) -> Result<Self> {
         use std::io::Read;
         const LIMIT: u64 = 1024 * 1024;
-        let mut data = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut data)?;
+        let mut data = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut data)?;
         ensure!(
             data.len() as u64 <= LIMIT,
             "Camera configuration too large (maximum 1 MiB)"
         );
-        Self::parse(&data)
+        Self::parse(std::str::from_utf8(&data).context("Camera configuration requires UTF-8")?)
     }
     pub fn parse(data: &str) -> Result<Self> {
         // Do not include the TOML parser's excerpt. It can expose authentication data.
@@ -161,6 +161,50 @@ impl Config {
             crate::storage::verify_uuid(&directory, self)?;
         }
         Ok(root)
+    }
+
+    /// A missing index is meaningful only on the configured disk.
+    pub fn has_recording_index(&self) -> Result<bool> {
+        let Some(path) = self.store.as_deref() else {
+            return Ok(false);
+        };
+        let directory = match File::options()
+            .read(true)
+            .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NONBLOCK).bits())
+            .open(path)
+        {
+            Ok(directory) => directory,
+            // An unguarded legacy profile may name a store the recorder
+            // has never created. A configured UUID must always be present.
+            Err(e) if self.store_uuid.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.probe_index(&directory, path)
+    }
+
+    fn probe_index(&self, directory: &File, path: &Path) -> Result<bool> {
+        crate::storage::verify_uuid(directory, self)?;
+        let info = directory.metadata()?;
+        let index = PathBuf::from(format!("/proc/self/fd/{}/index.db", directory.as_raw_fd()));
+        let found = match index.symlink_metadata() {
+            Ok(entry) => {
+                ensure!(
+                    entry.is_file() && entry.dev() == info.dev(),
+                    "Invalid recording index"
+                );
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        let current = path.metadata()?;
+        ensure!(
+            (info.dev(), info.ino()) == (current.dev(), current.ino()),
+            "Recording store changed while checking the index"
+        );
+        Ok(found)
     }
 
     /// Reading an archive or running --sample does not contact any camera.
@@ -310,6 +354,9 @@ impl ArchiveIdentity {
 
 pub struct Archive {
     db: Connection,
+    // Long-lived search cursors hold SQLite snapshots. Never let those
+    // snapshots supply a candidate's final publication check.
+    search: Connection,
     root: PathBuf,
     configured_root: PathBuf,
     directory: File,
@@ -420,17 +467,24 @@ impl Archive {
             info.is_file() && (!native || info.dev() == pinned.dev()),
             "Invalid recording index"
         );
-        let db = Connection::open_with_flags(
-            &index,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        let open = || {
+            Connection::open_with_flags(
+                &index,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        };
+        let db = open()?;
+        let search = open()?;
         // Ask SQLite to check its actual open file. Stat alone could miss a
         // swap during open. Capture the identity now, never on a later lookup.
-        let mut moved = 1;
-        db.file_control(rusqlite::DEFAULT_NAME, FileControl::HasMoved(&mut moved))?;
+        for connection in [&db, &search] {
+            let mut moved = 1;
+            connection.file_control(rusqlite::DEFAULT_NAME, FileControl::HasMoved(&mut moved))?;
+            ensure!(moved == 0, "Recording index changed while opening");
+        }
         let catalog = index.symlink_metadata()?;
         ensure!(
-            moved == 0 && (catalog.dev(), catalog.ino()) == (info.dev(), info.ino()),
+            (catalog.dev(), catalog.ino()) == (info.dev(), info.ino()),
             "Recording index changed while opening"
         );
         let current = root.metadata()?;
@@ -442,6 +496,7 @@ impl Archive {
             playback_cache: PlaybackCache::default(),
             canceled: None,
             db,
+            search,
             root,
             configured_root,
             directory,
@@ -459,7 +514,7 @@ impl Archive {
 
     /// A store may retain playable motion events after switching to continuous recording.
     pub fn has_motion_index(cfg: &Config) -> Result<bool> {
-        if cfg.store.is_none() || !cfg.native_store()?.join("index.db").try_exists()? {
+        if !cfg.has_recording_index()? {
             return Ok(false);
         }
         Ok(Self::motion_reader(cfg)?.db.query_row(
@@ -582,6 +637,7 @@ impl Archive {
         let deadline = page::deadline();
         let mut archive = Self::motion_reader(cfg)?;
         page::limit_query_work(&mut archive.db, deadline)?;
+        page::limit_query_work(&mut archive.search, deadline)?;
         archive.stream = Some(StreamScope::new(cam));
         Ok(archive)
     }
@@ -625,6 +681,7 @@ impl Archive {
         };
         if let Some(deadline) = deadline {
             page::limit_query_work(&mut archive.db, deadline)?;
+            page::limit_query_work(&mut archive.search, deadline)?;
         } else {
             archive.db.progress_handler(4096, cancelled)?;
         }
@@ -639,10 +696,16 @@ impl Archive {
             .and_then(|p| p.canonicalize().ok());
         // Omitting LIMIT lets SQLite stream a sorted desktop result without
         // maintaining an unbounded top-N index. The web has its own limit.
-        let cap = if limit.is_some() { "LIMIT ?1" } else { "" };
+        let imported_page = limit.is_some() && matches!(listing, Listing::Imported);
+        let cap = if limit.is_some() && !imported_page {
+            "LIMIT ?1"
+        } else {
+            ""
+        };
         let filter = match (camera, limit) {
             (None, _) => "",
             (Some(_), None) => "WHERE camera=:camera",
+            (Some(_), Some(_)) if imported_page => "WHERE camera=:camera AND typeof(label)='text' AND typeof(id) IN ('text','null') AND typeof(start_time) IN ('integer','real') AND (end_time IS NULL OR (typeof(end_time) IN ('integer','real') AND end_time>=start_time))",
             (Some(_), Some(_)) => "WHERE camera=?2",
         };
         let imported = matches!(listing, Listing::Imported);
@@ -682,7 +745,7 @@ impl Archive {
         {
             let mut stmt = archive.db.prepare(&sql)?;
             let mut args: Vec<&dyn rusqlite::ToSql> = vec![];
-            if let Some(limit) = &limit {
+            if let Some(limit) = limit.as_ref().filter(|_| !imported) {
                 args.push(limit);
             }
             if let Some(cam) = camera {
@@ -702,7 +765,16 @@ impl Archive {
                 }
             }
             let mut rows = stmt.query(args.as_slice())?;
-            while let Some(r) = rows.next()? {
+            let mut inspected = 0;
+            while limit.is_none_or(|cap| archive.events.len() < cap) {
+                let Some(r) = rows.next()? else { break };
+                if imported_page {
+                    ensure!(
+                        inspected <= page::MAX_CANDIDATES,
+                        "Imported event scan budget exhausted"
+                    );
+                    inspected += 1;
+                }
                 // A damaged imported row, even beyond the display cap,
                 // must not erase the rest of the catalog.
                 let (Ok(key), Ok(label), Ok(start), Ok(end), Ok(id), Ok(duration)) = (
@@ -970,6 +1042,7 @@ impl Archive {
     /// while working outside a desktop query.
     pub fn open_clip_active(&self, clip: &Clip, active: impl Fn() -> bool) -> Result<File> {
         let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
+        ensure!(running(), "Recording check canceled");
         let (file, now) = self.open_candidate(clip)?;
         if let Some((_, stamp)) = &clip.journal {
             ensure!(self.identity.native, "Native archive required");
@@ -982,6 +1055,7 @@ impl Archive {
             seal::unchanged(&now, &file.metadata()?),
             "Recording changed while opening"
         );
+        ensure!(running(), "Recording check canceled");
         Ok(file)
     }
 
@@ -1059,6 +1133,38 @@ impl Archive {
         };
         self.query_clips(cam, from, end, grouped, self.motion_listing)
     }
+    /// Keep the original motion event bounds available for navigation.
+    /// Only open files around the requested time. Bound file probes even
+    /// on an irregular journal full of overlapping or unreadable rows.
+    pub fn motion_window(&self, cam: &Camera, event: &Event, at: f64) -> Result<Vec<Clip>> {
+        ensure!(
+            self.identity.native && self.stream.is_none() && self.motion_listing,
+            "Desktop motion archive required"
+        );
+        let span = Self::WINDOW_SECONDS;
+        let (start, end) = (event.exact_start, event.exact_end);
+        ensure!(
+            at.is_finite() && start.is_finite() && end.is_finite() && start < end,
+            "Invalid event time"
+        );
+        let lo = (at - span / 2.).clamp(start, (end - span).max(start));
+        let hi = (lo + span).min(end);
+        let inspected = std::cell::Cell::new(0);
+        let active = || {
+            inspected.set(inspected.get() + 1);
+            inspected.get() <= 512 && !self.canceled.as_ref().is_some_and(|cancel| cancel())
+        };
+        let mut clips = Vec::new();
+        self.visit_clips(cam, lo..hi, lo == start, true, active, |clip| {
+            if clip.start >= start && clip.end <= end {
+                clips.push(clip);
+            }
+        })?;
+        Ok(clips)
+    }
+
+    pub const WINDOW_SECONDS: f64 = 600.;
+
     pub fn event_near(&self, cam: &Camera, event: &Event, at: Moment) -> Result<Vec<Clip>> {
         let mut clips = Vec::new();
         self.visit_event_clips(cam, event, Some(at), || true, |clip| clips.push(clip))?;
@@ -1312,6 +1418,21 @@ mod tests {
     }
 
     #[test]
+    fn missing_index_requires_the_same_mount() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        let store = temp.path().join("store");
+        fs::create_dir(&store)?;
+        cfg.store = Some(store.clone());
+        let directory = File::open(&store)?;
+        assert!(!cfg.has_recording_index()?);
+        fs::rename(&store, temp.path().join("old"))?;
+        fs::create_dir(&store)?;
+        assert!(cfg.probe_index(&directory, &store).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn imported_catalog_skips_malformed_rows() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -1327,6 +1448,14 @@ mod tests {
         fs::write(temp.path().join("ok.mp4"), b"good")?;
         let reader = Archive::open(&cfg)?;
         assert_eq!(reader.events.len(), 1);
+        db.execute_batch("INSERT INTO event VALUES ('bad','gate',NULL,34,35),('bad','gate',CAST(X'80' AS TEXT),40,45)")?;
+        let page = Archive::camera_events(&cfg, false, 0, 1)?;
+        assert_eq!(
+            page.events.first().and_then(|event| event.id.as_deref()),
+            Some("ok")
+        );
+        let clip = reader.clip_at(&cfg.camera[0], 20., || true)?.unwrap();
+        assert!(reader.open_clip_active(&clip, || false).is_err());
         assert_eq!(
             reader.clip_at(&cfg.camera[0], 20., || true)?.unwrap().start,
             10.
@@ -1369,6 +1498,28 @@ mod tests {
             reader.verified_clip_at(cam, 20., || true)?.unwrap().start,
             10.
         );
+        drop(reader);
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let reader = Archive::motion_reader(&cfg)?;
+        // Retire after the cursor has stepped, with the file still in place.
+        for kind in 0..3 {
+            db.execute_batch("UPDATE motion_clips SET state=1 WHERE path='old.mp4'")?;
+            let calls = std::cell::Cell::new(0);
+            let active = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    db.execute_batch("UPDATE motion_clips SET state=2 WHERE path='old.mp4'")
+                        .unwrap();
+                }
+                true
+            };
+            let found = match kind {
+                0 => reader.verified_clip_at(cam, 12., active)?,
+                1 => reader.adjacent_clip(cam, 32., true, active)?,
+                _ => reader.first_in_hour(cam, 12., 31., active)?,
+            };
+            assert!(calls.get() >= 2 && found.is_none(), "search {kind}");
+        }
         db.execute_batch("DELETE FROM recordings WHERE path='old.mp4'")?;
         assert_eq!(
             reader.first_in_hour(cam, 15., 42., || true)?.unwrap().start,

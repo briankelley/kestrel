@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     os::unix::io::AsRawFd,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use toml_edit::{value, ArrayOfTables, Document, Item, Table};
 
@@ -185,8 +186,9 @@ pub(super) struct Profile {
     // Pin an existing directory even on first launch with no file yet.
     folder: Option<Folder>,
     // The editor can retry a failed save. A created directory may still
-    // need its parent's sync, so keep the original list across attempts.
-    missing_dirs: Vec<PathBuf>,
+    // need its parent's sync. Pin each child before that sync so a retry
+    // cannot silently follow a restored or replaced directory.
+    missing_dirs: Vec<(PathBuf, OnceLock<File>)>,
     ancestor: Option<File>,
     original: Option<Original>,
     config: Option<Config>,
@@ -211,7 +213,7 @@ impl Profile {
                     );
                     break;
                 }
-                missing_dirs.push(dir.to_owned());
+                missing_dirs.push((dir.to_owned(), OnceLock::new()));
             }
         }
         let original = folder.as_ref().map(Folder::read).transpose()?.flatten();
@@ -411,46 +413,46 @@ impl Profile {
     }
 
     pub fn save(&self, rows: &[Row], login: &Login) -> Result<Saved> {
-        self.save_with_sync(rows, login, |parent| File::open(parent)?.sync_all())
+        self.save_with_sync(rows, login, |_, parent| parent.sync_all())
     }
 
     fn save_with_sync(
         &self,
         rows: &[Row],
         login: &Login,
-        mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+        mut sync: impl FnMut(&Path, &File) -> std::io::Result<()>,
     ) -> Result<Saved> {
         let data = self.render(rows, login)?;
         let created;
         let folder = match &self.folder {
             Some(folder) => folder,
             None => {
-                let mut pinned = self
-                    .ancestor
-                    .as_ref()
-                    .context("Missing profile folder")?
-                    .try_clone()?;
-                for dir in self.missing_dirs.iter().rev() {
+                let mut pinned = self.ancestor.as_ref().context("Missing profile folder")?;
+                for (dir, observed) in self.missing_dirs.iter().rev() {
                     let parent = dir.parent().context("Invalid profile folder")?;
-                    check_ancestor(parent, &pinned)?;
+                    check_ancestor(parent, pinned)?;
                     // Create only below the directory pinned at read time.
                     let child = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
                         .join(dir.file_name().context("Invalid folder name")?);
-                    match DirBuilder::new().mode(0o700).create(&child) {
-                        Ok(()) => (),
-                        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
-                        Err(e) => return Err(e.into()),
+                    if observed.get().is_none() {
+                        match DirBuilder::new().mode(0o700).create(&child) {
+                            Ok(()) => (),
+                            Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                     let next = File::options()
                         .read(true)
                         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
                         .open(&child)?;
-                    sync(parent).context("Cannot sync the camera folder")?;
-                    check_ancestor(dir, &next)?;
+                    let next = observed.get_or_init(|| next);
+                    check_ancestor(&child, next)?;
+                    sync(parent, pinned).context("Cannot sync the camera folder")?;
+                    check_ancestor(dir, next)?;
                     pinned = next;
                 }
                 created = Folder::open(&self.path)?.context("Camera folder disappeared.")?;
-                check_ancestor(created.file.parent().unwrap(), &pinned)?;
+                check_ancestor(created.file.parent().unwrap(), pinned)?;
                 &created
             }
         };

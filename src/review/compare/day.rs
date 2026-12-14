@@ -359,8 +359,8 @@ impl Day {
         self.checking.set(true);
         self.detail.set_text("Checking the recording…");
         let weak = Rc::downgrade(self);
-        self.reader.request_active(
-            index,
+        self.reader.request_private(
+            index, &review.cfg, std::time::Duration::from_secs(10),
             move |db, active| {
                 let clip = db.first_in_hour(&cam, at, until, active)?.context("Recording expired")?;
                 jump::checked_moment(db, &cam, camera, at.max(clip.start), &clip, active)

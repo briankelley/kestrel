@@ -8,8 +8,9 @@ use anyhow::{bail, ensure, Context, Result};
 use kestrel_wall::activity::Storage;
 use rusqlite::Connection;
 use std::{
+    collections::VecDeque,
     fs::File,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TrySendError},
@@ -223,13 +224,10 @@ impl Drop for Slot {
     }
 }
 
-/// A closed continuous fragment is still a .part until the writer has read
-/// the movie header. All disk access happens while the worker pins the store.
+/// Valid closes already own a synced receipt before queue admission.
+/// Untimed closes are explicitly reported to the camera for drain and retry.
 pub(super) struct Closed {
-    pub path: PathBuf,
-    pub fragment: Fragment,
-    pub stamp: Option<Duration>,
-    pub frame_ns: u64,
+    pub receipt: Option<Box<continuous::handoff::Receipt>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -239,6 +237,31 @@ pub(super) enum Finalized {
 }
 
 impl Closed {
+    pub fn prepare(
+        store: &Store,
+        camera: &str,
+        path: &Path,
+        fragment: Fragment,
+        stamp: Option<Duration>,
+        frame_ns: u64,
+    ) -> Result<Self> {
+        let stage = continuous::Stage::open(store, camera, path)?;
+        let movie = stage
+            .duration()
+            .context("Cannot read a closed recording fragment. Check storage.")?;
+        let receipt = if let Some((_, wall, length)) = fragment.span(stamp, movie, frame_ns) {
+            Some(Box::new(continuous::handoff::Receipt::persist(
+                stage,
+                store,
+                wall,
+                wall + length.as_secs_f64(),
+            )?))
+        } else {
+            None
+        };
+        Ok(Self { receipt })
+    }
+
     fn finalize(
         self,
         camera: &str,
@@ -246,15 +269,11 @@ impl Closed {
         store: &Store,
         budget: &mut Budget,
     ) -> Result<Finalized> {
-        let stage = continuous::Stage::open(store, camera, &self.path)?;
-        let movie = stage
-            .duration()
-            .context("Cannot read a closed recording fragment. Check storage.")?;
-        let Some((_, wall, length)) = self.fragment.span(self.stamp, movie, self.frame_ns) else {
+        let Some(receipt) = self.receipt else {
             return Ok(Finalized::Untimed);
         };
         let previous = budget.take(db);
-        let bytes = stage.publish(db, store, wall, wall + length.as_secs_f64())?;
+        let bytes = receipt.publish(camera, db, store)?;
         budget.added(db, previous, bytes);
         Ok(Finalized::Indexed)
     }
@@ -343,44 +362,67 @@ fn maintain(
     storage: &StorageCache,
     budget: &mut Budget,
 ) -> Result<()> {
+    while maintain_batch(db, cfg, store, limit, stop, storage, budget)? {}
+    Ok(())
+}
+
+// True means the store is still under pressure and the last batch made
+// progress. Recheck the stop flag, catalog and limits on every continuation.
+fn maintain_batch(
+    db: &Connection,
+    cfg: &Config,
+    store: &Store,
+    limit: u64,
+    stop: &AtomicBool,
+    storage: &StorageCache,
+    budget: &mut Budget,
+) -> Result<bool> {
     // A continuous-mode restart replays the journal once, but can never
     // claim a new expiry, even if the profile still has a retention value.
     let cutoff = cfg
         .retention_hours
         .filter(|_| cfg.motion_only)
         .map(|hours| now() - hours as f64 * 3600.);
-    while !stop.load(Ordering::Relaxed) {
-        let mut measure = || -> Result<_> {
-            store.verify_catalog(cfg, db)?;
-            let expired = match cutoff {
-                Some(t) => budget.expire_until(db, store, t, stop)?,
-                None => 0,
-            };
-            if stop.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            let mut used = budget.used(db)?;
-            if expired == 0 && used >= limit {
-                // Confirm the full index before reporting a budget stop. Avoid
-                // rescanning between productive backlog batches.
-                budget.total = None;
-                used = budget.used(db)?;
-            }
-            Ok(Some((storage.check(&store.media, used, limit)?, expired)))
-        };
-        // Keep a trustworthy last observation when the limit itself stops
-        // capture. Only a failed verification or measurement invalidates it.
-        let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
-            return Ok(());
-        };
-        let Some(reason) = storage_limit(sample) else {
-            return Ok(());
-        };
-        if expired == 0 {
-            bail!(reason);
-        }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(false);
     }
-    Ok(())
+    let mut measure = || -> Result<_> {
+        store.verify_catalog(cfg, db)?;
+        let expired = match cutoff {
+            Some(t) => budget.expire_until(db, store, t, stop)?,
+            None => 0,
+        };
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let mut used = budget.used(db)?;
+        if expired == 0 && used >= limit {
+            // Confirm the full index before reporting a budget stop. Avoid
+            // rescanning between productive backlog batches.
+            budget.total = None;
+            used = budget.used(db)?;
+        }
+        Ok(Some((storage.check(&store.media, used, limit)?, expired)))
+    };
+    // Keep a trustworthy last observation when the limit itself stops
+    // capture. Only a failed verification or measurement invalidates it.
+    let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
+        return Ok(false);
+    };
+    let Some(reason) = storage_limit(sample) else {
+        return Ok(false);
+    };
+    if expired == 0 {
+        bail!(reason);
+    }
+    Ok(true)
+}
+
+// Keep the maintenance slot while handing the writer to queued clips. A
+// finite snapshot also lets retention run under sustained save traffic.
+fn resume_after_saves(ready: &mut VecDeque<Job>, jobs: &mpsc::Receiver<Job>, slot: Slot) {
+    ready.extend(jobs.try_iter().take(MAX_CLIPS));
+    ready.push_back(Job::Maintain(slot));
 }
 
 impl Publisher {
@@ -406,7 +448,8 @@ impl Publisher {
                 // until the last accepted save and closing SQLite both finish.
                 let _lock = lock;
                 let index = db;
-                for job in jobs {
+                let mut ready = VecDeque::new();
+                while let Some(job) = ready.pop_front().or_else(|| jobs.recv().ok()) {
                     let maintenance = matches!(job, Job::Maintain(_));
                     let result = match job {
                         Job::Continuous {
@@ -434,8 +477,13 @@ impl Publisher {
                         } => budget
                             .publish(&index, &store, &camera, &segment, &mut file)
                             .with_context(|| format!("{}: cannot publish motion clip", camera.id)),
-                        Job::Maintain(_slot) => {
-                            maintain(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
+                        Job::Maintain(slot) => {
+                            maintain_batch(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
+                                .map(|more| {
+                                    if more {
+                                        resume_after_saves(&mut ready, &jobs, slot);
+                                    }
+                                })
                         }
                     };
                     if let Err(error) = result {
@@ -695,15 +743,17 @@ mod tests {
     ) -> Result<()> {
         let path = store.media.join("continuous-a-1-00000000.part");
         std::fs::write(&path, vec![0; size])?;
-        let closed = Closed {
-            path,
-            fragment: Fragment {
+        let closed = Closed::prepare(
+            store,
+            "a",
+            &path,
+            Fragment {
                 timing: Some((Duration::ZERO, 2.)),
                 opened: Instant::now(),
             },
-            stamp: Some(Duration::from_secs(1)),
-            frame_ns: 0,
-        };
+            Some(Duration::from_secs(1)),
+            0,
+        )?;
         assert_eq!(closed.finalize("a", db, store, budget)?, Finalized::Indexed);
         Ok(())
     }
@@ -1190,6 +1240,53 @@ mod tests {
     }
 
     #[test]
+    fn runtime_retention_yields_with_a_single_maintenance_slot() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.motion_only = true;
+        cfg.retention_hours = Some(1);
+        let mut budget = Budget::default();
+        for n in 1..=33 {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+        }
+        let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
+        p.request_maintenance()?;
+        let Job::Maintain(slot) = jobs.try_recv()? else {
+            panic!("missing maintenance")
+        };
+        let stop = AtomicBool::new(false);
+        assert!(p
+            .save(&cfg.camera[0], segment(), tempfile::tempfile()?)?
+            .is_none());
+        assert!(maintain_batch(
+            &db,
+            &cfg,
+            &store,
+            1,
+            &stop,
+            &p.storage,
+            &mut budget
+        )?);
+        assert_eq!(
+            db.query_one(
+                "SELECT count(*) FROM recordings WHERE camera=?1",
+                [&cfg.camera[0].id],
+                |r| r.get::<_, u32>(0)
+            )?,
+            1
+        );
+        let mut ready = VecDeque::new();
+        resume_after_saves(&mut ready, &jobs, slot);
+        p.request_maintenance()?;
+        assert!(jobs.try_recv().is_err());
+        assert!(matches!(ready.pop_front(), Some(Job::Save { .. })));
+        assert_eq!(p.clips.load(Ordering::Relaxed), 0);
+        assert!(matches!(ready.pop_front(), Some(Job::Maintain(_))));
+        assert_eq!(p.maintenance.load(Ordering::Relaxed), 0);
+        release.send(())?;
+        p.finish(Instant::now() + Duration::from_secs(1))
+    }
+
+    #[test]
     fn simultaneous_shutdown_burst_reserves_one_maintenance_job() -> Result<()> {
         let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
         let mut camera = Config::load(Path::new("cameras.example.toml"))?
@@ -1224,23 +1321,68 @@ mod tests {
     }
 
     #[test]
+    fn accepted_continuous_close_can_replay_before_writer_starts() -> Result<()> {
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        let (_temp, _cfg, store, db) = accounting_store()?;
+        let path = store.media.join("continuous-a-1-00000000.part");
+        std::fs::write(&path, b"queued")?;
+        let closed = Closed::prepare(
+            &store,
+            "a",
+            &path,
+            Fragment {
+                timing: Some((Duration::ZERO, 1.)),
+                opened: Instant::now(),
+            },
+            Some(Duration::from_secs(8)),
+            42,
+        )?;
+        let Admission::Queued(reply) = output.close("a", closed)? else {
+            bail!("not admitted")
+        };
+        drop(jobs);
+        assert!(reply.recv().is_err());
+        release.send(())?;
+        output.finish()?;
+        drop(db);
+        let db = store.open_index()?;
+        continuous::recover(&db, &store)?;
+        assert_eq!(
+            db.query_one(
+                "SELECT start_time,end_time FROM recordings WHERE camera='a'",
+                [],
+                |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+            )?,
+            (1., 9.)
+        );
+        assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"queued");
+        Ok(())
+    }
+
+    #[test]
     fn continuous_admission_preserves_the_close_and_distinguishes_writer_failure() -> Result<()> {
         let (p, jobs, release) = held_queue(1);
         let output = Output::Continuous(p);
         output.writer().request_maintenance()?;
-        let closed = Closed {
-            path: "waiting.part".into(),
-            fragment: Fragment {
-                timing: None,
+        let (_temp, _cfg, store, _db) = accounting_store()?;
+        let path = store.media.join("continuous-a-1-00000000.part");
+        std::fs::write(&path, b"queued")?;
+        let closed = Closed::prepare(
+            &store,
+            "a",
+            &path,
+            Fragment {
+                timing: Some((Duration::ZERO, 1.)),
                 opened: Instant::now(),
             },
-            stamp: Some(Duration::from_secs(8)),
-            frame_ns: 42,
-        };
+            Some(Duration::from_secs(8)),
+            42,
+        )?;
         let Admission::Busy(closed) = output.close("a", closed)? else {
             bail!("Full queue accepted clip")
         };
-        assert_eq!(closed.stamp, Some(Duration::from_secs(8)));
+        assert!(closed.receipt.is_some());
         assert_eq!(output.pending(), 0);
         drop(jobs);
         assert!(output.close("a", closed).is_err());
