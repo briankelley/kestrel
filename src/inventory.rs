@@ -269,9 +269,22 @@ fn save(state: &Path, id: String, input: &Path) -> Result<()> {
         stage.persist_noclobber(target)
     };
     publish.map_err(|_| anyhow!("Cannot publish survey"))?;
+    finish_save(state, &folder)
+}
+
+fn finish_save(state: &Path, folder: &File) -> Result<()> {
     folder
         .sync_all()
         .map_err(|_| anyhow!("Survey is visible but the folder failed to sync"))?;
+    // Publication through the pinned descriptor may have succeeded in a
+    // retired directory. Preserve the file there but never claim it is live.
+    let moved = "Survey directory changed during import";
+    let active = directory(state, false)?.context(moved)?.metadata()?;
+    let saved = folder.metadata()?;
+    ensure!(
+        (active.dev(), active.ino()) == (saved.dev(), saved.ino()),
+        moved
+    );
     Ok(())
 }
 
@@ -296,6 +309,23 @@ mod tests {
         fs,
         os::unix::fs::{symlink, PermissionsExt},
     };
+
+    #[test]
+    fn moved_survey_folder_cannot_report_a_successful_import() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path();
+        let folder = directory(state, true)?.unwrap();
+        let original = state.join("kestrel/devices");
+        fs::write(original.join("saved"), b"survey")?;
+        finish_save(state, &folder)?;
+        let retired = state.join("retired");
+        fs::rename(&original, &retired)?;
+        assert!(finish_save(state, &folder).is_err());
+        directory(state, true)?;
+        assert!(finish_save(state, &folder).is_err());
+        assert_eq!(fs::read(retired.join("saved"))?, b"survey");
+        Ok(())
+    }
 
     fn fixture() -> Value {
         json!({
