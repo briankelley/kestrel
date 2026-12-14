@@ -399,7 +399,11 @@ impl Review {
                 }
                 if let Some((event, camera)) = window {
                     let at = if back { clips[0].start } else { clips[i].end };
-                    let clips = db.motion_window(&camera, &event, at)?;
+                    let clips = if back {
+                        db.motion_window(&camera, &event, at)?
+                    } else {
+                        db.advancing_motion_window(&camera, &event, at)?
+                    };
                     let load = |clip: &Clip| Table::load(&open, clip, active);
                     let target = if back {
                         first_earlier(&clips, table.backward_cut(offset), active, load)?
@@ -407,7 +411,7 @@ impl Review {
                         first_later(&clips, 0, at, active, load)?
                     };
                     if let Some((next, index, offset)) = target {
-                        let file = Some(open(&clips[index])?);
+                        let file = Some(crate::video::PlaybackFile::inspect(open(&clips[index])?));
                         return Ok(Found::Window(
                             next,
                             super::Selection {

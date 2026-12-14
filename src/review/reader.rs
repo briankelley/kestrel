@@ -1,10 +1,10 @@
 //! Keep clip queries, filesystem access and publication checks off GTK and
 //! independent of the thumbnail decoder. A slow archive must not block Leave.
 use crate::model::{Archive, ArchiveIdentity, Camera, Clip, Event, Overview};
+use crate::video::PlaybackFile;
 use anyhow::Result;
 use std::{
     cell::{OnceCell, RefCell},
-    fs::File,
     sync::Arc,
 };
 use tokio::sync::oneshot;
@@ -49,6 +49,8 @@ impl Index {
 pub(super) struct Reader {
     pending: RefCell<Option<glib::JoinHandle<()>>>,
     private_slots: OnceCell<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    published: RefCell<Option<std::sync::mpsc::SyncSender<bool>>>,
 }
 
 impl Reader {
@@ -98,6 +100,8 @@ impl Reader {
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
             .clone();
         let deadline = std::time::Instant::now() + timeout;
+        #[cfg(test)]
+        let published = self.published.take();
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
             let wait = async move {
                 let slot = slots.try_acquire_owned().ok()?;
@@ -127,7 +131,12 @@ impl Reader {
                         drop(slot);
                         // GTK may not poll until both the reply and timer
                         // are ready. Stamp completion on the worker.
-                        let _ = reply.send((std::time::Instant::now(), value.ok()));
+                        let finished = std::time::Instant::now();
+                        let _ = reply.send((finished, value.ok()));
+                        #[cfg(test)]
+                        if let Some(published) = published {
+                            let _ = published.send(finished < deadline);
+                        }
                     })
                     .ok()?;
                 let value = result.await.ok();
@@ -156,7 +165,7 @@ pub(super) struct Selection {
     pub clips: Vec<Clip>,
     pub index: usize,
     pub offset: f64,
-    pub file: Option<File>,
+    pub file: Option<PlaybackFile>,
 }
 
 // A catalog match is provisional until the content seal verifies. Preserve
@@ -165,10 +174,10 @@ fn open_at(
     archive: &Archive,
     clips: &[Clip],
     preferred: (usize, f64),
-) -> Option<(usize, f64, File)> {
+) -> Option<(usize, f64, PlaybackFile)> {
     let (i, offset) = preferred;
     let first = clips.get(i)?;
-    if let Ok(file) = archive.open_clip(first) {
+    if let Ok(file) = archive.open_clip(first).map(PlaybackFile::inspect) {
         return Some((i, offset, file));
     }
     // Translate the actual seek destination, including the first picture
@@ -178,18 +187,25 @@ fn open_at(
         if j == i || !(0.0..clip.end - clip.start).contains(&t) {
             return None;
         }
-        archive.open_clip(clip).ok().map(|file| (j, t, file))
+        archive
+            .open_clip(clip)
+            .map(PlaybackFile::inspect)
+            .ok()
+            .map(|file| (j, t, file))
     })
 }
 
 // Retention may retire a clip between discovery and this final open.
 // Only an unfiltered first visit may advance across a gap. Reuse the
 // bounded window so cancellation and the original scan budget still apply.
-fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, File)> {
-    clips
-        .iter()
-        .enumerate()
-        .find_map(|(index, clip)| archive.open_clip(clip).ok().map(|file| (index, 0., file)))
+fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, PlaybackFile)> {
+    clips.iter().enumerate().find_map(|(index, clip)| {
+        archive
+            .open_clip(clip)
+            .map(PlaybackFile::inspect)
+            .ok()
+            .map(|file| (index, 0., file))
+    })
 }
 
 impl Selection {
@@ -201,7 +217,11 @@ impl Selection {
         backwards: bool,
         advancing: bool,
     ) -> Result<Self> {
-        let clips = archive.motion_window(cam, &event, at)?;
+        let clips = if advancing && !backwards {
+            archive.advancing_motion_window(cam, &event, at)?
+        } else {
+            archive.motion_window(cam, &event, at)?
+        };
         let (index, offset) = super::seek_target(
             clips.iter().map(|clip| (clip.start, clip.end)),
             at,
@@ -221,7 +241,11 @@ impl Selection {
                     if candidate.start - clip.start <= offset {
                         return None;
                     }
-                    archive.open_clip(candidate).ok().map(|file| (i, 0., file))
+                    archive
+                        .open_clip(candidate)
+                        .map(PlaybackFile::inspect)
+                        .ok()
+                        .map(|file| (i, 0., file))
                 })
             })
             .ok_or_else(|| anyhow::anyhow!("No verified clip at this time"))?;
@@ -317,6 +341,7 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::model::Config;
+    use std::fs::File;
     use std::{
         fs,
         path::Path,
@@ -370,7 +395,14 @@ mod tests {
             "WITH RECURSIVE extra(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM extra WHERE t<513)
            INSERT INTO recordings SELECT 'gate','first.mp4',0,10 FROM extra;",
         )?;
-        assert!(archive.motion_window(cam, &event, 0.).is_err());
+        // A full window retains its playable prefix. It must not change
+        // the event bounds or turn an exhausted row budget into cancellation.
+        let crowded = Selection::read(&archive, cam, event.clone(), false, true, false, None)?;
+        assert_eq!(crowded.clips.len(), 512);
+        assert!(crowded.file.is_some());
+        assert_eq!(crowded.clips[crowded.index].start, 0.);
+        assert_eq!(crowded.event.exact_end, 604800.);
+        assert!(Selection::window(&archive, cam, event.clone(), 150., false, false).is_err());
         db.execute("DELETE FROM recordings", [])?;
         let read = |refresh| {
             Selection::read(
@@ -385,6 +417,43 @@ mod tests {
         };
         assert!(read(false).is_err());
         assert!(read(true)?.clips.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_advance_crosses_a_gap_beyond_the_next_window() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        cfg.store = cfg.recordings.clone();
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "DELETE FROM recordings;
+             INSERT INTO recordings VALUES ('gate','first.mp4',590,600);
+             WITH RECURSIVE segment(t) AS (VALUES(600) UNION ALL SELECT t+10 FROM segment WHERE t<990)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',t,t+10 FROM segment;
+             INSERT INTO recordings VALUES ('gate','next.mp4',1000,1010);
+             CREATE TABLE motion_events(camera,start_time,end_time);
+             INSERT INTO motion_events VALUES('gate',0,1500);",
+        )?;
+        let mut archive = Archive::motion(&cfg)?;
+        let cam = &cfg.camera[0];
+        let event = archive.events[0].clone();
+        let advance = |db: &Archive| Selection::window(db, cam, event.clone(), 600., false, true);
+        let next = advance(&archive)?;
+        assert!(next.file.is_some());
+        assert_eq!((next.clips[next.index].start, next.offset), (1000., 0.));
+        assert_eq!(next.event.exact_end, 1500.);
+        // Explicit seeks and refreshes must still stay within their window.
+        assert!(archive
+            .motion_window(cam, &event, 600.)?
+            .iter()
+            .all(|clip| clip.end <= 600.));
+        assert!(archive.desktop_read(|| true, advance).is_err());
+        db.execute_batch(
+            "WITH RECURSIVE extra(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM extra WHERE t<512)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',950,960 FROM extra;",
+        )?;
+        assert!(advance(&archive).is_err());
         Ok(())
     }
 
@@ -448,7 +517,7 @@ mod tests {
         assert!(open_at(&archive, &clips, (0, 0.)).is_none());
         let (index, offset, file) = open_initial(&archive, &clips).unwrap();
         assert_eq!((index, offset), (1, 0.));
-        assert_eq!(std::io::read_to_string(file)?, "second");
+        assert_eq!(std::io::read_to_string(file.file())?, "second");
         Ok(())
     }
 
@@ -576,7 +645,7 @@ mod tests {
         let selected = read(false)?;
         assert_eq!(selected.clips.len(), 2);
         assert_eq!((selected.index, selected.offset), (1, 1.));
-        assert_eq!(selected.file.unwrap().metadata()?.len(), 6);
+        assert_eq!(selected.file.unwrap().file().metadata()?.len(), 6);
         let filtered = Selection::read(
             &archive,
             &cfg.camera[0],
@@ -651,8 +720,8 @@ mod tests {
                 let (tx, rx) = oneshot::channel();
                 let (begin, begun) = sync_channel(1);
                 let (release, waiting) = sync_channel(1);
-                let slots = Arc::new(tokio::sync::Semaphore::new(1));
-                reader.private_slots.set(slots.clone()).unwrap();
+                let (signal, sent) = sync_channel(1);
+                reader.published.replace(Some(signal));
                 reader.request_private_timed(
                     &index,
                     &cfg,
@@ -676,11 +745,7 @@ mod tests {
                 if late {
                     release.send(())?;
                 }
-                let start = Instant::now();
-                while slots.available_permits() == 0 {
-                    assert!(start.elapsed() < Duration::from_secs(2));
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                assert_eq!(sent.recv_timeout(Duration::from_secs(2))?, !late);
                 let result = ctx.block_on(rx)?;
                 if late {
                     assert!(result.is_err())

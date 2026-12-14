@@ -90,17 +90,17 @@ Choose **Settings → Recording setup** to check the recording disk or prepare a
 
 1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
 2. Choose **Motion only** or **Continuous**. For motion, you can opt into automatic deletion after 1 to 8,760 hours. The editor defaults to motion with deletion off for a new store.
-3. Choose **Check folder** to review the policy. A new location uses the detected filesystem UUID when available. An existing disk check stays in place. Without a UUID, a missing drive can send recordings to the system disk.
+3. Choose **Check folder** to review the policy. A new location uses the detected filesystem UUID when available. An existing disk check stays in place. Even without a UUID, setup pins the selected folder with a saved directory identity.
 4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording leaves retention off.
 
-For manual setup, set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
+For manual setup, set `store` to a dedicated absolute directory on a disk with space for video. Before running `--check-store`, create the directory on the intended disk. It must be owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
 ```sh
 kestrel-record --check-store
 KESTREL_LIMIT_GIB=30 kestrel-record
 ```
 
-For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `findmnt -no UUID -T /path/to/store`. Use a direct path to a pre-created private directory on that disk. Keep the underlying mount point root-owned and unwritable by the recorder. The recorder checks the device before creating files and monitors the mount while running. Media writes use an open directory handle. If the mount disappears, the recorder stops. Without a UUID, a normal launch can create the directory on any filesystem.
+For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `findmnt -no UUID -T /path/to/store`. Use a direct path to a pre-created private directory on that disk. Keep the underlying mount point root-owned and unwritable by the recorder. The recorder checks the device before creating files and monitors the mount while running. Media writes use an open directory handle. If the mount disappears, the recorder stops. Only a manual profile with neither `store_uuid` nor `store_identity` allows a normal launch to create the directory on another filesystem if the drive is missing.
 
 Recording setup saves a `store_identity` when you select a new folder or set an expiry on a legacy profile. It identifies the directory by inode and creation time. On Btrfs the identity also includes the filesystem and subvolume. If an earlier preview saved a Btrfs identity without these fields, keep the old archive intact and choose a new empty destination in Recording setup before restarting the recorder. If you replace that directory, restore the checked folder or choose a new empty one in Recording setup. This prevents the recorder from applying a saved deletion schedule to an unrelated archive. A new destination needs a filesystem that reports creation time.
 
@@ -296,6 +296,6 @@ The recording check runs without a display. It verifies all ten camera IDs, code
 
 The restart check kills its own test recorder after the first motion clips are published. It restarts against the same temporary store and verifies the original checksums, new recordings, SQLite integrity and cleanup of the in-memory buffer.
 
-For an optional desktop check, run `/usr/bin/python3 tools/check_viewer.py` after a debug build. It creates a disposable Xvfb display and a two-clip sample archive. It checks timeline hover, seeking over a gap and cancelling a copy. See the script for the additional test packages.
+For an optional desktop check, run `/usr/bin/python3 tools/check_viewer.py` after a debug build. It creates a disposable Xvfb display and a two-clip sample archive. It checks timeline hover, seeking over a gap and dismissing the Save a copy chooser. See the script for the additional test packages.
 
 [MIT license](LICENSE)

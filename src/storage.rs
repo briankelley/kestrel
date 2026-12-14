@@ -21,6 +21,7 @@ pub struct Location {
     directory: File,
     root: PathBuf,
     uuid: Option<String>,
+    identity: Option<String>,
 }
 
 impl Location {
@@ -52,6 +53,7 @@ impl Location {
             directory,
             root,
             uuid: cfg.store_uuid.clone(),
+            identity: cfg.store_identity.clone(),
         };
         location.verify(cfg)?;
         Ok(location)
@@ -140,7 +142,20 @@ impl Location {
 
     pub fn recheck(&self, cfg: &Config) -> Result<u64> {
         ensure!(
-            self.uuid.is_none() || self.uuid == cfg.store_uuid,
+            self.identity.is_none() || self.identity == cfg.store_identity,
+            "Recording folder identity changed. Check the folder again"
+        );
+        let same_uuid = match (&self.uuid, &cfg.store_uuid) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(pin), Some(new)) => {
+                pin == new
+                    || (pin.eq_ignore_ascii_case(new)
+                        && matches!(Volume::from_directory(&self.directory)?, Volume::Btrfs(_)))
+            }
+        };
+        ensure!(
+            same_uuid,
             "Recording filesystem UUID changed. Check the folder again"
         );
         self.verify(cfg)?;
@@ -162,6 +177,13 @@ impl Location {
         self.check_directory().ok()?;
         let identity = Volume::from_directory(&self.directory).ok()?;
         unique_uuid(Path::new("/dev/disk/by-uuid"), |link| {
+            // Verification can use the Btrfs FSID alone, but a suggested
+            // udev link must still point to a block device.
+            if matches!(identity, Volume::Btrfs(_))
+                && !link.metadata()?.file_type().is_block_device()
+            {
+                return Ok(false);
+            }
             identity.matches(link)
         })
     }
@@ -229,12 +251,18 @@ impl Volume {
     }
 
     fn matches(&self, link: &Path) -> io::Result<bool> {
-        let info = link.metadata()?;
-        Ok(info.file_type().is_block_device()
-            && match self {
-                Self::Device(device) => info.rdev() == *device,
-                Self::Btrfs(id) => link.file_name().is_some_and(|n| n == id.as_str()),
-            })
+        match self {
+            Self::Device(device) => {
+                let info = link.metadata()?;
+                Ok(info.file_type().is_block_device() && info.rdev() == *device)
+            }
+            // The pinned directory already supplied the FSID. Its spelling
+            // in the profile need not match the case of a udev filename.
+            Self::Btrfs(id) => Ok(link
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| id.eq_ignore_ascii_case(name))),
+        }
     }
 }
 
@@ -451,6 +479,43 @@ mod tests {
         assert!(folder.empty().is_err());
         assert!(folder.recheck(&cfg).is_err());
         assert!(Location::inspect(&cfg)?.empty()?);
+        Ok(())
+    }
+
+    #[test]
+    fn recheck_retains_a_checked_folder_identity_without_a_uuid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store");
+        create(&path)?;
+        let mut cfg = profile(&path)?;
+        cfg.store_identity = Some(Location::inspect(&cfg)?.identity()?);
+        let folder = Location::inspect(&cfg)?;
+        for guard in [None, Some("a".repeat(64))] {
+            cfg.store_identity = guard;
+            let error = folder.recheck(&cfg).unwrap_err();
+            assert!(error.to_string().contains("folder identity changed"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn btrfs_verification_uses_the_pinned_fsid_without_a_udev_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = "00010203-0405-0607-0809-0a0b0c0d0e0f";
+        let volume = Volume::Btrfs(id.into());
+        assert!(volume.matches(&dir.path().join(id.to_ascii_uppercase()))?);
+        assert!(volume.matches(&dir.path().join(id))?);
+        assert!(!volume.matches(&dir.path().join("00010203-0405-0607-0809-0a0b0c0d0e0e"))?);
+        let device = Volume::Device(0);
+        fs::write(dir.path().join(id), [])?;
+        assert!(!device.matches(&dir.path().join(id))?);
+        assert_eq!(
+            device
+                .matches(&dir.path().join(id.to_ascii_uppercase()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
         Ok(())
     }
 
