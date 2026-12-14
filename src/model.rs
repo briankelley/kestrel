@@ -368,8 +368,8 @@ impl Clip {
         self.start == other.start
             && self.end == other.end
             && seal::unchanged(&self.identity, &other.identity)
-            && self.journal.as_ref().map(|(_, stamp)| stamp)
-                == other.journal.as_ref().map(|(_, stamp)| stamp)
+            && self.journal.is_some() == other.journal.is_some()
+            && self.stamp == other.stamp
     }
 }
 
