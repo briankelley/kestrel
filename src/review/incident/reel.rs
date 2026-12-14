@@ -77,6 +77,7 @@ fn staged(stage: &Stage, index: usize) -> Result<File> {
         || !stage
             .sealed
             .get(name)
+            .and_then(Option::as_ref)
             .is_some_and(|original| kestrel_wall::seal::unchanged(original, &meta))
     {
         return Err(WRITE);
@@ -89,7 +90,7 @@ pub(super) fn compile(
     cameras: &[Camera],
     chapters: &[Chapter<'_>],
     state: &Progress,
-    reserve: super::Reserve,
+    reserve: u64,
 ) -> Result<Presentation> {
     state.control.check()?;
     let mut file = match stage.create(FILE) {
@@ -326,7 +327,7 @@ struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(file: &File, control: &'a Arc<Control>, reserve: super::Reserve) -> Result<Self> {
+    fn new(file: &File, control: &'a Arc<Control>, reserve: u64) -> Result<Self> {
         let pipe = Pipe::new(
             "appsrc name=frames format=time caps=\"video/x-raw,format=I420,width=960,height=540,framerate=10/1,pixel-aspect-ratio=1/1\" ! \
              x264enc name=encoder tune=zerolatency speed-preset=veryfast threads=2 bitrate=2000 key-int-max=30 ! \
@@ -357,7 +358,7 @@ impl<'a> Encoder<'a> {
                                 .try_fold(0u64, |n, b| n.checked_add(b.size() as u64))
                                 .ok_or(SPACE)?
                         };
-                        guard.space(&checked_file, bytes, 1, reserve.current(&checked_file)?)
+                        guard.space(&checked_file, bytes, 1, reserve)
                     };
                     if let Err(error) = admit() {
                         let _ = refusal.set(error);
@@ -456,7 +457,7 @@ fn render(
     chapters: &[Chapter<'_>],
     state: &Progress,
     output: &File,
-    reserve: super::Reserve,
+    reserve: u64,
 ) -> Result<(usize, f64, Vec<Cut>)> {
     gst::init().map_err(|_| UNAVAILABLE)?;
     let mut writer = Encoder::new(output, &state.control, reserve)?;
@@ -606,11 +607,7 @@ mod tests {
         original.set_len(7)?;
         let movie = stage.create(FILE).unwrap();
         let control = Arc::new(Control::default());
-        let guard = super::super::Reserve {
-            minimum: 0,
-            recheck: None,
-        };
-        let writer = Encoder::new(&movie, &control, guard).unwrap();
+        let writer = Encoder::new(&movie, &control, 0).unwrap();
         for (element, error) in [
             ("encoder", RENDER),
             ("muxer", RENDER),

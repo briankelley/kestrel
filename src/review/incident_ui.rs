@@ -1,13 +1,14 @@
 //! Select a local time range and cameras before handing an immutable
 //! snapshot to the incident worker. All archive and media work stays there.
 use super::{
+    copies,
     export::Bundle,
     incident::{Job, Status},
 };
 use crate::widgets::{class, col, label, row, spacer};
 use glib::{DateTime, TimeType, TimeZone};
 use gtk::{
-    gdk, gio, prelude::*, Button, CheckButton, ComboBoxText, Entry, FileChooserAction,
+    gdk, prelude::*, Button, CheckButton, ComboBoxText, Entry, FileChooserAction,
     FileChooserDialog, Label, ProgressBar, ResponseType, Window,
 };
 use kestrel_wall::model::Config;
@@ -378,7 +379,7 @@ pub(crate) fn show(
     let actions = row(8);
     let close = button("Close", "outline");
     let hide = button("Hide and finish in background", "outline");
-    let open = button("Open folder", "primary");
+    let open = button("Show location", "primary");
     let choose = button("Choose folder…", "primary");
     actions.add(&close);
     actions.add(&hide);
@@ -696,7 +697,7 @@ impl Dialog {
     }
 
     fn reveal(self: &Rc<Self>) {
-        let Some(path) = self.saved.borrow().clone() else {
+        let Some(bundle) = self.saved.borrow().clone() else {
             return;
         };
         if !self.open.is_sensitive() {
@@ -705,15 +706,15 @@ impl Dialog {
         self.open.set_sensitive(false);
         let weak = Rc::downgrade(self);
         glib::MainContext::ref_thread_default().spawn_local(async move {
-            let checked = path.verify_location(|| {
+            let checked = bundle.verify_location(|| {
                 if let Some(ui) = weak.upgrade() {
-                    if ui.saved.borrow().as_ref() == Some(&path) {
+                    if ui.saved.borrow().as_ref() == Some(&bundle) {
                         ui.message("The folder check is taking longer than expected. Check the destination.", true);
                     }
                 }
             }).await;
             let Some(dialog) = weak.upgrade() else { return };
-            if dialog.saved.borrow().as_ref() != Some(&path) || dialog.window.upgrade().is_none() {
+            if dialog.saved.borrow().as_ref() != Some(&bundle) {
                 return;
             }
             dialog.open.set_sensitive(true);
@@ -721,29 +722,10 @@ impl Dialog {
                 dialog.message(message, true);
                 return;
             }
-            dialog.launch(&path);
+            if let Some(parent) = dialog.window.upgrade().filter(|window| window.is_visible()) {
+                copies::show_location(&parent, &bundle);
+            }
         });
-    }
-
-    fn launch(self: &Rc<Self>, path: &Bundle) {
-        let uri = gio::File::for_path(&**path).uri();
-        let weak = Rc::downgrade(self);
-        gio::AppInfo::launch_default_for_uri_async(
-            &uri,
-            None::<&gio::AppLaunchContext>,
-            None::<&gio::Cancellable>,
-            move |result| {
-                if let Some(ui) = weak.upgrade() {
-                    if result.is_err() {
-                        ui.message(
-                            &format!("{}\nOpen this folder manually.", ui.status.text()),
-                            true,
-                        );
-                        ui.open.hide();
-                    }
-                }
-            },
-        );
     }
 }
 

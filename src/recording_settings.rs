@@ -1,5 +1,6 @@
 //! A single private save for the whole camera list. The running recorder
-//! owns the store until it shuts down. Editing never opens that store.
+//! owns the store until it shuts down. Expiry approval checks only the
+//! recording directory, without opening its catalog or media.
 use crate::{
     setup::{self, text, Saved},
     widgets::*,
@@ -12,6 +13,7 @@ use kestrel_wall::model::{
     recording::{MAX_POST, MAX_PRE},
     Camera, Config, RecordingMode, RecordingPolicy,
 };
+use kestrel_wall::storage::Location;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 fn number(camera: &Camera, title: &str, value: impl ToString) -> Entry {
@@ -399,26 +401,38 @@ pub(crate) fn present(parent: &Window, config_path: &Path, cfg: &Config) {
             }
         };
         grid.set_sensitive(false);
-        if needs_consent {
-            note.set_text(if draft.is_empty() {
+        let approved = if needs_consent {
+            save.set_sensitive(false);
+            note.set_text("Checking the recording folder…");
+            let config = current.clone();
+            let location = match setup::check(&dialog, move || Location::for_recorder(&config)) {
+                None => break,
+                Some(Err(error)) => {
+                    note.set_text(&error.to_string());
+                    continue;
+                }
+                Some(Ok(location)) => location,
+            };
+            let warning = if draft.is_empty() {
                 "The default can also delete older motion clips from cameras removed from this profile."
             } else {
                 "The recorder can delete older clips as soon as it restarts. Review the hours above."
-            });
+            };
+            note.set_text(&format!("{}\n{warning}", location.root().display()));
             confirm.show();
             back.show();
             back.grab_focus();
-            save.set_sensitive(false);
             match dialog.run() {
-                ResponseType::Accept if confirm.is_active() => (),
+                ResponseType::Accept if confirm.is_active() => Some(location),
                 ResponseType::Reject => {
                     note.set_text("");
                     continue;
                 }
                 _ => break,
             }
-        }
-        let approved = confirm.is_active();
+        } else {
+            None
+        };
         let source = profile.clone();
         confirm.hide();
         back.hide();

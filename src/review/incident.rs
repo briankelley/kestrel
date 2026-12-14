@@ -191,30 +191,6 @@ struct Selection {
     coverage: Vec<Vec<Range<f64>>>,
 }
 
-/// A known shared volume keeps its reserve for the entire copy. An
-/// exemption can become stale on a remount. Verify it at each write,
-/// including the streaming encoder's output and both reports.
-#[derive(Clone)]
-struct Reserve {
-    minimum: u64,
-    recheck: Option<Arc<Request>>,
-}
-
-impl Reserve {
-    fn new(request: &Arc<Request>, destination: &std::fs::File) -> Result<Self> {
-        let minimum = request.reserve(destination)?;
-        let recheck = (minimum == 0 && request.config.store.is_some()).then(|| request.clone());
-        Ok(Self { minimum, recheck })
-    }
-
-    fn current(&self, destination: &std::fs::File) -> Result<u64> {
-        match &self.recheck {
-            Some(request) => request.reserve(destination),
-            None => Ok(self.minimum),
-        }
-    }
-}
-
 impl Spec {
     fn new(
         cfg: &Config,
@@ -428,16 +404,12 @@ impl Spec {
             Err(_) => return Err(DESTINATION),
         }
         request.prepare_export(&mut archive, control)?;
-        let request = Arc::new(request);
-        let reserve = Reserve::new(&request, &parent)?;
+        // With a configured recorder the floor applies even on another
+        // disk. Recheck available space on the open file for each write.
+        let reserve = request.reserve(&parent)?;
         // Only the manifest and HTML report are required beyond the
         // originals. The optional movie checks its own writes.
-        control.space(
-            &parent,
-            request.total,
-            request.clips.len() + 2,
-            reserve.minimum,
-        )?;
+        control.space(&parent, request.total, request.clips.len() + 2, reserve)?;
         control.check()?;
         let mut stage = match Stage::new(parent) {
             Ok(stage) => stage,
@@ -457,39 +429,30 @@ impl Spec {
             for (i, part) in selection.parts.iter_mut().enumerate() {
                 control.check()?;
                 let remaining = request.total - control.copied.load(Ordering::Relaxed);
-                control.space(
-                    &stage.dir,
-                    remaining,
-                    request.clips.len() - i,
-                    reserve.current(&stage.dir)?,
-                )?;
+                control.space(&stage.dir, remaining, request.clips.len() - i, reserve)?;
                 let mut original = source(&archive, &part.clip, control)?;
                 let name = filename(i);
                 let mut output = stage.create(&name)?;
+                let bytes = part.clip.metadata().len();
                 part.digest = copy_clip(
                     &mut original,
                     &mut output,
                     &mut buffer,
-                    part.clip.metadata().len(),
+                    bytes,
                     control,
-                    |target| reserve.current(target),
+                    reserve,
                 )?;
-                stage.seal(&name, &output)?;
+                stage.seal_media(&name, &output, bytes, &part.digest, control)?;
             }
             let chapters = selection.chapters();
             state.clips.store(chapters.len(), Ordering::Relaxed);
             let originals = stage.created.len();
-            let mut video = reel::compile(
-                &mut stage,
-                &self.config.camera,
-                &chapters,
-                state,
-                reserve.clone(),
-            )?;
+            let mut video =
+                reel::compile(&mut stage, &self.config.camera, &chapters, state, reserve)?;
             state.done.store(chapters.len(), Ordering::Relaxed);
             let published = loop {
                 control.check()?;
-                let result = report::write(&mut stage, self, &selection, &video, control, &reserve)
+                let result = report::write(&mut stage, self, &selection, &video, control, reserve)
                     .and_then(|()| {
                         stage.dir.sync_all().map_err(super::write_error)?;
                         self.verify(&archive, &selection, state)?;

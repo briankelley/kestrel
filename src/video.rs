@@ -93,6 +93,13 @@ impl PlaybackFile {
         &self.file
     }
 
+    pub fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            codec: self.codec,
+        })
+    }
+
     fn compatible(&self, previous: Option<&str>) -> bool {
         self.codec.is_some() && self.codec == previous
     }
@@ -161,8 +168,20 @@ impl GlUpdate {
         let sink = sink.downgrade();
         let probe = filter.static_pad("sink").and_then(|pad| {
             let id = pad.add_probe(
-                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
-                move |_, _| {
+                gst::PadProbeType::BUFFER
+                    | gst::PadProbeType::BUFFER_LIST
+                    | gst::PadProbeType::EVENT_DOWNSTREAM
+                    | gst::PadProbeType::EVENT_FLUSH,
+                move |_, info| {
+                    if let Some(event) = info.event() {
+                        // A flushing seek resets the sink count. If the last
+                        // input was dropped, arm again before the next input
+                        // instead of waiting to exceed the previous loop.
+                        if event.type_() == gst::EventType::FlushStop {
+                            count.store(u64::MAX, Ordering::Release);
+                        }
+                        return gst::PadProbeReturn::Ok;
+                    }
                     if count.load(Ordering::Acquire) == u64::MAX {
                         // Both operations run on the serialized input of
                         // the same buffer. A magnified frame cannot count
@@ -499,10 +518,9 @@ impl Feed {
         Ok(feed)
     }
 
-    pub fn sample(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+    pub fn sample(config: &Config, cam: &Camera, input: PlaybackFile, zoom: Zoom) -> Result<Self> {
         let slot = SAMPLE_SLOTS.try_acquire().context("Sample decoders busy")?;
-        // Sample wall tiles use the configured codec without probing on GTK.
-        Self::file_feed(config, cam, PlaybackFile { file, codec: None }, zoom, slot)
+        Self::file_feed(config, cam, input, zoom, slot)
     }
 
     fn file_feed(
@@ -565,6 +583,8 @@ impl Feed {
         self.pipeline.bus().unwrap().set_flushing(false);
         self.state = Health::Waiting;
         self.frames = 0;
+        // The widget can outlive the clip. End any gesture held across it.
+        self.viewport_revision = self.viewport_revision.wrapping_add(1);
         self.counter = next_counter();
         Ok(())
     }
@@ -1282,7 +1302,8 @@ mod tests {
         gst::init()?;
         let cfg = Config::parse(include_str!("../cameras.example.toml"))?;
         let mut cam = cfg.camera[0].clone();
-        cam.codec = "h264".to_owned();
+        // An offline wall can select a sample predating a codec change.
+        cam.codec = "h265".to_owned();
         let file = tempfile::tempfile()?;
         let create = gst::parse_launch(&format!(
             "videotestsrc num-buffers=3 ! video/x-raw,width=160,height=120,format=I420 ! x264enc threads=1 tune=zerolatency ! h264parse ! mp4mux ! filesink location=/proc/self/fd/{}",
@@ -1299,7 +1320,10 @@ mod tests {
         let done = eos(&create);
         create.set_state(gst::State::Null)?;
         done?;
-        let mut feed = Feed::sample(&cfg, &cam, file, Zoom::default())?;
+        let input = PlaybackFile::inspect(file)?;
+        let mut feed = Feed::sample(&cfg, &cam, input.try_clone()?, Zoom::default())?;
+        assert_eq!(feed.clip_codec, Some("h264"));
+        assert_eq!(cam.codec, "h265");
         feed.watch_picture(|| {});
         feed.start();
         let end = eos(feed.pipeline.upcast_ref())?;
@@ -1362,6 +1386,20 @@ mod tests {
         send(ButtonRelease);
         assert_eq!(feed.borrow().current_zoom(), start);
         assert_eq!(clicks.get(), 1);
+        // Automatic advance can reuse this widget and its zoom. A press
+        // begun on the previous file must not toggle the next one.
+        send(ButtonPress);
+        let next = feed.borrow().clip.as_ref().unwrap().try_clone()?;
+        feed.borrow().pipeline.set_state(gst::State::Ready)?;
+        assert!(feed
+            .borrow_mut()
+            .reopen(PlaybackFile::inspect(next)?)
+            .is_ok());
+        send(ButtonRelease);
+        assert_eq!(clicks.get(), 1);
+        send(ButtonPress);
+        send(ButtonRelease);
+        assert_eq!(clicks.get(), 2);
         Ok(())
     }
 
@@ -1398,6 +1436,30 @@ mod tests {
             feed.picture.as_ref().unwrap().lock().unwrap().draw();
             assert_eq!(feed.editing_aspect(), Some(4. / 3.));
         }
+
+        // Now simulate the reset input being dropped at the end of a
+        // loop. Wait for an actual flushing seek and post-seek delivery.
+        let (mut sample, end) = finished_sample()?;
+        let frames = rendered(&sample.sink);
+        assert!(frames > 0);
+        let pending = GlUpdate::arm(&sample.sink, &sample.sink, |_| {});
+        pending.before.store(frames, Ordering::Release);
+        sample.gl_update = Some(pending);
+        assert_eq!(sample.check_message(Some(&end)), Health::Ended);
+        assert!(sample.gl_update.is_some());
+        assert!(sample.seek(0.));
+        assert!(sample.editing_aspect().is_none());
+        sample
+            .pipeline
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(gst::ClockTime::from_seconds(4), &[gst::MessageType::Eos])
+            .context("Missing loop EOS")?;
+        assert!(sample.check_delivery() > 0);
+        assert!(sample.gl_update.is_none());
+        assert!(sample.editing_aspect().is_none());
+        sample.picture.as_ref().unwrap().lock().unwrap().draw();
+        assert_eq!(sample.editing_aspect(), Some(4. / 3.));
         Ok(())
     }
 

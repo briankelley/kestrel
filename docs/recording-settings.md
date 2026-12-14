@@ -10,11 +10,13 @@ Choose a private recording folder and a default capture mode in **Recording setu
 
 The recorder uses one connection per camera. A longer pre-trigger window needs more temporary memory. The encoder's keyframe spacing and fragment boundaries can give you extra seconds. No recording exists for time before a camera connects or while the stream is down.
 
-Check **Delete** and set 1–8760 whole hours to expire eligible clips automatically. Leave it clear to keep clips without a deadline. Changing between Motion and Continuous clears the deletion choice. Choosing Default restores the folder policy. Review and confirm any newly enabled or shorter deletion period before saving.
+Check **Delete** and set 1–8760 whole hours to expire eligible clips automatically. Leave it clear to keep clips without a deadline. Changing between Motion and Continuous clears the deletion choice. Choosing Default restores the folder policy. Review the folder path and confirm any newly enabled or shorter deletion period before saving. Kestrel checks the folder again at save time and records its identity in the same update. If a different folder later occupies that path, the recorder refuses to start.
 
 **Save for next start** updates only the private camera file. You can reopen the editor to revise pending changes. Restart the existing recorder separately, then reopen the viewer and restart the web companion if used. Allow the old recorder to finish writing before starting it again. Closing the viewer leaves the recorder running. An active recorder keeps its old policy, including existing deletion deadlines, until it stops.
 
 ## Editing the file directly
+
+Before adding a deadline by hand, make sure the profile has a top-level `store_identity` saved by Kestrel for the intended folder. A filesystem `store_uuid` alone cannot distinguish folders on the same disk. If the identity is missing, set the first deadline in **Camera recording** and confirm the folder there. Never copy an identity from another archive.
 
 These top-level tables can follow the last `[[camera]]` section. Use the camera ID, independent of its display name.
 
@@ -44,5 +46,7 @@ An override replaces the entire default policy for that camera. Omitting `retent
 - The storage budget applies to the entire recorder. Protected and retained files use space. The recorder expires eligible clips and checks space again. If cleanup cannot free enough space, capture can pause or stop. A paused recorder resumes after it verifies enough space is available. If the recorder stops, free space before restarting it. Allow room for the bitrate and duration of each continuous feed.
 
 ## Local check
+
+Install the [test dependencies](../README.md#try-it-without-cameras). The fixture needs at least 257 MiB free in `/dev/shm` plus room for the active motion buffers.
 
 Build the debug binaries, then run `/usr/bin/python3 tools/check_mixed.py`. The fixture creates disposable H.264 and H.265 sources on loopback. It checks that one quiet continuous camera produces clips while another quiet motion camera produces none, verifies recorded identities, and decodes every saved file.

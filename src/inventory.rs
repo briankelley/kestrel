@@ -249,10 +249,25 @@ fn existing(folder: &File, id: &str) -> Result<Option<Survey>> {
 
 fn save(state: &Path, id: String, input: &Path) -> Result<()> {
     let survey = read::<Survey>(AT_FDCWD, input)?.context("Missing survey file")?;
-    publish(state, id, survey)
+    match publish(state, id, survey, finish_save)? {
+        Publication::Confirmed => Ok(()),
+        Publication::Unconfirmed(error) => Err(error),
+    }
 }
 
-fn publish(state: &Path, id: String, survey: Survey) -> Result<()> {
+// After a successful rename the new snapshot may already be visible.
+// Preserve that distinction even if syncing or validating the folder fails.
+enum Publication {
+    Confirmed,
+    Unconfirmed(anyhow::Error),
+}
+
+fn publish(
+    state: &Path,
+    id: String,
+    survey: Survey,
+    finish: impl FnOnce(&Path, &File) -> Result<()>,
+) -> Result<Publication> {
     survey.validate()?;
     let document = Document {
         version: 1,
@@ -280,12 +295,17 @@ fn publish(state: &Path, id: String, survey: Survey) -> Result<()> {
         stage.persist_noclobber(target)
     };
     publish.map_err(|_| anyhow!("Cannot publish survey"))?;
-    finish_save(state, &folder)?;
-    ensure!(
-        existing(&folder, &document.binding)?.as_ref() == Some(&document.survey),
-        "Cannot verify the published survey"
-    );
-    Ok(())
+    let confirmed = finish(state, &folder).and_then(|()| {
+        ensure!(
+            existing(&folder, &document.binding)?.as_ref() == Some(&document.survey),
+            "Cannot verify the published survey"
+        );
+        Ok(())
+    });
+    Ok(match confirmed {
+        Ok(()) => Publication::Confirmed,
+        Err(error) => Publication::Unconfirmed(error),
+    })
 }
 
 fn finish_save(state: &Path, folder: &File) -> Result<()> {
@@ -311,10 +331,14 @@ pub fn import(config_path: &Path, cam: &Camera, input: &Path) -> Result<()> {
 
 /// Read only this camera's snapshot. A missing survey creates no directories.
 pub fn load(config_path: &Path, cam: &Camera) -> Result<Option<Survey>> {
-    let Some(folder) = directory(&state_dir(), false)? else {
+    load_at(&state_dir(), &binding(config_path, cam))
+}
+
+fn load_at(state: &Path, binding: &str) -> Result<Option<Survey>> {
+    let Some(folder) = directory(state, false)? else {
         return Ok(None);
     };
-    existing(&folder, &binding(config_path, cam))
+    existing(&folder, binding)
 }
 
 #[cfg(test)]

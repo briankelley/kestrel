@@ -113,6 +113,41 @@ fn frame_time(start: f64, end: f64, offset: f64) -> Option<f64> {
         .then(|| (start + offset).min(end.next_down()))
 }
 
+// A file-manager URI is resolved again by a different process. Keep
+// the checked path selectable, without opening a possible replacement.
+pub(super) fn show_location(parent: &Window, path: &std::path::Path) {
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Kestrel · Saved location"),
+        Some(parent),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        &[("Close", ResponseType::Close)],
+    );
+    let body = dialog.content_area();
+    body.set_spacing(12);
+    body.set_border_width(18);
+    body.add(&label(
+        "Copy the path into your file manager. Check the folder before sharing.",
+        "dim",
+    ));
+    let location = gtk::Entry::new();
+    location.set_editable(false);
+    location.set_width_chars(54);
+    location.set_text(&path.to_string_lossy());
+    if let Some(accessible) = location.accessible() {
+        accessible.set_name("Saved folder path");
+    }
+    body.add(&location);
+    dialog.set_default_response(ResponseType::Close);
+    dialog.connect_response(|dialog, response| {
+        if response != ResponseType::DeleteEvent {
+            dialog.close();
+        }
+    });
+    dialog.show_all();
+    location.grab_focus();
+    location.select_region(0, -1);
+}
+
 impl Copies {
     pub fn new(parent: &Window, config: PathBuf) -> Rc<Self> {
         let strip = row(12);
@@ -125,7 +160,8 @@ impl Copies {
         let progress = ProgressBar::new();
         progress.set_width_request(170);
         strip.add(&progress);
-        let open = Button::with_label("Open folder");
+        let open = Button::with_label("Show location");
+        open.set_tooltip_text(Some("Check and copy the saved folder path"));
         class(&open, "outline");
         strip.add(&open);
         let action = Button::with_label("Cancel");
@@ -169,7 +205,6 @@ impl Copies {
             }
             copies.open.set_sensitive(false);
             let weak = weak.clone();
-            let time = gtk::current_event_time();
             glib::MainContext::ref_thread_default().spawn_local(async move {
                 let checked = bundle.verify_location(|| {
                     if let Some(copies) = weak.upgrade() {
@@ -193,11 +228,8 @@ impl Copies {
                     copies.message.set_text(message);
                     return;
                 }
-                let uri = gtk::gio::File::for_path(&*bundle).uri();
-                if gtk::show_uri_on_window(Some(&parent), &uri, time).is_err() {
-                    copies
-                        .message
-                        .set_text(&format!("Open this folder manually   {}", bundle.display()));
+                if parent.is_visible(){
+                    show_location(&parent,&bundle);
                 }
             });
         });
@@ -439,6 +471,30 @@ impl Copies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn saved_location_is_selectable_without_launching_a_path() {
+        gtk::init().unwrap();
+        let window = Window::new(gtk::WindowType::Toplevel);
+        window.show_all();
+        let path = std::path::Path::new("/sample/saved folder");
+        show_location(&window, path);
+        let dialog = Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
+            .find(|w| w.transient_for().as_ref() == Some(&window))
+            .unwrap();
+        let field = dialog
+            .content_area()
+            .children()
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Entry>().ok())
+            .unwrap();
+        assert_eq!(field.text().as_str(), path.to_str().unwrap());
+        assert_eq!(field.selection_bounds(), Some((0, 20)));
+        dialog.response(ResponseType::Close);
+    }
+
     #[test]
     #[ignore = "requires a private GTK display"]
     fn gtk_stalled_copy_exit_does_not_wait_for_the_worker() {

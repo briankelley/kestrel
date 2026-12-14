@@ -787,9 +787,18 @@ impl Review {
         self.updating.set(false);
     }
 
-    fn selected(&self) -> Option<Event> {
+    fn selected_index(&self) -> Option<usize> {
         let row = self.list.selected_row()?.index() as usize;
-        let index = *self.visible.borrow().get(self.offset.get() + row)?;
+        self.visible.borrow().get(self.offset.get() + row).copied()
+    }
+    fn selected_time(&self) -> Option<i64> {
+        self.archive
+            .borrow()
+            .as_ref()?
+            .displayed_time(self.selected_index()?)
+    }
+    fn selected(&self) -> Option<Event> {
+        let index = self.selected_index()?;
         self.archive.borrow().as_ref()?.events.get(index).cloned()
     }
     fn filters(&self) -> Filters {
@@ -1078,7 +1087,7 @@ impl Review {
         let native_events = !self.footage && native;
         for (index, &n) in visible.iter().skip(first).take(PAGE).enumerate() {
             let e = &a.events[n];
-            let at = a.overview.seek.get(n).copied().flatten().unwrap_or(e.start);
+            let at = a.displayed_time(n).unwrap_or(e.start);
             let group = row(12);
             if at != e.start {
                 group.set_tooltip_text(Some(&format!(
@@ -1781,6 +1790,9 @@ impl Review {
         // A failed refresh keeps the last event and playing feed. It can
         // still request a fresh window, but only that successful read may
         // restore Save and the other controls that require verified clips.
+        if advancing && self.event_bar.seeking() {
+            return;
+        }
         let available = self.clip_list.get() == ClipList::Ready
             || (self.clip_list.get() == ClipList::Unavailable
                 && self.event_bar.current().is_some());
@@ -2235,6 +2247,41 @@ mod tests {
         assert!(review.player.borrow().paused);
         assert_eq!(review.event_bar.scale.value(), 600.);
         assert_eq!(review.player.borrow().seek, Some(0.));
+        // The first frame in a later window has no preceding loaded clip.
+        review.shift_window(review.event_bar.current().unwrap(), 3690., false, false);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
+        review.scrub(0., false);
+        let before = review.player.borrow().clips[0].start;
+        assert_eq!(before, 3390.);
+        db.execute(
+            "UPDATE recordings SET path='missing.mp4' WHERE start_time<3390",
+            [],
+        )?;
+        review.step_frame(true);
+        wait(&|| !review.frames.pending())?;
+        assert_eq!(review.event_bar.scale.value(), before);
+        assert!(review.player.borrow().paused);
+        db.execute(
+            "UPDATE recordings SET path='a.mp4' WHERE start_time<3390",
+            [],
+        )?;
+        review.step_frame(true);
+        wait(&|| !review.frames.pending())?;
+        assert_eq!(review.event_bar.scale.value(), 3381.96);
+        assert!(review.player.borrow().paused);
+        // A queued EOS must not replace a newer Full event request.
+        seek(900.);
+        review.shift_window(review.event_bar.current().unwrap(), 3690., false, true);
+        assert!(review.clip_list.get() == ClipList::Ready);
+        wait(&|| {
+            review
+                .player
+                .borrow()
+                .clips
+                .first()
+                .is_some_and(|c| c.start == 600.)
+        })?;
+        assert_eq!(review.event_bar.scale.value(), 900.);
         review.shift_window(review.event_bar.current().unwrap(), 105., false, false);
         wait(&|| review.clip_list.get() == ClipList::Ready)?;
         // Before debounce, F5 discards an uncommitted slider position.

@@ -27,6 +27,7 @@ const MAX_BYTES: u64 = 64 * 1024;
 const MAX_PAIR_BYTES: u64 = 2 * MAX_BYTES + 16 * 1024;
 pub const MAX_WINDOWS: usize = 8;
 pub const MAX_CUSTOM: usize = 32;
+pub const MAX_HOLD_MS: u16 = 10_000;
 const MAX_PROFILE_BYTES: u64 = MAX_PAIR_BYTES + MAX_WINDOWS as u64 * (MAX_BYTES + 16 * 1024);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +88,7 @@ impl Settings {
             "Choose a sensitivity from 1 to 100"
         );
         ensure!(
-            self.filters.minimum_ms <= 10_000,
+            self.filters.minimum_ms <= MAX_HOLD_MS,
             "Choose a motion duration of up to 10 seconds"
         );
         ensure!(
@@ -429,12 +430,14 @@ fn private(dir: &File) -> Result<()> {
     Ok(())
 }
 
-fn active_directory(path: &Path, dir: &File) -> bool {
-    let parent = path
-        .parent()
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    same_file(parent, dir)
+        .unwrap_or(Path::new("."))
+}
+
+fn active_directory(path: &Path, dir: &File) -> bool {
+    same_file(parent_directory(path), dir)
 }
 
 fn pinned(dir: &File, path: &Path) -> Result<PathBuf> {
@@ -505,16 +508,25 @@ fn decode(bytes: &[u8]) -> Result<Profile> {
     Ok(profile)
 }
 
-/// An editor can retry a contended directory without treating a camera's
-/// own file as damaged. Other lock failures are not transient contention.
+/// Retry contention and directory switches without installing a default
+/// or treating a camera's file as damaged.
 pub fn busy(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<fs::TryLockError>(),
         Some(fs::TryLockError::WouldBlock)
-    )
+    ) || error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
 }
 
 pub fn load_profile(path: &Path) -> Result<Profile> {
+    load_with(path, read)
+}
+
+fn load_with(
+    path: &Path,
+    read_file: impl FnOnce(&Path) -> Result<Option<(Profile, File)>>,
+) -> Result<Profile> {
     let Some(dir) = directory(path, false)? else {
         return Ok(Profile::default());
     };
@@ -529,37 +541,50 @@ pub fn load_profile(path: &Path) -> Result<Profile> {
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.nlink() == 2)
     };
-    if guarded() {
+    let current = || -> Result<()> {
+        if !active_directory(path, &dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Motion settings directory changed. Try again shortly.",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    let recovering = guarded();
+    if recovering {
         // Another loader can finish recovery while we change locks.
         dir.unlock()?;
         dir.try_lock()
             .context("Motion settings are busy. Try again shortly.")?;
         if guarded() {
             private(&dir)?;
-            recover(&dir, &target, || {
-                ensure!(
-                    active_directory(path, &dir),
-                    "Motion settings directory changed"
-                );
-                Ok(())
-            })?;
+            recover(&dir, &target, current)?;
         }
-        ensure!(
-            active_directory(path, &dir),
-            "Motion settings directory changed"
-        );
-        return read(&target)?
-            .map(|(settings, _)| settings)
-            .context("Motion settings changed during recovery");
     }
-    Ok(read(&target)?
-        .map(|(settings, _)| settings)
-        .unwrap_or_default())
+    // A restore need not respect this directory's lock. Check after the
+    // final read, even when a missing file would select the default mask.
+    let loaded = read_file(&target);
+    current()?;
+    let settings = loaded?.map(|(settings, _)| settings);
+    if recovering {
+        settings.context("Motion settings changed during recovery")
+    } else {
+        Ok(settings.unwrap_or_default())
+    }
 }
 
 fn same_file(path: &Path, file: &File) -> bool {
-    matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b))
-        if a.dev() == b.dev() && a.ino() == b.ino())
+    check_identity(path, file).unwrap_or(false)
+}
+
+fn check_identity(path: &Path, file: &File) -> io::Result<bool> {
+    let named = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let pinned = file.metadata()?;
+    Ok(named.dev() == pinned.dev() && named.ino() == pinned.ino())
 }
 
 fn prefix(target: &Path) -> String {
@@ -734,10 +759,19 @@ fn exchange_with_cleanup(
         }
         return Ok(true);
     }
+    // A failed rollback (including descriptor exhaustion) must leave the
+    // original bytes and both sides of the recovery proof intact.
+    rollback(target, tmp.path(), tmp.as_file(), before_rollback)?;
+    File::open(target.parent().unwrap())?.sync_all()?;
+    let restored = target.symlink_metadata()?;
+    let draft = tmp.as_file().metadata()?;
+    ensure!(
+        restored.dev() != draft.dev() || restored.ino() != draft.ino(),
+        "Cannot confirm motion settings rollback"
+    );
     // An old reader may already hold a descriptor to the rejected draft.
     // Invalidate it before dropping either of its links.
     tmp.as_file().set_len(0)?;
-    rollback(target, tmp.path(), tmp.as_file(), before_rollback)?;
     for path in [tmp.path(), &pending] {
         if same_file(path, tmp.as_file()) {
             fs::remove_file(path)?;
@@ -805,6 +839,33 @@ impl std::fmt::Display for ProfileTooLarge {
 
 impl std::error::Error for ProfileTooLarge {}
 
+/// The rename completed, but the final read failed. Keep both identities
+/// pinned without holding the directory lock while the editor is waiting.
+#[derive(Debug)]
+pub struct UnconfirmedSave {
+    dir: File,
+    published: File,
+}
+
+impl std::fmt::Display for UnconfirmedSave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not confirm the published motion settings")
+    }
+}
+
+impl std::error::Error for UnconfirmedSave {}
+
+impl UnconfirmedSave {
+    /// Retry only the sync and verification, never the write.
+    pub fn recheck(&self, path: &Path, settings: &Profile) -> Result<SaveOutcome> {
+        // Give each retry an independent lock on the original directory.
+        let dir = File::open(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))?;
+        dir.try_lock().context("Motion settings are busy")?;
+        let locked = crate::LockedDirectory(dir);
+        confirm(path, &locked, &self.published, settings, File::sync_all)
+    }
+}
+
 pub fn save_checked(path: &Path, original: &Settings, settings: &Settings) -> Result<SaveOutcome> {
     save_profile_checked(path, &original.clone().into(), &settings.clone().into())
 }
@@ -821,7 +882,7 @@ fn save_with_sync(
     path: &Path,
     original: &Profile,
     settings: &Profile,
-    mut sync_directory: impl FnMut(&File) -> io::Result<()>,
+    sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
     settings.validate()?;
     if !settings.day.advanced() && (settings.night.is_some() || !settings.windows.is_empty()) {
@@ -853,7 +914,7 @@ fn save_with_sync(
         Err(fs::TryLockError::WouldBlock) => return Ok(SaveOutcome::Conflict),
         Err(e) => return Err(e).context("Cannot lock motion settings"),
     }
-    let dir = crate::LockedDirectory(dir);
+    let lock = crate::LockedDirectory(&dir);
     let target = pinned(&dir, path)?;
     let mut tmp = stage(&target)?;
     tmp.write_all(text.as_bytes())?;
@@ -894,16 +955,41 @@ fn save_with_sync(
             }
         }
     }
+    let result = confirm(path, &dir, &published, settings, sync_directory);
+    drop(lock);
+    result.with_context(|| UnconfirmedSave { dir, published })
+}
+
+fn confirm(
+    path: &Path,
+    dir: &File,
+    published: &File,
+    settings: &Profile,
+    mut sync_directory: impl FnMut(&File) -> io::Result<()>,
+) -> Result<SaveOutcome> {
     // Sync both the rename and the sidecar directory entry, even on a
     // retry after the directory was created but the parent flush failed.
-    let synced = sync_directory(&dir)
+    let synced = sync_directory(dir)
         .and_then(|()| File::open(format!("/proc/self/fd/{}/..", dir.as_raw_fd())))
         .and_then(|parent| sync_directory(&parent));
     // An unlocked restore may rewrite the very same inode during sync.
     // Recheck the submitted settings as well as both pinned identities.
-    let confirmed = matches!(read(&target), Ok(Some((s, file)))
-        if s == *settings && same_file(&target, &file) && same_file(&target, &published));
-    if !confirmed || !active_directory(path, &dir) || published.metadata()?.nlink() != 1 {
+    let target = pinned(dir, path)?;
+    let observed = read(&target);
+    if published.metadata()?.nlink() != 1
+        || !check_identity(&target, published)?
+        || !check_identity(parent_directory(path), dir)?
+    {
+        return Ok(SaveOutcome::Conflict);
+    }
+    // A changed or malformed sidecar is a confirmed conflict. Failure to
+    // read it says nothing about the bytes that were actually published.
+    let (actual, file) = match observed {
+        Ok(Some(value)) => value,
+        Err(error) if error.is::<io::Error>() => return Err(error),
+        _ => return Ok(SaveOutcome::Conflict),
+    };
+    if actual != *settings || !check_identity(&target, &file)? {
         return Ok(SaveOutcome::Conflict);
     }
     Ok(if synced.is_ok() {
@@ -1449,7 +1535,43 @@ mod tests {
         Ok(())
     }
 
+    // Descriptor exhaustion is process-wide. Keep it off all other tests
+    // and cap the number of open files even on a very large workstation.
+    fn isolated_limit(test: &str) -> Result<bool> {
+        const CHILD: &str = "KESTREL_TEST_LIMITED_FILES";
+        if std::env::var_os(CHILD).is_some() {
+            return Ok(false);
+        }
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -n 64 && exec "$@" "#, "kestrel-test"])
+            .arg(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(format!("zones::tests::{test}"))
+            .env(CHILD, "yes")
+            .output()?;
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+        Ok(true)
+    }
+
+    fn exhaust(file: &File, held: &mut Vec<File>) -> io::Result<()> {
+        for _ in 0..64 {
+            match file.try_clone() {
+                Ok(other) => held.push(other),
+                Err(e) if e.raw_os_error() == Some(nix::errno::Errno::EMFILE as i32) => {
+                    return Ok(())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("Expected descriptor exhaustion"))
+    }
+
     fn interrupt(path: &Path) -> Result<(Profile, File, PathBuf, PathBuf)> {
+        interrupt_with(path, false)
+    }
+
+    fn interrupt_with(path: &Path, shortage: bool) -> Result<(Profile, File, PathBuf, PathBuf)> {
         let mut original = pair();
         original.day = Settings {
             zones: vec![Zone {
@@ -1475,6 +1597,7 @@ mod tests {
         let pending = guard_path(&previous, &original, &checked, tmp.as_file())?;
         let lock = File::open(path.parent().unwrap())?;
         lock.lock()?;
+        let mut held = Vec::new();
         let result = exchange_with_cleanup(
             tmp,
             path,
@@ -1484,15 +1607,68 @@ mod tests {
             || {
                 assert_eq!(path.metadata()?.nlink(), 2);
                 assert!(read(path).is_err());
+                if shortage {
+                    return exhaust(&lock, &mut held);
+                }
                 Err(io::Error::other("interruption before validation"))
             },
             || Ok(()),
         );
-        assert!(result.is_err());
+        drop(held);
+        let error = result.unwrap_err();
+        if shortage {
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(nix::errno::Errno::EMFILE as i32)
+            );
+        }
         assert!(busy(&load(path).unwrap_err()));
         drop(lock);
         assert!(same_file(&pending, &File::open(path)?));
         Ok((original, checked, previous, pending))
+    }
+
+    #[test]
+    fn descriptor_shortage_preserves_the_rollback_pair() -> Result<()> {
+        if isolated_limit("descriptor_shortage_preserves_the_rollback_pair")? {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let (original, checked, previous, pending) = interrupt_with(&path, true)?;
+        assert_eq!(load_profile(&path)?, original);
+        assert!(same_file(&path, &checked));
+        assert!(!pending.exists() && !previous.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn moved_settings_are_retried_after_ordinary_and_recovery_reads() -> Result<()> {
+        for recovering in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let active = dir.path().join("active");
+            let restore = dir.path().join("restore");
+            let path = active.join("gate.toml");
+            let restored = Settings {
+                sensitivity: 72,
+                ..Settings::default()
+            };
+            save(&restore.join("gate.toml"), &restored)?;
+            if recovering {
+                interrupt(&path)?;
+            } else {
+                save(&path, &Settings::default())?;
+            }
+            let loaded = load_with(&path, |file| {
+                let read = read(file)?;
+                fs::rename(&active, dir.path().join("old"))?;
+                fs::rename(&restore, &active)?;
+                Ok(read)
+            });
+            assert!(busy(&loaded.unwrap_err()));
+            assert_eq!(load(&path)?, restored);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1715,6 +1891,62 @@ mod tests {
         assert!(load(&path).is_err());
         drop(lock);
         assert_eq!(load(&path)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_confirmation_can_recheck_the_exact_publication() -> Result<()> {
+        if isolated_limit("failed_confirmation_can_recheck_the_exact_publication")? {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let original = Settings::default();
+        let submitted = Settings {
+            sensitivity: 77,
+            ..Settings::default()
+        };
+        save(&path, &original)?;
+        let mut held = Vec::new();
+        let result = save_with_sync(
+            &path,
+            &original.into(),
+            &submitted.clone().into(),
+            |folder| {
+                folder.sync_all()?;
+                exhaust(folder, &mut held)
+            },
+        );
+        drop(held);
+        assert_eq!(load(&path)?, submitted);
+        let receipt = result.unwrap_err().downcast::<UnconfirmedSave>()?;
+        let published = File::open(&path)?;
+        let locked = File::open(dir.path())?;
+        locked.lock()?;
+        assert!(busy(
+            &receipt
+                .recheck(&path, &submitted.clone().into())
+                .unwrap_err()
+        ));
+        drop(locked);
+        assert_eq!(
+            receipt.recheck(&path, &submitted.clone().into())?,
+            SaveOutcome::Saved
+        );
+        assert!(same_file(&path, &published));
+        let bytes = fs::read(&path)?;
+        fs::write(&path, b"invalid replacement")?;
+        assert_eq!(
+            receipt.recheck(&path, &submitted.clone().into())?,
+            SaveOutcome::Conflict
+        );
+        fs::write(&path, bytes)?;
+        save(&path, &submitted)?;
+        assert_eq!(
+            receipt.recheck(&path, &submitted.clone().into())?,
+            SaveOutcome::Conflict
+        );
+        assert_eq!(load(&path)?, submitted);
         Ok(())
     }
 

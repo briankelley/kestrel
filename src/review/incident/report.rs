@@ -136,14 +136,14 @@ fn write_parts(
     name: &str,
     parts: &[&[u8]],
     control: &Control,
-    reserve: &super::Reserve,
+    reserve: u64,
 ) -> Result<()> {
     let mut target = stage.create(name)?;
     let mut left = parts.iter().map(|p| p.len() as u64).sum::<u64>();
     for part in parts {
         for block in part.chunks(256 << 10) {
             control.check()?;
-            control.space(&target, left, 1, reserve.current(&target)?)?;
+            control.space(&target, left, 1, reserve)?;
             control.check()?;
             target.write_all(block).map_err(write_error)?;
             left -= block.len() as u64;
@@ -159,7 +159,7 @@ pub(super) fn write(
     selection: &Selection,
     video: &reel::Presentation,
     control: &Control,
-    reserve: &super::Reserve,
+    reserve: u64,
 ) -> Result<()> {
     let data = manifest(spec, selection, video, control)?;
     let bytes = serde_json::to_vec_pretty(&data).map_err(|_| WRITE)?;

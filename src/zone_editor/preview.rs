@@ -323,13 +323,14 @@ impl Preview {
         } else {
             observation.as_ref().and_then(|reading| {
                 let sample = reading.fresh()?;
-                if reading.id.is_none() && !trail.legacy_polls() {
-                    // A temporary legacy fallback has no place in the
-                    // numbered trail. Score only this pair for Latest.
-                    Some(Tracker::default().observe(&mask, sample, Duration::ZERO))
-                } else {
-                    trail.decision(&mask, index)
+                if reading.id.is_some() || trail.legacy_polls() {
+                    if let Some(decision) = trail.decision(&mask, index) {
+                        return Some(decision);
+                    }
                 }
+                // Resume clears the trail but may leave a fresh pair. As with
+                // a legacy fallback, give it no elapsed Hold time or new mark.
+                Some(Tracker::default().observe(&mask, sample, Duration::ZERO))
             })
         };
         let (status, ratio, hit) = match &score {
@@ -455,6 +456,42 @@ impl Preview {
 mod tests {
     use super::*;
     use kestrel_wall::changes::BYTES;
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn resume_scores_fresh_pairs_without_recounting_or_crediting_hold() {
+        gtk::init().unwrap();
+        let preview = Preview::new(None, false);
+        preview.panel.show();
+        let mut settings = Settings::default();
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        let id = Some(1 << 63);
+        let at = Instant::now();
+        preview
+            .trail
+            .borrow_mut()
+            .update_timed(at, id, Some(Duration::ZERO), Some(sample));
+        preview.last.replace(Some(Reading {
+            at,
+            id,
+            running: Some(Duration::ZERO),
+            sample: Some(sample),
+        }));
+        preview.toggle_hold();
+        preview.toggle_hold();
+        preview.score(&settings, true);
+        assert_eq!(preview.state.text(), "Would trigger");
+        settings.filters.minimum_ms = 100;
+        preview.score(&settings, true);
+        assert_eq!(preview.state.text(), "Too short");
+        assert!(preview.trail.borrow().summary(&settings).is_none());
+        preview.last.borrow_mut().as_mut().unwrap().at -= Duration::from_secs(3);
+        preview.score(&settings, true);
+        assert_eq!(preview.state.text(), "Unavailable");
+    }
 
     #[test]
     fn one_compiled_mask_per_effective_draft_including_live_drags() {

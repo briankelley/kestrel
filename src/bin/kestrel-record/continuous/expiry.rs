@@ -185,13 +185,14 @@ impl Claim {
     }
 
     fn finish(&self, db: &Connection, store: &Store) -> Result<bool> {
-        self.finish_with(db, store, seal::verify)
+        self.finish_with(db, store, false, seal::verify)
     }
 
     fn finish_with(
         &self,
         db: &Connection,
         store: &Store,
+        repairing: bool,
         checksum: impl Fn(&Path, &std::fs::Metadata, &str) -> Result<bool>,
     ) -> Result<bool> {
         use events::Identity::{Changed, Missing, Owned};
@@ -202,6 +203,9 @@ impl Claim {
             return Ok(false);
         };
         if !self.matches(&tx, 2)? || !self.eligible(store)? {
+            return Ok(false);
+        }
+        if repairing && !events::unheld(&tx, &self.path)? {
             return Ok(false);
         }
         let protected = events::protected(&tx, &self.path)?;
@@ -285,10 +289,36 @@ const PAGE: usize = 32;
 #[derive(Default)]
 pub(crate) struct Sweep {
     pending: Option<i64>,
+    repairing: bool,
     cameras: std::collections::HashMap<String, (f64, i64)>,
 }
 
 impl Sweep {
+    pub fn reclaim(db: &Connection, store: &Store) -> Result<()> {
+        // No schema or index builds while pin repair is out of space.
+        let schema = db
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE type='table'
+             AND name='kestrel_continuous_clips' COLLATE NOCASE",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if schema.as_deref() != Some(TABLE) {
+            return Ok(());
+        }
+        let mut sweep = Self {
+            repairing: true,
+            ..Self::default()
+        };
+        loop {
+            sweep.retry(db, store, |_| false)?;
+            if sweep.pending.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
     pub fn revisit_holds(&mut self) {
         // An explicit release can make a previously scanned row eligible.
         // Leave interrupted work moving forward independently.
@@ -319,10 +349,7 @@ impl Sweep {
         store: &Store,
         stopped: impl Fn(usize) -> bool,
     ) -> Result<events::Batch> {
-        let mut batch = events::Batch {
-            processed: 0,
-            removed_bytes: 0,
-        };
+        let mut batch = events::Batch::default();
         if !db.table_exists(Some("main"), "kestrel_continuous_clips")? {
             return Ok(batch);
         }
@@ -345,7 +372,7 @@ impl Sweep {
                 self.pending = rowid.checked_add(1);
             }
             if let Some(claim) = claim {
-                if claim.finish(db, store)? {
+                if claim.finish_with(db, store, self.repairing, seal::verify)? {
                     batch.processed += 1;
                     batch.removed_bytes = batch
                         .removed_bytes
@@ -400,10 +427,7 @@ impl Sweep {
                 break;
             }
         }
-        let mut batch = events::Batch {
-            processed: 0,
-            removed_bytes: 0,
-        };
+        let mut batch = events::Batch::default();
         let mut cursor = (end, id);
         for (rowid, claim) in claims {
             if stopped(batch.processed) {
@@ -487,7 +511,7 @@ mod tests {
             || -> Result<bool> { Err(io::Error::from_raw_os_error(nix::libc::EIO).into()) };
         for fail_at in [0, 1] {
             let calls = Cell::new(0);
-            let removed = claim.finish_with(&db, &store, |path, info, stamp| {
+            let removed = claim.finish_with(&db, &store, false, |path, info, stamp| {
                 let step = calls.replace(calls.get() + 1);
                 if step == fail_at {
                     failed()
@@ -507,7 +531,7 @@ mod tests {
         assert_eq!(expire(&db, &store, "gate", 10.)?.removed_bytes, 5);
         assert!(!neighbor.exists() && original.exists());
         assert!(claim
-            .finish_with(&db, &store, |_, _, _| {
+            .finish_with(&db, &store, false, |_, _, _| {
                 fs::rename(&store.root, temp.path().join("previous"))?;
                 failed()
             })

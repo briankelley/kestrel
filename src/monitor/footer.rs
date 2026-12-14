@@ -8,7 +8,9 @@ use std::{
 
 pub struct Footer {
     recorder: Button,
+    recorder_title: Label,
     latest: Button,
+    latest_title: Label,
     space: Label,
     fill: gtk::ProgressBar,
     target: Rc<Cell<Option<(usize, i64)>>>,
@@ -64,6 +66,21 @@ fn status(s: &Snapshot) -> (String, bool) {
     (title, warning)
 }
 
+// GtkButton rebuilds its image/label hierarchy on set_label. Own the
+// caption directly so it can still shrink after each status change.
+fn strip_button(symbol: &str, title: &str, tip: &str) -> (Button, Label) {
+    let button = Button::new();
+    button.set_valign(Align::Center);
+    button.set_tooltip_text(Some(tip));
+    let contents = row(6);
+    contents.add(&icon(symbol, 17));
+    let text = Label::new(Some(title));
+    text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    contents.pack_start(&text, true, true, 0);
+    button.add(&contents);
+    (button, text)
+}
+
 impl Footer {
     pub fn attach(
         bar: &gtk::Box,
@@ -71,7 +88,7 @@ impl Footer {
         samples: bool,
         monitor: &Rc<RefCell<Monitor>>,
     ) -> Self {
-        let recorder = button(
+        let (recorder, recorder_title) = strip_button(
             "pulse",
             "Checking recorder",
             "Recorder status and alerts  (A)",
@@ -82,7 +99,7 @@ impl Footer {
                 m.borrow().show(false)
             }
         });
-        let latest = button("events", "Last motion", "Review last movement");
+        let (latest, latest_title) = strip_button("events", "Last motion", "Review last movement");
         for button in [&recorder, &latest] {
             // The header action is disabled during both wall arrangement
             // and motion-zone editing. A status refresh must not bypass it.
@@ -94,9 +111,6 @@ impl Footer {
                 .build();
             class(button, "strip-action");
             button.set_can_focus(true);
-            if let Some(label) = button.child().and_then(|c| c.downcast::<Label>().ok()) {
-                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            }
         }
         let fill = gtk::ProgressBar::new();
         class(&fill, "capacity");
@@ -115,7 +129,9 @@ impl Footer {
             .collect();
         Self {
             recorder,
+            recorder_title,
             latest,
+            latest_title,
             space,
             fill,
             target: Rc::new(Cell::new(None)),
@@ -143,8 +159,8 @@ impl Footer {
             None if !monitor.recording => ("Live view only".to_owned(), false),
             None => ("Recorder unavailable".to_owned(), true),
         };
-        if self.recorder.label().as_deref() != Some(title.as_str()) {
-            self.recorder.set_label(&title);
+        if self.recorder_title.text().as_str() != title {
+            self.recorder_title.set_text(&title);
         }
         style(&self.recorder, "signal", warning);
         style(
@@ -172,8 +188,8 @@ impl Footer {
                     name.push('…');
                 }
                 let detail = format!("{name} · {}", age(now - time));
-                if self.latest.label().as_deref() != Some(detail.as_str()) {
-                    self.latest.set_label(&detail);
+                if self.latest_title.text().as_str() != detail {
+                    self.latest_title.set_text(&detail);
                 }
                 let tip = format!("Last motion · {camera}\nOpen this moment in Events");
                 if self.latest.tooltip_text().as_deref() != Some(tip.as_str()) {
@@ -213,6 +229,23 @@ impl Footer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn compact_status_caption_still_shrinks_after_refresh() {
+        gtk::init().unwrap();
+        let (button, caption) = strip_button("pulse", "Checking", "Open status");
+        button.show_all();
+        for message in [
+            "Capture paused · free motion buffer space",
+            "Recorder unavailable · 50 pending",
+        ] {
+            caption.set_text(message);
+            let (minimum, natural) = button.preferred_width();
+            assert!(minimum > 0 && minimum < natural, "{minimum} vs {natural}");
+            assert!(caption.is_ancestor(&button));
+        }
+    }
+
     #[test]
     fn split_recorder_mode_and_alerts_ignore_failing_streams() {
         let camera = |state| CameraStatus {

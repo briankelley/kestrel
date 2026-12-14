@@ -85,11 +85,20 @@ fn is_default_profile(path: &std::path::Path, default: &std::path::Path) -> std:
         || matches!((path.canonicalize(), default.canonicalize()), (Ok(p), Ok(d)) if p == d))
 }
 
-fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<std::fs::File>>> {
+fn sample_files(
+    archive: &Archive,
+    cfg: &Config,
+) -> anyhow::Result<Vec<Option<video::PlaybackFile>>> {
+    // Inspect the verified files once at startup, before the GTK event loop.
     let clips: Vec<_> = cfg
         .camera
         .iter()
-        .map(|cam| archive.sample_file(cam).ok())
+        .map(|cam| {
+            archive
+                .sample_file(cam)
+                .and_then(video::PlaybackFile::inspect)
+                .ok()
+        })
         .collect();
     anyhow::ensure!(
         clips.iter().any(Option::is_some),
@@ -433,11 +442,13 @@ fn main() -> anyhow::Result<()> {
     let current = Rc::downgrade(&wall);
     let status = Rc::downgrade(&monitor);
     let web = sharing.as_ref().map(Rc::downgrade);
+    let appearance = Rc::new(settings::Appearance::default());
     let preferences_button = settings::control(
         &window,
         &wall,
         profile,
         cfg.clone(),
+        appearance.clone(),
         move |window, route| {
             use settings::Route::*;
             match route {
@@ -661,7 +672,13 @@ fn main() -> anyhow::Result<()> {
     wall.select(None);
     let settings = Rc::new(RefCell::new(None));
     let initial_warning = Rc::new(Cell::new(false));
+    // A close during the initial read must wait for the merged settings.
+    // Cancelling drops just the receiver, so a later close can replace it.
+    let waiting = Rc::new(RefCell::new(None));
     if default_profile {
+        let reply = waiting.clone();
+        let restored_wall = wall.clone();
+        let restored_monitor = monitor.clone();
         let target = settings.clone();
         let failed = initial_warning.clone();
         wall::Preferences::restore(
@@ -669,17 +686,30 @@ fn main() -> anyhow::Result<()> {
             wall.clone(),
             motion.then(|| monitor.clone()),
             samples,
-            move |result| match result {
-                Ok(settings) => {
-                    target.replace(settings);
+            move |result| {
+                appearance.refresh(&restored_wall);
+                let waiting = reply.borrow_mut().take();
+                match result {
+                    Ok(mut settings) => {
+                        if let (Some(writer), Some(send)) = (settings.as_mut(), waiting) {
+                            writer.finish(
+                                &restored_wall,
+                                motion.then(|| restored_monitor.borrow()).as_deref(),
+                                send,
+                            );
+                        }
+                        target.replace(settings);
+                    }
+                    Err(_) => failed.set(true),
                 }
-                Err(_) => failed.set(true),
+                // Dropping the sender on error tells the close dialog to warn.
             },
         );
     }
     let on_close = copies.clone();
     let closing = session.clone();
     let close_settings = settings.clone();
+    let restore_failed = initial_warning.clone();
     let close_wall = wall.clone();
     let close_monitor = monitor.clone();
     window.connect_delete_event(move |window, _| {
@@ -693,11 +723,18 @@ fn main() -> anyhow::Result<()> {
             return glib::Propagation::Stop;
         }
         let on_close = on_close.clone();
-        let finished = close_settings.borrow_mut().as_mut().map(|p| {
-            p.finish(
-                &close_wall,
-                motion.then(|| close_monitor.borrow()).as_deref(),
-            )
+        let finished = (default_profile && !samples).then(|| {
+            let (send, receive) = std::sync::mpsc::channel();
+            if let Some(p) = close_settings.borrow_mut().as_mut() {
+                p.finish(
+                    &close_wall,
+                    motion.then(|| close_monitor.borrow()).as_deref(),
+                    send,
+                );
+            } else if !restore_failed.get() {
+                waiting.replace(Some(send));
+            }
+            receive
         });
         let session = closing.clone();
         desktop_io::finish(window, finished, move || {

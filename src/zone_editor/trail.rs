@@ -2,7 +2,7 @@
 //! same checks for the original and the draft, even while moving a zone.
 use kestrel_wall::{
     changes::{CompiledMask, Decision, Sample, Tracker},
-    zones::{Settings, HEIGHT, WIDTH},
+    zones::{Settings, HEIGHT, MAX_HOLD_MS, WIDTH},
 };
 use std::{
     cell::{Cell, Ref, RefCell},
@@ -26,6 +26,9 @@ pub(super) struct Trail {
     saved: CompiledMask,
     original_count: Cell<Option<usize>>,
     scored: RefCell<Option<(Rc<CompiledMask>, Vec<Decision>)>>,
+    // A hidden prefix lets edited masks rebuild Hold clocks for the first
+    // visible comparison, even if the next check arrives after the 30 s mark.
+    warmup: VecDeque<Check>,
     recent: VecDeque<Check>,
     counts: Vec<u8>,
     held: bool,
@@ -38,6 +41,7 @@ impl Trail {
             saved: CompiledMask::new(saved),
             original_count: Cell::new(None),
             scored: RefCell::new(None),
+            warmup: VecDeque::new(),
             recent: VecDeque::new(),
             counts: vec![0; WIDTH * HEIGHT],
             held: false,
@@ -89,6 +93,7 @@ impl Trail {
 
     fn reset(&mut self) {
         self.invalidate();
+        self.warmup.clear();
         self.recent.clear();
         self.counts.fill(0);
     }
@@ -140,12 +145,13 @@ impl Trail {
         self.evict(at, true);
         self.invalidate();
         self.accumulate(&sample, true);
+        let mut history = self.recent.iter().rev().chain(self.warmup.iter().rev());
         self.recent.push_back(Check {
             at,
             running,
             index: 0,
             restart: !consecutive
-                || self.recent.back().is_some_and(|previous| {
+                || history.next().is_some_and(|previous| {
                     if previous.sample.current != sample.previous {
                         return true;
                     }
@@ -158,7 +164,7 @@ impl Trail {
                     }
                     // A numbered legacy recorder can only estimate cadence.
                     let gap = at.saturating_duration_since(previous.at);
-                    let steady = self.recent.iter().rev().nth(1).is_some_and(|prior| {
+                    let steady = history.next().is_some_and(|prior| {
                         prior.running.is_none()
                             && gap.abs_diff(previous.at.saturating_duration_since(prior.at))
                                 <= Duration::from_secs(1)
@@ -187,6 +193,21 @@ impl Trail {
             let old = self.recent.pop_front().unwrap();
             self.invalidate();
             self.accumulate(&old.sample, false);
+            // Keep the longest possible Hold interval plus the comparison
+            // that crosses its boundary. Preserve two samples for estimating
+            // cadence on numbered recorders without a stream clock.
+            while self.warmup.len() >= LIMIT
+                || self.warmup.get(1).is_some_and(|prior| {
+                    let elapsed = match (old.running, prior.running) {
+                        (Some(now), Some(then)) => now.saturating_sub(then),
+                        _ => old.at.saturating_duration_since(prior.at),
+                    };
+                    old.restart || elapsed >= Duration::from_millis(u64::from(MAX_HOLD_MS))
+                })
+            {
+                self.warmup.pop_front();
+            }
+            self.warmup.push_back(old);
         }
     }
 
@@ -214,24 +235,26 @@ impl Trail {
 
     fn evaluate(&self, mask: &CompiledMask) -> Vec<Decision> {
         let mut tracker = Tracker::default();
-        let Some(first) = self.recent.front() else {
+        if self.recent.is_empty() {
             return vec![];
+        }
+        let origin = self.warmup.front().unwrap_or(&self.recent[0]).at;
+        let mut score = |check: &Check| {
+            if check.restart {
+                tracker.reset();
+            }
+            tracker.observe(
+                mask,
+                &check.sample,
+                check
+                    .running
+                    .unwrap_or_else(|| check.at.saturating_duration_since(origin)),
+            )
         };
-        self.recent
-            .iter()
-            .map(|check| {
-                if check.restart {
-                    tracker.reset();
-                }
-                tracker.observe(
-                    mask,
-                    &check.sample,
-                    check
-                        .running
-                        .unwrap_or_else(|| check.at.saturating_duration_since(first.at)),
-                )
-            })
-            .collect()
+        for check in &self.warmup {
+            score(check);
+        }
+        self.recent.iter().map(score).collect()
     }
 
     // Scrubbing and jumping between frames must not rescore the clip or
@@ -312,6 +335,69 @@ mod tests {
         }
         data.previous = data.current;
         data
+    }
+
+    #[test]
+    fn expired_marks_do_not_reset_the_comparison_clock() {
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 1000;
+        let mask = Rc::new(CompiledMask::new(&settings));
+        let now = Instant::now();
+        let first = 1_u64 << 63;
+        let mut trail = Trail::new(&settings);
+        for (poll, id, stream, hit) in [
+            (0, 0, 0, false),
+            (30, 1, 30, true),
+            (60, 2, 60, true),
+            (90, 4, 90, false),
+            (120, 5, 1, false),
+            (150, 6, 31, true),
+        ] {
+            let at = now + Duration::from_secs(poll);
+            trail.expire(at);
+            assert_eq!(trail.strength(0, 0), 0);
+            assert!(trail.summary_for(&mask).is_none());
+            trail.update_timed(
+                at,
+                Some(first + id),
+                Some(Duration::from_secs(stream)),
+                Some(sample()),
+            );
+            assert_eq!(trail.decision(&mask, None).unwrap().score.triggered, hit);
+            assert_eq!(
+                trail.summary_for(&mask),
+                Some((usize::from(hit), usize::from(hit), 1))
+            );
+            assert_eq!(trail.strength(0, 0), 1);
+        }
+    }
+
+    #[test]
+    fn edited_hold_can_rescore_the_start_of_a_rolling_trail() {
+        let mut settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let now = Instant::now();
+        for second in 0..=60 {
+            let elapsed = Duration::from_secs(second);
+            trail.update_timed(
+                now + elapsed,
+                Some((1 << 63) + second),
+                Some(elapsed),
+                Some(sample()),
+            );
+        }
+        settings.filters.minimum_ms = MAX_HOLD_MS;
+        assert_eq!(trail.summary(&settings), Some((30, 30, 30)));
+        assert!(trail.warmup.len() <= 11);
+        trail.toggle();
+        trail.toggle();
+        trail.update_timed(
+            now + Duration::from_secs(61),
+            Some((1 << 63) + 61),
+            Some(Duration::from_secs(61)),
+            Some(sample()),
+        );
+        assert_eq!(trail.summary(&settings), Some((1, 0, 1)));
     }
 
     #[test]
@@ -579,6 +665,7 @@ mod tests {
         }
         assert_eq!(trail.strength(0, 0), 3);
         assert_eq!(trail.recent.len(), LIMIT);
+        assert!(trail.warmup.len() <= LIMIT);
         for _ in 0..LIMIT {
             trail.update(now, Some(Sample::default()));
         }

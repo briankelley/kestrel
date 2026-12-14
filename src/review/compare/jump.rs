@@ -73,7 +73,7 @@ fn find_bookmark(
         return Ok(Answer::EmptyBookmark);
     };
     let at = start.max(clip.start);
-    let clips = db.comparison_clips(cam, at, active)?;
+    let clips = db.comparison_clips_for(cam, at, &clip, active)?;
     let point = Point::other(camera, at, &clip, clips)?;
     ensure!(active(), "Bookmark lookup canceled");
     Ok(Answer::Open(point, PlaybackFile::inspect(file)?))
@@ -120,10 +120,10 @@ pub(super) fn checked_moment(
     clip: &Clip,
     active: &dyn Fn() -> bool,
 ) -> Result<(Point, PlaybackFile)> {
-    let clips = db.comparison_clips(cam, at, active)?;
+    let clips = db.comparison_clips_for(cam, at, clip, active)?;
     let point = Point::other(camera, at, clip, clips)?;
     ensure!(active(), "Time search canceled");
-    let file = db.open_clip(&point.clips[point.index])?;
+    let file = db.open_clip_active(&point.clips[point.index], active)?;
     Ok((point, PlaybackFile::inspect(file)?))
 }
 
@@ -313,7 +313,7 @@ impl Search {
                     p.at.floor() as i64
                 }
             })
-            .or_else(|| selected.map(|e| e.start));
+            .or_else(|| review.selected_time());
         if let Some(at) = at {
             if let Ok(day) = DateTime::from_unix_local(at) {
                 select_day(&self.date, &day);
@@ -732,6 +732,40 @@ mod tests {
             panic!("A partial second is still inside the bookmark");
         };
         assert_eq!((point.at, point.offset), (108.5, 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn crowded_context_keeps_only_the_verified_jump_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = fixture(dir.path())?;
+        rusqlite::Connection::open(dir.path().join("index.db"))?.execute_batch(
+            "DELETE FROM recordings;
+             INSERT INTO recordings VALUES ('gate','outer.mp4',99,101);
+             WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<512)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',102,103 FROM many;",
+        )?;
+        let db = Archive::imported_reader(&cfg)?;
+        let cam = &cfg.camera[0];
+        let target = db.verified_clip_at(cam, 100., || true)?.unwrap();
+        let open = |active: &dyn Fn() -> bool| checked_moment(&db, cam, 0, 100., &target, active);
+        let (point, _) = open(&|| true)?;
+        assert_eq!((point.clips.len(), point.offset), (1, 1.));
+        cfg.store = Some(dir.path().to_owned());
+        let native = Archive::motion_reader(&cfg)?;
+        let Answer::Open(bookmark, _) = find_bookmark(&native, cam, 0, 100.25..100.5, &|| true)?
+        else {
+            panic!("Crowded context should not hide the verified bookmark")
+        };
+        assert_eq!((bookmark.clips.len(), bookmark.offset), (1, 1.25));
+        let polls = Cell::new(0);
+        assert!(open(&|| {
+            polls.set(polls.get() + 1);
+            polls.get() <= 513
+        })
+        .is_err());
+        fs::write(dir.path().join("outer.mp4"), b"replacement")?;
+        assert!(open(&|| true).is_err());
         Ok(())
     }
 

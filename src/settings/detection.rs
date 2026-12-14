@@ -93,6 +93,7 @@ impl Session {
 
 pub(super) struct Panel {
     camera: ComboBoxText,
+    dirty: Cell<bool>,
     enabled: CheckButton,
     threshold: SpinButton,
     save: Button,
@@ -126,6 +127,7 @@ impl Panel {
         body.add(&line("Up to three frames per triggered clip. Scores show what was visible. A parked car can appear in a motion event.", "dim"));
         Self {
             camera,
+            dirty: Cell::new(false),
             enabled,
             threshold,
             save,
@@ -158,6 +160,7 @@ impl Panel {
     }
 
     fn load(self: &Rc<Self>) {
+        self.dirty.set(false);
         self.editable(false);
         let Some(generation) = self.session.begin_read() else {
             self.camera.set_sensitive(false);
@@ -242,7 +245,18 @@ impl Panel {
         let weak = Rc::downgrade(&ui);
         ui.enabled.connect_toggled(move |b| {
             if let Some(p) = weak.upgrade() {
+                if p.save.is_sensitive() {
+                    p.dirty.set(true);
+                }
                 p.threshold.set_sensitive(b.is_active() && b.is_sensitive());
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.threshold.connect_changed(move |_| {
+            if let Some(p) = weak.upgrade() {
+                if p.save.is_sensitive() {
+                    p.dirty.set(true);
+                }
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -281,7 +295,13 @@ impl Panel {
                 },
             );
         });
-        page.connect_map(move |_| ui.load());
+        page.connect_map(move |_| {
+            // Switching pages does not commit or discard a local edit.
+            // Selecting another camera and settling Apply both call load.
+            if !ui.dirty.get() {
+                ui.load();
+            }
+        });
     }
 }
 
@@ -368,6 +388,13 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     };
     let (dialog, ui) = open();
     ui.enabled.set_active(true);
+    ui.threshold.set_value(55.);
+    let body = dialog.child().unwrap();
+    body.hide();
+    body.show();
+    spin(&mut || ui.save.is_sensitive() && ui.message.is_mapped());
+    assert!(ui.enabled.is_active());
+    assert_eq!(ui.threshold.value_as_int(), 55);
     ui.save.emit_clicked();
     spin(&mut || !desktop_io::saving());
     assert!(ui.message.is_mapped() && ui.message.text().contains("Waiting"));
@@ -375,6 +402,7 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     desk.next_edit(|_| Answer::Unavailable);
     spin(&mut || ui.save.is_sensitive());
     assert!(ui.message.text().contains(Answer::Unavailable.message()));
+    assert!(!ui.enabled.is_active());
     assert!(
         !desktop_io::unconfirmed(),
         "A visible, definite rejection has been acknowledged"

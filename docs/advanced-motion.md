@@ -46,4 +46,6 @@ Use matching viewer and recorder versions. Advanced rules are edited on the desk
 
 Before downgrading, privately back up the camera's motion settings. Remove all weekly windows, clear the individual sensitivity overrides and turn off the filters in all remaining rules, then save. A build that predates day/night support also needs **Separate night settings** cleared.
 
+Older formats have smaller limits. For example, an all-day v1 rule must fit in 64 KiB. If clearing the last advanced setting makes the profile too large to save, simplify the rules or remove unnecessary zones. Your saved profile stays intact until the smaller version saves successfully.
+
 To exercise weekly windows and live filter changes with generated H.264 and H.265 streams on loopback, build the debug binaries and run `/usr/bin/python3 tools/demo.py --test-weekly`.

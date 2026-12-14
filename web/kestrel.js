@@ -152,7 +152,7 @@ function signIn(message = "", pendingLogout = false) {
   $("login").reset();
   $("key").type = "password";
   $("reveal").setAttribute("aria-pressed", "false");
-  $("retry-logout").hidden = true;
+  $("retry-logout").hidden = $("dismiss-logout").hidden = true;
   $("session-retry").hidden = true;
   $("credentials").hidden = $("credentials").disabled = false;
   $("login-message").textContent = message;
@@ -217,7 +217,7 @@ $("login").onsubmit = async event => {
   event.preventDefault();
   if ($("credentials").disabled) return;
   markLogout(null);
-  $("retry-logout").hidden = true;
+  $("retry-logout").hidden = $("dismiss-logout").hidden = true;
   setProof(null);
   const start = epoch;
   const body = {username: $("account").value.trim(), key: $("key").value};
@@ -266,6 +266,7 @@ function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry
   }
   $("login-message").textContent = message;
   $("credentials").hidden = $("credentials").disabled = !canSignIn;
+  $("dismiss-logout").hidden = !canSignIn;
   $("retry-logout").hidden = false;
   $("retry-logout").focus();
 }
@@ -339,6 +340,13 @@ $("retry-logout").onclick = async () => {
   markLogout(null);
   $("login-message").textContent = "";
   $("credentials").hidden = $("credentials").disabled = false;
+  $("account").focus();
+};
+
+$("dismiss-logout").onclick = () => {
+  if ($("dismiss-logout").hidden || !retiringProof) return;
+  markLogout(null);
+  signIn("Sign-out was not confirmed. This tab forgot its session.");
   $("account").focus();
 };
 
@@ -2057,7 +2065,7 @@ const comparison = setupComparison({
     if (at === null) return null;
     const ms = Math.round(at * 1000);
     const label = date.format(ms) + " · " + preciseTime.format(ms) + " " + offsetText(ms);
-    return {at, label, video: player, from: activeClip.camera, username: session.username,
+    return {at, label, video: player, from: activeClip.camera, original: activeClip.id, username: session.username,
             cameras: session.cameras.filter(c => c.events)};
   },
   openEvent(camera, at, id, data) {
