@@ -9,7 +9,7 @@ const slider = $("timeline");
 let timeline, scrub;
 let session = null, epoch = 0, tiles = [], focusTile = null, editor = null;
 let noticeTimer, clockTimer, eventRequest, selectedEvent, activeClip;
-let eventAt = null, eventPage = null, eventBounds = {};
+let eventAt = null, followedClip = null, eventPage = null, eventBounds = {};
 let activityOn = false, activityRequest, activityTimer, highlightTimer;
 let zoneTest = null;
 const accessStatus = $("access-status");
@@ -1065,8 +1065,9 @@ window.addEventListener("focus", () => $("jump-dialog").open ? readJump() : sync
 
 // Only the applied instant follows the user between cameras. The dialog is
 // local to the browser until Go, including validation of clock changes.
-function setEventAt(at) {
+function setEventAt(at, target = null) {
   eventAt = at;
+  followedClip = target;
   $("event-range").hidden = at === null;
   $("event-gap").textContent = "";
   labelTarget(at);
@@ -1483,6 +1484,7 @@ function eventsBusy(busy) {
 }
 
 function stopEvents() {
+  followedClip = null;
   eventRequest?.abort();
   eventRequest = null;
   eventsBusy(false);
@@ -1686,7 +1688,10 @@ async function loadEvents({jump = false, turn = null} = {}) {
     return data;
   }
   try {
-    let data = await read(at === null ? page : {at: Math.floor(at)});
+    // A comparison refresh must rank the same subsecond instant. Never
+    // carry its handle to a different camera or a different selection.
+    const follow = refresh && followedClip && activeClip?.camera === camera && activeClip.id === followedClip;
+    let data = await read(at === null ? page : follow ? {at, target: followedClip} : {at: Math.floor(at)});
     if (controller !== eventRequest) return;
     if (turn && !data.events.length) {
       // Retention may have removed every playable clip on this page.
@@ -1724,6 +1729,8 @@ async function loadEvents({jump = false, turn = null} = {}) {
     if (["403", "404"].includes(error.message)) {
       stopEvents();
       eventsMessage("Camera access changed. Sign in again.");
+    } else if (error.message === "409") {
+      $("event-note").textContent = "That clip is no longer listed. Choose another event.";
     } else if (error.message === "410") {
       $("event-note").textContent = "This page expired. Return to the latest events.";
     } else if (refresh || turn) {
@@ -1849,7 +1856,7 @@ const comparison = setupComparison({
     if (match?.distance !== 0) return false;
     stopEvents();
     $("camera").value = camera;
-    setEventAt(at);
+    setEventAt(at, id);
     setPage(null, data);
     displayEvents(rows, match, false, "jump");
     return true;
