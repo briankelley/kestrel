@@ -329,11 +329,23 @@ fn clip_row(clip: &Clip) -> Value {
 }
 
 impl Page {
-    pub(super) fn build(
+    #[cfg(test)]
+    fn build(
         cfg: &Config,
         camera: usize,
         sample: bool,
         page: &EventPage,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        Self::ranked(cfg, camera, sample, page, None, active)
+    }
+
+    pub(super) fn ranked(
+        cfg: &Config,
+        camera: usize,
+        sample: bool,
+        page: &EventPage,
+        target: Option<&Clip>,
         active: &dyn Fn() -> bool,
     ) -> Result<Self> {
         anyhow::ensure!(active(), "Search canceled");
@@ -349,13 +361,22 @@ impl Page {
         archive.events.truncate(budget);
         // Rank on the index, then verify in priority order so a dense
         // hour does not require opening every file to build one page.
-        let selected = if sample {
+        let selected = if let Some(target) = target {
+            archive.follow_page_clips(
+                cam,
+                camera,
+                at.context("Missing comparison time")?,
+                MAX_CLIPS,
+                target,
+                active,
+            )?
+        } else if sample {
             archive.page_clips(cam, camera, at, MAX_CLIPS, active)?
         } else {
             archive.marked_page_clips(cam, camera, at, MAX_CLIPS, active)?
         };
         anyhow::ensure!(
-            at.is_none() || !more || !selected.is_empty(),
+            target.is_some() || at.is_none() || !more || !selected.is_empty(),
             "Too many unavailable recordings in this search"
         );
         let limited = more || selected.len() == MAX_CLIPS || archive.events.len() > MAX_EVENTS;
@@ -399,6 +420,9 @@ impl Page {
         // A proximity ranking can omit a playable middle event. When
         // bounded, scan both directions from the same selected event so
         // every omitted start remains reachable, even across overlaps.
+        // Following an exact target can also stop at the candidate
+        // budget. Keep unvisited events reachable in either direction.
+        let limited = limited || (target.is_some() && events.len() < archive.events.len());
         let pivot = events.first().map(|e| e.0);
         // Jump ranks by proximity and Newer scans forwards. Both still
         // display newest first, including ties within one second.
@@ -467,6 +491,21 @@ impl Catalog {
             .find(|key| key.camera == camera && key.token == token)
             .cloned()
             .ok_or(StatusCode::GONE)
+    }
+
+    pub(super) fn follow_target(
+        &self,
+        camera: usize,
+        id: &str,
+        at: f64,
+    ) -> Result<Clip, StatusCode> {
+        self.handles
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .get(camera, id)
+            .filter(|clip| clip.start <= at && at < clip.end)
+            .cloned()
+            .ok_or(StatusCode::CONFLICT)
     }
 
     fn publish(&self, page: Page, target: Option<(String, f64)>) -> Result<Value, StatusCode> {
@@ -564,7 +603,7 @@ impl Catalog {
                 anyhow::ensure!(!more || best.is_some(), "Too many comparison candidates");
                 best
             } else {
-                Archive::stream_reader(&cfg, camera)?.clip_at(cam, at, active)?
+                Archive::stream_reader(&cfg, camera)?.verified_clip_at(cam, at, active)?
             };
             Ok(clip.map(|clip| (fingerprint(cam, &clip), clip)))
         })

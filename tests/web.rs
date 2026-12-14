@@ -1217,6 +1217,114 @@ fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> R
 }
 
 #[test]
+fn follow_keeps_the_verified_clip_when_new_overlaps_fill_a_page() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event AS SELECT *,camera AS id,'test' AS label FROM motion_events;",
+    )?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let compare = server
+        .request(
+            "POST /api/cameras/b/compare",
+            &cookie,
+            Some(&json!({"from":"a","at":105.5})),
+            &[],
+        )?
+        .json()?;
+    let id = compare["clip"]["id"]
+        .as_str()
+        .context("Missing comparison")?;
+    let follow = || {
+        server.request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"target":id,"at":105.5})),
+            &[],
+        )
+    };
+    // Another import adds enough higher-ranked overlaps to displace the
+    // original recording without withdrawing it or changing its timestamps.
+    db.execute_batch("BEGIN")?;
+    for i in 0..512 {
+        let name = format!("new-{i}.mp4");
+        fs::write(f.store.join(&name), b"more")?;
+        db.execute("INSERT INTO recordings VALUES ('b',?1,105,108,4)", [name])?;
+    }
+    db.execute_batch("COMMIT")?;
+    let page = follow()?.json()?;
+    let clips = page["events"][0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 512);
+    assert_eq!(clips[0]["id"], id);
+    // Reaching the work budget while filling the rest of the page cannot
+    // make the verified target disappear or introduce a false gap.
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+         INSERT INTO recordings SELECT 'b',printf('none%d.mp4',i),105.25,106,4 FROM n;",
+    )?;
+    assert_eq!(follow()?.json()?["events"][0]["clips"][0]["id"], id);
+    db.execute("DELETE FROM event WHERE camera='b'", [])?;
+    follow()?.expect(409);
+    Ok(())
+}
+
+#[test]
+fn native_comparison_skips_bad_seals_without_widening_the_grant() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    let path = f.store.join("new.mp4");
+    fs::write(&path, b"good")?;
+    let info = path.metadata()?;
+    let file = fs::File::open(&path)?;
+    let stamp = kestrel_wall::seal::create(&file, &info)?;
+    db.execute_batch(
+        "INSERT INTO recordings VALUES ('b','new.mp4',101,109,4);
+         INSERT INTO motion_origins SELECT 'new.mp4',source FROM motion_origins
+           JOIN motion_clips USING (path) WHERE camera='b';",
+    )?;
+    db.execute(
+        "INSERT INTO motion_clips VALUES ('new.mp4','b',101,109,4,?1,?2,1)",
+        (info.ino(), stamp),
+    )?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let compare = || {
+        server
+            .request(
+                "POST /api/cameras/b/compare",
+                &cookie,
+                Some(&json!({"from":"a","at":105.5})),
+                &[],
+            )?
+            .json()
+    };
+    let good = compare()?;
+    assert_eq!(good["clip"]["start"], 101.);
+    let id = good["clip"]["id"].as_str().context("Missing comparison")?;
+    fs::write(&path, b"evil")?;
+    file.set_modified(info.modified()?)?;
+    assert_eq!(compare()?["clip"]["start"], 100.);
+    server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"target":id,"at":105.5})),
+            &[],
+        )?
+        .expect(409);
+    db.execute(
+        "UPDATE motion_origins SET source='other' WHERE path!='new.mp4'",
+        [],
+    )?;
+    assert!(compare()?["clip"].is_null());
+    Ok(())
+}
+
+#[test]
 fn comparison_handles_are_bounded_without_evicting_primary_playback() -> Result<()> {
     let f = Fixture::new()?;
     let key = f.issue("reader", &["--events", "a,b"])?;
