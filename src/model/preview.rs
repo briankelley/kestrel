@@ -238,6 +238,8 @@ mod tests {
             ("overlap.mp4".into(), Some([5500, 5600]))
         );
         marks("overlap.mp4", &[])?;
+        db.execute_batch("ALTER TABLE motion_origins DROP COLUMN kestrel_trigger_ms")?;
+        assert_eq!(desktop.clips(cam, 100, 130)?.len(), 4);
         assert_eq!(read(&desktop, event)?, ("second.mp4".into(), None));
         Ok(())
     }

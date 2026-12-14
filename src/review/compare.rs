@@ -544,7 +544,7 @@ impl Review {
                     choices.push(if i == original.camera {
                         original.reopenable(archive)
                     } else {
-                        archive.clip_at(camera, original.at, active)?
+                        archive.verified_clip_at(camera, original.at, active)?
                     });
                 }
                 Ok(choices)
