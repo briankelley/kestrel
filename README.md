@@ -233,6 +233,8 @@ Use a single recorder service. Never remove or replace `recorder.lock` while cap
 
 Avoid downgrading with pending or held deletions. Older recorders can miss the checks that preserved those files.
 
+If you also plan to downgrade the desktop viewer, back up `view.toml` and follow the [notification rollback instructions](docs/alerts.md#returning-to-an-older-viewer). This applies even when the current profile no longer shows motion controls.
+
 Follow these steps to roll back.
 
 1. Stop capture cleanly. If a write or deletion was interrupted, run the newer recorder on the original store first, verify recovery and stop it cleanly. A successful `--check-store` only confirms the storage location and free space. Older versions can miss pending files or underestimate disk usage.

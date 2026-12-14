@@ -160,7 +160,7 @@ impl ConfigStamp {
 }
 
 impl Location {
-    fn check(&self) -> WebResult<()> {
+    fn check(&self, access: &access::Access) -> WebResult<()> {
         if !self.changed.load(Ordering::Acquire)
             && (!self
                 .launch
@@ -169,9 +169,13 @@ impl Location {
                 || self.terminal_file.as_ref().is_some_and(|stamp| {
                     !ConfigStamp::read(&self.resolved).is_ok_and(|current| current == *stamp)
                 }))
-            && !self.changed.swap(true, Ordering::AcqRel)
         {
-            eprintln!("Camera configuration moved or unavailable. Restart the web companion.");
+            // Retire pending frames and in-progress reads before publishing
+            // the failure. The shutdown loop may still be a second away.
+            access.stop_terminal();
+            if !self.changed.swap(true, Ordering::AcqRel) {
+                eprintln!("Camera configuration moved or unavailable. Restart the web companion.");
+            }
         }
         if self.changed.load(Ordering::Acquire) {
             return Err(StatusCode::UNAUTHORIZED);
@@ -341,7 +345,7 @@ async fn authenticate(
     let terminal = app.access.terminal_grant();
     let (profile, catalog) = tokio::task::spawn_blocking(move || {
         let (profile, catalog) = app.access.user(&headers)?;
-        app.location.check()?;
+        app.location.check(&app.access)?;
         Ok::<_, StatusCode>((profile, catalog))
     })
     .await
@@ -378,7 +382,7 @@ async fn login(
 ) -> WebResult<Response> {
     let cookie = tokio::task::spawn_blocking(move || {
         let cookie = app.access.login(data)?;
-        app.location.check()?;
+        app.location.check(&app.access)?;
         app.origin.issued(&cookie)
     })
     .await
@@ -836,6 +840,20 @@ fn viewer_session() -> Result<([u8; 32], tokio::sync::oneshot::Receiver<()>)> {
     Ok((stamp, stop_on_input()?))
 }
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+// Dropping Tokio cancels its timers but waits for detached blocking reads.
+// The deadline must outlive the runtime even if stdin is still open.
+fn shutdown_watchdog(expired: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("away-shutdown".into())
+        .spawn(move || {
+            std::thread::sleep(SHUTDOWN_GRACE);
+            expired();
+        })?;
+    Ok(())
+}
+
 fn stop_on_input() -> Result<tokio::sync::oneshot::Receiver<()>> {
     let (stop, stopped) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -844,7 +862,7 @@ fn stop_on_input() -> Result<tokio::sync::oneshot::Receiver<()>> {
             let _ = io::stdin().read_exact(&mut [0]);
             let _ = stop.send(());
             // A stalled client or media pipeline cannot keep serving indefinitely.
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(SHUTDOWN_GRACE);
             std::process::exit(0);
         })?;
     Ok(stopped)
@@ -1017,10 +1035,9 @@ async fn main() -> Result<()> {
             if let Some(app) = terminal.upgrade() {
                 app.access.stop_terminal();
             }
-            tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                std::process::exit(0);
-            });
+            if shutdown_watchdog(|| std::process::exit(0)).is_err() {
+                std::process::exit(1);
+            }
         };
         server.with_graceful_shutdown(finish).await?;
     } else if let Some((_, stopped)) = viewer {
@@ -1061,6 +1078,8 @@ mod tests {
 
     #[test]
     fn terminal_permissions_expire_if_the_profile_is_replaced() -> Result<()> {
+        let cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        let (access, _) = access::Access::terminal(&cfg, "*", "")?;
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().canonicalize()?.join("profile");
         std::fs::write(&path, "one")?;
@@ -1070,13 +1089,41 @@ mod tests {
             terminal_file: Some(ConfigStamp::read(&path)?),
             changed: AtomicBool::new(false),
         };
-        assert!(location.check().is_ok());
+        assert!(location.check(&access).is_ok());
+        assert!(!access.terminal_done());
         let backup = tmp.path().join("old");
         std::fs::rename(&path, &backup)?;
         std::fs::write(&path, "two")?;
-        assert_eq!(location.check(), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
+        assert!(access.terminal_done());
         std::fs::rename(backup, &path)?;
-        assert_eq!(location.check(), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_watchdog_survives_runtime_shutdown_with_a_detached_reader() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (wake, wait) = std::sync::mpsc::channel();
+        let (report, outcome) = std::sync::mpsc::channel();
+        runtime.block_on(async move {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let reader = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let woke = wait.recv_timeout(Duration::from_secs(6)).is_ok();
+                report.send(woke).unwrap();
+            });
+            ready.await?;
+            drop(reader);
+            shutdown_watchdog(move || {
+                let _ = wake.send(());
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        drop(runtime);
+        assert!(outcome.recv_timeout(Duration::from_secs(1))?);
         Ok(())
     }
 
