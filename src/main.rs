@@ -111,10 +111,16 @@ fn main() -> anyhow::Result<()> {
     let samples = options.samples;
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
     // A device import never claims the desktop or needs its session key.
-    let default_profile = if options.import_device.is_some() {
+    // Keep diagnostics for invalid explicit profiles usable without a
+    // display. Only setup and a default live launch require GTK up front.
+    let display = if options.import_device.is_none() {
+        desktop()
+    } else {
+        Ok(())
+    };
+    let default_profile = if options.import_device.is_some() || display.is_err() {
         false
     } else {
-        desktop()?;
         if std::path::absolute(&options.path)? == default_path {
             true
         } else {
@@ -137,6 +143,7 @@ fn main() -> anyhow::Result<()> {
     };
     let interactive = default_live || options.setup;
     let (launch, path, cfg) = if interactive {
+        display?;
         let edit_path = options.setup.then_some(options.path.as_path());
         let Some(start) = setup::start(&launch_path, edit_path, default_live)? else {
             return Ok(());
@@ -145,6 +152,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         let path = Config::resolve(&options.path)?;
         let cfg = kestrel_wall::accounts::load_resolved(&path)?;
+        display?;
         (session::Launch::Independent, path, cfg)
     };
     let session = Rc::new(launch);
