@@ -20,7 +20,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{FileExt, MetadataExt},
     },
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 #[path = "media/quota.rs"]
@@ -87,43 +87,87 @@ pub(super) struct SavedKey {
 
 enum SavedText {
     Inline(String),
-    Large {
-        file: File,
-        length: usize,
-        _slot: tokio::sync::SemaphorePermit<'static>,
-    },
+    Large(Arc<Spill>),
+}
+
+struct Spill {
+    file: File,
+    length: usize,
+    digest: [u8; 32],
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+// Only immutable backing bytes are shared. Tokens, ordering keys and
+// authorization stay with the originating tab and session. Weak entries
+// release files as soon as the last page or in-flight read drops them.
+struct SpillPool {
+    slots: tokio::sync::Semaphore,
+    files: Mutex<Vec<Weak<Spill>>>,
+}
+
+impl SpillPool {
+    const fn new(limit: usize) -> Self {
+        Self {
+            slots: tokio::sync::Semaphore::const_new(limit),
+            files: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn files(&self) -> Result<std::sync::MutexGuard<'_, Vec<Weak<Spill>>>> {
+        let mut files = self
+            .files
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cursor storage unavailable"))?;
+        files.retain(|file| file.strong_count() != 0);
+        Ok(files)
+    }
 }
 
 impl SavedText {
     fn save(text: String) -> Result<Self> {
-        // Page boundaries live beyond their reader permits. Limit open
-        // spill files across all sessions, including pages still in flight.
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
-        Self::save_with_budget(text, &SLOTS)
+        static POOL: SpillPool = SpillPool::new(128);
+        Self::save_with_budget(text, &POOL)
     }
 
-    fn save_with_budget(text: String, slots: &'static tokio::sync::Semaphore) -> Result<Self> {
+    fn save_with_budget(text: String, pool: &'static SpillPool) -> Result<Self> {
         if text.len() <= INLINE_ID {
             return Ok(Self::Inline(text));
         }
-        let slot = slots
+        // Rebuilding an identical boundary must work even when every
+        // descriptor is in use. Never hold the shared lock over disk I/O.
+        let digest = Sha256::digest(text.as_bytes()).into();
+        let existing = pool
+            .files()?
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|file| file.length == text.len() && file.digest == digest);
+        if let Some(file) = existing {
+            let saved = Self::Large(file);
+            anyhow::ensure!(saved.read()? == text, "Cursor storage changed");
+            return Ok(saved);
+        }
+        let slot = pool
+            .slots
             .try_acquire()
             .context("Imported cursor storage is busy")?;
         let file = tempfile::tempfile()?;
         file.write_all_at(text.as_bytes(), 0)?;
-        Ok(Self::Large {
+        let spill = Arc::new(Spill {
             file,
             length: text.len(),
+            digest,
             _slot: slot,
-        })
+        });
+        pool.files()?.push(Arc::downgrade(&spill));
+        Ok(Self::Large(spill))
     }
 
     fn read(&self) -> Result<String> {
         match self {
             Self::Inline(text) => Ok(text.clone()),
-            Self::Large { file, length, .. } => {
-                let mut bytes = vec![0; *length];
-                file.read_exact_at(&mut bytes, 0)?;
+            Self::Large(spill) => {
+                let mut bytes = vec![0; spill.length];
+                spill.file.read_exact_at(&mut bytes, 0)?;
                 Ok(String::from_utf8(bytes)?)
             }
         }
@@ -1670,18 +1714,37 @@ mod tests {
 
     #[test]
     fn cursor_files_hold_a_shared_permit_for_their_entire_lifetime() -> Result<()> {
-        static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        static ONE: SpillPool = SpillPool::new(1);
         let long = "ü".repeat(INLINE_ID);
         let save = || SavedText::save_with_budget(long.clone(), &ONE);
         let saved = save()?;
-        assert!(save().is_err());
+        let replacement = save()?;
+        assert!(SavedText::save_with_budget(format!("{long}x"), &ONE).is_err());
         assert_eq!(
             SavedText::save_with_budget("ok".into(), &ONE)?.read()?,
             "ok"
         );
         assert_eq!(saved.read()?, long);
         drop(saved);
+        assert_eq!(replacement.read()?, long);
+        drop(replacement);
+        assert_eq!(ONE.slots.available_permits(), 1);
         assert_eq!(save()?.read()?, long);
+        Ok(())
+    }
+
+    #[test]
+    fn full_spill_pool_still_refreshes_distinct_session_boundaries() -> Result<()> {
+        static FULL: SpillPool = SpillPool::new(128);
+        let save = |i| SavedText::save_with_budget(format!("{i:04097}"), &FULL);
+        let pages = (0..128).map(save).collect::<Result<Vec<_>>>()?;
+        assert_eq!(FULL.slots.available_permits(), 0);
+        assert!(save(128).is_err());
+        for (i, original) in pages.iter().enumerate() {
+            assert_eq!(save(i)?.read()?, original.read()?);
+        }
+        drop(pages);
+        assert_eq!(FULL.slots.available_permits(), 128);
         Ok(())
     }
 
