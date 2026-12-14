@@ -313,6 +313,9 @@ pub struct Clip {
     // An imported incident may revisit thousands of unindexed rows. This
     // is only a lookup hint and never replaces the identity checks.
     imported_rowid: Option<i64>,
+    // A redacted export reader may no longer have every camera in scope.
+    // Keep the original exact-spelling requirement across reopen.
+    exact_camera: bool,
 }
 
 /// Keep the version verified at open with its descriptor. A later read of
@@ -432,6 +435,7 @@ pub struct Archive {
     motion_listing: bool,
     playback_cache: PlaybackCache,
     imported_selection: Option<export::Membership>,
+    exact_cameras: std::collections::HashSet<String>,
     canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
     pub events: Vec<Event>,
@@ -641,6 +645,23 @@ impl Archive {
         Ok(Self {
             playback_cache: PlaybackCache::default(),
             imported_selection: None,
+            // Profile IDs are ASCII. A case-insensitive import may supply
+            // an alias only when no other configured camera claims it.
+            exact_cameras: cfg
+                .camera
+                .iter()
+                .filter(|cam| {
+                    // Numeric affinity may also equate IDs like 01 and 1.
+                    let number = cam.id.parse::<f64>().ok().filter(|n| n.is_finite());
+                    !native
+                        && cfg.camera.iter().any(|other| {
+                            cam.id != other.id
+                                && (cam.id.eq_ignore_ascii_case(&other.id)
+                                    || number.is_some_and(|n| other.id.parse::<f64>() == Ok(n)))
+                        })
+                })
+                .map(|cam| cam.id.clone())
+                .collect(),
             canceled: None,
             db,
             search,
@@ -1383,6 +1404,7 @@ impl Archive {
         clip: &Clip,
         final_check: bool,
     ) -> Result<bool> {
+        let exact = clip.exact_camera || self.exact_cameras.contains(camera);
         if let Some(batch) = &self.imported_selection {
             // A view (e.g. WHERE expires > unixepoch()) or a virtual table
             // can lose a recording without changing main.data_version.
@@ -1395,7 +1417,7 @@ impl Archive {
                     )?
                     .exists([])?
             {
-                if let Some(present) = batch.contains(&self.db, camera, path, clip)? {
+                if let Some(present) = batch.contains(&self.db, camera, path, clip, exact)? {
                     return Ok(present);
                 }
             }
@@ -1406,9 +1428,10 @@ impl Archive {
                     .db
                     .prepare_cached(
                         "SELECT 1 FROM recordings WHERE _rowid_=?5 AND camera=?1 AND path=?2
-                 AND start_time=?3 AND end_time=?4",
+                 AND start_time=?3 AND end_time=?4
+                 AND (NOT ?6 OR CAST(camera AS TEXT) COLLATE BINARY=?1)",
                     )?
-                    .exists((camera, path, clip.start, clip.end, rowid))?
+                    .exists((camera, path, clip.start, clip.end, rowid, exact))?
             {
                 return Ok(true);
             }
@@ -1418,9 +1441,10 @@ impl Archive {
             .db
             .prepare_cached(
                 "SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
-             AND start_time=?3 AND end_time=?4",
+             AND start_time=?3 AND end_time=?4
+             AND (NOT ?5 OR CAST(camera AS TEXT) COLLATE BINARY=?1)",
             )?
-            .exists((camera, path, clip.start, clip.end))?)
+            .exists((camera, path, clip.start, clip.end, exact))?)
     }
 
     /// Final export barrier after a successful verified open. Never grants
@@ -1751,9 +1775,14 @@ impl Archive {
                 "ORDER BY r.start_time,r.end_time DESC,r.path",
             ),
         };
+        let exact = if self.exact_cameras.contains(&cam.id) {
+            "AND CAST(r.camera AS TEXT) COLLATE BINARY=?1"
+        } else {
+            ""
+        };
         let mut query = connection.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time{hint} FROM recordings r
-             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {bounds} {filter} {order}"
+             WHERE r.camera=?1 {exact} AND {lower} AND r.start_time<?3 AND {bounds} {filter} {order}"
         ))?;
         let mut rows = match &self.stream {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
@@ -1850,6 +1879,7 @@ impl Archive {
             trigger_ms: Box::default(),
             indexed: None,
             imported_rowid: None,
+            exact_camera: self.exact_cameras.contains(&cam.id),
         };
         if journal {
             let key = MotionKey {
@@ -2731,6 +2761,122 @@ mod tests {
             work < 10,
             "{work} progress ticks before the first budget check"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn incident_import_resolves_camera_ownership_before_selection() -> Result<()> {
+        for kind in ["TABLE", "VIEW"] {
+            let dir = tempfile::tempdir()?;
+            let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+            cfg.recordings = Some(dir.path().to_owned());
+            cfg.archive_db = Some(dir.path().join("index.db"));
+            let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+            db.execute_batch(
+                "CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path,start_time,end_time);
+                 INSERT INTO recordings VALUES('GATE','one.mp4',1,2),('gate','two.mp4',2,3),('Gate','three.mp4',3,4)"
+            )?;
+            if kind == "VIEW" {
+                db.execute_batch(
+                    "ALTER TABLE recordings RENAME TO originals;
+                                  CREATE VIEW recordings AS SELECT * FROM originals;",
+                )?;
+            }
+            for name in ["one.mp4", "two.mp4", "three.mp4"] {
+                fs::write(dir.path().join(name), b"sample")?;
+            }
+            let scan = |archive: &Archive, camera: &Camera| -> Result<Vec<Clip>> {
+                let mut found = vec![];
+                archive.visit_recordings(camera, 0.0..5., || true, |clip| found.push(clip))?;
+                Ok(found)
+            };
+            let only = Archive::imported_reader(&cfg)?;
+            assert_eq!(scan(&only, &cfg.camera[0])?.len(), 3);
+            cfg.camera.push(Camera {
+                id: "GATE".into(),
+                ..cfg.camera[0].clone()
+            });
+            let mut both = Archive::imported_reader(&cfg)?;
+            let ambiguous = scan(&only, &cfg.camera[0])?;
+            both.prepare_export(&ambiguous, || false)?;
+            assert!(both.open_clip(&ambiguous[0]).is_err());
+            let mut clips = scan(&both, &cfg.camera[0])?;
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].start, 2.);
+            clips.extend(scan(&both, cfg.camera.last().unwrap())?);
+            assert_eq!(clips.len(), 2);
+            assert_eq!(clips[1].start, 1.);
+            both.prepare_export(&clips, || false)?;
+            both.open_clip(&clips[0])?;
+            both.open_clip(&clips[1])?;
+            let table = if kind == "TABLE" {
+                "recordings"
+            } else {
+                "originals"
+            };
+            db.execute(
+                &format!("UPDATE {table} SET camera='GATE' WHERE path='two.mp4'"),
+                [],
+            )?;
+            assert!(both.open_clip(&clips[0]).is_err());
+            assert!(both.recheck_publication(&clips[0]).is_err());
+            both.recheck_publication(&clips[1])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incident_batch_does_not_expand_case_equivalent_path_pairs() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for collation in ["BINARY", "NOCASE"] {
+            let dir = tempfile::tempdir()?;
+            let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+            cfg.recordings = Some(dir.path().to_owned());
+            cfg.archive_db = Some(dir.path().join("index.db"));
+            let mut db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+            db.execute_batch(&format!("CREATE TABLE originals(camera TEXT,path TEXT COLLATE {collation},start_time,end_time);
+                CREATE VIEW recordings AS SELECT * FROM originals;"))?;
+            let tx = db.transaction()?;
+            let mut paths = Vec::new();
+            for i in 0..1024 {
+                let path: String = (0..10)
+                    .map(|b| if i & (1 << b) == 0 { 'a' } else { 'A' })
+                    .collect();
+                tx.execute("INSERT INTO originals VALUES('gate',?1,1,2)", [&path])?;
+                paths.push(path);
+            }
+            tx.execute("INSERT INTO originals VALUES('gate','last.mp4',1,2)", [])?;
+            tx.commit()?;
+            fs::write(dir.path().join("last.mp4"), b"sample")?;
+            let mut reader = Archive::imported_reader(&cfg)?;
+            let mut clips = vec![];
+            reader.visit_recordings(&cfg.camera[0], 0.0..3., || true, |clip| clips.push(clip))?;
+            assert_eq!(clips.len(), 1);
+            for path in paths {
+                let mut clip = clips[0].clone();
+                clip.indexed.as_mut().unwrap().2 = path;
+                clips.push(clip);
+            }
+            reader.prepare_export(&clips, || false)?;
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let work = ticks.clone();
+            reader.db.progress_handler(
+                1024,
+                Some(move || work.fetch_add(1, Ordering::Relaxed) > 500),
+            )?;
+            reader.open_clip(&clips[0])?;
+            eprintln!(
+                "{collation} membership ticks {}",
+                ticks.load(Ordering::Relaxed)
+            );
+            for clip in &clips {
+                let (_, camera, path) = clip.indexed.as_ref().unwrap();
+                assert!(reader.recording_member(camera, path, clip, false)?);
+            }
+        }
         Ok(())
     }
 

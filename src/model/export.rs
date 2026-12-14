@@ -49,10 +49,11 @@ struct Entry {
     path: String,
     start: u64,
     end: u64,
+    exact: bool,
 }
 
 impl Entry {
-    fn new(camera: &str, path: &str, start: f64, end: f64) -> Self {
+    fn new(camera: &str, path: &str, start: f64, end: f64, exact: bool) -> Self {
         // SQLite considers the two representations of zero equal.
         let bits = |value: f64| if value == 0. { 0 } else { value.to_bits() };
         Self {
@@ -60,6 +61,7 @@ impl Entry {
             path: path.into(),
             start: bits(start),
             end: bits(end),
+            exact,
         }
     }
 }
@@ -78,15 +80,17 @@ impl Membership {
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(
             "DROP TABLE IF EXISTS temp.kestrel_export_selection;
-             CREATE TEMP TABLE kestrel_export_selection(camera,path,start_time,end_time);",
+             CREATE TEMP TABLE kestrel_export_selection(camera,path,start_time,end_time,exact);",
         )?;
-        let mut insert = tx.prepare("INSERT INTO temp.kestrel_export_selection VALUES(?,?,?,?)")?;
+        let mut insert =
+            tx.prepare("INSERT INTO temp.kestrel_export_selection VALUES(?,?,?,?,?)")?;
         for key in self.entries.keys() {
             insert.execute((
                 &key.camera,
                 &key.path,
                 f64::from_bits(key.start),
                 f64::from_bits(key.end),
+                key.exact,
             ))?;
         }
         drop(insert);
@@ -100,10 +104,11 @@ impl Membership {
         camera: &str,
         path: &str,
         clip: &Clip,
+        exact: bool,
     ) -> Result<Option<bool>> {
         let Some(observed) = self
             .entries
-            .get(&Entry::new(camera, path, clip.start, clip.end))
+            .get(&Entry::new(camera, path, clip.start, clip.end, exact))
         else {
             return Ok(None);
         };
@@ -114,33 +119,36 @@ impl Membership {
             self.stage(db)?;
         }
         if self.version.get() != Some(version) {
-            let mut remaining = self.entries.len();
-            // Put the catalog's own expressions on the left, just like the
-            // single-clip query. Return the matching *requested* spelling to
-            // the Rust map, even for views with NOCASE or RTRIM columns.
+            // Reduce matching catalog keys under their original collations
+            // before probing them once per requested spelling. The first IN
+            // restricts temporary work to the selection. EXISTS avoids a
+            // cross product of case-equivalent paths and duplicate rows.
             let mut query = db.prepare_cached(
-                "SELECT s.camera,s.path,s.start_time,s.end_time FROM main.recordings r
-                 CROSS JOIN temp.kestrel_export_selection s
-                 WHERE r.camera=s.camera AND r.path=s.path
-                   AND r.start_time=s.start_time AND r.end_time=s.end_time",
+                "WITH catalog AS (
+                     SELECT DISTINCT r.camera,r.path,r.start_time,r.end_time,
+                            CAST(r.camera AS TEXT) COLLATE BINARY AS spelling
+                     FROM main.recordings r
+                     WHERE (r.camera,r.path,r.start_time,r.end_time) IN
+                       (SELECT camera,path,start_time,end_time FROM temp.kestrel_export_selection)
+                 )
+                 SELECT s.camera,s.path,s.start_time,s.end_time,s.exact
+                 FROM temp.kestrel_export_selection s
+                 WHERE EXISTS (SELECT 1 FROM catalog r
+                     WHERE r.camera=s.camera AND r.path=s.path
+                       AND r.start_time=s.start_time AND r.end_time=s.end_time
+                       AND (NOT s.exact OR r.spelling=s.camera))",
             )?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
-                let (Ok(camera), Ok(path), Ok(start), Ok(end)) = (
-                    row.get_ref(0)?.as_str(),
-                    row.get_ref(1)?.as_str(),
-                    row.get::<_, f64>(2),
-                    row.get::<_, f64>(3),
-                ) else {
-                    continue;
-                };
-                if let Some(seen) = self.entries.get(&Entry::new(camera, path, start, end)) {
-                    if seen.replace(Some(version)) != Some(version) {
-                        remaining -= 1;
-                    }
-                    if remaining == 0 {
-                        break;
-                    }
+                let key = Entry::new(
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str()?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                );
+                if let Some(seen) = self.entries.get(&key) {
+                    seen.set(Some(version));
                 }
             }
             // A failed or interrupted scan never publishes partial results.
@@ -178,7 +186,13 @@ impl Archive {
                 "Expected imported recording"
             );
             entries.insert(
-                Entry::new(camera, path, clip.start, clip.end),
+                Entry::new(
+                    camera,
+                    path,
+                    clip.start,
+                    clip.end,
+                    clip.exact_camera || self.exact_cameras.contains(camera),
+                ),
                 Cell::new(None),
             );
         }
