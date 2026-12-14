@@ -95,7 +95,7 @@ async function api(path, {body, method = "GET", controller = new AbortController
     // tab has already invalidated the request that initiated the change.
     if (path === "/login") {
       notifyTabs("reset");
-      if (start !== epoch && (session || proof)) signIn("Session changed. Sign in again.");
+      if (start !== epoch && (session || proof)) invalidateTab("reset");
       if (start !== epoch) throw new Error("Session changed");
       const issued = response.headers.get("X-Kestrel-Session");
       if (response.status !== 204 || !validProof(issued)) throw new Error("Missing session proof");
@@ -273,8 +273,8 @@ function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry
 }
 
 // Visible windows share the cookie but can play buffered footage without
-// contacting the server. Never send a cookie or proof. Each tab clears its
-// own page and waits for an explicit sign-in.
+// contacting the server. Never send a cookie or proof between tabs.
+// Cover the pictures until this tab has confirmed its own access.
 const channelName = "kestrel-session";
 let peers;
 function invalidateTab(message) {
@@ -291,6 +291,19 @@ function invalidateTab(message) {
   if (!session && logoutPending() && signal !== "retired") {
     if (signal === "reset" && $("retry-logout").hidden) {
       $("login-message").textContent = "Another tab signed in. Sign-out is not confirmed yet.";
+    }
+    return;
+  }
+  // Login notifications can arrive after a newer sign-in. Cancel any
+  // older grant check before verifying this proof against the shared cookie.
+  if (signal === "reset" && proof) {
+    if (session) {
+      suspend();
+      checkAccess();
+    } else {
+      epoch++;
+      $("key").value = "";
+      openSession();
     }
     return;
   }
@@ -1181,7 +1194,7 @@ function readJump() {
     offset.hidden = false;
   }
   if (ms < 0 || ms > 253402300799000) {
-    zone.textContent = "Choose a date from 1970 to 9999.";
+    zone.textContent = "Choose a local time within 1970–9999 UTC.";
     return null;
   }
   zone.classList.remove("invalid");
