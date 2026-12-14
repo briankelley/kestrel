@@ -81,6 +81,7 @@ struct Endpoint {
     occurrence: ComboBoxText,
     zone: TimeZone,
     exact: Cell<f64>,
+    options: RefCell<Vec<f64>>,
 }
 
 impl Endpoint {
@@ -110,10 +111,12 @@ impl Endpoint {
             occurrence,
             zone: zone.clone(),
             exact: Cell::new(f64::NAN),
+            options: RefCell::default(),
         }
     }
 
     fn set(&self, at: f64) {
+        self.options.borrow_mut().clear();
         self.exact.set(at);
         self.entry.set_text(&local(at, &self.zone));
         self.update_occurrences();
@@ -122,6 +125,12 @@ impl Endpoint {
     fn update_occurrences(&self) {
         let input = self.entry.text();
         let options = candidates(&input, &self.zone).unwrap_or_default();
+        // Whitespace and equivalent fractions leave the same instants.
+        // Rebuilding the combo would silently revert an explicit selection.
+        if !options.is_empty() && *self.options.borrow() == options {
+            return;
+        }
+        self.options.replace(options.clone());
         self.occurrence.remove_all();
         self.occurrence.set_visible(options.len() > 1);
         if options.len() > 1 {
@@ -761,5 +770,30 @@ mod tests {
         assert_eq!(fraction(5, 10), 0.5);
         assert_eq!(fraction(10, 0), 0.);
         assert_eq!(fraction(20, 10), 1.);
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_occurrence_keeps_explicit_offset_on_trimming() {
+        gtk::init().unwrap();
+        let zone = TimeZone::new(Some("America/New_York"));
+        let parent = col(2);
+        let entry = Endpoint::new(&zone, "From", &parent);
+        let stamp = "2025-11-02 01:30:00";
+        let times = candidates(stamp, &zone).unwrap();
+        entry.set(times[0]);
+        assert_eq!(entry.read(), Ok(times[0]));
+        entry.occurrence.set_active(Some(2));
+        assert_eq!(entry.read(), Ok(times[1]));
+        entry.entry.set_text(&format!("{stamp} "));
+        entry.update_occurrences();
+        assert_eq!(entry.read(), Ok(times[1]));
+        entry.entry.set_text("2025-11-02 01:30:01");
+        entry.update_occurrences();
+        assert!(entry.read().is_err());
+        entry.set(times[1]);
+        assert_eq!(entry.read(), Ok(times[1]));
+        entry.set(times[0]);
+        assert_eq!(entry.read(), Ok(times[0]));
     }
 }

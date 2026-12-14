@@ -21,6 +21,7 @@ use std::{
 
 const FILE: &str = "incident.mp4";
 const UNAVAILABLE: &str = "The video encoder or caption plugin is unavailable.";
+const RENDER: &str = "The video encoder or muxer could not finish the optional review video.";
 const DECODE: &str = "A clip could not be decoded within its recorded time range.";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -66,7 +67,7 @@ pub(super) fn compile(
     cameras: &[Camera],
     chapters: &[Chapter<'_>],
     state: &Progress,
-    reserve: u64,
+    reserve: super::Reserve,
 ) -> Result<Presentation> {
     state.control.check()?;
     let mut file = stage.create(FILE)?;
@@ -108,27 +109,55 @@ pub(super) fn compile(
                 unavailable: None,
             })
         }
-        Err(reason @ (DECODE | UNAVAILABLE | SPACE)) => {
-            // Only the optional movie failed. Discard its partial file.
-            // Reports and publication still check free space independently.
-            let (_, dev, ino) = stage.created.get(index).ok_or(WRITE)?;
-            let stat =
-                fstatat(&stage.dir, FILE, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| WRITE)?;
-            if (stat.st_dev, stat.st_ino) != (*dev, *ino) {
-                return Err(WRITE);
-            }
-            unlinkat(&stage.dir, FILE, UnlinkatFlags::NoRemoveDir).map_err(|_| WRITE)?;
-            stage.created.pop();
-            Ok(Presentation {
-                video: None,
-                unavailable: Some(if reason == SPACE {
-                    "Not enough free space for the optional review video."
-                } else {
-                    reason
-                }),
-            })
-        }
+        Err(reason @ (DECODE | UNAVAILABLE | SPACE | RENDER)) => omit(stage, index, reason),
         Err(error) => Err(error),
+    }
+}
+
+/// The report may already be partly written when a finished MP4 needs
+/// to yield its space. Never unlink a substituted file or an original.
+pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Result<Presentation> {
+    let names = [FILE, "manifest.json", "index.html"];
+    let suffix = stage.created.get(index..).ok_or(WRITE)?;
+    if suffix.is_empty()
+        || suffix.len() > names.len()
+        || !suffix
+            .iter()
+            .zip(names)
+            .all(|((name, _, _), expected)| name == expected)
+    {
+        return Err(WRITE);
+    }
+    while stage.created.len() > index {
+        let (name, dev, ino) = stage.created.last().ok_or(WRITE)?;
+        let stat =
+            fstatat(&stage.dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| WRITE)?;
+        if (stat.st_dev, stat.st_ino) != (*dev, *ino) {
+            return Err(WRITE);
+        }
+        unlinkat(&stage.dir, name.as_str(), UnlinkatFlags::NoRemoveDir).map_err(|_| WRITE)?;
+        stage.created.pop();
+    }
+    Ok(Presentation {
+        video: None,
+        unavailable: Some(if reason == SPACE {
+            "Not enough free space for the optional review video."
+        } else {
+            reason
+        }),
+    })
+}
+
+fn renderer_error(message: &gst::MessageRef) -> &'static str {
+    // Only known upstream elements can fail independently of the
+    // destination. Filesink and unclassified I/O errors stay fatal.
+    if message
+        .src()
+        .is_some_and(|source| matches!(source.name().as_str(), "encoder" | "parser" | "muxer"))
+    {
+        RENDER
+    } else {
+        WRITE
     }
 }
 
@@ -176,11 +205,11 @@ struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(file: &File, control: &'a Arc<Control>, reserve: u64) -> Result<Self> {
+    fn new(file: &File, control: &'a Arc<Control>, reserve: super::Reserve) -> Result<Self> {
         let pipe = Pipe::new(
             "appsrc name=frames format=time caps=\"video/x-raw,format=I420,width=960,height=540,framerate=10/1,pixel-aspect-ratio=1/1\" ! \
-             x264enc tune=zerolatency speed-preset=veryfast threads=2 bitrate=2000 key-int-max=30 ! \
-             h264parse ! mp4mux trak-timescale=10000 ! filesink name=output sync=false buffer-mode=unbuffered")?;
+             x264enc name=encoder tune=zerolatency speed-preset=veryfast threads=2 bitrate=2000 key-int-max=30 ! \
+             h264parse name=parser ! mp4mux name=muxer trak-timescale=10000 ! filesink name=output sync=false buffer-mode=unbuffered")?;
         let source = pipe.node("frames")?;
         let sink = pipe.node("output")?;
         sink.set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
@@ -207,7 +236,7 @@ impl<'a> Encoder<'a> {
                                 .try_fold(0u64, |n, b| n.checked_add(b.size() as u64))
                                 .ok_or(SPACE)?
                         };
-                        guard.space(&checked_file, bytes, 1, reserve)
+                        guard.space(&checked_file, bytes, 1, reserve.current(&checked_file)?)
                     };
                     if let Err(error) = admit() {
                         let _ = refusal.set(error);
@@ -235,8 +264,8 @@ impl<'a> Encoder<'a> {
         if let Some(error) = self.failed.get() {
             return Err(*error);
         }
-        if self.bus.pop_filtered(&[gst::MessageType::Error]).is_some() {
-            return Err(WRITE);
+        if let Some(message) = self.bus.pop_filtered(&[gst::MessageType::Error]) {
+            return Err(renderer_error(&message));
         }
         Ok(())
     }
@@ -287,7 +316,7 @@ impl<'a> Encoder<'a> {
                 &[gst::MessageType::Error, gst::MessageType::Eos],
             ) {
                 if message.type_() != gst::MessageType::Eos {
-                    return Err(WRITE);
+                    return Err(renderer_error(&message));
                 }
                 break;
             }
@@ -306,7 +335,7 @@ fn render(
     chapters: &[Chapter<'_>],
     state: &Progress,
     output: &File,
-    reserve: u64,
+    reserve: super::Reserve,
 ) -> Result<(usize, f64, Vec<Cut>)> {
     gst::init().map_err(|_| UNAVAILABLE)?;
     let mut writer = Encoder::new(output, &state.control, reserve)?;
@@ -436,4 +465,66 @@ fn excerpt(
         first_frame_utc: utc(first.ok_or(DECODE)?)?,
         last_frame_utc: utc(last)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn runtime_errors_from_the_muxer_can_omit_only_the_optional_movie() -> anyhow::Result<()> {
+        gst::init()?;
+        let root = tempfile::tempdir()?;
+        let mut stage = Stage::new(File::open(root.path())?).unwrap();
+        let original = stage.create("000001.mp4").unwrap();
+        original.set_len(7)?;
+        let movie = stage.create(FILE).unwrap();
+        let control = Arc::new(Control::default());
+        let guard = super::super::Reserve {
+            minimum: 0,
+            recheck: None,
+        };
+        let writer = Encoder::new(&movie, &control, guard).unwrap();
+        for (element, error) in [
+            ("encoder", RENDER),
+            ("muxer", RENDER),
+            ("parser", RENDER),
+            ("output", WRITE),
+        ] {
+            let source = writer.pipe.node(element).unwrap();
+            let problem = gst::message::Error::builder(
+                gst::StreamError::Encode,
+                "synthetic renderer failure",
+            )
+            .src(&source)
+            .build();
+            writer.bus.post(problem)?;
+            assert_eq!(writer.check(), Err(error));
+        }
+        drop(writer);
+        let missing = omit(&mut stage, 1, RENDER).unwrap();
+        assert!(missing.video.is_none());
+        assert_eq!(missing.unavailable, Some(RENDER));
+        assert_eq!(stage.created.len(), 1);
+        assert_eq!(original.metadata()?.len(), 7);
+        assert!(!stage.location().unwrap().join(FILE).exists());
+        assert!(stage.cleanup());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_does_not_delete_a_replaced_movie() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut stage = Stage::new(File::open(root.path())?).unwrap();
+        stage.create("000001.mp4").unwrap();
+        let movie = stage.create(FILE).unwrap();
+        let path = stage.location().unwrap().join(FILE);
+        fs::remove_file(&path)?;
+        fs::write(&path, b"someone else's file")?;
+        assert!(matches!(omit(&mut stage, 1, SPACE), Err(WRITE)));
+        assert_eq!(fs::read(&path)?, b"someone else's file");
+        drop(movie);
+        Ok(())
+    }
 }

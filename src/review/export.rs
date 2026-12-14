@@ -426,7 +426,13 @@ impl Request {
                 &mut buffer,
                 bytes,
                 control,
-                reserve,
+                |target| {
+                    if reserve == 0 {
+                        self.reserve(target)
+                    } else {
+                        Ok(reserve)
+                    }
+                },
             )?;
             if reserve != 0 {
                 control.space(
@@ -531,7 +537,7 @@ fn copy_clip(
     buffer: &mut [u8],
     mut left: u64,
     control: &Control,
-    reserve: u64,
+    reserve: impl Fn(&File) -> Result<u64>,
 ) -> Result<String> {
     let mut hash = Sha256::new();
     while left != 0 {
@@ -540,8 +546,9 @@ fn copy_clip(
         input.read_exact(&mut buffer[..n]).map_err(|_| SOURCE)?;
         // A source read can stall while other writers consume space. Check
         // immediately before each bounded write to a shared recording disk.
-        if reserve != 0 {
-            control.space(output, left, 1, reserve)?;
+        let floor = reserve(output)?;
+        if floor != 0 {
+            control.space(output, left, 1, floor)?;
         }
         control.check()?;
         output.write_all(&buffer[..n]).map_err(|_| WRITE)?;
@@ -1164,14 +1171,9 @@ mod tests {
         let mut input = File::open(fixture.config.store.unwrap().join("private-1.mp4")).unwrap();
         let mut output = tempfile::tempfile().unwrap();
         assert_eq!(
-            copy_clip(
-                &mut input,
-                &mut output,
-                &mut [0; 2],
-                3,
-                &control,
+            copy_clip(&mut input, &mut output, &mut [0; 2], 3, &control, |_| Ok(
                 RECORDING_RESERVE_BYTES
-            ),
+            )),
             Err(SPACE)
         );
         assert_eq!(output.metadata().unwrap().len(), 2);

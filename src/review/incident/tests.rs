@@ -566,3 +566,86 @@ fn same_camera_can_change_codec_inside_the_selected_window() -> anyhow::Result<(
     assert_eq!(report["compilation"]["frames"], 37);
     Ok(())
 }
+
+#[test]
+fn empty_imports_never_extend_coverage_or_block_good_originals() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.media.join("empty.mp4"), [])?;
+    f.add("gate", "empty.mp4", 1., 6.)?;
+    assert_eq!(f.spec(false).save(&ample()), Err(EMPTY));
+    f.add("gate", "present.mp4", 2., 3.)?;
+    let Status::Complete(dir) = f.spec(false).save(&ample()).unwrap() else {
+        panic!()
+    };
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    assert_eq!(manifest["clips"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["cameras"][0]["coverage"][0]["start_unix"], 2.);
+    assert_eq!(manifest["cameras"][0]["coverage"][0]["end_unix"], 3.);
+    assert_eq!(manifest["cameras"][0]["gaps"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read(dir.join("000001.mp4"))?, b"placeholder");
+    Ok(())
+}
+
+#[test]
+fn shared_store_is_rechecked_before_the_next_write() -> anyhow::Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::symlink};
+    let mut f = Fixture::new()?;
+    let other = tempfile::tempdir_in("/dev/shm")?;
+    if other.path().metadata()?.dev() == f.output.metadata()?.dev() {
+        return Ok(());
+    }
+    fs::set_permissions(other.path(), fs::Permissions::from_mode(0o700))?;
+    let root = f.output.parent().unwrap();
+    let store = root.join("store");
+    symlink(other.path(), &store)?;
+    f.cfg.store = Some(store);
+    f.add("gate", "first.mp4", 1., 3.)?;
+    let mut state = ample();
+    Arc::get_mut(&mut state.control).unwrap().available = Some(|_, dir, files| {
+        let path = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+        if files == 1 && path.is_dir() {
+            let root = path.parent().unwrap().parent().unwrap();
+            fs::remove_file(root.join("store")).unwrap();
+            symlink(root.join("media"), root.join("store")).unwrap();
+        }
+        kestrel_wall::RECORDING_RESERVE_BYTES
+    });
+    assert_eq!(f.spec(false).save(&state), Err(super::super::SPACE));
+    assert_eq!(state.control.copied.load(Ordering::Relaxed), 0);
+    assert_eq!(fs::read_dir(&f.output)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_completed_movie_yields_space_to_both_required_reports() -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    let f = Fixture::new()?;
+    sample(&f.media.join("source.mp4"), "h264", "ball", 10)?;
+    f.add("gate", "source.mp4", 1., 3.)?;
+    let mut state = ample();
+    Arc::get_mut(&mut state.control).unwrap().available = Some(|_, file, _| {
+        let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        if path.ends_with("index.html") && path.with_file_name("incident.mp4").is_file() {
+            0
+        } else {
+            u64::MAX
+        }
+    });
+    let Status::Complete(dir) = f.spec(true).save(&state).unwrap() else {
+        panic!()
+    };
+    assert!(!dir.join("incident.mp4").exists());
+    assert_eq!(
+        fs::read(dir.join("000001.mp4"))?,
+        fs::read(f.media.join("source.mp4"))?
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    assert!(report["compilation"].is_null());
+    assert!(report["compilation_unavailable"]
+        .as_str()
+        .unwrap()
+        .contains("space"));
+    assert!(fs::read_to_string(dir.join("index.html"))?.contains("compilation_unavailable"));
+    Ok(())
+}

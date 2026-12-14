@@ -54,6 +54,22 @@ struct Notebook {
     export: Button,
 }
 
+// A queued archive refresh may outlive the dialog. Set the actual
+// result before deciding whether shutdown still owes a warning.
+fn show_result(status: Option<&Label>, message: &str, saved: bool) -> Outcome {
+    if let Some(label) = status {
+        label.set_text(message);
+        label.set_tooltip_text(Some(message));
+    }
+    if saved {
+        Outcome::Saved
+    } else if status.is_some_and(|label| label.is_mapped()) {
+        Outcome::WarningShown
+    } else {
+        Outcome::WarningUnseen
+    }
+}
+
 impl Notebook {
     fn current(&self) -> Option<Bookmark> {
         self.entries
@@ -124,10 +140,13 @@ impl Notebook {
                         }
                         ui.entries.replace(items);
                         ui.status.set_text(message);
+                        ui.status.set_tooltip_text(Some(message));
                     }
-                    Err(_) => ui.status.set_text(
-                        "Bookmarks need a connected Kestrel archive and a compatible recorder.",
-                    ),
+                    Err(_) => {
+                        let text=format!("{message} Bookmarks need a connected Kestrel archive and a compatible recorder.");
+                        ui.status.set_text(&text);
+                        ui.status.set_tooltip_text(Some(&text));
+                    }
                 }
                 if !ui.entries.borrow().is_empty() {
                     ui.chosen.set_active(Some(index as u32));
@@ -156,6 +175,7 @@ impl Notebook {
         };
         let cfg = self.cfg.clone();
         self.status.set_text("Saving…");
+        self.status.set_tooltip_text(None);
         self.body.set_sensitive(false);
         let weak = Rc::downgrade(self);
         desktop_io::save(
@@ -168,23 +188,18 @@ impl Notebook {
                     keep
                 };
                 let ui = weak.upgrade();
-                if let Some(window) = &ui {
-                    let message = if saved {
-                        success
-                    } else {
-                        result.map(Reply::message).unwrap_or(
-                            "Recorder did not confirm. Check the list before trying again.",
-                        )
-                    };
+                let message = if saved {
+                    success
+                } else {
+                    result
+                        .map(Reply::message)
+                        .unwrap_or("Recorder did not confirm. Check the list before trying again.")
+                };
+                let outcome = show_result(ui.as_ref().map(|window| &window.status), message, saved);
+                if let Some(window) = ui {
                     window.refresh(keep, message);
                 }
-                if saved {
-                    Outcome::Saved
-                } else if ui.is_some_and(|u| u.status.is_mapped()) {
-                    Outcome::WarningShown
-                } else {
-                    Outcome::WarningUnseen
-                }
+                outcome
             },
         );
     }

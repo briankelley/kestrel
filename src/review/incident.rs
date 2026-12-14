@@ -164,6 +164,30 @@ struct Selection {
     coverage: Vec<Vec<Range<f64>>>,
 }
 
+/// A known shared volume keeps its reserve for the entire copy. An
+/// exemption can become stale on a remount. Verify it at each write,
+/// including the streaming encoder's output and both reports.
+#[derive(Clone)]
+struct Reserve {
+    minimum: u64,
+    recheck: Option<Arc<Request>>,
+}
+
+impl Reserve {
+    fn new(request: &Arc<Request>, destination: &std::fs::File) -> Result<Self> {
+        let minimum = request.reserve(destination)?;
+        let recheck = (minimum == 0 && request.config.store.is_some()).then(|| request.clone());
+        Ok(Self { minimum, recheck })
+    }
+
+    fn current(&self, destination: &std::fs::File) -> Result<u64> {
+        match &self.recheck {
+            Some(request) => request.reserve(destination),
+            None => Ok(self.minimum),
+        }
+    }
+}
+
 impl Spec {
     fn new(
         cfg: &Config,
@@ -259,6 +283,11 @@ impl Spec {
                             rows.get() <= MAX_ROWS && state.running()
                         },
                         |clip| {
+                            // The row already counted against MAX_ROWS. It
+                            // contributes no playable interval or original.
+                            if clip.metadata().len() == 0 {
+                                return;
+                            }
                             let identity = (clip.metadata().dev(), clip.metadata().ino());
                             let previous = seen.entry(identity).or_insert(parts.len());
                             if let Some(part) = parts.get(*previous) {
@@ -367,8 +396,14 @@ impl Spec {
             Err(Errno::ENOENT) => (),
             Err(_) => return Err(DESTINATION),
         }
-        let reserve = request.reserve(&parent)?;
-        control.space(&parent, request.total, request.clips.len() + 3, reserve)?;
+        let request = Arc::new(request);
+        let reserve = Reserve::new(&request, &parent)?;
+        control.space(
+            &parent,
+            request.total,
+            request.clips.len() + 3,
+            reserve.minimum,
+        )?;
         control.check()?;
         let mut stage = Stage::new(parent)?;
         let outcome = (|| {
@@ -377,7 +412,12 @@ impl Spec {
             for (i, part) in selection.parts.iter_mut().enumerate() {
                 control.check()?;
                 let remaining = request.total - control.copied.load(Ordering::Relaxed);
-                control.space(&stage.dir, remaining, request.clips.len() - i, reserve)?;
+                control.space(
+                    &stage.dir,
+                    remaining,
+                    request.clips.len() - i,
+                    reserve.current(&stage.dir)?,
+                )?;
                 let mut original = source(&archive, &part.clip, control)?;
                 let mut output = stage.create(&filename(i))?;
                 part.digest = copy_clip(
@@ -386,17 +426,40 @@ impl Spec {
                     &mut buffer,
                     part.clip.metadata().len(),
                     control,
-                    reserve,
+                    |target| reserve.current(target),
                 )?;
             }
             let chapters = selection.chapters();
             state.clips.store(chapters.len(), Ordering::Relaxed);
-            let video = reel::compile(&mut stage, &self.config.camera, &chapters, state, reserve)?;
+            let originals = stage.created.len();
+            let mut video = reel::compile(
+                &mut stage,
+                &self.config.camera,
+                &chapters,
+                state,
+                reserve.clone(),
+            )?;
             state.done.store(chapters.len(), Ordering::Relaxed);
-            report::write(&mut stage, self, &selection, &video, control, reserve)?;
-            stage.dir.sync_all().map_err(|_| WRITE)?;
-            self.verify(&archive, &selection, state)?;
-            match request.publish(control, &archive, &mut stage, &folder)? {
+            let published = loop {
+                control.check()?;
+                let result = report::write(&mut stage, self, &selection, &video, control, &reserve)
+                    .and_then(|()| {
+                        stage.dir.sync_all().map_err(|_| WRITE)?;
+                        self.verify(&archive, &selection, state)?;
+                        request.publish(control, &archive, &mut stage, &folder)
+                    });
+                match result {
+                    Err(super::SPACE) if video.video.is_some() => {
+                        // Required reports take priority over the movie.
+                        // Remove only the files we staged after the originals,
+                        // rebuild both reports, then repeat every final check.
+                        control.check()?;
+                        video = reel::omit(&mut stage, originals, super::SPACE)?;
+                    }
+                    other => break other?,
+                }
+            };
+            match published {
                 super::Status::Complete(path) => Ok(Status::Complete(path)),
                 super::Status::SavedUnsynced(path) => Ok(Status::SavedUnsynced(path)),
                 super::Status::SavedUnlocated { synced } => Ok(Status::SavedUnlocated { synced }),
