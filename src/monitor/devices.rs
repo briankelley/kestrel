@@ -607,6 +607,7 @@ pub(super) fn attach(
         confirm_login(
             Operation::Controls,
             &footer,
+            &controls,
             &cfg.camera,
             move || card.selected.get(),
             move |_, i| {
