@@ -617,7 +617,7 @@ async fn list_events(
             // frame. Rounding down can fill the page with earlier events.
             target = Some((expected, at));
             Query::Direct(EventPage::Near(
-                Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+                Moment::playhead(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             ))
         }
         Some(Search::Older { older }) => Query::Direct(EventPage::Older(older)),

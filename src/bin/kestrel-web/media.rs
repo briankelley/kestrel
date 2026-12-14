@@ -683,7 +683,7 @@ impl Catalog {
         at: f64,
         permit: Lease,
     ) -> Result<Value, StatusCode> {
-        let anchor = Moment::search(at, sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let anchor = Moment::playhead(at, sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let found = Self::read_before(deadline, move |active| {
             let _permit = permit;
@@ -1758,6 +1758,42 @@ mod tests {
              CREATE VIEW event AS SELECT 'e' AS id,'test' AS label,* FROM recordings;",
         )?;
         Ok((temp, cfg))
+    }
+
+    #[test]
+    fn imported_event_bounds_are_checked_before_ranking_and_cursor_creation() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        rusqlite::Connection::open(root.path().join("index.db"))?.execute_batch(
+            "DROP VIEW event;
+             CREATE TABLE event(id,camera,label,start_time,end_time);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<51)
+             INSERT INTO event SELECT 'bad','gate','rounded integer',9007199254740995,NULL FROM n;
+             INSERT INTO event VALUES('good','gate','test',1.25,3),
+                ('hidden','gate','would overlap',-8640000000001,3),
+                ('hidden','gate','bad end',1,8640000000001);",
+        )?;
+        let page = Catalog::default().list(&cfg, 0, true, None)?;
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["start"], 1);
+        assert_eq!(page["older"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_jump_ranks_by_seekable_position_before_the_clip_cutoff() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        rusqlite::Connection::open(root.path().join("index.db"))?.execute_batch(
+            "DROP VIEW event;
+             CREATE VIEW event AS SELECT 'e' id,'gate' camera,'test' label,1 start_time,112 end_time;
+             UPDATE recordings SET start_time=110.05,end_time=111;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO recordings SELECT 'gate','fixture.mp4',i/10.0,110 FROM n;",
+        )?;
+        let page = Catalog::default().list(&cfg, 0, true, Moment::new(110))?;
+        let clips = page["events"][0]["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), MAX_CLIPS);
+        assert_eq!(clips.last().unwrap()["start"], 110.05);
+        Ok(())
     }
 
     #[test]

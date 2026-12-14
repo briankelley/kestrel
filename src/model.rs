@@ -448,6 +448,19 @@ impl Moment {
             .then_some(Self(seconds, None))
     }
 
+    /// Compare and Follow operate on an existing recording. Imported
+    /// playback accepts the full JavaScript Date range, even where the
+    /// civil calendar used for manually entering a Jump cannot represent it.
+    pub fn playhead(seconds: f64, imported: bool) -> Option<Self> {
+        if imported {
+            (-8_640_000_000_000.0..8_640_000_000_000.0)
+                .contains(&seconds)
+                .then_some(Self(seconds, None))
+        } else {
+            Self::precise(seconds)
+        }
+    }
+
     pub fn following(self, target: &Clip) -> Self {
         Self(self.0, Some((target.start, target.end)))
     }
@@ -856,6 +869,8 @@ impl Archive {
             }
             // Even a view or WITHOUT ROWID source has a stable content
             // key. Only indistinguishable duplicates need a position.
+            // Exclude events the browser cannot render before ordering.
+            // Within Date's range every integer also survives an f64 cursor.
             Listing::Imported if imported_page => format!(
                 "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
                  FROM (SELECT camera,label,start_time,COALESCE(end_time,start_time+10) AS end_time,id,
@@ -865,6 +880,7 @@ impl Archive {
                     AND typeof(start_time) IN ('integer','real')
                     AND typeof(end_time) IN ('integer','real','null')
                     AND (end_time IS NULL OR end_time>=start_time)
+                    AND start_time>=-8640000000000 AND COALESCE(end_time,start_time+10)<=8640000000000
                     AND typeof(id) IN ('text','null') AND typeof(label)='text')
                  WHERE 1 {window} ORDER BY {priority} start_time {direction},
                     id COLLATE BINARY {direction},{legacy_sort} {direction},
@@ -1177,7 +1193,9 @@ impl Archive {
                 && now.ino() == original.ino()
                 && now.len() == original.len()
                 && now.modified()? == original.modified()?
-                && (self.identity.native || seal::unchanged(original, &now)),
+                // Native desktop reads may span a rename. Browser handles
+                // bind the listed ctime even for metadata-only journals.
+                && ((self.identity.native && self.stream.is_none()) || seal::unchanged(original, &now)),
             "Recording changed after lookup"
         );
         Ok((file, now))
@@ -2327,6 +2345,19 @@ mod tests {
         assert_eq!(io::read_to_string(reader.open_clip(&found)?)?, "first.mp4");
         assert!(reader.clip_at(gate, 110., || true)?.is_none());
         assert!(reader.clip_at(replacement, 100., || true).is_err());
+        // A legacy journal has no digest. A handle issued before an in-place
+        // rewrite must fail even when the writer restores its mtime.
+        let path = temp.path().join("first.mp4");
+        let modified = path.metadata()?.modified()?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "other.mp4")?;
+        File::open(path)?.set_modified(modified)?;
+        assert!(reader.open_clip(&found).is_err());
+        assert!(web
+            .follow_page_clips(gate, 0, Moment::new(100).unwrap(), 512, &found, || true)?
+            .is_empty());
+        let found = reader.clip_at(gate, 100.25, || true)?.unwrap();
+        assert!(reader.open_clip(&found).is_ok());
         db.execute(
             "UPDATE motion_origins SET source=?1 WHERE path='first.mp4'",
             [stream_identity(replacement)],

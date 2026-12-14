@@ -369,19 +369,21 @@ impl Archive {
         // displays its clips earliest first. A clip ending at the target
         // seeks 100 ms back, so an adjacent clip wins at the exact cut.
         let jump = self.motion_listing && at.is_some() && !matches!(detail, PageDetail::Follow(_));
-        let order = match at {
-            Some(when) if jump => {
-                args.push(when.0.into());
+        let order = if let Some(when) = at {
+            args.push(when.0.into());
+            let ties = if jump {
+                "w.first DESC,r.start_time,r.path"
+            } else {
+                "r.end_time<=:at,r.start_time DESC,w.pos,r.path"
+            };
+            format!(
                 "CASE WHEN r.start_time>:at THEN r.start_time-:at
                       WHEN r.end_time>:at THEN 0
                       ELSE ABS(:at-(r.start_time+MAX(0,r.end_time-r.start_time-0.1))) END,
-                 w.first DESC,r.start_time,r.path"
-            }
-            Some(when) => {
-                args.push(when.0.into());
-                "MAX(0,r.start_time-:at,:at-r.end_time),r.end_time<=:at,r.start_time DESC,w.pos,r.path"
-            }
-            None => "w.pos,r.start_time DESC,r.path",
+                 {ties}"
+            )
+        } else {
+            "w.pos,r.start_time DESC,r.path".into()
         };
         // A native event starts at its first recording, even if the chosen
         // hour cuts a later clip. Imported events can begin mid-recording.

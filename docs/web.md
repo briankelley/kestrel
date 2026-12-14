@@ -99,4 +99,4 @@ When the profile has a recording store, **Live** previews wait for the matching 
 
 Playback first tries the original MP4. If the browser cannot decode it, Kestrel can produce an H.264 copy in memory, one conversion at a time. Input clips are limited to 30 seconds and 128 MiB for conversion, and the output limit is 16 MiB. Hardware codecs are preferred when available. A small cache supports seeking. **Download** keeps the original file. Nothing is transcoded in the recording store.
 
-For offline practice, run `kestrel-web --sample` with an imported archive and issued accounts. This mode uses archived previews and events. Camera connections, recorder status and zone edits are disabled.
+For offline practice, run `kestrel-web --sample` with an imported archive and issued accounts. This mode uses archived previews and events. For imported footage, **Compare** and **Open event** follow the player across the full browser date range. The **Jump to time** picker accepts calendar years 1 through 9999. Camera connections, recorder status and zone edits are disabled.

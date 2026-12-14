@@ -1151,12 +1151,15 @@ fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
             .expect(404);
         query(json!({"at":103.75,"from":"c"}))?.expect(404);
         for bad in [
-            json!({"at":-62_135_596_801_i64,"from":"a"}),
-            json!({"at":253402300800_i64,"from":"a"}),
+            json!({"at":-8_640_000_000_001_i64,"from":"a"}),
+            json!({"at":8_640_000_000_000_i64,"from":"a"}),
             json!({"at":103.75,"from":"a","other":true}),
             json!({"at":103.75}),
         ] {
             query(bad)?.expect(422);
+        }
+        for when in [-62_135_596_801_i64, 253_402_300_800_i64] {
+            query(json!({"at":when,"from":"a"}))?.expect(if sample { 200 } else { 422 });
         }
         assert!(at(100.374)?["clip"].is_null());
         assert!(at(109.625)?["clip"].is_null());
@@ -1245,6 +1248,34 @@ fn imported_comparison_reaches_an_early_clip_and_skips_empty_files() -> Result<(
     )?;
     let list = follow(-10.)?.json()?;
     assert_eq!(list["events"][0]["clips"][0]["id"], *id);
+    // A playhead can be outside the calendar picker. It must remain
+    // usable for both comparison and opening the chosen recording.
+    db.execute_batch(
+        "UPDATE recordings SET start_time=253402300800,end_time=253402300802 WHERE camera='b';
+         UPDATE event SET start_time=253402300800,end_time=253402300802 WHERE id='early';",
+    )?;
+    let at = 253_402_300_800.25;
+    let comparison = query(at)?.json()?;
+    let target = &comparison["clip"]["id"];
+    assert!(target.is_string());
+    let opened = server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"at":at,"target":target})),
+            &[],
+        )?
+        .json()?;
+    assert_eq!(opened["events"][0]["clips"][0]["id"], *target);
+    server
+        .request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"at":at})),
+            &[],
+        )?
+        .expect(422);
+    query(8_640_000_000_001.)?.expect(422);
     Ok(())
 }
 
@@ -1286,8 +1317,8 @@ fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> R
         json!({"at":110.5,"target":null}),
         json!({"at":110.5,"target":"malformed"}),
         json!({"at":110.5,"target":id,"keep":"malformed"}),
-        json!({"at":-62_135_596_801_i64,"target":id}),
-        json!({"at":253402300800_i64,"target":id}),
+        json!({"at":-8_640_000_000_001_i64,"target":id}),
+        json!({"at":8_640_000_000_000_i64,"target":id}),
     ] {
         query(&cookie, bad)?.expect(422);
     }
