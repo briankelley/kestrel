@@ -372,6 +372,13 @@ impl Copies {
             warn_on_exit(status);
             return;
         }
+        let final_status = Rc::new(job);
+        let job = final_status.clone();
+        Self::wait_for_cleanup(move || matches!(job.status(), Status::Copying { .. }));
+        warn_on_exit(final_status.status());
+    }
+
+    pub(super) fn wait_for_cleanup(active: impl Fn() -> bool + 'static) {
         // A blocking read or sync cannot be interrupted by the cancellation
         // flag. Keep the worker alive until it has cleaned up its own stage.
         // The viewer has released its feeds and its main timer at this point.
@@ -396,6 +403,15 @@ impl Copies {
             }
         });
         body.add(&hide);
+        let exit = Button::with_label("Exit now");
+        let leave = Rc::new(std::cell::Cell::new(false));
+        let requested = leave.clone();
+        exit.connect_clicked(move |_| requested.set(true));
+        body.add(&label(
+            "Exiting now may leave an incomplete copy in the destination folder.",
+            "dim",
+        ));
+        body.add(&exit);
         cleanup.add(&body);
         cleanup.connect_delete_event(|window, _| {
             window.hide();
@@ -416,10 +432,9 @@ impl Copies {
         let done = wait.clone();
         let start = std::time::Instant::now();
         let mut announced = false;
-        let final_status = Rc::new(job);
-        let job = final_status.clone();
+        let mut reminded = false;
         glib::timeout_add_local(Duration::from_millis(75), move || {
-            if !matches!(job.status(), Status::Copying { .. }) {
+            if leave.get() || !active() {
                 cleanup.hide();
                 done.quit();
                 return glib::ControlFlow::Break;
@@ -428,16 +443,57 @@ impl Copies {
                 announced = true;
                 cleanup.show_all();
             }
+            if !reminded && start.elapsed() >= Duration::from_secs(8) {
+                reminded = true;
+                if !cleanup.is_visible() {
+                    cleanup.show_all();
+                }
+            }
             glib::ControlFlow::Continue
         });
         wait.run();
-        warn_on_exit(final_status.status());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn gtk_stalled_copy_exit_does_not_wait_for_the_worker() {
+        gtk::init().unwrap();
+        let clicked = Rc::new(std::cell::Cell::new(false));
+        let found = clicked.clone();
+        let start = std::time::Instant::now();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            for window in Window::list_toplevels()
+                .into_iter()
+                .filter(|w| w.is_visible())
+            {
+                let Ok(window) = window.downcast::<Window>() else {
+                    continue;
+                };
+                if let Some(body) = window
+                    .child()
+                    .and_then(|child| child.downcast::<gtk::Box>().ok())
+                {
+                    for child in body.children() {
+                        if let Ok(button) = child.downcast::<Button>() {
+                            if button.label().as_deref() == Some("Exit now") {
+                                found.set(true);
+                                button.emit_clicked();
+                                return glib::ControlFlow::Break;
+                            }
+                        }
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        Copies::wait_for_cleanup(move || start.elapsed() < Duration::from_secs(5));
+        assert!(clicked.get() && start.elapsed() < Duration::from_secs(4));
+    }
+
     #[test]
     fn published_sync_errors_are_reported_even_during_exit() {
         let path = Bundle::fixture(PathBuf::from("/test/saved"));
