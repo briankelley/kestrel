@@ -129,12 +129,15 @@ impl EventPage {
 }
 
 impl Event {
-    pub(super) fn window(&self, at: Option<Moment>) -> std::ops::Range<f64> {
+    pub(super) fn window(&self, at: Option<Moment>) -> Option<std::ops::Range<f64>> {
         let (left, right) = match at {
             Some(at) => (at.0 - Moment::RADIUS, at.0 + Moment::RADIUS),
             None => (self.exact_end - 3600., self.exact_end),
         };
-        self.exact_start.max(left)..self.exact_end.min(right)
+        let overlap = self.exact_start.max(left)..self.exact_end.min(right);
+        let point = self.exact_start == self.exact_end
+            && (at.is_none() || (left..right).contains(&self.exact_start));
+        (point || !overlap.is_empty()).then_some(overlap)
     }
 }
 
@@ -185,7 +188,7 @@ impl Archive {
         let Some(journal) = self.clip_journal(cam)? else {
             return Ok(None);
         };
-        let filter = self.clip_filter();
+        let filter = self.clip_filter(false);
         let limit = if self.stream.is_some() {
             format!("LIMIT {}", MAX_CANDIDATES + 1)
         } else {
@@ -307,11 +310,9 @@ impl Archive {
             if event.camera != camera {
                 continue;
             }
-            let window = event.window(at);
-            let point = event.exact_start == event.exact_end;
-            if window.start > window.end || (window.start == window.end && !point) {
+            let Some(window) = event.window(at) else {
                 continue;
-            }
+            };
             spans.push("(?,?,?,?)");
             args.extend([
                 Value::Integer(index as i64),
@@ -374,7 +375,7 @@ impl Archive {
                 AND r.end_time>w.lo {}
              ORDER BY {priority}{order} LIMIT {}",
             spans.join(","),
-            self.clip_filter(),
+            self.clip_filter(journal && self.motion_listing),
             MAX_CANDIDATES + 1
         ))?;
         let mut rows = query.query(params_from_iter(args))?;

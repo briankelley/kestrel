@@ -127,6 +127,7 @@ pub struct Arrange {
 impl Arrange {
     pub fn new(count: usize) -> Self {
         let toggle = button("swap", "Arrange", "Move cameras on the wall  (M)");
+        toggle.set_can_focus(true);
         let bar = row(10);
         class(&bar, "arrange");
         let hint = label("", "evtitle");
@@ -262,6 +263,7 @@ impl Wall {
         }
         self.select(None);
         self.redraw_order();
+        self.arrange.button.grab_focus();
     }
 
     pub(super) fn saved_order(&self) -> Vec<String> {

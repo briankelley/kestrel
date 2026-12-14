@@ -59,7 +59,41 @@ impl Login {
     }
 
     pub fn enabled(&self) -> Result<bool> {
-        self.enabled_at(&self.target)
+        let folder = self.target.parent().context("Missing login folder")?;
+        let Some(dir) = Self::open_folder(folder)? else {
+            return Ok(false);
+        };
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let enabled = self
+            .enabled_at(&pinned.join(self.target.file_name().context("Missing login filename")?))?;
+        Self::check_folder(folder, &dir)?;
+        Ok(enabled)
+    }
+
+    fn open_folder(folder: &Path) -> Result<Option<fs::File>> {
+        let dir = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(folder)
+        {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        Self::check_folder(folder, &dir)?;
+        Ok(Some(dir))
+    }
+
+    fn check_folder(folder: &Path, dir: &fs::File) -> Result<()> {
+        let metadata = dir.metadata()?;
+        let now = folder.symlink_metadata()?;
+        ensure!(
+            now.is_dir()
+                && (now.dev(), now.ino()) == (metadata.dev(), metadata.ino())
+                && metadata.uid() == nix::unistd::geteuid().as_raw()
+                && metadata.mode() & 0o022 == 0,
+            "Expected a private user login folder"
+        );
+        Ok(())
     }
 
     fn enabled_at(&self, target: &Path) -> Result<bool> {
@@ -103,26 +137,11 @@ impl Login {
                 }
             }
         }
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(folder)?;
-        let metadata = dir.metadata()?;
-        ensure!(
-            metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 2 == 0,
-            "Expected a user login folder"
-        );
+        let dir = Self::open_folder(folder)?.context("Missing login folder")?;
         fs2::FileExt::try_lock_exclusive(&dir)?;
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let target = pinned.join(self.target.file_name().context("Missing login filename")?);
-        let check_folder = || -> Result<()> {
-            let now = folder.symlink_metadata()?;
-            ensure!(
-                now.is_dir() && (now.dev(), now.ino()) == (metadata.dev(), metadata.ino()),
-                "Login folder changed"
-            );
-            Ok(())
-        };
+        let check_folder = || Self::check_folder(folder, &dir);
         if enable {
             // A previous attempt may have created autostart but failed
             // before its parent directory entry was durable.
@@ -162,6 +181,17 @@ mod tests {
         Ok((dir, Login::new(&root, &config, &program)?))
     }
 
+    #[test]
+    fn passive_check_rejects_a_linked_login_folder_before_enabling() -> Result<()> {
+        let (tmp, login) = fixture()?;
+        let folder = login.target.parent().unwrap();
+        assert!(!login.enabled()? && !folder.exists());
+        symlink(tmp.path(), folder)?;
+        assert!(login.enabled().is_err());
+        assert!(login.set(true).is_err());
+        assert!(!login.target.exists());
+        Ok(())
+    }
     #[test]
     fn a_replaced_login_folder_is_never_written_or_confirmed() -> Result<()> {
         for replace_on_sync in [1, 2] {

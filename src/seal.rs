@@ -192,7 +192,7 @@ pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) if !still_at_path(path, info)? => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     if !unchanged(info, &file.metadata()?) {
@@ -301,6 +301,22 @@ mod tests {
         assert!(cache
             .verify(&file, &info, &PlaybackStamp::Legacy, || false)
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_symlink_substituted_after_stat_is_held_without_following_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("clip");
+        fs::write(&path, b"verified")?;
+        let f = File::open(&path)?;
+        let info = f.metadata()?;
+        let stamp = create(&f, &info)?;
+        let moved = temp.path().join("moved");
+        fs::rename(&path, &moved)?;
+        std::os::unix::fs::symlink(&moved, &path)?;
+        assert!(!verify(&path, &info, &stamp)?);
+        assert_eq!(fs::read(moved)?, b"verified");
         Ok(())
     }
 

@@ -668,6 +668,12 @@ impl Review {
             });
         }
         let weak = Rc::downgrade(&r);
+        r.scale.connect_change_value(
+            glib::clone!(@weak r => @default-return glib::Propagation::Proceed,move |_,_,_| {
+                r.event_bar.cancel_seek();
+                glib::Propagation::Proceed
+            }),
+        );
         r.timeline.connect_seek(move |value| {
             if let Some(r) = weak.upgrade() {
                 r.scrub(value, false);
@@ -1192,6 +1198,16 @@ impl Review {
     fn native_motion(&self) -> bool {
         !self.footage && self.source.active_id().as_deref() == Some("native")
     }
+    fn motion_position(&self) -> Option<f64> {
+        let p = self.player.borrow();
+        let clip = p.clips.get(p.active)?;
+        let offset = self
+            .frames
+            .cursor()
+            .or_else(|| compare::playhead_offset(&p, self.scale.value()))?;
+        Some(clip.start + offset)
+    }
+
     fn select(&self, n: usize, refresh: bool) {
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
@@ -1207,10 +1223,8 @@ impl Review {
         let event = a.events[n].clone();
         let mut matching_time = a.overview.seek.get(n).copied().flatten();
         if refresh && self.native_motion() {
-            let p = self.player.borrow();
-            if let Some(clip) = p.clips.get(p.active) {
-                let offset = compare::playhead_offset(&p, self.scale.value()).unwrap_or(0.);
-                matching_time = Some((clip.start + offset).floor() as i64);
+            if let Some(at) = self.motion_position() {
+                matching_time = Some(at.floor() as i64);
             }
         }
         let mut cam = self.cfg.camera[event.camera].clone();
@@ -1235,6 +1249,23 @@ impl Review {
             },
             move |result| {
                 if let Some(review) = weak.upgrade() {
+                    if refresh && review.native_motion() {
+                        // While the query was pending, playback or a seek
+                        // may have crossed its half-open, centered window.
+                        // Re-read around the latest position before testing
+                        // recording identity, even if the old window emptied.
+                        if let (Some(read), Some(center), Some(at)) =
+                            (&result, matching_time, review.motion_position())
+                        {
+                            let half = Archive::WINDOW_SECONDS / 2.;
+                            let bounds = read.event.exact_start..read.event.exact_end;
+                            if bounds.contains(&at)
+                                && !(-half..half).contains(&(at - center as f64))
+                            {
+                                return review.select(n, true);
+                            }
+                        }
+                    }
                     review.selected_clips(result);
                 }
             },
@@ -1264,7 +1295,11 @@ impl Review {
             if refresh {
                 self.list.unselect_all();
             }
-            self.blank("Recording unavailable");
+            self.blank(if refresh && self.native_motion() {
+                "Recording expired. Choose another result."
+            } else {
+                "Recording unavailable"
+            });
             return;
         }
         self.describe(&e, &clips);
@@ -1617,16 +1652,20 @@ impl Review {
     // The lower timeline always describes exactly the clips that can be
     // copied. Reopen against the same store and catalog for each window.
     fn shift_window(&self, event: Event, at: f64, backwards: bool, advancing: bool) {
-        if self.comparing()
-            || self.scanning.borrow().is_some()
-            || self.clip_list.get() != ClipList::Ready
-        {
+        // A failed refresh keeps the last event and playing feed. It can
+        // still request a fresh window, but only that successful read may
+        // restore Save and the other controls that require verified clips.
+        let available = self.clip_list.get() == ClipList::Ready
+            || (self.clip_list.get() == ClipList::Unavailable
+                && self.event_bar.current().is_some());
+        if self.comparing() || self.scanning.borrow().is_some() || !available {
             return;
         }
         let db = self.archive.borrow();
         let Some(index) = db.as_ref() else { return };
         self.clip_list.set(ClipList::Opening);
         self.timeline.cancel_seek();
+        self.event_bar.cancel_seek();
         self.scale.set_sensitive(false);
         self.event_bar.scale.set_sensitive(false);
         self.play.set_sensitive(false);
@@ -1682,6 +1721,12 @@ impl Review {
     }
 
     fn seek_clip(&self, i: usize, offset: f64, frame: bool) {
+        // The old window remains visible until its replacement arrives.
+        // A keyboard seek must not cancel the read that owns the controls.
+        if self.clip_list.get() == ClipList::Opening {
+            return;
+        }
+        self.event_bar.cancel_seek();
         self.frames.cancel();
         let mut p = self.player.borrow_mut();
         let Some(clip) = p.clips.get(i) else { return };
@@ -1914,6 +1959,7 @@ mod tests {
         let first = Event {
             row: None,
             id: Some("guest".into()),
+            row: None,
             camera: 1,
             label: "person".into(),
             start: 100,
@@ -2025,14 +2071,44 @@ mod tests {
         assert_eq!(review.event_bar.scale.value(), 3690.);
         assert_eq!(review.player.borrow().clips.len(), 60);
         let end = review.player.borrow().clips.last().unwrap().end;
+        // A failed second-stage refresh retains the old window for
+        // playback only. EOS can still open verified clips beyond it.
+        review.clip_list.set(ClipList::Refreshing);
+        review.selected_clips(None);
+        assert!(!review.can_save());
         review.shift_window(review.event_bar.current().unwrap(), end, false, true);
+        assert!(review.clip_list.get() == ClipList::Opening);
+        // A key arriving during the read must not reopen an old clip.
+        review.jump(10.);
+        assert_eq!(review.event_bar.scale.value(), 3690.);
         wait(&|| review.clip_list.get() == ClipList::Ready)?;
         assert_eq!(review.event_bar.scale.value(), end);
         assert!(review.player.borrow().paused);
+        // A newer keyboard seek supersedes the debounced event slider.
+        seek(800.);
+        review.jump(10.);
+        ctx.block_on(glib::timeout_future(Duration::from_millis(180)));
+        assert_eq!(review.event_bar.scale.value(), end + 10.);
         review.scrub(2., false);
         review.jump(-10.);
         wait(&|| review.clip_list.get() == ClipList::Ready)?;
         assert_eq!(review.event_bar.scale.value(), end - 308.);
+        // The second seek still belongs to this event, but lies beyond
+        // the window requested by Refresh. Preserve its exact offset.
+        let start = review.player.borrow().clips[0].start;
+        review.scrub(50., false);
+        review.select(0, true);
+        review.scrub(500.125, false);
+        wait(&|| review.clip_list.get() != ClipList::Refreshing)?;
+        assert!(review.clip_list.get() == ClipList::Ready);
+        assert_eq!(review.event_bar.scale.value(), start + 500.125);
+        assert_eq!(review.player.borrow().seek, Some(0.125));
+        db.execute("DELETE FROM recordings", [])?;
+        review.select(0, true);
+        wait(&|| review.clip_list.get() != ClipList::Refreshing)?;
+        assert!(review.player.borrow().clips.is_empty());
+        assert!(review.list.selected_row().is_none());
+        assert!(review.name.text().contains("expired"));
         review.leave();
         assert!(review.event_bar.current().is_none());
         Ok(())
@@ -2117,6 +2193,7 @@ mod tests {
         let event = |start: i64, camera| Event {
             row: None,
             id: None,
+            row: None,
             camera,
             label: "footage".into(),
             start,
@@ -2142,6 +2219,7 @@ mod tests {
         let selected = Event {
             row: None,
             id: None,
+            row: None,
             camera: 2,
             label: "motion".into(),
             start: 1234,
