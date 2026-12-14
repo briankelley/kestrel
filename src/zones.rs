@@ -246,10 +246,13 @@ fn directory(path: &Path, create: bool) -> Result<Option<File>> {
         parent
     };
     if create {
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(parent)?;
+        // Confirmation flushes this directory and its parent only. Never
+        // create a missing profile hierarchy whose entries we cannot sync.
+        if let Err(error) = fs::DirBuilder::new().mode(0o700).create(parent) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error).context("Cannot create motion settings directory");
+            }
+        }
     }
     let result = File::options()
         .read(true)
@@ -429,6 +432,16 @@ fn check_identity(path: &Path, file: &File) -> io::Result<bool> {
     Ok(named.dev() == pinned.dev() && named.ino() == pinned.ino())
 }
 
+// Two separate name checks can each succeed against different inodes
+// during an unlocked restore. Compare the descriptors directly as well.
+fn matches_observed(path: &Path, expected: &File, observed: &File) -> io::Result<bool> {
+    let pin = expected.metadata()?;
+    let read = observed.metadata()?;
+    Ok(pin.nlink() == 1
+        && (pin.dev(), pin.ino()) == (read.dev(), read.ino())
+        && check_identity(path, expected)?)
+}
+
 fn prefix(target: &Path) -> String {
     let key = Sha256::digest(target.file_name().unwrap().as_encoded_bytes());
     format!(".kestrel-{key:x}-")
@@ -590,9 +603,24 @@ fn exchange_with_cleanup(
     // Never let TempFile's destructor delete a file installed by a restore.
     tmp.disable_cleanup(true);
     before_validation()?;
-    let expected = matches!(read(tmp.path()), Ok(Some((s, file)))
-        if s == *original && same_file(tmp.path(), checked) && same_file(tmp.path(), &file));
-    if expected && same_file(target, tmp.as_file()) && same_file(&pending, tmp.as_file()) {
+    // Defer a validation I/O error until the original has been restored.
+    // A different or malformed document is a conflict, not a failed read.
+    let expected = match read(tmp.path()) {
+        Ok(Some((s, file))) if s == *original => {
+            matches_observed(tmp.path(), checked, &file).map_err(anyhow::Error::from)
+        }
+        // A symlink or an unreadable replacement can also fail to open.
+        // Only a proven change of inode takes precedence over the error.
+        Err(error) if error.is::<io::Error>() => match check_identity(tmp.path(), checked) {
+            Ok(false) => Ok(false),
+            _ => Err(error),
+        },
+        _ => Ok(false),
+    };
+    if matches!(expected, Ok(true))
+        && same_file(target, tmp.as_file())
+        && same_file(&pending, tmp.as_file())
+    {
         fs::remove_file(&pending)?;
         // The replacement is already visible. A displaced private file
         // left behind must not skip directory sync or break the next save.
@@ -619,7 +647,7 @@ fn exchange_with_cleanup(
             fs::remove_file(path)?;
         }
     }
-    Ok(false)
+    expected.map(|_| false)
 }
 
 fn rollback(
@@ -849,7 +877,7 @@ fn confirm(
         Err(error) if error.is::<io::Error>() => return Err(error),
         _ => return Ok(SaveOutcome::Conflict),
     };
-    if actual != *settings || !check_identity(&target, &file)? {
+    if actual != *settings || !matches_observed(&target, published, &file)? {
         return Ok(SaveOutcome::Conflict);
     }
     Ok(if synced.is_ok() {
@@ -1091,6 +1119,27 @@ mod tests {
             };
             assert!(settings.validate().is_err());
         }
+    }
+
+    #[test]
+    fn saving_creates_only_the_sidecar_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("new-profile");
+        let path = settings_path(&parent.join("cameras.toml"), "gate");
+        let baseline = Profile::default();
+        assert!(save_checked(&path, &baseline.day, &baseline.day).is_err());
+        assert!(save_tracked(&path, &baseline, &baseline).is_err());
+        assert!(!parent.exists());
+        fs::create_dir(&parent)?;
+        assert_eq!(
+            save_tracked(&path, &baseline, &baseline)?.0,
+            SaveOutcome::Saved
+        );
+        assert_eq!(
+            save_checked(&path, &baseline.day, &baseline.day)?,
+            SaveOutcome::Saved
+        );
+        Ok(())
     }
 
     #[test]
@@ -1517,6 +1566,33 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_displaced_file_reports_the_error_after_rollback() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let original = Settings::default();
+        save(&path, &original)?;
+        let checked = File::open(&path)?;
+        checked.set_permissions(fs::Permissions::from_mode(0o000))?;
+        if File::open(&path).is_ok() {
+            // A privileged process can bypass the test's denial of read access.
+            return Ok(());
+        }
+        let result = exchange(stage(&path)?, &path, &original.clone().into(), &checked);
+        checked.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let error = result.unwrap_err().downcast::<io::Error>()?;
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(same_file(&path, &checked));
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(load(&path)?, original);
+        assert_eq!(
+            save_checked(&path, &original, &original)?,
+            SaveOutcome::Saved
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rollback_retains_the_newest_restore_during_the_exchange() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("gate.toml");
@@ -1563,6 +1639,14 @@ mod tests {
         assert_eq!(path.metadata()?.ino(), id);
         assert_eq!(fs::read(&path)?, b"a replacement that must survive");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+        // O_NOFOLLOW rejects a symlink with an I/O error, but the new
+        // inode conclusively proves a conflict even without a read.
+        fs::rename(&path, &restored)?;
+        symlink(&restored, &path)?;
+        assert!(!exchange(stage(&path)?, &path, &original, &checked)?);
+        assert_eq!(fs::read_link(&path)?, restored);
+        assert_eq!(path.metadata()?.ino(), id);
         Ok(())
     }
 
@@ -1683,6 +1767,26 @@ mod tests {
             SaveOutcome::Conflict
         );
         assert_eq!(load(&path)?, submitted);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_rejects_a_restored_copy_between_identity_checks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let copy = dir.path().join("copy.toml");
+        let settings = Settings::default();
+        save(&path, &settings)?;
+        let published = File::open(&path)?;
+        fs::copy(&path, &copy)?;
+        swap(&path, &copy)?;
+        let (actual, observed) = read(&path)?.unwrap();
+        assert_eq!(actual, Profile::from(settings));
+        swap(&path, &copy)?;
+        assert!(check_identity(&path, &published)?);
+        assert!(!matches_observed(&path, &published, &observed)?);
+        swap(&path, &copy)?;
+        assert!(!matches_observed(&path, &published, &observed)?);
         Ok(())
     }
 

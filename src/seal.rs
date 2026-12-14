@@ -198,6 +198,18 @@ pub fn verify_while(
     stamp: &str,
     active: impl Fn() -> bool,
 ) -> Result<bool> {
+    ensure!(active(), "Recording check canceled");
+    let verdict = verify_path(path, info, stamp, &active);
+    ensure!(active(), "Recording check canceled");
+    verdict
+}
+
+fn verify_path(
+    path: &Path,
+    info: &Metadata,
+    stamp: &str,
+    active: impl Fn() -> bool,
+) -> Result<bool> {
     if !info.is_file() || !present(stamp) || !same_time(info, stamp) {
         return Ok(false);
     }
@@ -297,6 +309,24 @@ mod tests {
             )));
             assert!(cache.verify(&file, &info, &wrong, || true).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_overrides_even_an_invalid_or_completed_seal() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"clip")?;
+        let info = file.as_file().metadata()?;
+        let stamp = create(file.as_file(), &info)?;
+        assert!(!verify(file.path(), &info, "bad")?);
+        assert!(verify_while(file.path(), &info, "bad", || false).is_err());
+        let calls = std::cell::Cell::new(0);
+        assert!(verify_while(file.path(), &info, &stamp, || {
+            calls.set(calls.get() + 1);
+            calls.get() < 4
+        })
+        .is_err());
+        assert!(verify(file.path(), &info, &stamp)?);
         Ok(())
     }
 

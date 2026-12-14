@@ -83,20 +83,39 @@ fn desktop() -> anyhow::Result<()> {
 fn is_default_profile(path: &std::path::Path, default: &std::path::Path) -> std::io::Result<bool> {
     // First launch may have no file. Resolve both existing paths before
     // claiming the desktop session, including .. across linked directories.
-    Ok(std::path::absolute(path)? == default
-        || matches!((path.canonicalize(), default.canonicalize()), (Ok(p), Ok(d)) if p == d))
+    if std::path::absolute(path)? == default {
+        return Ok(true);
+    }
+    let resolve = |file: &std::path::Path| match file.canonicalize() {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok(matches!((resolve(path)?, resolve(default)?), (Some(p), Some(d)) if p == d))
 }
 
-fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<std::fs::File>>> {
+fn sample_files(
+    archive: &Archive,
+    cfg: &Config,
+) -> anyhow::Result<Vec<Option<video::PlaybackFile>>> {
+    let mut failed = false;
     let clips: Vec<_> = cfg
         .camera
         .iter()
-        .map(|cam| archive.sample_file(cam).ok())
+        .map(|cam| match archive.sample_file_if_indexed(cam) {
+            Ok(file) => file.map(video::PlaybackFile::inspect),
+            Err(_) => {
+                failed = true;
+                None
+            }
+        })
         .collect();
-    anyhow::ensure!(
-        clips.iter().any(Option::is_some),
-        "No verified sample recordings could be opened. Check the archive and camera IDs."
-    );
+    if clips.iter().all(Option::is_none) {
+        if failed {
+            anyhow::bail!("Could not read or verify indexed sample recordings. Check media storage and file access.");
+        }
+        anyhow::bail!("No sample recordings matched. Check the archive and camera IDs.");
+    }
     Ok(clips)
 }
 
@@ -135,17 +154,16 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let default_live = !samples && options.import_device.is_none() && default_profile;
-    // Equivalent default paths can have different spellings (extra slashes or ./).
-    let launch_path = if default_live {
-        default_path.clone()
-    } else {
-        options.path.clone()
-    };
     let interactive = default_live || options.setup;
     let (launch, path, cfg) = if interactive {
         display?;
         let edit_path = options.setup.then_some(options.path.as_path());
-        let Some(start) = setup::start(&launch_path, edit_path, default_live)? else {
+        let Some(start) = setup::start(
+            &options.path,
+            edit_path,
+            default_live.then_some(default_path.as_path()),
+        )?
+        else {
             return Ok(());
         };
         start
@@ -220,6 +238,7 @@ fn main() -> anyhow::Result<()> {
     top.add(&tabs);
     let bottom = row(13);
     let full = button("expand", "Full screen", "Full screen  (F11)");
+    full.set_can_focus(true);
     let screen = Rc::new(Screen {
         window: window.clone(),
         top: top.clone(),
@@ -299,6 +318,8 @@ fn main() -> anyhow::Result<()> {
     let copies = review::Copies::new(&window, path.clone());
     let review = review::Review::new(cfg.clone(), archive, false, copies.clone());
     let library = review::Review::new(cfg.clone(), None, true, copies.clone());
+    review.bind_fullscreen(&full);
+    library.bind_fullscreen(&full);
     {
         let events = review.clone();
         let recordings = library.clone();
@@ -495,6 +516,7 @@ fn main() -> anyhow::Result<()> {
             }
             match k {
                 key::Escape => wa.finish_arrange(false),
+                key::Return | key::KP_Enter if full.has_focus() => full.emit_clicked(),
                 key::Return | key::KP_Enter => wa.finish_arrange(true),
                 key::z | key::Z if ctrl => wa.undo_arrange(),
                 key::F11 => toggle(),
@@ -742,14 +764,15 @@ fn main() -> anyhow::Result<()> {
     heartbeat.remove();
     // The cleanup dialog can dispatch GTK events long after the wall
     // closes. End any browser session before waiting for the disk.
-    if let Some(panel) = local_web {
-        panel.stop_web();
-    }
+    let web_shutdown = local_web.and_then(|panel| panel.stop_web());
     window.hide();
     review.leave();
     library.leave();
     wall.stop();
     copies.shutdown();
+    if web_shutdown.is_some_and(|stop| !stop.wait()) {
+        eprintln!("Could not confirm the local web companion stopped.");
+    }
     Ok(())
 }
 
@@ -763,15 +786,43 @@ mod tests {
     fn desktop_save_recovery() {
         // GTK requires both cases to use the same initialization thread.
         gtk::init().unwrap();
+        sharing::check_refresh();
         settings::check_login_retry();
         setup::check_stalled_exit();
+        // Retarget the default name after identifying an explicit alias.
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("chosen.toml");
+        let default = dir.path().join("default.toml");
+        fs::write(
+            &chosen,
+            include_str!("../cameras.example.toml").replace("rtsp://", "rtsps://"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&chosen, &default).unwrap();
+        assert!(is_default_profile(&chosen, &default).unwrap());
+        fs::remove_file(&default).unwrap();
+        fs::write(&default, "not a profile").unwrap();
+        let (_, opened, _) = setup::start(&chosen, None, Some(&default))
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened, chosen);
         let (release, stall) = std::sync::mpsc::channel();
         let same = setup::check_alias(std::time::Duration::from_millis(100), move || {
             let _ = stall.recv_timeout(std::time::Duration::from_secs(4));
             Ok(true)
         });
-        assert_eq!(same, Some(false));
+        assert_eq!(same, None);
         release.send(()).unwrap();
+        assert_eq!(
+            setup::check_alias(std::time::Duration::from_secs(2), || anyhow::bail!(
+                "read failed"
+            )),
+            None
+        );
+        assert_eq!(
+            setup::check_alias(std::time::Duration::from_secs(2), || Ok(false)),
+            Some(false)
+        );
         assert_eq!(
             setup::check_alias(std::time::Duration::from_secs(2), || Ok(true)),
             Some(true)
@@ -790,6 +841,12 @@ mod tests {
         let other = dir.path().join("another.toml");
         fs::write(&other, "")?;
         assert!(!is_default_profile(&other, &default)?);
+        fs::remove_file(&default)?;
+        std::os::unix::fs::symlink(&other, &default)?;
+        assert!(is_default_profile(&Config::resolve(&default)?, &default)?);
+        fs::remove_file(&default)?;
+        std::os::unix::fs::symlink(&default, &default)?;
+        assert!(is_default_profile(&other, &default).is_err());
         Ok(())
     }
 
@@ -805,7 +862,18 @@ mod tests {
               INSERT INTO recordings VALUES ('gate','missing.mp4',1,12);",
         )?;
         let archive = Archive::imported_reader(&cfg)?;
+        let missing = sample_files(&archive, &cfg).err().unwrap().to_string();
+        assert!(missing.contains("indexed") && !missing.contains("missing.mp4"));
+        db.execute("UPDATE recordings SET camera='unknown'", [])?;
+        let unmatched = sample_files(&archive, &cfg).err().unwrap().to_string();
+        assert!(unmatched.contains("camera IDs") && unmatched != missing);
+        db.execute_batch(
+            "UPDATE recordings SET camera='gate';
+            INSERT INTO recordings VALUES ('garage','absent.mp4',1,12);",
+        )?;
+        fs::create_dir(dir.path().join("missing.mp4"))?;
         assert!(sample_files(&archive, &cfg).is_err());
+        fs::remove_dir(dir.path().join("missing.mp4"))?;
         fs::write(dir.path().join("missing.mp4"), "test")?;
         let samples = sample_files(&archive, &cfg)?;
         assert!(samples[0].is_some() && samples[1].is_none());

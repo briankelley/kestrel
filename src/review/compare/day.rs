@@ -90,6 +90,7 @@ impl Day {
         let refresh = Button::with_label("Refresh");
         class(&refresh, "outline");
         header.add(&refresh);
+        review.compare.add_fullscreen(&window, &header);
         let close = Button::with_label("Close");
         class(&close, "primary");
         close.set_tooltip_text(Some("Return to playback  (Esc)"));

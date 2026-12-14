@@ -388,3 +388,56 @@ fn first_open_requires_the_saved_name_inode_and_contents() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn profile_exchange_preserves_a_restore_after_the_final_check() -> Result<()> {
+    for in_place in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("cameras.toml");
+        fs::write(&path, "retention_hours = 20")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let folder = Folder::open(&path)?.unwrap();
+        let old = folder.read()?;
+        let other = "retention_hours = 48";
+        let result = folder.replace_after_check(
+            &path,
+            &old,
+            "retention_hours = 1",
+            || Ok(()),
+            || {
+                if in_place {
+                    fs::write(&path, other)?;
+                } else {
+                    let mut staged = tempfile::NamedTempFile::new_in(temp.path())?;
+                    staged.write_all(other.as_bytes())?;
+                    staged.persist(&path)?;
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(fs::read_to_string(&path)?, other);
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn profile_exchange_never_clobbers_a_concurrent_first_save() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("cameras.toml");
+    let folder = Folder::open(&path)?.unwrap();
+    let result = folder.replace_after_check(
+        &path,
+        &None,
+        "draft",
+        || Ok(()),
+        || {
+            fs::write(&path, "other")?;
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&path)?, "other");
+    Ok(())
+}
