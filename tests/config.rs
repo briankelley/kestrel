@@ -82,6 +82,18 @@ fn username_with_empty_password_sets_both_properties() {
 #[test]
 fn store_guard_needs_a_uuid_and_absolute_path() {
     let cameras = include_str!("../cameras.example.toml");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        format!("store='/srv/store'\nstore_uuid='1234-5678'\n{cameras}"),
+    )
+    .unwrap();
+    let config = Config::load(file.path()).unwrap();
+    assert_eq!(
+        config.store.as_deref(),
+        Some(std::path::Path::new("/srv/store"))
+    );
+    assert_eq!(config.store_uuid.as_deref(), Some("1234-5678"));
     for bad in ["", "../1234", "/dev/sda", "not a uuid"] {
         rejection(&format!(
             "store='/srv/store'\nstore_uuid='{bad}'\n{cameras}"

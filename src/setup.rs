@@ -330,7 +330,7 @@ fn quit(dialog: &Dialog) {
             }
         });
     }
-    dialog.response(ResponseType::Cancel);
+    dialog.response(ResponseType::Close);
 }
 
 // The nested GTK loop continues dispatching redraws, Escape and Ctrl+Q.
@@ -379,9 +379,17 @@ fn save(
             _ => Outcome::WarningUnseen,
         }
     });
+    let mut quitting = false;
     loop {
         let response = dialog.run();
+        quitting |= response == ResponseType::Close;
         if let Some(result) = output.take() {
+            if quitting {
+                if !matches!(result, Ok(Saved::Done | Saved::Unchanged)) {
+                    note(None, "Couldn’t confirm the camera profile save. Check the file before reopening.");
+                }
+                return None;
+            }
             return Some(result);
         }
         if dismissible && response != ResponseType::Accept {

@@ -42,6 +42,9 @@ pub struct Observation {
 // Leave room for rapid switches, but never accumulate an unbounded
 // number of decoders if file reads are stuck during teardown.
 static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+// Looping sample tiles can occupy the entire wall for the session. Keep
+// the review player's slots free, including during asynchronous teardown.
+static SAMPLE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(36);
 type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
 
 pub struct Feed {
@@ -297,13 +300,29 @@ impl Feed {
         let slot = PLAYBACK_SLOTS
             .try_acquire()
             .context("Playback decoders busy")?;
+        let feed = Self::file_feed(config, cam, file, zoom, slot)?;
+        // Keep a single sample for the review player only. A paused sink may
+        // be showing a preroll frame ahead of the pipeline's clock.
+        feed.sink.set_property("enable-last-sample", true);
+        Ok(feed)
+    }
+
+    pub fn sample(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+        let slot = SAMPLE_SLOTS.try_acquire().context("Sample decoders busy")?;
+        Self::file_feed(config, cam, file, zoom, slot)
+    }
+
+    fn file_feed(
+        config: &Config,
+        cam: &Camera,
+        file: File,
+        zoom: Zoom,
+        slot: PlaybackSlot,
+    ) -> Result<Self> {
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         let mut feed = Self::new(config, cam, Some(Path::new(&path)), zoom, true)?;
         feed.clip = Some(file);
         feed.playback_slot = Some(slot);
-        // Keep a single sample for the review player only. A paused sink may
-        // be showing a preroll frame ahead of the pipeline's clock.
-        feed.sink.set_property("enable-last-sample", true);
         Ok(feed)
     }
 

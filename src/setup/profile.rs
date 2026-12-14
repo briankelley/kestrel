@@ -187,6 +187,7 @@ pub(super) struct Profile {
     // The editor can retry a failed save. A created directory may still
     // need its parent's sync, so keep the original list across attempts.
     missing_dirs: Vec<PathBuf>,
+    ancestor: Option<File>,
     original: Option<Original>,
     config: Option<Config>,
 }
@@ -198,9 +199,16 @@ impl Profile {
         let path = std::env::current_dir()?.join(path);
         let folder = Folder::open(&path)?;
         let mut missing_dirs = Vec::new();
+        let mut ancestor = None;
         if folder.is_none() {
             for dir in path.ancestors().skip(1) {
                 if dir.try_exists()? {
+                    ancestor = Some(
+                        File::options()
+                            .read(true)
+                            .custom_flags(nix::libc::O_DIRECTORY)
+                            .open(dir)?,
+                    );
                     break;
                 }
                 missing_dirs.push(dir.to_owned());
@@ -215,6 +223,7 @@ impl Profile {
             path,
             folder,
             missing_dirs,
+            ancestor,
             original,
             config,
         };
@@ -416,16 +425,32 @@ impl Profile {
         let folder = match &self.folder {
             Some(folder) => folder,
             None => {
+                let mut pinned = self
+                    .ancestor
+                    .as_ref()
+                    .context("Missing profile folder")?
+                    .try_clone()?;
                 for dir in self.missing_dirs.iter().rev() {
-                    match DirBuilder::new().mode(0o700).create(dir) {
+                    let parent = dir.parent().context("Invalid profile folder")?;
+                    check_ancestor(parent, &pinned)?;
+                    // Create only below the directory pinned at read time.
+                    let child = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+                        .join(dir.file_name().context("Invalid folder name")?);
+                    match DirBuilder::new().mode(0o700).create(&child) {
                         Ok(()) => (),
-                        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => (),
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
                         Err(e) => return Err(e.into()),
                     }
-                    let parent = dir.parent().context("Invalid profile folder")?;
+                    let next = File::options()
+                        .read(true)
+                        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+                        .open(&child)?;
                     sync(parent).context("Cannot sync the camera folder")?;
+                    check_ancestor(dir, &next)?;
+                    pinned = next;
                 }
                 created = Folder::open(&self.path)?.context("Camera folder disappeared.")?;
+                check_ancestor(created.file.parent().unwrap(), &pinned)?;
                 &created
             }
         };
@@ -435,6 +460,16 @@ impl Profile {
         }
         folder.replace(&self.path, &self.original, &data, || Ok(()))
     }
+}
+
+fn check_ancestor(path: &Path, pinned: &File) -> Result<()> {
+    let expected = pinned.metadata()?;
+    let current = path.metadata()?;
+    ensure!(
+        (expected.dev(), expected.ino()) == (current.dev(), current.ino()),
+        "The camera folder changed. Reopen setup."
+    );
+    Ok(())
 }
 
 fn check_name(name: &str, n: usize) -> Result<()> {

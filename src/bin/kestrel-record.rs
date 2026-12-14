@@ -770,7 +770,7 @@ fn main() -> Result<()> {
         .iter()
         .map(|c| Source {
             cam: c.clone(),
-            zone_path: zones::camera_path(&path, c),
+            zone_path: zones::camera_path_resolved(&path, c),
             feed: None,
             session: None,
             retry: Instant::now(),
@@ -786,7 +786,7 @@ fn main() -> Result<()> {
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
     let output = Output::new(db, &cfg, store.clone(), lock.clone(), limit, stop.clone())?;
     // A status channel failure never interferes with recording.
-    let address = Address::new(&path, &cfg).ok();
+    let address = Address::from_resolved(&path, &cfg).ok();
     let status = address.as_ref().and_then(|a| a.listen().ok());
     let probes = if cfg.motion_only {
         (0..sources.len())
