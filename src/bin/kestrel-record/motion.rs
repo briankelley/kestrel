@@ -414,6 +414,32 @@ struct Pending {
     file: File,
 }
 
+impl Pending {
+    // Snapshot a confirmed hit even when a previous clip is still waiting
+    // on the writer. The detector ring can advance before the next retry.
+    fn select(&mut self, source: &Arc<Mutex<Detector>>) -> Result<(bool, bool)> {
+        let end = self.end;
+        let detector = source
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
+        let hit = self.segment.triggers.is_some()
+            || self.retry_since.is_some()
+            || detector.overlaps(self.start, end);
+        if hit && self.segment.triggers.is_none() {
+            self.segment.triggers = Some(TriggerWindow {
+                known: TriggerWindow::marks(&detector, self.start, end).collect(),
+                detector: source.clone(),
+                start: self.start,
+                end,
+            });
+        }
+        Ok((
+            hit,
+            detector.analyzed_through.is_some_and(|t| t > end + BEFORE),
+        ))
+    }
+}
+
 pub(super) struct Motion {
     buffers: Buffers,
     detector: Arc<Mutex<Detector>>,
@@ -483,19 +509,22 @@ impl Motion {
         duration: Duration,
         mut segment: Segment,
     ) -> Result<()> {
-        ensure!(
-            !self.full(),
-            "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
-        );
         let (file, name) = self.take_closed(&segment.path)?;
         segment.path = name;
-        self.waiting.push_back(Pending {
+        let mut pending = Pending {
             retry_since: None,
             start,
             end: start + duration,
             segment,
             file,
-        });
+        };
+        // The poller initiates a drain at the normal bound.
+        // Reserve exactly one extra slot for the close that caused it,
+        // and only when that fragment is already selected for publication.
+        if !self.full() || (self.waiting.len() == MAX_WAITING && pending.select(&self.detector)?.0)
+        {
+            self.waiting.push_back(pending);
+        }
         Ok(())
     }
 
@@ -535,26 +564,7 @@ impl Motion {
             // report motion within the pre-roll window long after that close.
             // Compare timestamps from the same stream, never host elapsed time.
             // Wall timestamps lose sub-microsecond precision at modern epochs.
-            let end = front.end;
-            let (hit, analyzed) = {
-                let detector = self
-                    .detector
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
-                let hit = front.retry_since.is_some() || detector.overlaps(front.start, end);
-                if hit && front.segment.triggers.is_none() {
-                    front.segment.triggers = Some(TriggerWindow {
-                        known: TriggerWindow::marks(&detector, front.start, end).collect(),
-                        detector: self.detector.clone(),
-                        start: front.start,
-                        end,
-                    });
-                }
-                (
-                    hit,
-                    detector.analyzed_through.is_some_and(|t| t > end + BEFORE),
-                )
-            };
+            let (hit, analyzed) = front.select(&self.detector)?;
             // Don't let a clip awaiting analysis block later confirmed hits.
             if !hit && !eos && !analyzed {
                 i += 1;
@@ -1192,7 +1202,14 @@ mod tests {
             assert!(slow.activity.admit(secs(1.)));
             let motion = slow.motion.as_mut().unwrap();
             motion.detector.lock().unwrap().analyzed_through = Some(Duration::ZERO);
-            if !backlogged {
+            if backlogged {
+                motion
+                    .detector
+                    .lock()
+                    .unwrap()
+                    .hits
+                    .extend([secs(22.), secs(42.)]);
+            } else {
                 motion.detector.lock().unwrap().hits.clear();
             }
             for i in 1..MAX_WAITING {
@@ -1229,7 +1246,11 @@ mod tests {
             assert!(slow.detector_stalled && slow.drain_until.is_some());
             let motion = slow.motion.as_ref().unwrap();
             assert_eq!(motion.awaiting_writer(), backlogged);
-            assert!(motion.waiting.len() <= MAX_WAITING);
+            if backlogged {
+                assert_eq!(motion.waiting.len(), MAX_WAITING + 1);
+                // The hit may leave the detector ring before the writer catches up.
+                motion.detector.lock().unwrap().hits.pop_back();
+            }
             assert!(motion.buffers.files.lock().unwrap().is_empty());
             drop(slots);
             slow.poll(&output, &cfg.camera[0])?;
@@ -1315,6 +1336,8 @@ mod tests {
             );
             assert_eq!(marks(name)?, 2000u32.to_le_bytes());
         }
+        assert_eq!(fs::read(store.media.join("motion-fifth.mp4"))?, b"data");
+        assert_eq!(marks("fifth")?, 2000u32.to_le_bytes());
         assert_eq!(fs::read(store.media.join("motion-later.mp4"))?, b"data");
         // Kept only as post-roll. Distinguish no hits from missing history.
         assert!(marks("later")?.is_empty());
@@ -1516,11 +1539,19 @@ mod tests {
         for i in 1..MAX_WAITING {
             motion.waiting.push_back(pending(i as f64)?);
         }
-        let error = motion
-            .push(secs(50.), secs(10.), pending(50.)?.segment)
-            .unwrap_err();
-        assert!(error.to_string().contains("buffer full"));
-        assert_eq!(motion.waiting.len(), MAX_WAITING);
+        for (time, count) in [(50., 0), (60., 1), (70., 1)] {
+            let clip = pending(time)?;
+            motion.buffers.files.lock().unwrap().insert(
+                clip.segment.path.clone(),
+                (clip.file, clip.segment.path.clone()),
+            );
+            if time >= 60. {
+                motion.detector.lock().unwrap().hits.push_back(secs(time));
+            }
+            motion.push(secs(time), secs(10.), clip.segment)?;
+            assert_eq!(motion.waiting.len(), MAX_WAITING + count);
+            assert!(motion.buffers.files.lock().unwrap().is_empty());
+        }
         Ok(())
     }
 

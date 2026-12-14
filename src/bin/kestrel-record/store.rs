@@ -216,7 +216,7 @@ impl Store {
 
     /// Config::resolve supplies a stable absolute path even when a settings
     /// save replaces the profile inode or selects another archive directory.
-    pub fn lock_profile(&self, path: &std::path::Path) -> Result<StoreLock> {
+    pub fn open_profile(cfg: &Config, path: &std::path::Path) -> Result<(Self, StoreLock)> {
         use sha2::{Digest, Sha256};
         use std::os::{
             linux::net::SocketAddrExt,
@@ -229,9 +229,12 @@ impl Store {
         );
         let lease = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
             .context("A recorder is already active for this profile")?;
-        let mut guard = self.lock()?;
+        // Store::open may create missing parents. A competing launch must
+        // fail before touching a new directory selected in the same profile.
+        let store = Self::open(cfg, false)?;
+        let mut guard = store.lock()?;
         guard._profile = Some(lease);
-        Ok(guard)
+        Ok((store, guard))
     }
 
     pub fn lock(&self) -> Result<StoreLock> {
@@ -576,18 +579,19 @@ mod tests {
         let mut cfg = config()?;
         let profile = dir.path().join("profile.toml");
         cfg.store = Some(dir.path().join("old"));
-        let first = Store::open(&cfg, false)?;
-        let writer = Arc::new(first.lock_profile(&profile)?);
+        let (_first, lock) = Store::open_profile(&cfg, &profile)?;
+        let writer = Arc::new(lock);
         let capture = writer.clone();
-        cfg.store = Some(dir.path().join("new"));
-        let second = Store::open(&cfg, false)?;
-        drop(writer);
-        assert!(second.lock_profile(&profile).is_err());
         let other = dir.path().join("other.toml");
-        assert!(first.lock_profile(&other).is_err());
-        drop(second.lock_profile(&other)?);
+        assert!(Store::open_profile(&cfg, &other).is_err());
+        let parent = dir.path().join("new");
+        cfg.store = Some(parent.join("nested"));
+        drop(writer);
+        assert!(Store::open_profile(&cfg, &profile).is_err());
+        assert!(!parent.exists());
+        drop(Store::open_profile(&cfg, &other)?);
         drop(capture);
-        drop(second.lock_profile(&profile)?);
+        drop(Store::open_profile(&cfg, &profile)?);
         Ok(())
     }
 
