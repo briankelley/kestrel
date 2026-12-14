@@ -744,7 +744,11 @@ class WebInteractions(unittest.TestCase):
         page.reload()
         # With wide digits the 8/8 and 10/10 captions wrap differently.
         # The footer must not resize the wall and restart the fifth row.
-        page.add_style_tag(content="#overview-health { font-family: monospace; }")
+        page.route("**/wide-digits.css", lambda r: r.fulfill(
+            content_type="text/css", body="#overview-health { font-family: monospace; }"))
+        page.add_style_tag(url="/wide-digits.css")
+        self.assertEqual(page.locator("#overview-health").evaluate(
+            "node => getComputedStyle(node).fontFamily"), "monospace")
         page.wait_for_selector("#health.ready")
         self.assertFalse(page.is_visible("#motion-bar"))
         page.click("#show-activity")
@@ -804,7 +808,7 @@ class WebInteractions(unittest.TestCase):
         page.clock.install()
         page.reload()
         page.click("#show-activity")
-        page.wait_for_function("document.querySelector('#motion-count').textContent === 'Waiting for motion'")
+        page.wait_for_function("() => document.querySelector('#motion-count').textContent === 'Waiting for motion'")
 
         def update(active, ms=2200):
             for index, status in enumerate(statuses):
@@ -874,7 +878,7 @@ class WebInteractions(unittest.TestCase):
                 action()
 
         request(lambda: page.click("#data-saver"), True)
-        page.wait_for_function("!tiles[0].request")
+        page.wait_for_function("() => !tiles[0].request")
         count = self.calls[path]
         page.clock.fast_forward(1600)
         self.assertEqual(self.calls[path], count)

@@ -911,6 +911,20 @@ impl Stage {
                 return Err(WRITE);
             }
         }
+        // Renaming the directory publishes every entry. A process running
+        // as this user might have left another file in the private stage.
+        let dir = format!("/proc/self/fd/{}", self.dir.as_raw_fd());
+        let mut entries = std::fs::read_dir(dir).map_err(|_| WRITE)?;
+        for _ in &self.created {
+            control.check()?;
+            let name = entries.next().ok_or(WRITE)?.map_err(|_| WRITE)?.file_name();
+            if !self.sealed.contains_key(name.to_str().ok_or(WRITE)?) {
+                return Err(WRITE);
+            }
+        }
+        if entries.next().is_some() || !self.in_place() {
+            return Err(WRITE);
+        }
         // A slow final space or identity check can outlive a cancellation.
         control.check()?;
         renameat2(
@@ -1600,6 +1614,23 @@ mod tests {
             Err(Status::CleanupFailed(None))
         ));
         assert_eq!(fs::read_dir(&fixture.destination).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_unexpected_file_is_neither_published_nor_removed() {
+        let fixture = Fixture::new();
+        let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+        let mut index = stage.create("index.txt").unwrap();
+        index.write_all(b"index").unwrap();
+        index.sync_all().unwrap();
+        stage.seal("index.txt", &index).unwrap();
+        let dir = fixture.destination.join(&stage.name);
+        fs::write(dir.join("unexpected"), b"private").unwrap();
+        assert_eq!(stage.publish("bundle", &ample()), Err(WRITE));
+        assert!(!fixture.destination.join("bundle").exists());
+        assert!(!stage.cleanup());
+        assert!(!dir.join("index.txt").exists());
+        assert_eq!(fs::read(dir.join("unexpected")).unwrap(), b"private");
     }
 
     #[test]
