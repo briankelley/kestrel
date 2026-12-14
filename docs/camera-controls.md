@@ -22,7 +22,7 @@ Green cells mark the area the camera watches. Wait for the live preview, choose 
 
 A preview requires an available stream connection. If the camera refuses another connection, close an unused viewer and choose **Reload**. Drawing stays disabled without a live picture. Some firmware uses regions or proprietary layouts that cannot be edited as a grid.
 
-If the camera reports a grid but withholds editing, the controls show a read-only map of the watched cells. You can inspect the layout even without a live picture.
+If the camera reports a grid but withholds editing or the live picture is unavailable, a read-only map shows the last layout reported by the camera. Unsaved edits stay separate. If the picture changes shape or disappears during a drag, wait for the live grid and draw the rectangle again.
 
 ## Apply and verify
 
