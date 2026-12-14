@@ -616,14 +616,16 @@ async fn clip(
     let permit = app.access.reader(&user)?;
     let download = app.access.download(&user)?;
     let deadline = Instant::now() + compat::TIMEOUT;
-    open_before(deadline, move || {
+    let (watch, waiting) = tokio::sync::oneshot::channel::<()>();
+    let result = open_before(deadline, move || {
         let _permit = permit;
+        let active = || !watch.is_closed() && Instant::now() < deadline;
         let (source, filename) = catalog
-            .file(&app.config, index, app.sample, &handle)
+            .file_active(&app.config, index, app.sample, &handle, active)
             .map_err(|_| StatusCode::NOT_FOUND)?;
         let file = if route.as_str().ends_with("/compatible") {
             app.conversions
-                .compatible(&app.config.camera[index], &handle, source, deadline)
+                .compatible(&app.config.camera[index], source, deadline, active)
                 .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?
                 .ok_or(StatusCode::TOO_MANY_REQUESTS)?
         } else {
@@ -633,12 +635,14 @@ async fn clip(
         // Response-body reads are driven separately by the browser.
         media::stream(file, &filename, &headers, download)
     })
-    .await
+    .await;
+    drop(waiting);
+    result
 }
 
 // Synchronous disk reads or GStreamer teardown may wait indefinitely even
 // after the bus timed out. End the HTTP wait independently. A detached worker
-// still owns its permits and converter lock until the underlying I/O returns.
+// retains its reader permits, but source I/O never owns the converter.
 async fn open_before<T: Send + 'static>(
     deadline: Instant,
     open: impl FnOnce() -> WebResult<T> + Send + 'static,
@@ -719,6 +723,26 @@ fn viewer_session() -> Result<([u8; 32], tokio::sync::oneshot::Receiver<()>)> {
     Ok((stamp, stopped))
 }
 
+// Inherited by accepted Linux sockets. This also expires a zero-window
+// connection when HTTP stops polling the body and its disk-read timer.
+fn bound_writes(listener: &tokio::net::TcpListener) -> Result<()> {
+    nix::sys::socket::setsockopt(listener, nix::sys::socket::sockopt::TcpUserTimeout, &20_000)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_connections_expire_stalled_writes() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    bound_writes(&listener)?;
+    let _client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+    let (conn, _) = listener.accept().await?;
+    assert_eq!(
+        nix::sys::socket::getsockopt(&conn, nix::sys::socket::sockopt::TcpUserTimeout)?,
+        20_000
+    );
+    Ok(())
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let Some(args) = Args::parse(std::env::args().skip(1))? else {
@@ -779,6 +803,7 @@ async fn main() -> Result<()> {
                 println!("PORT_BUSY");
             }
         })?;
+    bound_writes(&listener)?;
     let port = listener.local_addr()?.port();
     let mut zone_epoch = [0; 16];
     getrandom::fill(&mut zone_epoch).map_err(|_| anyhow::anyhow!("Cannot initialize zone tags"))?;

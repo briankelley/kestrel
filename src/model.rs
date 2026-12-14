@@ -930,13 +930,25 @@ impl Archive {
     /// Thumbnail and frame lookups can stop between checksum blocks even
     /// while working outside a desktop query.
     pub fn open_clip_active(&self, clip: &Clip, active: impl Fn() -> bool) -> Result<File> {
+        self.open_clip_cached(clip, &self.playback_cache, active)
+    }
+
+    /// Share only verified checksums between successive short-lived readers.
+    /// Each open still pins the archive and verifies the current publication.
+    pub fn open_clip_cached(
+        &self,
+        clip: &Clip,
+        cache: &PlaybackCache,
+        active: impl Fn() -> bool,
+    ) -> Result<File> {
         let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
+        ensure!(running(), "Playback canceled");
         let (file, now) = self.open_candidate(clip)?;
         if let Some((key, stamp)) = &clip.journal {
             ensure!(self.identity.native, "Native archive required");
             // Only hash the requested file, never every match in an event
             // or a day. Check publication again after potentially slow I/O.
-            self.playback_cache.verify(&file, &now, stamp, running)?;
+            cache.verify(&file, &now, stamp, running)?;
             ensure!(
                 self.published(key, clip, &now, stamp)?,
                 "Motion clip is no longer published"

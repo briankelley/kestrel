@@ -35,6 +35,7 @@ const MAX_INTERVALS: usize = 32;
 #[derive(Default)]
 pub struct Catalog {
     salt: OnceLock<[u8; 32]>,
+    checksums: kestrel_wall::seal::PlaybackCache,
     handles: Mutex<Handles>,
 }
 
@@ -98,28 +99,59 @@ impl Conversions {
         }
     }
 
-    pub fn compatible(
-        &self,
-        cam: &Camera,
-        id: &str,
-        source: File,
-        deadline: Instant,
-    ) -> Result<Option<File>> {
-        // Called only after access and file identity are checked, even on
-        // cache hits. Serialize fallbacks off the HTTP runtime. A browser can
-        // then seek with byte ranges without repeating a costly conversion.
+    fn key(cam: &Camera, source: &File) -> Result<String> {
         let m = source.metadata()?;
-        let key = format!(
-            "{}-{}-{id}-{}-{}-{}-{}-{}",
+        Ok(format!(
+            "{}-{}-{}-{}-{}-{}-{}-{}-{}-{}-{}",
             cam.id,
             stream_identity(cam),
+            cam.codec,
+            cam.force_square_pixels,
             m.dev(),
             m.ino(),
             m.len(),
             m.mtime(),
-            m.mtime_nsec()
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        ))
+    }
+
+    pub fn compatible(
+        &self,
+        cam: &Camera,
+        source: File,
+        deadline: Instant,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<File>> {
+        // The caller has already verified this session's private handle.
+        // Share only an identical source and conversion profile. Never give
+        // the decoder a handle that can block on the archive's filesystem.
+        let key = Self::key(cam, &source)?;
+        if let Some(hit) = self.lookup(&key)? {
+            return Ok(Some(hit));
+        }
+        let input = super::compat::snapshot(&source, active)?;
+        anyhow::ensure!(
+            Self::key(cam, &source)? == key,
+            "Recording changed during conversion"
         );
-        self.cached_or_convert(key, || super::compat::convert(&source, cam, deadline))
+        self.cached_or_convert(key, || super::compat::convert(&input, cam, deadline))
+    }
+
+    fn lookup(&self, key: &str) -> Result<Option<File>> {
+        let mut cache = self
+            .compatible
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Unavailable"))?;
+        let Some(i) = cache.iter().position(|v| v.key == key) else {
+            return Ok(None);
+        };
+        let mut hit = cache.remove(i).context("Missing entry")?;
+        hit.accessed = Instant::now();
+        let output = File::open(format!("/proc/self/fd/{}", hit.file.as_raw_fd()))?;
+        cache.push_front(hit);
+        Ok(Some(output))
     }
 
     // A conversion can take seconds. Keep cached seeks and original clips
@@ -129,35 +161,29 @@ impl Conversions {
         key: String,
         convert: impl FnOnce() -> Result<File>,
     ) -> Result<Option<File>> {
+        if let Some(hit) = self.lookup(&key)? {
+            return Ok(Some(hit));
+        }
+        let _guard = match self.converter.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(_) => anyhow::bail!("Conversion unavailable"),
+        };
+        if let Some(hit) = self.lookup(&key)? {
+            return Ok(Some(hit));
+        }
+        let file = convert()?;
+        // Reopen instead of sharing offsets between simultaneous range reads.
+        let output = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
         let mut cache = self
             .compatible
             .lock()
             .map_err(|_| anyhow::anyhow!("Unavailable"))?;
-        let entry = if let Some(i) = cache.iter().position(|v| v.key == key) {
-            let mut hit = cache.remove(i).context("Missing entry")?;
-            hit.accessed = Instant::now();
-            hit
-        } else {
-            let _guard = match self.converter.try_lock() {
-                Ok(guard) => guard,
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
-                Err(_) => anyhow::bail!("Conversion unavailable"),
-            };
-            drop(cache);
-            let file = convert()?;
-            cache = self
-                .compatible
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Unavailable"))?;
-            Conversion {
-                key,
-                file,
-                accessed: Instant::now(),
-            }
-        };
-        // Reopen instead of sharing offsets between simultaneous range reads.
-        let output = File::open(format!("/proc/self/fd/{}", entry.file.as_raw_fd()))?;
-        cache.push_front(entry);
+        cache.push_front(Conversion {
+            key,
+            file,
+            accessed: Instant::now(),
+        });
         cache.truncate(3);
         Ok(Some(output))
     }
@@ -365,7 +391,8 @@ impl Catalog {
         // catalog, so a canceled read cannot displace a playing clip.
         let (watch, waiting) = tokio::sync::oneshot::channel::<()>();
         let result = super::open_before(deadline, move || {
-            build(&|| !watch.is_closed()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            build(&|| !watch.is_closed() && Instant::now() < deadline)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         })
         .await?;
         drop(waiting);
@@ -444,12 +471,18 @@ impl Catalog {
         self.publish(Page::build(cfg, camera, sample, &page, &|| true)?)
     }
 
-    pub fn file(
+    #[cfg(test)]
+    fn file(&self, cfg: &Config, camera: usize, sample: bool, id: &str) -> Result<(File, String)> {
+        self.file_active(cfg, camera, sample, id, || true)
+    }
+
+    pub fn file_active(
         &self,
         cfg: &Config,
         camera: usize,
         sample: bool,
         id: &str,
+        active: impl Fn() -> bool,
     ) -> Result<(File, String)> {
         let clip = self
             .handles
@@ -462,7 +495,7 @@ impl Catalog {
         } else {
             Archive::stream_reader(cfg, camera)?
         };
-        let file = archive.open_clip(&clip)?;
+        let file = archive.open_clip_cached(&clip, &self.checksums, active)?;
         let millis = (clip.start * 1000.).round() as i64;
         let when =
             glib::DateTime::from_unix_utc(millis.div_euclid(1000))?.format("%Y%m%dT%H%M%S")?;
@@ -768,6 +801,38 @@ mod tests {
     }
 
     #[test]
+    fn converter_uses_a_verified_source_snapshot_without_holding_the_slot_during_reads(
+    ) -> Result<()> {
+        let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        let cam = &mut cfg.camera[0];
+        let source = tempfile::tempfile()?;
+        source.set_len(131072)?;
+        let key = Conversions::key(cam, &source)?;
+        assert_eq!(key, Conversions::key(cam, &source.try_clone()?)?);
+        cam.force_square_pixels = !cam.force_square_pixels;
+        assert_ne!(key, Conversions::key(cam, &source)?);
+        let conversions = Conversions::default();
+        let calls = std::cell::Cell::new(0);
+        let canceled = conversions.compatible(
+            cam,
+            source.try_clone()?,
+            Instant::now() + Duration::from_secs(5),
+            || {
+                assert!(conversions.converter.try_lock().is_ok());
+                calls.set(calls.get() + 1);
+                calls.get() < 2
+            },
+        );
+        assert!(canceled.is_err());
+        assert_eq!(calls.get(), 2);
+        let snapshot = crate::compat::snapshot(&source, || true)?;
+        assert_eq!(snapshot.metadata()?.len(), 131072);
+        assert!(snapshot.set_len(0).is_err());
+        assert!(conversions.compatible.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn one_slow_conversion_does_not_hold_cached_seeks_or_queue_other_readers() -> Result<()> {
         use std::io::{Read, Write};
         let catalog = Conversions::default();
@@ -855,6 +920,30 @@ mod tests {
                 usize::from(sample)
             );
         }
+        let path = root.join("quiet.mp4");
+        std::fs::write(&path, vec![5; 3 * 65536])?;
+        let file = File::open(&path)?;
+        let info = file.metadata()?;
+        let stamp = kestrel_wall::seal::create(&file, &info)?;
+        db.execute(
+            "UPDATE motion_clips SET bytes=?1,modified=?2 WHERE camera='gate'",
+            (info.len(), stamp),
+        )?;
+        let listing = catalog.list(&cfg, 0, false, None)?;
+        let handle = listing["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let blocks = std::cell::Cell::new(0);
+        let check = || {
+            blocks.set(blocks.get() + 1);
+            blocks.get() <= 2
+        };
+        assert!(catalog.file_active(&cfg, 0, false, handle, check).is_err());
+        blocks.set(0);
+        assert!(catalog.file_active(&cfg, 0, false, handle, check).is_err());
+        catalog.file(&cfg, 0, false, handle)?;
+        blocks.set(0);
+        catalog.file_active(&cfg, 0, false, handle, check)?;
+        db.execute("UPDATE motion_clips SET state=2 WHERE camera='gate'", [])?;
+        assert!(catalog.file(&cfg, 0, false, handle).is_err());
         Ok(())
     }
 
