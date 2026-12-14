@@ -26,3 +26,23 @@ reviews:
       - "^(feat|fix|ci)/.+"
     auto_pause_after_reviewed_commits: 0
     drafts: false
+  commit_status: true
+  fail_commit_status: true
+  slop_detection:
+    enabled: true
+    include_all_authors: true
+  high_level_summary: true
+  high_level_summary_in_walkthrough: true
+  high_level_summary_instructions: >-
+    Write for a maintainer who operates cameras. In plain English, explain what
+    changes on screen or disk, what could break, and one practical way to verify
+    the change. Put risks to recordings, privacy or access first. Distinguish
+    tests you saw pass from tests that are still needed. Keep it under 120 words.
+  merge_risk_instructions: >-
+    Treat deletion, archive migrations, camera permissions, credential handling,
+    unsafe Rust, new listeners, build scripts, dependency sources, CI and review
+    policy changes as high risk. Check the failure path and regression coverage.
+    Flag blocking work on the UI thread, unbounded queues, unchecked time or
+    size arithmetic and new production panic paths. Ask for a concrete reason
+    for lint exceptions or ignored tests. Prioritize reproducible consequences.
+  poem: false
