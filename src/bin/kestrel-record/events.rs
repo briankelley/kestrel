@@ -230,11 +230,12 @@ pub(super) fn save_from(
     // the same column name with different semantics. Keep the old binding
     // insert on such stores, and never retry a rejected insert.
     let source = stream_identity(camera);
+    let mut marks = None;
     let bound = if origins_schema(&tx)?.as_deref() == Some(ORIGINS) {
-        let marks = seg.triggers.as_ref().and_then(|window| window.packed());
+        marks = seg.triggers.as_ref().and_then(|window| window.packed());
         tx.execute(
             "INSERT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
-            (path, &source, marks),
+            (path, &source, &marks),
         )?
     } else {
         tx.execute(
@@ -248,6 +249,7 @@ pub(super) fn save_from(
         start: seg.start,
         end: seg.end,
         source: Some(source),
+        marks,
     };
     ensure!(
         Intent::read(&tx, path)? == intent,
@@ -392,7 +394,17 @@ fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
          AND NOT EXISTS(SELECT 1 FROM motion_origins WHERE path=?1)",
         [path],
     )?;
-    ensure!(cleared == 1, "Motion journal deletion suppressed");
+    // The affected-row count excludes any rows recreated by AFTER triggers.
+    let gone: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM motion_clips WHERE path=?1)
+            AND NOT EXISTS(SELECT 1 FROM motion_origins WHERE path=?1)",
+        [path],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        cleared == 1 && gone,
+        "Motion journal deletion suppressed or reversed"
+    );
     Ok(())
 }
 
@@ -443,14 +455,23 @@ struct Intent {
     end: f64,
     // Legacy clips legitimately have no binding. Never assign one on replay.
     source: Option<String>,
+    // NULL (unmarked) differs from an empty BLOB (known post-roll).
+    marks: Option<Vec<u8>>,
 }
 
 impl Intent {
     fn read(tx: &Transaction<'_>, path: &str) -> rusqlite::Result<Self> {
+        let marks = if origins_schema(tx)?.as_deref() == Some(ORIGINS) {
+            "o.kestrel_trigger_ms"
+        } else {
+            "NULL"
+        };
         tx.query_one(
-            "SELECT m.camera,m.start_time,m.end_time,o.source
+            &format!(
+                "SELECT m.camera,m.start_time,m.end_time,o.source,{marks}
              FROM motion_clips m LEFT JOIN main.motion_origins o ON m.path=o.path
-             WHERE m.path=?1",
+             WHERE m.path=?1"
+            ),
             [path],
             |r| {
                 Ok(Self {
@@ -458,6 +479,7 @@ impl Intent {
                     start: r.get(1)?,
                     end: r.get(2)?,
                     source: r.get(3)?,
+                    marks: r.get(4)?,
                 })
             },
         )
@@ -679,14 +701,26 @@ impl Retention {
         }
         let mut removed_bytes = 0_u64;
         for (path, end) in &batch {
-            store.check_catalog(db)?;
+            // The claim must be durable for crash recovery, but a trigger
+            // can make both rows agree on a newer, ineligible clip. Check
+            // eligibility after the update, before committing any authority.
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+            store.check_catalog(&tx)?;
+            let changed = tx.execute(
+                "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2",
+                (path, end),
+            )?;
+            let eligible: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM motion_clips
+                    WHERE path=?1 AND state=2 AND end_time=?2 AND end_time<?3)",
+                (path, end, cutoff),
+                |row| row.get(0),
+            )?;
             ensure!(
-                db.execute(
-                    "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2",
-                    (path, end)
-                )? == 1,
+                changed == 1 && eligible,
                 "Motion journal changed during expiry"
             );
+            tx.commit()?;
             let removed = match finish(db, store, path, None)? {
                 Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
                 Outcome::Published(_) => anyhow::bail!("Unexpected publication during retention"),
@@ -1435,6 +1469,8 @@ mod tests {
                 UPDATE recordings SET camera='other';
                 UPDATE motion_clips SET camera='other'; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN DELETE FROM motion_origins; END",
+            "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_origins SET kestrel_trigger_ms=NULL; END",
+            "AFTER INSERT ON recordings BEGIN UPDATE motion_origins SET kestrel_trigger_ms=X'00000000'; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_origins SET source='other'; END",
         ] {
             let (temp, cfg, store, db) = setup()?;
@@ -1453,7 +1489,31 @@ mod tests {
             db.execute_batch("DROP TRIGGER temp.change")?;
             assert_eq!(recover(&db, &store)?, 0);
             assert_eq!(counts()?, (1, 1));
+            let marks: Vec<u8> = db.query_one(
+                "SELECT kestrel_trigger_ms FROM motion_origins", [], |r| r.get(0),
+            )?;
+            assert_eq!(marks, 500u32.to_le_bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_requires_the_original_mark_bytes() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER erase AFTER INSERT ON motion_origins
+             BEGIN UPDATE motion_origins SET kestrel_trigger_ms=NULL; END;",
+        )?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        assert_eq!(recover(&db, &store)?, 6);
+        assert_eq!(fs::read(store.media.join("motion-clip-0.part"))?, b"motion");
+        let entries: i64 = db.query_one(
+            "SELECT (SELECT COUNT(*) FROM recordings) + (SELECT COUNT(*) FROM motion_clips)
+              + (SELECT COUNT(*) FROM motion_origins)",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(entries, 0);
         Ok(())
     }
 
@@ -1486,6 +1546,67 @@ mod tests {
             },
         )?;
         assert_eq!(counts, (1, 1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_cannot_commit_a_changed_claim() -> Result<()> {
+        for edit in [
+            "UPDATE motion_clips SET end_time=20; UPDATE recordings SET end_time=20;",
+            "UPDATE motion_clips SET state=1;",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER change AFTER UPDATE OF state ON motion_clips
+                 WHEN NEW.state=2 BEGIN {edit} END;"
+            ))?;
+            assert!(expire(&db, &store, 10.).is_err());
+            assert_eq!(recover(&db, &store)?, 0);
+            assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+            let row: (i64, f64) = db.query_one(
+                "SELECT state,end_time FROM motion_clips JOIN recordings USING(path,end_time)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row, (1, 1.));
+            db.execute_batch("DROP TRIGGER temp.change")?;
+            assert_eq!(expire(&db, &store, 10.)?, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recreated_journal_rows_roll_back_to_a_replayable_expiry() -> Result<()> {
+        for restore in [
+            "INSERT INTO motion_clips VALUES(OLD.path,OLD.camera,OLD.start_time,OLD.end_time,
+                OLD.bytes,OLD.inode,OLD.modified,1);",
+            "INSERT INTO motion_origins(path,source) VALUES(OLD.path,'replacement');",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER restore AFTER DELETE ON motion_clips BEGIN {restore} END;"
+            ))?;
+            assert!(expire(&db, &store, 10.).is_err());
+            assert!(!store.media.join("motion-clip-0.mp4").exists());
+            let row: (i64, String) = db.query_one(
+                "SELECT state,source FROM motion_clips JOIN recordings USING(path)
+                    JOIN motion_origins USING(path)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row, (2, stream_identity(&cfg.camera[0])));
+            db.execute_batch("DROP TRIGGER temp.restore")?;
+            assert_eq!(recover(&db, &store)?, 0);
+            let entries: i64 = db.query_one(
+                "SELECT (SELECT COUNT(*) FROM recordings) + (SELECT COUNT(*) FROM motion_clips)
+                  + (SELECT COUNT(*) FROM motion_origins)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(entries, 0);
+        }
         Ok(())
     }
 
