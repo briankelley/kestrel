@@ -273,7 +273,13 @@ mod tests {
     #[test]
     fn saved_expiry_does_not_follow_a_restored_archive_on_the_same_disk() -> Result<()> {
         let (root, file, draft) = fixture()?;
-        plan(&file, &draft)?.save(true)?;
+        // Start with an already configured store. This exercises identity
+        // checks even on a small test volume below the recording reserve.
+        let source = fs::read_to_string(&file)?;
+        let mut configured = Config::load(&file)?;
+        configured.store = Some(draft.path.clone());
+        let identity = Location::inspect(&configured)?.identity()?;
+        fs::write(&file, format!("store = {:?}\nstore_identity = '{identity}'\nmotion_only = true\nretention_hours = 72\n{source}", draft.path))?;
         let cfg = Config::load(&file)?;
         Location::for_recorder(&cfg)?;
         fs::rename(&draft.path, root.path().join("previous"))?;

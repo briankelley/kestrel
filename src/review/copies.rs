@@ -195,6 +195,10 @@ impl Copies {
                 let Some(parent) = copies.parent.upgrade() else {
                     return;
                 };
+                if ok.is_err() {
+                    copies.message.set_text("Folder check timed out. Try opening the folder again.");
+                    return;
+                }
                 if !matches!(ok, Ok(Ok(true))) {
                     copies
                         .message
