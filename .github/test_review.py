@@ -1,9 +1,10 @@
-"""Offline regression checks for the trusted policy and merge tool."""
+"""Offline regression checks for the trusted policy and read-only review tool."""
 import json
 from pathlib import Path
 import runpy
 import subprocess
 import unittest
+from unittest.mock import patch
 
 gate = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/review.py"))
 policy = runpy.run_path(str(Path(__file__).with_name("policy.py")))
@@ -161,26 +162,57 @@ class Review(unittest.TestCase):
             for file in ({"filename": name}, {"filename": "src/zoom.rs", "previous_filename": name}):
                 self.assertRaises(ValueError, gate["check_comparison"], self.request, dict(self.diff, files=[file]))
 
+    def test_owner_requires_the_same_policy_result(self):
+        request = dict(self.owner_pr, draft=False, mergeable=True)
+        replies = iter([request, self.diff, []])
+        calls = []
+
+        def api(path, *args):
+            calls.append((path, args))
+            return next(replies)
+
+        with patch.dict(gate["main"].__globals__, api=api), patch("sys.argv", ["review.py", "org/test", "18"]):
+            with self.assertRaisesRegex(ValueError, "change policy"):
+                gate["main"]()
+        self.assertEqual(calls[-1], (f"repos/org/test/commits/{self.head}/statuses?per_page=100", ()))
+
+    def test_no_merge_command(self):
+        result = subprocess.run(
+            ["/usr/bin/python3", "-I", gate["__file__"], "org/test", "18", "--merge", self.head],
+            capture_output=True, text=True, timeout=5, env={"GH_PROMPT_DISABLED": "1", "HOME": "/nonexistent"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments", result.stderr)
+
     def test_checks(self):
-        jobs = [dict(name=n, head_sha="new", app={"id": gate["ACTIONS"]}, check_suite={"id": 1},
-                     status="completed", conclusion="success") for n in gate["REQUIRED"]]
-        bot = dict(jobs[0], name="CodeRabbit", app={"id": gate["RABBIT"]})
-        self.assertEqual(gate["check_runs"]([*jobs, bot], "new"), 1)
-        for bad in [[], [bot, bot], [dict(bot, head_sha="old")], [dict(bot, app={"id": 0})],
-                    [dict(bot, conclusion="skipped")], [dict(bot, status="in_progress")]]:
-            self.assertRaises(ValueError, gate["check_runs"], jobs + bad, "new")
+        suites = {"ci.yml": 1, "quality.yml": 2}
+        jobs = [dict(name=n, head_sha="new", app={"id": gate["ACTIONS"]}, check_suite={"id": suites[path]},
+                     status="completed", conclusion="success") for n, path in gate["WORKFLOWS"].items()]
+        codeql = dict(jobs[0], name="CodeQL", app={"id": gate["CODEQL"]})
+        bot = dict(jobs[0], name="CodeRabbit", app={"id": gate["RABBIT"]},
+                   output={"summary": "Result: Success - Review completed\n"})
+        checks = [*jobs, bot, codeql]
+        self.assertEqual(gate["check_runs"](checks, "new"), suites)
+        for item in checks:
+            self.assertRaises(ValueError, gate["check_runs"], [r for r in checks if r != item], "new")
+        for bad in [[bot, bot], [dict(bot, head_sha="old")], [dict(bot, app={"id": 0})],
+                    [dict(bot, conclusion="skipped")], [dict(bot, status="in_progress")],
+                    [dict(bot, output={"summary": "Review skipped"})]]:
+            self.assertRaises(ValueError, gate["check_runs"], jobs + [codeql] + bad, "new")
+        self.assertRaises(ValueError, gate["check_runs"], [dict(jobs[0], check_suite={"id": 4}),
+                                                          *checks[1:]], "new")
 
     def test_fork_run_requires_exact_pr_base_and_source(self):
         request = dict(pr, number=7, head=dict(pr["head"], ref="topic"), base=dict(pr["base"], sha="base"))
         run = dict(check_suite_id=4, conclusion="success", event="pull_request", path=".github/workflows/ci.yml",
                    head_sha="new", head_repository={"id": 2}, head_branch="topic", pull_requests=[],
                    display_title="Kestrel PR 7 on base")
-        gate["check_workflow"](request, [run], 4)
+        gate["check_workflow"](request, [run], 4, "ci.yml")
+        self.assertRaises(ValueError, gate["check_workflow"], request, [run], 4, "quality.yml")
         for change in (dict(display_title="Kestrel PR 7 on old"), dict(head_sha="old"),
                        dict(head_repository={"id": 1}), dict(head_branch="different"),
                        dict(event="push"), dict(path=".github/workflows/other.yml"),
                        dict(pull_requests=[dict(number=8)])):
-            self.assertRaises(ValueError, gate["check_workflow"], request, [dict(run, **change)], 4)
+            self.assertRaises(ValueError, gate["check_workflow"], request, [dict(run, **change)], 4, "ci.yml")
 
     def test_approvals(self):
         ok = dict(state="APPROVED", user={"id": 1, "login": "owner"}, commit_id="new")

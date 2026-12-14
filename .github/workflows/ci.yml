@@ -70,20 +70,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -I .github/check_tree.py
       - run: python3 -I .github/test_review.py
-
-  rustsec:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Install the RustSec client before checkout
-        run: cargo install cargo-audit --locked --version 0.23.0 --debug
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check locked dependencies
-        run: |
-          cp Cargo.lock "$RUNNER_TEMP/Cargo.lock"
-          cd "$RUNNER_TEMP"
-          cargo audit --file Cargo.lock

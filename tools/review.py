@@ -6,11 +6,12 @@ import re
 import subprocess
 from pathlib import Path
 
-REQUIRED = {"test", "repository", "rustsec"}
+WORKFLOWS = {"test": "ci.yml", "repository": "ci.yml", "quality": "quality.yml"}
 ACTIONS = 15368
 RABBIT = 347564
 POLICY = "Kestrel change policy"
-PROVIDERS = {**dict.fromkeys(REQUIRED, ACTIONS), "CodeRabbit": RABBIT}
+PROVIDERS = {**dict.fromkeys(WORKFLOWS, ACTIONS), "CodeRabbit": RABBIT}
+CODEQL = 57789
 
 
 def require(ok, message):
@@ -51,7 +52,7 @@ def ordinary_paths(files):
 
 
 def check_comparison(pr, diff):
-    # This extra PR-specific restriction belongs only to the local merge tool.
+    # This extra PR-specific restriction belongs only to the local review tool.
     files = comparison_files(pr, diff)
     if outside(pr):
         require(ordinary_paths(files),
@@ -88,27 +89,30 @@ def check_policy(pr, statuses):
 
 
 def check_runs(runs, sha):
-    actions = set()
-    for name, app in sorted(PROVIDERS.items()):
-        found = [r for r in runs if r["name"] == name]
+    suites = {}
+    for name, app in {**PROVIDERS, "CodeQL": CODEQL}.items():
+        found = [r for r in runs if r["name"].casefold() == name.casefold()]
         require(len(found) == 1, f"Missing or ambiguous check {name}")
         run = found[0]
-        require(run["head_sha"] == sha and run["app"]["id"] == app
+        require(run["name"] == name and run["head_sha"] == sha and run["app"]["id"] == app
                 and run["status"] == "completed" and run["conclusion"] == "success",
                 f"Unverified, pending, skipped or unsuccessful check {name}")
+        if app == RABBIT:
+            require((run["output"]["summary"] or "").startswith("Result: Success - Review completed\n"),
+                    "CodeRabbit did not confirm a completed review")
         if app == ACTIONS:
-            actions.add(run["check_suite"]["id"])
-    require(len(actions) == 1, "Expected all jobs from the same workflow run")
-    return actions.pop()
+            workflow, suite = WORKFLOWS[name], run["check_suite"]["id"]
+            require(suites.setdefault(workflow, suite) == suite, "Jobs came from different workflow runs")
+    return suites
 
 
-def check_workflow(pr, runs, suite):
+def check_workflow(pr, runs, suite, workflow):
     matching = [r for r in runs if r["check_suite_id"] == suite]
     require(len(matching) == 1, "Cannot identify one CI run for these checks")
     run = matching[0]
     head, base, number = pr["head"], pr["base"]["sha"], pr["number"]
     require(run["conclusion"] == "success" and run["event"] == "pull_request"
-            and run["path"] == ".github/workflows/ci.yml" and run["head_sha"] == head["sha"]
+            and run["path"] == f".github/workflows/{workflow}" and run["head_sha"] == head["sha"]
             and run["head_repository"]["id"] == head["repo"]["id"] and run["head_branch"] == head["ref"],
             "CI must cover this branch and the latest commit")
     # GitHub can omit the pull_requests association for forks. The workflow
@@ -174,7 +178,6 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("repo", help="OWNER/REPO")
     args.add_argument("number", type=int)
-    args.add_argument("--merge", metavar="EXPECTED_SHA", help="Squash this exact revision after all checks pass")
     opt = args.parse_args()
     require(re.fullmatch(r"[\w.-]+/[\w.-]+", opt.repo) and opt.number > 0, "Invalid repository or PR")
     owner, name = opt.repo.split("/")
@@ -185,39 +188,31 @@ def main():
     print(f"Checking #{opt.number} at {sha}")
     require(pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "main"
             and pr["mergeable"] is True, "Need an open, mergeable PR to main")
-    require(not opt.merge or opt.merge == sha, "Head changed since review")
     check_comparison(pr, api(f"{root}/compare/{base}...{sha}"))
     if outside(pr):
         try:
             check_protection(api(root + "/rules/branches/main"))
         except subprocess.SubprocessError:
-            raise ValueError("Cannot verify GitHub protection. Outside merges are disabled") from None
-        check_policy(pr, api(f"{root}/commits/{sha}/statuses?per_page=100"))
+            raise ValueError("Cannot verify GitHub protection for this outside contribution") from None
+    check_policy(pr, api(f"{root}/commits/{sha}/statuses?per_page=100"))
     result = api(f"{root}/commits/{sha}/check-runs?per_page=100")
     require(result["total_count"] == len(result["check_runs"]), "Incomplete check list")
-    suite = check_runs(result["check_runs"], sha)
-    runs = api(f"{root}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={sha}&per_page=100")
-    check_workflow(pr, runs["workflow_runs"], suite)
+    for workflow, suite in check_runs(result["check_runs"], sha).items():
+        runs = api(f"{root}/actions/workflows/{workflow}/runs?event=pull_request&head_sha={sha}&per_page=100")
+        check_workflow(pr, runs["workflow_runs"], suite, workflow)
     require(pr["mergeable_state"] == "clean", "GitHub reports pending checks or a merge restriction")
     reviews = api(path + "/reviews?per_page=100")
     require(len(reviews) < 100, "Review history needs a separate check")
     check_reviews(pr, reviews)
     check_threads(owner, name, opt.number)
     require(api(root + "/commits/main")["sha"] == base, "Base moved. Recheck after updating")
-    print("Review checks passed")
-    if opt.merge:
-        current = api(path)
-        require(revisions(current) == (base, sha) and current["base"]["ref"] == "main"
-                and current["state"] == "open" and not current["draft"]
-                and current["mergeable_state"] == "clean" and current["mergeable"] is True,
-                "PR changed during review")
-        latest = api(path + "/reviews?per_page=100")
-        require(len(latest) < 100, "Review history needs a separate check")
-        check_reviews(current, latest)
-        check_threads(owner, name, opt.number)
-        result = api(path + "/merge", "-X", "PUT", "-f", "sha=" + sha, "-f", "merge_method=squash")
-        require(result["merged"], "Merge did not complete")
-        print("Merged", result["sha"])
+    current = api(path)
+    require(revisions(current) == (base, sha) and current["base"]["ref"] == "main"
+            and current["state"] == "open" and not current["draft"]
+            and current["mergeable_state"] == "clean" and current["mergeable"] is True,
+            "PR changed during review")
+    check_policy(current, api(f"{root}/commits/{sha}/statuses?per_page=100"))
+    print("Metadata checks passed. Verify the exact revision independently before a human decision.")
 
 
 if __name__ == "__main__":
