@@ -98,21 +98,24 @@ fn sample_files(
     archive: &Archive,
     cfg: &Config,
 ) -> anyhow::Result<Vec<Option<video::PlaybackFile>>> {
-    // Inspect the verified files once at startup, before the GTK event loop.
+    let mut failed = false;
     let clips: Vec<_> = cfg
         .camera
         .iter()
-        .map(|cam| {
-            archive
-                .sample_file(cam)
-                .map(video::PlaybackFile::inspect)
-                .ok()
+        .map(|cam| match archive.sample_file_if_indexed(cam) {
+            Ok(file) => file.map(video::PlaybackFile::inspect),
+            Err(_) => {
+                failed = true;
+                None
+            }
         })
         .collect();
-    anyhow::ensure!(
-        clips.iter().any(Option::is_some),
-        "No verified sample recordings could be opened. Check the archive and camera IDs."
-    );
+    if clips.iter().all(Option::is_none) {
+        if failed {
+            anyhow::bail!("Could not read or verify indexed sample recordings. Check media storage and file access.");
+        }
+        anyhow::bail!("No sample recordings matched. Check the archive and camera IDs.");
+    }
     Ok(clips)
 }
 
@@ -235,6 +238,7 @@ fn main() -> anyhow::Result<()> {
     top.add(&tabs);
     let bottom = row(13);
     let full = button("expand", "Full screen", "Full screen  (F11)");
+    full.set_can_focus(true);
     let screen = Rc::new(Screen {
         window: window.clone(),
         top: top.clone(),
@@ -314,6 +318,8 @@ fn main() -> anyhow::Result<()> {
     let copies = review::Copies::new(&window, path.clone());
     let review = review::Review::new(cfg.clone(), archive, false, copies.clone());
     let library = review::Review::new(cfg.clone(), None, true, copies.clone());
+    review.bind_fullscreen(&full);
+    library.bind_fullscreen(&full);
     {
         let events = review.clone();
         let recordings = library.clone();
@@ -510,6 +516,7 @@ fn main() -> anyhow::Result<()> {
             }
             match k {
                 key::Escape => wa.finish_arrange(false),
+                key::Return | key::KP_Enter if full.has_focus() => full.emit_clicked(),
                 key::Return | key::KP_Enter => wa.finish_arrange(true),
                 key::z | key::Z if ctrl => wa.undo_arrange(),
                 key::F11 => toggle(),
@@ -851,7 +858,15 @@ mod tests {
               INSERT INTO recordings VALUES ('gate','missing.mp4',1,12);",
         )?;
         let archive = Archive::imported_reader(&cfg)?;
-        assert!(sample_files(&archive, &cfg).is_err());
+        let missing = sample_files(&archive, &cfg).err().unwrap().to_string();
+        assert!(missing.contains("indexed") && !missing.contains("missing.mp4"));
+        db.execute("UPDATE recordings SET camera='unknown'", [])?;
+        let unmatched = sample_files(&archive, &cfg).err().unwrap().to_string();
+        assert!(unmatched.contains("camera IDs") && unmatched != missing);
+        db.execute_batch(
+            "UPDATE recordings SET camera='gate';
+            INSERT INTO recordings VALUES ('garage','absent.mp4',1,12);",
+        )?;
         fs::create_dir(dir.path().join("missing.mp4"))?;
         assert!(sample_files(&archive, &cfg).is_err());
         fs::remove_dir(dir.path().join("missing.mp4"))?;

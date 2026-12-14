@@ -124,13 +124,14 @@ fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> 
                 return Some(position);
             }
         } else if event.exact_start == selected.exact_start {
-            // A repeated imported ID can identify multiple detections. Use
-            // the end only to break otherwise identical ties. A unique row
-            // may grow, but never guess between multiple changed candidates.
+            // A reused import ID with no row identity may be the surviving
+            // peer of a deleted detection. Require both exact endpoints.
             if event.exact_end == selected.exact_end {
                 return Some(position);
             }
-            ambiguous |= found.replace(position).is_some();
+            if selected.id.is_none() || selected.row.is_some() {
+                ambiguous |= found.replace(position).is_some();
+            }
         }
     }
     found.filter(|_| !ambiguous)
@@ -860,6 +861,22 @@ impl Review {
         if filters.native == Some(true) && !self.source.set_active_id(Some("native")) {
             self.source.append(Some("native"), "Kestrel");
             self.source.set_active_id(Some("native"));
+        }
+        // Changing cameras can clear both filters. Reflect the request
+        // even if the scan later times out and only Retry remains.
+        for (combo, value, day) in [
+            (&self.days, &filters.day, true),
+            (&self.kind, &filters.kind, false),
+        ] {
+            if let Some(id) = value {
+                if !combo.set_active_id(Some(id)) {
+                    let display = if day { date_label(id) } else { title(id) };
+                    combo.append(Some(id), &display);
+                    combo.set_active_id(Some(id));
+                }
+            } else {
+                combo.set_active(Some(0));
+            }
         }
         self.hours.set_active(Some(filters.hour.unwrap_or(0)));
         self.updating.set(false);
@@ -2104,10 +2121,7 @@ mod tests {
         repeated[1].exact_start = 100.5;
         repeated[2].label = "car".into();
         repeated[3].exact_end += 1.;
-        assert_eq!(
-            refreshed_position(&repeated, &[0, 1, 2, 3], &second),
-            Some(3)
-        );
+        assert_eq!(refreshed_position(&repeated, &[0, 1, 2, 3], &second), None);
         repeated.push(second.clone());
         assert_eq!(
             refreshed_position(&repeated, &[0, 1, 2, 3, 4], &second),
@@ -2334,6 +2348,19 @@ mod tests {
         assert!(review.player.borrow().clips.is_empty());
         assert!(review.list.selected_row().is_none());
         assert!(review.name.text().contains("expired"));
+        // Inspect immediately, before any worker result can reach GTK.
+        let mut filters = review.filters();
+        filters.day = Some("2025-10-01".into());
+        filters.kind = Some("person".into());
+        review.scan(filters, false);
+        assert_eq!(review.days.active_id().as_deref(), Some("2025-10-01"));
+        assert_eq!(review.kind.active_id().as_deref(), Some("person"));
+        wait(&|| review.scanning.borrow().is_none())?;
+        let mut filters = review.filters();
+        filters.day = None;
+        filters.kind = None;
+        review.scan(filters, false);
+        assert!(review.days.active_id().is_none() && review.kind.active_id().is_none());
         review.leave();
         assert!(review.event_bar.current().is_none());
         Ok(())
