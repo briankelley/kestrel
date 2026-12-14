@@ -1624,7 +1624,8 @@ impl Archive {
         let journal = self.clip_journal(cam)?.context("Sample missing")?;
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera COLLATE BINARY=?1 AND r.end_time-r.start_time>8
+             WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'
+               AND r.end_time-r.start_time>8
                AND typeof(r.path)='text' AND length(CAST(r.path AS BLOB)) BETWEEN 1 AND 4095
                AND {} {}
              ORDER BY r.start_time DESC,r.end_time DESC,r.path COLLATE BINARY LIMIT 64",
@@ -1777,7 +1778,7 @@ mod tests {
         cfg.recordings = Some(temp.path().to_owned());
         let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
         db.execute_batch(
-            "CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path,start_time,end_time);
+            "CREATE TABLE recordings(camera NUMERIC COLLATE NOCASE,path,start_time,end_time);
              INSERT INTO recordings VALUES ('gate','older.mp4',100,110),
               ('gate','latest.mp4',200,210);",
         )?;
@@ -1788,7 +1789,15 @@ mod tests {
         let reader = Archive::imported_reader(&cfg)?;
         let sample = || reader.sample_file(&cfg.camera[0]);
         let pinned = sample()?;
-        db.execute_batch("INSERT INTO recordings VALUES ('GATE','unrelated.mp4',300,310);")?;
+        db.execute_batch(
+            "INSERT INTO recordings VALUES ('GATE','unrelated.mp4',300,310),
+                ('1','unrelated.mp4',300,310);",
+        )?;
+        // A numeric column can coerce the distinct ID '01' into the number
+        // 1 even under BINARY collation. Never grant a sample on that match.
+        let mut numeric = cfg.camera[0].clone();
+        numeric.id = "01".into();
+        assert!(reader.sample_file(&numeric).is_err());
         assert_eq!(io::read_to_string(sample()?)?, "older");
         fs::remove_file(older)?;
         assert_eq!(io::read_to_string(pinned)?, "older");
