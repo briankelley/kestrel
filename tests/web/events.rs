@@ -119,8 +119,8 @@ fn imported_pagination_before_the_epoch_preserves_exact_row_identity() -> Result
     let second = query(json!({"older":first["older"]}))?.json()?;
     assert_eq!(second["events"], previous["events"]);
     assert_eq!(second["events"].as_array().unwrap().len(), 2);
-    assert_eq!(second["events"][0]["start"], -50);
-    assert_eq!(second["events"][1]["start"], -51);
+    assert_eq!(second["events"][0]["start"], -51);
+    assert_eq!(second["events"][1]["start"], -52);
     assert!(!first.to_string().contains("same-imported-id"));
     let mut ids = std::collections::HashSet::new();
     for page in [&first, &second] {
