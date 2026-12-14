@@ -238,8 +238,15 @@ pub fn load_resolved(config: &Path) -> Result<Config> {
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
         .open(config)
         .context("Cannot open the camera configuration")?;
-    ensure!(file.metadata()?.is_file(), "Choose a configuration file");
-    Config::read_config(file)
+    let version = file.metadata()?;
+    ensure!(version.is_file(), "Choose a configuration file");
+    let cfg = Config::read_config(&file)?;
+    ensure!(
+        crate::seal::unchanged(&version, &file.metadata()?)
+            && crate::seal::unchanged(&version, &config.symlink_metadata()?),
+        "Camera configuration changed during loading"
+    );
+    Ok(cfg)
 }
 
 fn private(info: &fs::Metadata) -> bool {

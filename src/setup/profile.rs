@@ -60,13 +60,7 @@ fn contents(file: File) -> Result<String> {
 // pipe, follow a new link after resolution, or read an unbounded device.
 pub(super) fn load_live(path: &Path) -> Result<(PathBuf, Config)> {
     let path = Config::resolve(path)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&path)
-        .context("Cannot open the camera file.")?;
-    ensure!(file.metadata()?.is_file(), "Use a regular camera file.");
-    let cfg = Config::parse(&contents(file)?)?;
+    let cfg = kestrel_wall::accounts::load_resolved(&path)?;
     cfg.check_transport()?;
     Ok((path, cfg))
 }
@@ -170,6 +164,12 @@ impl Folder {
         use std::os::unix::fs::PermissionsExt;
         temp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        // This lock follows the inode through exchange, even if a recorder
+        // opens it during the rollback window. Release explicitly even
+        // when a first-run editor keeps the published descriptor pinned.
+        let staged = temp.as_file().try_clone()?;
+        let _publishing = crate::desktop_io::DirectoryLock::try_acquire(&staged)
+            .context("Cannot lock the proposed camera profile.")?;
         temp.write_all(data.as_bytes())?;
         temp.as_file().sync_all()?;
         // A profile can remain open after an error or successful save.
@@ -226,7 +226,8 @@ impl Folder {
             let _ = self.dir.sync_all();
             bail!(disputed);
         }
-        if !matches!(Self::read_at(temp.path()), Ok(ref saved) if saved == original) {
+        let displaced = Self::read_at(temp.path());
+        if !matches!(&displaced, Ok(saved) if saved == original) {
             // Only restore while our own draft is still installed. If
             // another writer wins the rollback race, keep their file too.
             if self.check(path, &draft).is_err()
@@ -238,6 +239,7 @@ impl Folder {
             }
             std::fs::remove_file(temp.path()).context(disputed)?;
             self.dir.sync_all().context(disputed)?;
+            displaced.context("Could not verify the previous profile. It was restored.")?;
             bail!("The camera file changed during save. The other version was restored. Reopen setup.");
         }
         std::fs::remove_file(temp.path()).context(disputed)?;
