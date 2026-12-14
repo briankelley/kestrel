@@ -83,21 +83,28 @@ pub fn configure(source: &gst::Element, config: &Config, cam: &Camera) {
 }
 
 pub fn play(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
-    play_if(pipeline, || true).unwrap_or(Err(gst::StateChangeError))
+    start(pipeline, gst::State::Playing, Startup::Native, || true)
+        .unwrap_or(Err(gst::StateChangeError))
 }
 
-/// Check demand after waiting for startup and immediately before opening
-/// the source. None means the caller declined this transition.
+/// Browser workers check demand immediately before opening the source.
+/// None means the caller declined this transition.
 pub fn play_if(
     pipeline: &gst::Pipeline,
     ready: impl FnOnce() -> bool,
 ) -> Option<Result<gst::StateChangeSuccess, gst::StateChangeError>> {
-    start(pipeline, gst::State::Playing, ready)
+    start(pipeline, gst::State::Playing, Startup::Browser, ready)
 }
 
 /// Prepare a recording for seeking without playing its lead-in.
 pub fn preroll(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
-    start(pipeline, gst::State::Paused, || true).unwrap_or(Err(gst::StateChangeError))
+    start(pipeline, gst::State::Paused, Startup::Native, || true)
+        .unwrap_or(Err(gst::StateChangeError))
+}
+
+enum Startup {
+    Native,
+    Browser,
 }
 
 /// Give each decoder the process's existing CUDA context. On a multi-camera
@@ -106,6 +113,7 @@ pub fn preroll(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst:
 fn start(
     pipeline: &gst::Pipeline,
     state: gst::State,
+    startup: Startup,
     ready: impl FnOnce() -> bool,
 ) -> Option<Result<gst::StateChangeSuccess, gst::StateChangeError>> {
     use std::sync::Mutex;
@@ -121,17 +129,19 @@ fn start(
         .iter()
         .filter_map(|p| p.upgrade())
         .find_map(|p| p.context(CUDA));
+    // Native playback serializes first-context creation. A browser worker
+    // can block inside set_state even after its HTTP request has ended.
+    // Release the registry before any such transition, accepting concurrent
+    // context creation until the first successful worker registers one.
+    let retained = (context.is_none() && matches!(startup, Startup::Native)).then_some(active);
     if let Some(context) = context {
         pipeline.set_context(&context);
-        active.push(pipeline.downgrade());
-        drop(active);
-        return transition();
     }
-    // Serialize only the first transition, when the decoder creates the
-    // context. Never share the GL display, sinks, or camera-specific state.
     let result = transition()?;
     if result.is_ok() && pipeline.context(CUDA).is_some() {
-        active.push(pipeline.downgrade());
+        if let Some(mut active) = retained.or_else(|| ACTIVE.lock().ok()) {
+            active.push(pipeline.downgrade());
+        }
     }
     Some(result)
 }
@@ -165,6 +175,48 @@ fn independent(buffer: &gst::Buffer) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_browser_transition_cannot_block_another_camera() -> anyhow::Result<()> {
+        use std::{
+            sync::{mpsc, Mutex},
+            thread,
+            time::Duration,
+        };
+        gst::init()?;
+        let fake = || {
+            gst::parse_launch("fakesrc num-buffers=1 ! fakesink")
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap()
+        };
+        let first = fake();
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(Some(resume));
+        first.bus().unwrap().set_sync_handler(move |_, _| {
+            if let Some(gate) = resume.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(10));
+            }
+            gst::BusSyncReply::Pass
+        });
+        let start = |pipeline: gst::Pipeline| {
+            let playing = play_if(&pipeline, || true).unwrap();
+            pipeline.set_state(gst::State::Null)?;
+            playing
+        };
+        let stalled = thread::spawn(move || start(first));
+        wait.recv_timeout(Duration::from_secs(5))?;
+        let (finished, done) = mpsc::channel();
+        let other = thread::spawn(move || finished.send(start(fake())));
+        let result = done.recv_timeout(Duration::from_secs(2));
+        release.send(())?;
+        stalled.join().unwrap()?;
+        other.join().unwrap().unwrap();
+        result??;
+        Ok(())
+    }
 
     #[test]
     fn only_known_affected_software_plugin_releases_get_the_packet_notice() {
