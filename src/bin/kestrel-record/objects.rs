@@ -3,7 +3,7 @@
 //! the original sealed clip and the same camera's current classifier policy.
 use super::{events::Publication, seal, Config, Store};
 use anyhow::{ensure, Context, Result};
-use kestrel_wall::model::{stream_identity, Classifier};
+use kestrel_wall::model::{stream_identity, Camera, Classifier};
 use nix::sys::memfd::{memfd_create, MFdFlags};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
@@ -677,31 +677,61 @@ impl Objects {
         s
     }
 
+    #[cfg(test)]
+    pub(super) fn threshold(&self, camera: &str) -> Option<u8> {
+        self.enabled.get(camera).map(|policy| policy.threshold)
+    }
+
     pub fn available(&self) -> bool {
         Service::local().is_ok_and(|s| s.installed())
     }
 
-    pub fn reload(&mut self, db: &Connection, cfg: &Config) {
-        // Revoke policy tokens, not the worker. Disconnecting while a
-        // frame is in flight would let a quick re-enable start a second
-        // GPU session. The worker releases its model on idle timeout.
-        let mut previous = std::mem::take(&mut self.enabled);
-        if !Classifier::supports_samples(db) {
+    pub(super) fn committed(&mut self, cam: &Camera, threshold: Option<u8>) {
+        // Revoke only a changed policy token, never the worker. Queued jobs
+        // on other cameras or an unchanged setting remain valid.
+        let Some(threshold) = threshold else {
+            self.enabled.remove(&cam.id);
+            return;
+        };
+        let source = stream_identity(cam);
+        if self
+            .enabled
+            .get(&cam.id)
+            .is_some_and(|p| p.threshold == threshold && p.source == source)
+        {
             return;
         }
+        self.enabled
+            .insert(cam.id.clone(), Arc::new(Policy { source, threshold }));
+    }
+
+    fn reload(&mut self, db: &Connection, cfg: &Config) {
+        if !Classifier::supports_samples(db) {
+            if !self.enabled.is_empty() {
+                eprintln!("Object labels paused. Motion sample support could not be verified.");
+            }
+            self.enabled.clear();
+            return;
+        }
+        self.enabled.retain(|id, policy| {
+            cfg.is_motion(id)
+                && cfg
+                    .camera
+                    .iter()
+                    .any(|cam| cam.id == *id && stream_identity(cam) == policy.source)
+        });
         for cam in cfg.camera.iter().filter(|cam| cfg.is_motion(&cam.id)) {
-            let source = stream_identity(cam);
-            if let Ok(threshold) = db.query_row(
-                "SELECT threshold FROM main.kestrel_classifiers
+            match db
+                .query_row(
+                    "SELECT threshold FROM main.kestrel_classifiers
                  WHERE camera=?1 AND source=?2 AND threshold BETWEEN 10 AND 99",
-                (&cam.id, &source),
-                |r| r.get::<_, u8>(0),
-            ) {
-                let policy = previous
-                    .remove(&cam.id)
-                    .filter(|p| p.threshold == threshold && p.source == source)
-                    .unwrap_or_else(|| Arc::new(Policy { source, threshold }));
-                self.enabled.insert(cam.id.clone(), policy);
+                    (&cam.id, stream_identity(cam)),
+                    |r| r.get::<_, u8>(0),
+                )
+                .optional()
+            {
+                Ok(threshold) => self.committed(cam, threshold),
+                Err(_) => eprintln!("Cannot load an object label setting. Recording continues."),
             }
         }
     }
@@ -848,6 +878,11 @@ mod tests {
         };
         let first = queued("a")?;
         let second = queued("b")?;
+        // A failed policy query is not an instruction to turn off a stream.
+        db.execute_batch("ALTER TABLE kestrel_classifiers RENAME TO temporarily_unavailable;")?;
+        objects.reload(&db, &cfg);
+        assert!(first.active() && second.active());
+        db.execute_batch("ALTER TABLE temporarily_unavailable RENAME TO kestrel_classifiers;")?;
         db.execute("DELETE FROM kestrel_classifiers WHERE camera='a'", [])?;
         objects.reload(&db, &cfg);
         assert!(!first.active() && second.active());

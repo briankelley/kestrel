@@ -470,6 +470,31 @@ fn edit(
     Ok(Answer::Saved)
 }
 
+fn apply_edit(
+    db: &Connection,
+    cfg: &Config,
+    store: &Store,
+    action: Action,
+    available: bool,
+    objects: &mut Objects,
+) -> Result<Answer> {
+    let classifier = match action {
+        Action::Classify { camera, threshold } => {
+            cfg.camera.get(camera).map(|cam| (cam, threshold))
+        }
+        _ => None,
+    };
+    store.verify_catalog(cfg, db)?;
+    let reply = edit(db, cfg, store, action, available)?;
+    // edit verifies the exact stream and threshold in the transaction and
+    // returns Saved only after commit. Install that value before replying,
+    // without a second catalog read that could also affect other cameras.
+    if let (Answer::Saved, Some((cam, threshold))) = (reply, classifier) {
+        objects.committed(cam, threshold);
+    }
+    Ok(reply)
+}
+
 pub(super) struct Control {
     pub objects: Objects,
     desk: Option<Desk>,
@@ -497,23 +522,16 @@ impl Control {
         let mut changed = false;
         if let Some(desk) = &mut self.desk {
             desk.next_edit(|action| {
-                let classifier = matches!(action, Action::Classify { .. });
-                let reply = store
-                    .verify_catalog(cfg, db)
-                    .and_then(|()| {
-                        edit(
-                            db,
-                            cfg,
-                            store,
-                            action,
-                            !classifier || self.objects.available(),
-                        )
-                    })
+                let available = !matches!(
+                    action,
+                    Action::Classify {
+                        threshold: Some(_),
+                        ..
+                    }
+                ) || self.objects.available();
+                let reply = apply_edit(db, cfg, store, action, available, &mut self.objects)
                     .unwrap_or(Answer::Failed);
                 if reply == Answer::Saved {
-                    if classifier {
-                        self.objects.reload(db, cfg);
-                    }
                     changed = true;
                 }
                 reply
@@ -755,6 +773,78 @@ mod tests {
             0
         );
         assert_eq!(std::fs::read(index)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_classifier_takes_effect_before_reply_even_when_rereads_fail() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let (_temp, store, mut db, mut cfg) = fixture()?;
+        cfg.motion_only = true;
+        let mut other = cfg.camera[0].clone();
+        other.id = "b".into();
+        cfg.camera.push(other);
+        db.execute_batch(kestrel_wall::model::MARKED_ORIGINS)?;
+        db.execute(
+            "INSERT INTO kestrel_classifiers(camera,source,threshold) VALUES ('b',?1,49)",
+            [stream_identity(&cfg.camera[1])],
+        )?;
+        let mut objects = Objects::new(&db, &cfg);
+        let set = |db: &Connection, objects: &mut Objects, threshold| {
+            apply_edit(
+                db,
+                &cfg,
+                &store,
+                Action::Classify {
+                    camera: 0,
+                    threshold,
+                },
+                true,
+                objects,
+            )
+        };
+        let committed = Arc::new(AtomicBool::new(false));
+        let flag = committed.clone();
+        db.commit_hook(Some(move || {
+            flag.store(true, Ordering::SeqCst);
+            false
+        }))?;
+        let flag = committed.clone();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if flag.load(Ordering::SeqCst)
+                && matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "kestrel_classifiers",
+                        ..
+                    }
+                )
+            {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))?;
+        assert_eq!(set(&db, &mut objects, Some(55))?, Answer::Saved);
+        assert!(db
+            .prepare("SELECT threshold FROM kestrel_classifiers")
+            .is_err());
+        assert_eq!(objects.threshold("a"), Some(55));
+        assert_eq!(objects.threshold("b"), Some(49));
+
+        committed.store(false, Ordering::SeqCst);
+        db.commit_hook(Some(|| true))?;
+        assert!(set(&db, &mut objects, Some(75)).is_err());
+        assert_eq!(objects.threshold("a"), Some(55));
+        assert_eq!(objects.threshold("b"), Some(49));
+        db.commit_hook(Some(|| false))?;
+        assert_eq!(set(&db, &mut objects, None)?, Answer::Saved);
+        assert_eq!(objects.threshold("a"), None);
+        assert_eq!(objects.threshold("b"), Some(49));
         Ok(())
     }
 

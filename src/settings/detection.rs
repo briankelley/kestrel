@@ -24,7 +24,6 @@ struct Warning {
     // A rejection or failed connection settles only that attempt. A
     // previous write with a lost reply still needs a confirmed retry.
     uncertain: bool,
-    rejected: bool,
 }
 
 impl Session {
@@ -62,14 +61,9 @@ impl Session {
             if previous && (rejected || not_sent) {
                 message.push_str(" An earlier change is still unconfirmed.");
             }
-            self.warnings.borrow_mut().insert(
-                active,
-                Warning {
-                    message,
-                    uncertain,
-                    rejected,
-                },
-            );
+            self.warnings
+                .borrow_mut()
+                .insert(active, Warning { message, uncertain });
         } else {
             self.warnings.borrow_mut().remove(&active);
         }
@@ -81,8 +75,6 @@ impl Session {
         }
         if saved {
             Outcome::Saved
-        } else if not_sent {
-            Outcome::NotSent
         } else if !uncertain
             && panel.is_some_and(|p| p.message.is_mapped() && p.camera.active() == Some(active))
         {
@@ -115,9 +107,18 @@ impl Session {
     }
 }
 
+// Keep text as well as the last numeric value. A spin button can contain
+// an in-progress edit that GTK has not committed to its adjustment yet.
+#[derive(Clone)]
+struct Draft {
+    enabled: bool,
+    threshold: f64,
+    text: String,
+}
+
 pub(super) struct Panel {
     camera: ComboBoxText,
-    dirty: Cell<bool>,
+    drafts: RefCell<HashMap<u32, Draft>>,
     enabled: CheckButton,
     threshold: SpinButton,
     save: Button,
@@ -135,7 +136,9 @@ impl Panel {
         let threshold = SpinButton::with_range(10., 99., 1.);
         threshold.set_numeric(true);
         threshold.set_value(45.);
-        limits.add(&label("Minimum confidence", "footstrong"));
+        let name = label("Minimum confidence", "footstrong");
+        name.set_mnemonic_widget(Some(&threshold));
+        limits.add(&name);
         spacer(&limits);
         limits.add(&threshold);
         limits.add(&label("%", "dim"));
@@ -151,7 +154,7 @@ impl Panel {
         body.add(&line("Up to three frames per triggered clip. Scores show what was visible. A parked car can appear in a motion event.", "dim"));
         Self {
             camera,
-            dirty: Cell::new(false),
+            drafts: RefCell::default(),
             enabled,
             threshold,
             save,
@@ -175,17 +178,31 @@ impl Panel {
                     .warnings
                     .borrow()
                     .get(&active)
-                    .is_some_and(|w| {
-                        w.rejected && !w.uncertain && self.message.text().starts_with(&w.message)
-                    })
+                    .is_some_and(|w| !w.uncertain && self.message.text().starts_with(&w.message))
             {
-                desktop_io::saw_rejection(active);
+                desktop_io::saw_detection_failure(active);
             }
         }
     }
 
+    fn remember(&self) {
+        // load disables Apply before any programmatic widget updates.
+        if !self.save.is_sensitive() {
+            return;
+        }
+        if let Some(active) = self.camera.active() {
+            self.drafts.borrow_mut().insert(
+                active,
+                Draft {
+                    enabled: self.enabled.is_active(),
+                    threshold: self.threshold.value(),
+                    text: self.threshold.text().to_string(),
+                },
+            );
+        }
+    }
+
     fn load(self: &Rc<Self>) {
-        self.dirty.set(false);
         self.editable(false);
         let Some(generation) = self.session.begin_read() else {
             self.camera.set_sensitive(false);
@@ -208,6 +225,20 @@ impl Panel {
         if !self.config.is_motion(&self.config.camera[i].id) {
             self.message
                 .set_text("Choose motion recording for this camera first.");
+            return;
+        }
+        let draft = self.drafts.borrow().get(&active).cloned();
+        if let Some(draft) = draft {
+            self.enabled.set_active(draft.enabled);
+            self.threshold.set_value(draft.threshold);
+            self.threshold.set_text(&draft.text);
+            let message = match warning {
+                Some(note) => format!("{note}  Unapplied changes."),
+                None => "Unapplied changes.".to_owned(),
+            };
+            self.message.set_text(&message);
+            self.acknowledge();
+            self.editable(true);
             return;
         }
         self.message
@@ -293,18 +324,14 @@ impl Panel {
         let weak = Rc::downgrade(&ui);
         ui.enabled.connect_toggled(move |b| {
             if let Some(p) = weak.upgrade() {
-                if p.save.is_sensitive() {
-                    p.dirty.set(true);
-                }
+                p.remember();
                 p.threshold.set_sensitive(b.is_active() && b.is_sensitive());
             }
         });
         let weak = Rc::downgrade(&ui);
         ui.threshold.connect_changed(move |_| {
             if let Some(p) = weak.upgrade() {
-                if p.save.is_sensitive() {
-                    p.dirty.set(true);
-                }
+                p.remember();
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -330,6 +357,8 @@ impl Panel {
                     .is_active()
                     .then(|| p.threshold.value_as_int() as u8),
             };
+            // The settled reply must reload this camera from the recorder.
+            p.drafts.borrow_mut().remove(&active);
             let session = p.session.clone();
             session.applying.set(true);
             p.load();
@@ -343,13 +372,7 @@ impl Panel {
                 },
             );
         });
-        page.connect_map(move |_| {
-            // Switching pages does not commit or discard a local edit.
-            // Selecting another camera and settling Apply both call load.
-            if !ui.dirty.get() {
-                ui.load();
-            }
-        });
+        page.connect_map(move |_| ui.load());
     }
 }
 
@@ -371,6 +394,22 @@ fn rejected_apply_is_retained_per_camera_until_a_confirmed_retry() {
     session.complete(0, Ok(Answer::Saved));
     assert_eq!(message(0), None);
     assert_eq!(message(1).as_deref(), Some(Answer::Failed.message()));
+}
+
+#[test]
+fn hidden_connection_failure_must_be_seen_before_exit() {
+    let session = Session::default();
+    let failure = || Err(anyhow::anyhow!("test connection").context(desk::NotSent));
+    assert!(matches!(
+        session.complete(0, failure()),
+        Outcome::WarningUnseen
+    ));
+    session.complete(0, Err(anyhow::anyhow!("lost reply")));
+    assert!(matches!(
+        session.complete(0, failure()),
+        Outcome::WarningUnseen
+    ));
+    assert!(session.warnings.borrow()[&0].uncertain);
 }
 
 #[test]
@@ -466,6 +505,20 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     assert_eq!(ui.camera.active(), Some(0));
     ui.enabled.set_active(true);
     ui.threshold.set_value(55.);
+    ui.camera.set_active(Some(1));
+    spin(&mut || ui.save.is_sensitive());
+    assert!(!ui.enabled.is_active());
+    ui.enabled.set_active(true);
+    ui.threshold.set_text("78");
+    ui.camera.set_active(Some(0));
+    spin(&mut || ui.save.is_sensitive());
+    assert!(ui.enabled.is_active(), "Gate draft was discarded");
+    assert_eq!(ui.threshold.value_as_int(), 55);
+    assert!(ui.threshold.list_mnemonic_labels().iter().any(|widget| {
+        widget
+            .downcast_ref::<Label>()
+            .is_some_and(|name| name.text() == "Minimum confidence")
+    }));
     let body = dialog.child().unwrap();
     body.hide();
     body.show();
@@ -480,6 +533,16 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     spin(&mut || ui.save.is_sensitive());
     assert!(ui.message.text().contains(Answer::Unavailable.message()));
     assert!(!ui.enabled.is_active());
+    ui.camera.set_active(Some(1));
+    spin(&mut || ui.save.is_sensitive());
+    assert!(ui.enabled.is_active());
+    assert_eq!(ui.threshold.text().as_str(), "78");
+    ui.camera.set_active(Some(0));
+    spin(&mut || ui.save.is_sensitive());
+    assert!(
+        !ui.enabled.is_active(),
+        "Settled Gate settings must replace its draft"
+    );
     assert!(
         !desktop_io::unconfirmed(),
         "A visible, definite rejection has been acknowledged"
@@ -524,6 +587,11 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     assert_eq!(ui.threshold.value_as_int(), 55);
     assert!(ui.message.text().contains("did not confirm"));
     assert!(desktop_io::unconfirmed());
+    ui.save.emit_clicked();
+    spin(&mut || !desktop_io::saving() && ui.save.is_sensitive());
+    assert!(ui.message.text().contains("not sent"));
+    assert!(ui.message.text().contains("earlier change"));
+    assert!(desktop_io::unconfirmed());
     let mut desk = desk::Desk::listen(&cfg)?;
     ui.threshold.set_value(65.);
     ui.save.emit_clicked();
@@ -555,10 +623,21 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     assert!(!desktop_io::unconfirmed());
 
     // Archive reads still work with no recorder. The attempted Apply
-    // cannot reach a writer, so the viewer should never warn about it.
+    // cannot reach a writer. A visible error should not delay Quit.
     drop(desk);
     ui.save.emit_clicked();
     spin(&mut || !desktop_io::saving() && ui.save.is_sensitive());
+    assert!(ui.message.text().contains("not sent"));
+    assert!(!desktop_io::unconfirmed());
+    ui.save.emit_clicked();
+    dialog.hide();
+    spin(&mut || !desktop_io::saving());
+    assert!(
+        desktop_io::unconfirmed(),
+        "A hidden connection error was lost"
+    );
+    dialog.show_all();
+    spin(&mut || ui.save.is_sensitive() && ui.message.is_mapped());
     assert!(ui.message.text().contains("not sent"));
     assert!(!desktop_io::unconfirmed());
     dialog.close();
