@@ -152,6 +152,13 @@ pub fn video_codec(file: &File) -> anyhow::Result<Option<&'static str>> {
     Ok(scan.description(media)?)
 }
 
+/// Optional decoder hint for an already verified recording. A failed probe
+/// leaves the profile codec as a fallback for a fresh pipeline. This hint
+/// cannot establish file identity, duration or decoder compatibility.
+pub fn playback_codec(file: &File) -> Option<&'static str> {
+    video_codec(file).unwrap_or_default()
+}
+
 /// Read the movie duration without moving the caller's file position.
 /// Missing or invalid metadata yields `None`. A storage error remains an
 /// error so the recorder can distinguish it from a timestamp fallback.
@@ -345,6 +352,8 @@ mod tests {
         let mut file = File::options().write(true).open(tmp.path())?;
         file.write_all(&atom(b"moov", &track(b"vide", &[b"avc1"])))?;
         assert!(video_codec(&file).is_err());
+        assert_eq!(playback_codec(&file), None);
+        assert!(duration(&file).is_err());
         Ok(())
     }
 

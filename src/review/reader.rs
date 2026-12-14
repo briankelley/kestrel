@@ -168,7 +168,7 @@ fn open_at(
 ) -> Option<(usize, f64, PlaybackFile)> {
     let (i, offset) = preferred;
     let first = clips.get(i)?;
-    if let Ok(file) = archive.open_clip(first).and_then(PlaybackFile::inspect) {
+    if let Ok(file) = archive.open_clip(first).map(PlaybackFile::inspect) {
         return Some((i, offset, file));
     }
     // Translate the actual seek destination, including the first picture
@@ -180,7 +180,7 @@ fn open_at(
         }
         archive
             .open_clip(clip)
-            .and_then(PlaybackFile::inspect)
+            .map(PlaybackFile::inspect)
             .ok()
             .map(|file| (j, t, file))
     })
@@ -193,7 +193,7 @@ fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, Playba
     clips.iter().enumerate().find_map(|(index, clip)| {
         archive
             .open_clip(clip)
-            .and_then(PlaybackFile::inspect)
+            .map(PlaybackFile::inspect)
             .ok()
             .map(|file| (index, 0., file))
     })
@@ -230,7 +230,7 @@ impl Selection {
                     }
                     archive
                         .open_clip(candidate)
-                        .and_then(PlaybackFile::inspect)
+                        .map(PlaybackFile::inspect)
                         .ok()
                         .map(|file| (i, 0., file))
                 })

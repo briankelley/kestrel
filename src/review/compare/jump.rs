@@ -105,7 +105,7 @@ pub(super) fn checked_moment(
     let point = Point::other(camera, at, clip, clips)?;
     ensure!(active(), "Time search canceled");
     let file = db.open_clip_active(&point.clips[point.index], active)?;
-    Ok((point, PlaybackFile::inspect(file)?))
+    Ok((point, PlaybackFile::inspect(file)))
 }
 
 pub(super) struct Search {
