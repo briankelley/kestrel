@@ -27,6 +27,22 @@ impl Reading {
             .filter(|_| self.at.elapsed() <= Duration::from_millis(1200))
     }
 
+    fn poll(
+        last: &mut Option<Self>,
+        trail: &mut Trail,
+        incoming: impl IntoIterator<Item = Self>,
+    ) -> bool {
+        // Every queued comparison can still belong to the 30 s trail.
+        // Only Latest has the shorter freshness requirement.
+        let mut newest = None;
+        for reading in incoming {
+            trail.update_live(reading.at, reading.id, reading.sample);
+            newest = Some(reading);
+        }
+        let changed = Self::update(last, newest);
+        trail.expire(Instant::now()) || changed
+    }
+
     fn update(last: &mut Option<Self>, incoming: Option<Self>) -> bool {
         // A stalled GTK loop can leave an already stale sample in the queue.
         // Apply the same expiry to queued and previously displayed readings.
@@ -240,25 +256,12 @@ impl Preview {
     }
 
     pub fn poll(&self) -> bool {
-        let incoming = self
-            .inbox
-            .borrow()
-            .as_ref()
-            .and_then(|rx| rx.try_iter().last());
-        let mut last = self.last.borrow_mut();
-        let changed = Reading::update(&mut last, incoming);
-        if changed {
-            if let Some(reading) = last.as_ref() {
-                self.trail.borrow_mut().update_live(
-                    reading.at,
-                    reading.id,
-                    reading.fresh().copied(),
-                );
-            }
-        }
-        // The recorder may be silent indefinitely. Trail checks still age
-        // out independently of the short-lived Latest sample.
-        self.trail.borrow_mut().expire(Instant::now()) || changed
+        let inbox = self.inbox.borrow();
+        Reading::poll(
+            &mut self.last.borrow_mut(),
+            &mut self.trail.borrow_mut(),
+            inbox.iter().flat_map(Receiver::try_iter),
+        )
     }
 
     pub fn score(&self, settings: &Settings, ready: bool) {
@@ -397,6 +400,37 @@ impl Preview {
 mod tests {
     use super::*;
     use kestrel_wall::changes::BYTES;
+
+    #[test]
+    fn delayed_numbered_checks_still_reach_the_trail_in_order() {
+        let now = Instant::now();
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        let reading = |id, age| Reading {
+            at: now - Duration::from_secs(age),
+            id: Some(id),
+            sample: Some(sample),
+        };
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let mut last = None;
+        assert!(Reading::poll(
+            &mut last,
+            &mut trail,
+            [reading(1, 32), reading(2, 3)]
+        ));
+        assert!(last.as_ref().unwrap().fresh().is_none());
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+        assert!(Reading::poll(
+            &mut last,
+            &mut trail,
+            [reading(2, 2), reading(3, 2), reading(4, 0)]
+        ));
+        assert!(last.as_ref().unwrap().fresh().is_some());
+        assert_eq!(trail.summary(&settings), Some((3, 3, 3)));
+    }
 
     #[test]
     fn delayed_readings_cannot_restore_a_stale_trigger() {
