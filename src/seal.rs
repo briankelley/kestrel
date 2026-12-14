@@ -61,7 +61,7 @@ pub fn same_time(info: &Metadata, stamp: &str) -> bool {
 
 // ctime changes on rename, so compare it only across one open/read/check,
 // never against the long-lived journal.
-pub(crate) fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+pub fn unchanged(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.len() == b.len()

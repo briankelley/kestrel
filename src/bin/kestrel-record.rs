@@ -785,8 +785,8 @@ fn main() -> Result<()> {
     ensure!(limit > 0, "Use a positive limit");
     let store = Arc::new(Store::open(&cfg, false)?);
     // Capture and publication can finish independently. The last writer
-    // out of the store releases both the directory and legacy file locks.
-    let lock = Arc::new(store.lock()?);
+    // out of the store releases the capture lease and both archive locks.
+    let lock = Arc::new(store.lock_profile(&path)?);
     store.verify(&cfg)?;
     let db = store.open_index()?;
     gst::init()?;

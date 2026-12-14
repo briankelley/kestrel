@@ -15,7 +15,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock, Mutex,
     },
     time::{Duration, Instant},
@@ -30,6 +30,9 @@ const SAMPLE_LIFETIME: Duration = Duration::from_secs(2);
 // The queue's default one-second limit discards slow samples even when
 // there is room. Keep the byte limit and drop stale work on overload.
 const SAMPLE_QUEUE: &str = "queue leaky=downstream max-size-buffers=3 max-size-time=0";
+// Keep dropping stale access units before a slow decoder can block the
+// shared tee. The recording queue remains lossless.
+const ANALYSIS_QUEUE: &str = "queue name=motion_input leaky=downstream max-size-buffers=16 max-size-time=0 max-size-bytes=4194304";
 const STREAM_BREAK: &str = "kestrel-motion-break";
 const INVALID_FRAME: gst::BufferFlags = gst::BufferFlags::CORRUPTED.union(gst::BufferFlags::GAP);
 // Bound fragments retained outside the writer, even on a burst of unusually
@@ -111,16 +114,15 @@ impl Detector {
     }
 
     fn period(&self) -> Duration {
-        self.interval.max(self.cadence).unwrap_or_default()
+        // Drop-only caps set a ceiling. Until a second sample establishes
+        // cadence, allow a camera at the supported floor plus RTSP jitter.
+        self.interval
+            .unwrap_or_default()
+            .max(self.cadence.unwrap_or(MAX_INTERVAL))
     }
 
     fn deadline(&self) -> Duration {
-        let period = if self.interval.is_none() && self.last_frame.is_none() {
-            MAX_INTERVAL
-        } else {
-            self.period()
-        };
-        Duration::from_secs(30).max(period + Duration::from_secs(8))
+        Duration::from_secs(30).max(self.period() + Duration::from_secs(8))
     }
 
     fn attach(sink: &gst::Element, state: Arc<Mutex<Self>>) -> Result<()> {
@@ -130,6 +132,13 @@ impl Detector {
             .and_then(|bin| bin.by_name("motion_rate"))
             .context("Missing motion sampler")?;
         let output = rate.static_pad("src").context("Missing sampler output")?;
+        if let Some(input) = sink
+            .parent()
+            .and_downcast::<gst::Bin>()
+            .and_then(|bin| bin.by_name("motion_input"))
+        {
+            guard_analysis(&input, output.clone())?;
+        }
         let probes = gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM;
         // videorate can consume GAP events and clear DISCONT and GAP flags.
         // Send a serialized marker through the downstream queue so that older
@@ -227,7 +236,7 @@ impl Detector {
             if time < last || (gap > period + tolerance && !steady) {
                 self.reset_comparisons();
             }
-            self.cadence = (gap <= MAX_INTERVAL).then_some(gap);
+            self.cadence = (gap <= MAX_INTERVAL + tolerance).then_some(gap.min(MAX_INTERVAL));
         }
         self.last_frame = Some(Instant::now());
         self.analyzed_through = Some(time);
@@ -262,6 +271,48 @@ impl Detector {
     }
 }
 
+// A downstream-leaky queue sets DISCONT on its next output after a drop.
+// Keep deltas out of the decoder until a clean independent picture arrives.
+// Serialize the break with analysis output even if a decoder clears flags.
+fn guard_analysis(input: &gst::Element, sampler: gst::Pad) -> Result<()> {
+    let waiting = AtomicBool::new(true);
+    input
+        .static_pad("src")
+        .context("Missing motion input")?
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                let flags = info
+                    .buffer()
+                    .map_or(gst::BufferFlags::empty(), |buf| buf.flags());
+                let gap = info
+                    .event()
+                    .is_some_and(|e| e.type_() == gst::EventType::Gap);
+                if (gap || flags.intersects(INVALID_FRAME | gst::BufferFlags::DISCONT))
+                    && !waiting.swap(true, Ordering::Relaxed)
+                {
+                    sampler.push_event(gst::event::CustomDownstream::new(
+                        gst::Structure::new_empty(STREAM_BREAK),
+                    ));
+                }
+                if let Some(buf) = info.buffer_mut() {
+                    if waiting.load(Ordering::Relaxed) {
+                        if flags.intersects(INVALID_FRAME | gst::BufferFlags::DELTA_UNIT)
+                            || buf.pts().is_none()
+                        {
+                            return gst::PadProbeReturn::Drop;
+                        }
+                        buf.make_mut().set_flags(gst::BufferFlags::DISCONT);
+                        waiting.store(false, Ordering::Relaxed);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            },
+        )
+        .context("Cannot monitor motion input")?;
+    Ok(())
+}
+
 pub(super) fn branch(codec: &str) -> String {
     let cuda = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
         && gst::ElementFactory::find("cudadownload").is_some();
@@ -277,7 +328,7 @@ pub(super) fn branch(codec: &str) -> String {
         format!("{decode} ! videorate name=motion_rate drop-only=true ! {caps}")
     };
     format!(
-        "tee name=encoded encoded. ! queue ! {decode} ! {SAMPLE_QUEUE} ! \
+        "tee name=encoded encoded. ! {ANALYSIS_QUEUE} ! {decode} ! {SAMPLE_QUEUE} ! \
         videoscale add-borders=false ! video/x-raw,width=160,height=90 ! videoconvert ! \
         video/x-raw,format=GRAY8 ! fakesink name=detector sync=false async=false encoded. ! "
     )
@@ -555,6 +606,89 @@ mod tests {
     }
 
     #[test]
+    fn blocked_analysis_keeps_mux_lossless_and_restarts_on_a_clean_keyframe() -> Result<()> {
+        use std::sync::mpsc;
+        gst::init()?;
+        let pipe=gst::parse_launch(&format!(
+            "appsrc name=source format=time is-live=true ! tee name=encoded \
+             encoded. ! {ANALYSIS_QUEUE} ! identity name=decoded ! fakesink name=analysis sync=false async=false \
+             encoded. ! fakesink name=mux sync=false async=false"
+        ))?.downcast::<gst::Pipeline>().unwrap();
+        let source = pipe.by_name("source").unwrap();
+        let queue = pipe.by_name("motion_input").unwrap();
+        let decoded = pipe.by_name("decoded").unwrap().static_pad("src").unwrap();
+        guard_analysis(&queue, decoded.clone())?;
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (frames, received) = mpsc::channel();
+        decoded
+            .add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+                move |_, info| {
+                    if let Some(b) = info.buffer() {
+                        let n = b.pts().unwrap().mseconds();
+                        let _ = frames.send((n, b.flags().contains(gst::BufferFlags::DISCONT)));
+                        if n == 0 {
+                            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                        }
+                    } else if info
+                        .event()
+                        .and_then(|e| e.structure())
+                        .is_some_and(|s| s.name() == STREAM_BREAK)
+                    {
+                        let _ = frames.send((u64::MAX, false));
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            )
+            .unwrap();
+        let (accepted, mux) = mpsc::channel();
+        pipe.by_name("mux")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let _ = accepted.send(info.buffer().unwrap().pts().unwrap().mseconds());
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
+        pipe.set_state(gst::State::Playing)?;
+        let push = |n| {
+            let mut b = gst::Buffer::from_slice(vec![0u8; 16]);
+            let buf = b.get_mut().unwrap();
+            buf.set_pts(gst::ClockTime::from_mseconds(n));
+            if n != 0 && n != 39 {
+                buf.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+            source.emit_by_name::<gst::FlowReturn>("push-buffer", &[&b])
+        };
+        assert_eq!(push(0), gst::FlowReturn::Ok);
+        let timeout = Duration::from_secs(2);
+        let first = received.recv_timeout(timeout);
+        for n in 1..=40 {
+            assert_eq!(push(n), gst::FlowReturn::Ok);
+        }
+        let recorded = (0..=40)
+            .map(|_| mux.recv_timeout(timeout))
+            .collect::<Result<Vec<_>, _>>();
+        release.send(())?;
+        let _ = source.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
+        let done = pipe.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(2),
+            &[gst::MessageType::Error, gst::MessageType::Eos],
+        );
+        pipe.set_state(gst::State::Null)?;
+        assert_eq!(recorded?, (0..=40).collect::<Vec<_>>());
+        assert_eq!(first?, (0, true));
+        assert!(done.is_some_and(|m| m.type_() == gst::MessageType::Eos));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [(u64::MAX, false), (39, true), (40, false)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sample_queue_takes_a_slow_burst_and_stays_bounded() -> Result<()> {
         gst::init()?;
         let pipe = gst::parse_launch(&format!(
@@ -704,6 +838,12 @@ mod tests {
         assert_eq!(motion.status(secs(0.1)), State::Stalled);
         assert!(!motion.healthy(Instant::now()));
         set("3/1", 31.);
+        assert_eq!(motion.status(secs(31.)), State::Watching);
+        assert!(motion.healthy(Instant::now()));
+        set("3/1", 39.);
+        assert!(!motion.healthy(Instant::now()));
+        motion.detector.lock().unwrap().cadence = Some(secs(1. / 3.));
+        set("3/1", 31.);
         assert!(!motion.healthy(Instant::now()));
         set("1/999", 40.);
         assert!(!motion.healthy(Instant::now()));
@@ -711,7 +851,7 @@ mod tests {
 
     #[test]
     fn drop_only_sampling_preserves_slow_cadence_and_resets_on_a_pause() {
-        for period in [2., 5., 30.] {
+        for period in [2., 5., 30., 30.2] {
             let mut d = Detector {
                 interval: Some(secs(1. / 3.)),
                 ..Default::default()
