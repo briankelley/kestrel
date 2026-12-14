@@ -209,6 +209,8 @@ impl Selection {
     ) -> Result<Self> {
         let mut clips = if footage {
             archive.group(cam, &event)
+        } else if native && !refresh && matching_time.is_none() {
+            archive.initial_motion_window(cam, &event)
         } else if native {
             // Motion segments already include pre-roll and tail footage.
             archive.motion_window(
@@ -345,6 +347,47 @@ mod tests {
     }
 
     #[test]
+    fn initial_motion_playback_can_reach_a_later_window() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        cfg.store = cfg.recordings.clone();
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "DELETE FROM recordings;
+             WITH RECURSIVE segment(t) AS (VALUES(100) UNION ALL SELECT t+10 FROM segment WHERE t<690)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',t,t+10 FROM segment;
+             INSERT INTO recordings VALUES ('gate','first.mp4',700,710);
+             CREATE TABLE motion_events(camera,start_time,end_time);
+             INSERT INTO motion_events VALUES('gate',100,710);",
+        )?;
+        let mut archive = Archive::motion(&cfg)?;
+        let cam = &cfg.camera[0];
+        let event = archive.events[0].clone();
+        let open = |db: &Archive, range| {
+            Selection::read(db, cam, event.clone(), false, true, false, range)
+        };
+        let first = open(&archive, None)?;
+        assert!(first.file.is_some());
+        assert_eq!(first.clips[first.index].start, 700.);
+        assert_eq!(
+            (first.event.exact_start, first.event.exact_end),
+            (100., 710.)
+        );
+        assert!(open(&archive, Some(100..700)).is_err());
+        assert!(archive.motion_window(cam, &event, 100.)?.is_empty());
+        assert!(archive.desktop_read(|| true, |db| open(db, None)).is_err());
+        db.execute_batch(
+            "UPDATE recordings SET start_time=701 WHERE path='first.mp4';
+             WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<512)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',700,701 FROM many;",
+        )?;
+        assert!(open(&archive, None)?.file.is_none());
+        db.execute("DELETE FROM recordings WHERE start_time=700", [])?;
+        assert_eq!(open(&archive, None)?.clips[0].start, 701.);
+        Ok(())
+    }
+
+    #[test]
     fn imported_selection_does_not_escape_the_filtered_hour() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cfg = fixture(temp.path())?;
@@ -419,6 +462,8 @@ mod tests {
         assert!(verified.file.is_some());
         assert!(read(18)?.file.is_none());
         assert!(read(25)?.file.is_none());
+        let first = archive.initial_motion_window(&cfg.camera[0], event)?;
+        assert_eq!(first[0].start, 19.);
         let initial = open_at(&archive, &verified.clips, (1, 0.)).unwrap();
         assert_eq!((initial.0, initial.1), (1, 0.));
         Ok(())
