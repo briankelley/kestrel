@@ -61,21 +61,25 @@ pub fn duration(file: &File) -> io::Result<Option<Duration>> {
 }
 
 fn movie_duration(data: &[u8; 32]) -> Option<Duration> {
-    let (scale, duration) = match data[0] {
+    let (scale, duration, unknown) = match data[0] {
         0 => (
             &data[12..16],
-            u32::from_be_bytes(data[16..20].try_into().ok()?) as u64,
+            u64::from(u32::from_be_bytes(data[16..20].try_into().ok()?)),
+            u64::from(u32::MAX),
         ),
         1 => (
             &data[20..24],
             u64::from_be_bytes(data[24..32].try_into().ok()?),
+            u64::MAX,
         ),
         _ => return None,
     };
     // Round the rational movie time once, to the nearest running-time
     // nanosecond. Avoid converting through floating point for selection.
     let scale = u128::from(u32::from_be_bytes(scale.try_into().ok()?));
-    if scale == 0 {
+    // All duration bits set means unknown, even at a timescale where
+    // the sentinel would otherwise look like a short, valid movie.
+    if scale == 0 || duration == unknown {
         return None;
     }
     let ns = (u128::from(duration) * 1_000_000_000 + scale / 2) / scale;
@@ -144,6 +148,25 @@ mod tests {
         bad[3] = 1;
         bad[8..16].fill(255);
         assert_eq!(inspect(&bad)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_duration_has_the_width_of_the_movie_header_field() -> io::Result<()> {
+        let mut data = movie();
+        data[28..32].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        data[32..36].fill(255);
+        assert_eq!(inspect(&data)?, None);
+        let mut v1 = [0; 32];
+        v1[0] = 1;
+        v1[20..24].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        v1[24..32].fill(255);
+        assert_eq!(movie_duration(&v1), None);
+        v1[24..28].fill(0);
+        assert_eq!(
+            movie_duration(&v1),
+            Some(Duration::from_nanos(u64::from(u32::MAX)))
+        );
         Ok(())
     }
 
