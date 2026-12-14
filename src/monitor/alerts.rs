@@ -215,6 +215,17 @@ impl Alerts {
         self.list.show_all();
     }
 
+    pub(super) fn schedule_changed(
+        &self,
+        previous: super::AlertHours,
+        current: super::AlertHours,
+        now: u64,
+    ) {
+        self.history
+            .borrow_mut()
+            .schedule_changed(previous, current, now);
+    }
+
     pub fn tick(self: &Rc<Self>, now: u64) -> bool {
         let remaining = self.history.borrow_mut().remaining(Instant::now(), now);
         let paused = !remaining.is_zero();

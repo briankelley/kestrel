@@ -547,10 +547,7 @@ impl Monitor {
         // A boundary can fall between recorder snapshots.
         let crossed = self.quiet != quiet;
         if let Some(alerts) = &self.alerts {
-            alerts
-                .history
-                .borrow_mut()
-                .schedule_changed(self.hours, hours, now);
+            alerts.schedule_changed(self.hours, hours, now);
         }
         self.hours = hours;
         self.quiet = quiet;
