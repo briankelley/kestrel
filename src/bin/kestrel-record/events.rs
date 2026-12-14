@@ -353,6 +353,39 @@ pub(super) fn retiring_directory(parent: &Path) -> Result<Option<fs::File>> {
     .then_some(dir))
 }
 
+// This is only for checksum reads on a single already identified file.
+// Never downgrade catalog, directory, metadata, sync or write failures.
+pub(super) fn unreadable_clip(
+    error: &anyhow::Error,
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> Result<bool> {
+    use nix::sys::statvfs::{fstatvfs, FsFlags};
+    let Some(error) = error.downcast_ref::<io::Error>() else {
+        return Ok(false);
+    };
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return Ok(true);
+    }
+    if error.raw_os_error() != Some(nix::libc::EIO) {
+        return Ok(false);
+    }
+    // A bad block can make a single clip unreadable. Confirm that the
+    // pinned directory still supports reads and sync before deferring it.
+    store.check_catalog(tx)?;
+    let dir = fs::File::open(&store.media)?;
+    ensure!(
+        !fstatvfs(&dir)?.flags().contains(FsFlags::ST_RDONLY),
+        "Recording filesystem is read-only"
+    );
+    fs::read_dir(&store.media)?.next().transpose()?;
+    dir.sync_all()?;
+    store.check_catalog(tx)?;
+    static WARNING: std::sync::Once = std::sync::Once::new();
+    WARNING.call_once(|| eprintln!("Recording read failed during expiry. Holding unreadable clips for retry. Check the recording disk."));
+    Ok(true)
+}
+
 // A standalone pin prevents deletion but cannot authorize a restoration.
 // Check the actual protected bookmark against the indexed recording.
 pub(super) fn active_hold(tx: &Transaction<'_>, path: &str) -> Result<bool> {
@@ -833,12 +866,7 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
         match seal::verify(p, &m, stamp) {
             Ok(true) => Ok(Identity::Owned),
             Ok(false) => Ok(Identity::Changed),
-            Err(error)
-                if state == 2
-                    && error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
-            {
+            Err(error) if state == 2 && unreadable_clip(&error, store, &tx)? => {
                 // Restore a file already moved by retire. Keep the claim for
                 // retry. Directory, catalog and durability errors stay fatal.
                 inaccessible.set(true);
