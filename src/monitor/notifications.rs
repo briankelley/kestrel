@@ -70,15 +70,44 @@ impl From<toml::Value> for Notifications {
 
 // Motion uses wall-clock timestamps. The repeat limit uses elapsed time so
 // an NTP correction or a clock change cannot flood the desktop.
-fn admit(last: &mut Option<Instant>, clock: Instant, seconds: u64) -> bool {
-    if last.is_some_and(|t| clock.saturating_duration_since(t) < Duration::from_secs(seconds)) {
-        return false;
+#[derive(Clone, Copy, Default)]
+enum Delivery {
+    #[default]
+    Ready,
+    Pending,
+    Accepted(Instant),
+    Failed(Instant),
+}
+
+impl Delivery {
+    fn reserve(&mut self, clock: Instant, seconds: u64) -> bool {
+        let ready = match *self {
+            Self::Ready => true,
+            Self::Pending => false,
+            Self::Accepted(last) => {
+                clock.saturating_duration_since(last) >= Duration::from_secs(seconds)
+            }
+            // Limit attempts against an unavailable service without silencing
+            // this camera for the entire user-selected repeat interval.
+            Self::Failed(last) => clock.saturating_duration_since(last) >= Duration::from_secs(3),
+        };
+        if ready {
+            *self = Self::Pending;
+        }
+        ready
     }
-    *last = Some(clock);
-    true
+
+    fn finish(&mut self, clock: Instant, accepted: bool) {
+        *self = if accepted {
+            Self::Accepted(clock)
+        } else {
+            Self::Failed(clock)
+        };
+    }
 }
 
 struct Motion {
+    camera: usize,
     at: u64,
     selected: glib::WeakRef<CheckButton>,
     review: Box<dyn Fn()>,
@@ -99,7 +128,7 @@ pub(super) struct Desktop {
     quiet: Cell<bool>,
     since: Cell<Option<u64>>,
     testing: Cell<bool>,
-    last: RefCell<Vec<Option<Instant>>>,
+    delivery: RefCell<Vec<Delivery>>,
 }
 
 impl Desktop {
@@ -140,7 +169,7 @@ impl Desktop {
             since: Cell::new(None),
             quiet: Cell::new(true),
             testing: Cell::new(false),
-            last: RefCell::new(vec![None; cameras]),
+            delivery: RefCell::new(vec![Delivery::Ready; cameras]),
         });
         let weak = Rc::downgrade(&panel);
         panel.enabled.connect_toggled(move |_| {
@@ -219,13 +248,10 @@ impl Desktop {
         if options.enabled
             && !self.quiet.get()
             && self.since.get().is_none_or(|since| at > since)
-            && admit(
-                &mut self.last.borrow_mut()[camera],
-                Instant::now(),
-                options.repeat_seconds,
-            )
+            && self.delivery.borrow_mut()[camera].reserve(Instant::now(), options.repeat_seconds)
         {
             self.send(Some(Motion {
+                camera,
                 at,
                 selected: selected.downgrade(),
                 review: Box::new(review),
@@ -234,7 +260,8 @@ impl Desktop {
     }
 
     fn send(self: &Rc<Self>, motion: Option<Motion>) {
-        let test = motion.is_none();
+        let camera = motion.as_ref().map(|m| m.camera);
+        let test = camera.is_none();
         let panel = self.clone();
         if test {
             self.note.set_text("Sending a private test notification…");
@@ -242,7 +269,10 @@ impl Desktop {
         glib::MainContext::ref_thread_default().spawn_local(async move {
             let result =
                 glib::future_with_timeout(Duration::from_secs(3), panel.notify(motion)).await;
-            if test {
+            if let Some(camera) = camera {
+                panel.delivery.borrow_mut()[camera]
+                    .finish(Instant::now(), matches!(result, Ok(Some(()))));
+            } else {
                 panel.testing.set(false);
                 panel.update();
             }
@@ -390,14 +420,33 @@ mod tests {
     #[test]
     fn repeat_limit_is_per_camera_and_does_not_extend_on_a_suppressed_hit() {
         let start = Instant::now();
-        let mut first = None;
-        let mut second = None;
-        assert!(admit(&mut first, start, 60));
-        assert!(admit(&mut second, start, 60));
-        assert!(!admit(&mut first, start + Duration::from_secs(59), 60));
-        assert!(admit(&mut first, start + Duration::from_secs(60), 60));
-        assert!(!admit(&mut first, start + Duration::from_secs(61), 60));
-        assert!(admit(&mut second, start + Duration::from_secs(61), 60));
+        let mut first = Delivery::default();
+        let mut second = Delivery::default();
+        assert!(first.reserve(start, 60));
+        assert!(second.reserve(start, 60));
+        first.finish(start, true);
+        second.finish(start, true);
+        assert!(!first.reserve(start + Duration::from_secs(59), 60));
+        assert!(first.reserve(start + Duration::from_secs(60), 60));
+        assert!(!first.reserve(start + Duration::from_secs(61), 60));
+        assert!(second.reserve(start + Duration::from_secs(61), 60));
+    }
+
+    #[test]
+    fn failed_notification_retries_on_new_motion_after_a_short_backoff() {
+        let mut camera = Delivery::default();
+        let start = Instant::now();
+        assert!(camera.reserve(start, 900));
+        assert!(!camera.reserve(start, 900));
+        camera.finish(start, false);
+        assert!(!camera.reserve(start + Duration::from_secs(2), 900));
+        let retry = start + Duration::from_secs(3);
+        assert!(camera.reserve(retry, 900));
+        assert!(!camera.reserve(retry, 900));
+        let accepted = retry + Duration::from_secs(1);
+        camera.finish(accepted, true);
+        assert!(!camera.reserve(retry + Duration::from_secs(900), 900));
+        assert!(camera.reserve(accepted + Duration::from_secs(900), 900));
     }
 
     #[test]
