@@ -147,9 +147,22 @@ impl Budget {
         });
     }
 
+    #[cfg(test)]
     fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
+        self.expire_until(db, store, cutoff, &AtomicBool::new(false))
+    }
+
+    fn expire_until(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        cutoff: f64,
+        stop: &AtomicBool,
+    ) -> Result<usize> {
         let previous = self.take(db);
-        let batch = self.retention.expire(db, store, cutoff)?;
+        let batch = self
+            .retention
+            .expire_until(db, store, cutoff, || stop.load(Ordering::Relaxed))?;
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
             total.local_changes = db.total_changes();
@@ -340,9 +353,12 @@ fn maintain(
         let mut measure = || -> Result<_> {
             store.verify_catalog(cfg, db)?;
             let expired = match cutoff {
-                Some(t) => budget.expire(db, store, t)?,
+                Some(t) => budget.expire_until(db, store, t, stop)?,
                 None => 0,
             };
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             let mut used = budget.used(db)?;
             if expired == 0 && used >= limit {
                 // Confirm the full index before reporting a budget stop. Avoid
@@ -350,11 +366,13 @@ fn maintain(
                 budget.total = None;
                 used = budget.used(db)?;
             }
-            Ok((storage.check(&store.media, used, limit)?, expired))
+            Ok(Some((storage.check(&store.media, used, limit)?, expired)))
         };
         // Keep a trustworthy last observation when the limit itself stops
         // capture. Only a failed verification or measurement invalidates it.
-        let (sample, expired) = measure().inspect_err(|_| storage.mark_stale())?;
+        let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
+            return Ok(());
+        };
         let Some(reason) = storage_limit(sample) else {
             return Ok(());
         };
