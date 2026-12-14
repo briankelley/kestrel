@@ -48,6 +48,7 @@ pub fn read<T: Send + 'static>(
 pub enum Setting {
     Profile,
     Recording,
+    Detection(u32),
     Login,
     Zones(std::path::PathBuf),
 }
@@ -72,6 +73,10 @@ pub enum Outcome {
 impl Saves {
     fn complete(&mut self, setting: Setting, result: Outcome) {
         self.pending -= 1;
+        self.record(setting, result);
+    }
+
+    fn record(&mut self, setting: Setting, result: Outcome) {
         match result {
             Outcome::Saved => {
                 self.unseen.remove(&setting);
@@ -113,6 +118,12 @@ pub fn save_for<T: Send + 'static>(
         let outcome = done(result);
         SAVES.with_borrow_mut(|state| state.complete(setting, outcome));
     });
+}
+
+// A delayed recorder reply settles an already dispatched save. Updating
+// its warning must not finish another setting's active write.
+pub fn settled(setting: Setting, outcome: Outcome) {
+    SAVES.with_borrow_mut(|state| state.record(setting, outcome));
 }
 
 pub fn saving() -> bool {
@@ -281,6 +292,33 @@ mod tests {
             SAVES.set(Saves::default());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn delayed_detection_reply_updates_only_its_own_warning() {
+        SAVES.set(Saves {
+            pending: 2,
+            ..Saves::default()
+        });
+        SAVES.with_borrow_mut(|state| state.complete(Setting::Detection(1), Outcome::WarningShown));
+        settled(Setting::Detection(1), Outcome::WarningUnseen);
+        assert!(unconfirmed());
+        settled(Setting::Detection(0), Outcome::Saved);
+        assert!(unconfirmed());
+        settled(Setting::Detection(1), Outcome::Saved);
+        assert!(!unconfirmed());
+        assert!(saving());
+        SAVES.with_borrow_mut(|state| {
+            state.closing = true;
+            state.complete(Setting::Detection(2), Outcome::WarningUnseen);
+        });
+        assert!(!saving());
+        assert!(unconfirmed());
+        settled(Setting::Detection(2), Outcome::Saved);
+        assert!(!unconfirmed());
+        settled(Setting::Detection(2), Outcome::WarningShown);
+        assert!(unconfirmed());
+        SAVES.set(Saves::default());
     }
 
     #[test]

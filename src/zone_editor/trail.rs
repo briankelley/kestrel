@@ -130,8 +130,15 @@ impl Trail {
             at,
             index: 0,
             restart: self.recent.back().is_some_and(|previous| {
+                // A single long interval breaks the streak. Consistent
+                // slower pairs establish a cadence just as in the recorder.
+                let gap = at.saturating_duration_since(previous.at);
+                let steady = self.recent.iter().rev().nth(1).is_some_and(|prior| {
+                    gap.abs_diff(previous.at.saturating_duration_since(prior.at))
+                        <= Duration::from_secs(1)
+                });
                 previous.sample.current != sample.previous
-                    || at.saturating_duration_since(previous.at) > Duration::from_secs(3)
+                    || (gap > Duration::from_secs(3) && !steady)
             }),
             sample,
         });
@@ -273,6 +280,38 @@ mod tests {
         }
         data.previous = data.current;
         data
+    }
+
+    #[test]
+    fn live_test_distinguishes_a_steady_slow_feed_from_an_interruption() {
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 1000;
+        let now = Instant::now();
+        for seconds in [2, 4] {
+            let mut trail = Trail::new(&settings);
+            for n in 0..=2 {
+                trail.update_live(
+                    now + Duration::from_secs(n * seconds),
+                    Some(n),
+                    Some(sample()),
+                );
+            }
+            assert!(trail.decision(&settings, None).unwrap().score.triggered);
+            trail.update_live(
+                now + Duration::from_secs(2 * seconds + 9),
+                Some(3),
+                Some(sample()),
+            );
+            assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+            let mut broken = sample();
+            broken.previous = Sample::default().current;
+            trail.update_live(
+                now + Duration::from_secs(2 * seconds + 10),
+                Some(4),
+                Some(broken),
+            );
+            assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+        }
     }
 
     #[test]

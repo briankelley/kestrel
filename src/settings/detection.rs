@@ -65,7 +65,10 @@ impl Session {
             let Some(reply) = pending.poll() else {
                 return glib::ControlFlow::Continue;
             };
-            self.complete(active, reply);
+            desktop_io::settled(
+                desktop_io::Setting::Detection(active),
+                self.complete(active, reply),
+            );
             glib::ControlFlow::Break
         });
         if visible {
@@ -230,7 +233,8 @@ impl Panel {
             let session = p.session.clone();
             session.applying.set(true);
             p.load(None);
-            desktop_io::save(
+            desktop_io::save_for(
+                desktop_io::Setting::Detection(active),
                 move || desk::confirm(&cfg, &cmd),
                 move |reply| match reply {
                     Ok(desk::Confirmation::Pending(request)) => session.waiting(request, active),
