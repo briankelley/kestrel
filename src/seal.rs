@@ -106,6 +106,7 @@ impl PlaybackCache {
         stamp: &PlaybackStamp,
         active: impl Fn() -> bool,
     ) -> Result<()> {
+        ensure!(active(), "Recording check canceled");
         let PlaybackStamp::Sealed(expected) = stamp else {
             return Ok(());
         };
@@ -119,9 +120,10 @@ impl PlaybackCache {
             return Ok(());
         }
         ensure!(
-            create_while(file, info, active)? == expected.as_ref(),
+            create_while(file, info, &active)? == expected.as_ref(),
             "Recording checksum changed"
         );
+        ensure!(active(), "Recording check canceled");
         let mut cache = self.0.borrow_mut();
         if cache.len() >= CACHE_LIMIT {
             cache.pop_front();
@@ -190,10 +192,28 @@ pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    if !unchanged(info, &file.metadata()?) || create(&file, info)? != stamp {
+    if !unchanged(info, &file.metadata()?) {
+        return Ok(false);
+    }
+    if !matches_content(&file, info, stamp, create(&file, info))? {
         return Ok(false);
     }
     still_at_path(path, info)
+}
+
+// A concurrent edit can cause a short read before create's final stat.
+// Hold that claim, but preserve genuine errors on an unchanged recording.
+fn matches_content(
+    file: &File,
+    info: &Metadata,
+    stamp: &str,
+    result: Result<String>,
+) -> Result<bool> {
+    match result {
+        Ok(seal) => Ok(seal == stamp),
+        Err(_) if !unchanged(info, &file.metadata()?) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn still_at_path(path: &Path, info: &Metadata) -> Result<bool> {
@@ -257,6 +277,47 @@ mod tests {
             )));
             assert!(cache.verify(&file, &info, &wrong, || true).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_legacy_and_final_block_cannot_succeed() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"test")?;
+        let info = file.metadata()?;
+        let cache = PlaybackCache::default();
+        let stamp = PlaybackStamp::Sealed(create(&file, &info)?.into());
+        let last = std::cell::Cell::new(0);
+        assert!(cache
+            .verify(&file, &info, &stamp, || {
+                last.set(last.get() + 1);
+                last.get() <= 2
+            })
+            .is_err());
+        assert!(cache.0.borrow().is_empty());
+        assert!(cache
+            .verify(&file, &info, &PlaybackStamp::Legacy, || false)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_claim_is_held_but_unchanged_read_errors_propagate() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"example")?;
+        let info = file.metadata()?;
+        let stamp = create(&file, &info)?;
+        assert!(matches_content(
+            &file,
+            &info,
+            &stamp,
+            Err(io::Error::other("read failed").into())
+        )
+        .is_err());
+        file.set_len(3)?;
+        let short = create(&file, &info);
+        assert!(short.is_err());
+        assert!(!matches_content(&file, &info, &stamp, short)?);
         Ok(())
     }
 

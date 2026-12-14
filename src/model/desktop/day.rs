@@ -58,7 +58,7 @@ impl Archive {
         let Some(journal) = self.clip_journal(camera)? else {
             return Ok(None);
         };
-        let mut query = self.db.prepare_cached(
+        let mut query = self.search.prepare_cached(
             "SELECT path,start_time,end_time FROM recordings
              WHERE camera=?1 AND end_time>?2 AND start_time<?3
                AND typeof(start_time) IN ('integer','real')

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 // One extra index row distinguishes a complete search from an exhausted
 // budget. Never turn an unexamined tail into a gap or a paging boundary.
-const MAX_CANDIDATES: usize = 1024;
+pub(super) const MAX_CANDIDATES: usize = 1024;
 const EXHAUSTED: &str = "Too many unavailable recordings in this search";
 
 pub(super) fn deadline() -> Instant {
@@ -82,7 +82,10 @@ impl EventPage {
                 };
                 let radius = Moment::RADIUS;
                 (
-                    format!("AND start_time < :at + {radius} AND {end} > :at - {radius}"),
+                    format!(
+                        "AND start_time < :at + {radius} AND ({end} > :at - {radius}
+                         OR (start_time = {end} AND start_time = :at - {radius}))"
+                    ),
                     format!("MAX(0,start_time - :at,:at - {end}) ASC,"),
                     "DESC",
                 )
@@ -168,7 +171,7 @@ impl Archive {
         } else {
             String::new()
         };
-        let mut query = self.db.prepare_cached(&format!(
+        let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera=?1 AND r.start_time<=?2 AND r.end_time>?2 {filter}
                AND typeof(r.start_time) IN ('integer','real')

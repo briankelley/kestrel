@@ -265,6 +265,20 @@ fn imported_event_uses_exact_subsecond_overlap_at_search_edge() -> anyhow::Resul
 }
 
 #[test]
+fn near_includes_only_the_lower_point_and_excludes_a_range_ending_there() -> anyhow::Result<()> {
+    let (_temp, cfg) = fixture();
+    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+        "DELETE FROM event; INSERT INTO event VALUES
+         ('point','gate','person',100,100),('past','gate','person',75,100),
+         ('future','gate','person',3700,3700);",
+    )?;
+    let page = Archive::camera_events_near(&cfg, false, 0, 50, Moment::new(1900))?;
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].id.as_deref(), Some("point"));
+    Ok(())
+}
+
+#[test]
 fn page_includes_start_but_excludes_end_at_an_instantaneous_detection() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
     Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(

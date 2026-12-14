@@ -154,8 +154,7 @@ impl Scan {
                 let state = if cfg.store.is_none() {
                     Ok(false)
                 } else if footage {
-                    cfg.native_store()
-                        .and_then(|root| Ok(root.join("index.db").try_exists()?))
+                    cfg.has_recording_index()
                 } else {
                     Archive::has_motion_index(&cfg)
                 };
