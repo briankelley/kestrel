@@ -266,7 +266,10 @@ impl Request {
     }
 
     fn parent(&self) -> Result<File> {
-        let path = &self.destination;
+        self.checked_parent(&self.destination)
+    }
+
+    fn checked_parent(&self, path: &Path) -> Result<File> {
         if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
             return Err(DESTINATION);
         }
@@ -483,6 +486,13 @@ impl Request {
         }
         control.check()?;
         control.space(&stage.dir, 0, 0, self.reserve(&stage.dir)?)?;
+        // A rename during the space probe preserves the pinned directory
+        // identity but may have moved it into a protected tree.
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", stage.parent.as_raw_fd()))
+            .map_err(|_| DESTINATION)?;
+        if !same(&self.checked_parent(&path)?, &stage.parent) {
+            return Err(DESTINATION);
+        }
         stage.publish(folder, control)?;
         let synced = stage.parent.sync_all().is_ok();
         // A parent directory can move during the space probe or sync.
@@ -1087,6 +1097,23 @@ mod tests {
         assert_eq!(fs::read(path.join("moved")).unwrap(), b"abc");
         assert!(!path.join("000002.mp4").exists());
         assert!(!path.join("index.txt").exists());
+    }
+
+    #[test]
+    fn a_parent_moved_into_the_archive_during_the_space_probe_is_rejected() {
+        let fixture = Fixture::new();
+        let mut control = ample();
+        control.available = Some(|_, dir, files| {
+            if files == 0 {
+                let stage = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+                let parent = stage.parent().unwrap();
+                fs::rename(parent, parent.with_file_name("archive").join("moved")).unwrap();
+            }
+            64 << 30
+        });
+        assert_eq!(fixture.request(true).save(&control), Err(PRIVATE));
+        let moved = fixture.temp.path().join("archive/moved");
+        assert!(fs::read_dir(moved).unwrap().next().is_none());
     }
 
     #[test]
