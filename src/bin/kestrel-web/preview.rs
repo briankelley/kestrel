@@ -94,7 +94,27 @@ enum State {
     Refused(Instant),
 }
 
+// A worker chooses a retry policy, never an absolute restart time. Pipeline
+// shutdown can block after that choice while the camera is still in use.
+enum Exit {
+    Idle,
+    Retry,
+    Refused,
+}
+
+impl Exit {
+    fn after_close(self, closed: Instant) -> State {
+        match self {
+            Self::Idle => State::Idle,
+            Self::Retry => State::Retry(closed + RETRY),
+            Self::Refused => State::Refused(closed + REFUSAL_RETRY),
+        }
+    }
+}
+
 struct Slot {
+    #[cfg(test)]
+    before_start: Option<std::sync::mpsc::Sender<()>>,
     state: State,
     requested: Instant,
     next_frame: Instant,
@@ -178,6 +198,8 @@ impl Previews {
             .iter()
             .map(|_| {
                 Arc::new(Mutex::new(Slot {
+                    #[cfg(test)]
+                    before_start: None,
                     state: State::Idle,
                     requested: Instant::now(),
                     next_frame: Instant::now(),
@@ -262,7 +284,7 @@ impl Previews {
                 let codec = &cfg.camera[camera].codec;
                 let hardware = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
                     && gst::ElementFactory::find("cudadownload").is_some();
-                let state = try_decoders(hardware, &shared, |hw| {
+                let exit = try_decoders(hardware, &shared, |hw| {
                     run(
                         &cfg,
                         camera,
@@ -272,7 +294,7 @@ impl Previews {
                         recorder.as_deref(),
                     )
                 })
-                .unwrap_or_else(|_| State::Retry(Instant::now() + RETRY));
+                .unwrap_or(Exit::Retry);
                 if let Some(slot) = shared.upgrade() {
                     if let Ok(mut slot) = slot.lock() {
                         for output in &mut slot.outputs {
@@ -280,7 +302,7 @@ impl Previews {
                             output.pending = None;
                             output.updated.send_replace(());
                         }
-                        slot.state = state;
+                        slot.state = exit.after_close(Instant::now());
                     }
                 }
             })?;
@@ -300,15 +322,15 @@ fn wanted(shared: &Weak<Mutex<Slot>>) -> bool {
 fn try_decoders(
     hardware: bool,
     shared: &Weak<Mutex<Slot>>,
-    mut run: impl FnMut(bool) -> Result<State>,
-) -> Result<State> {
+    mut run: impl FnMut(bool) -> Result<Exit>,
+) -> Result<Exit> {
     if hardware {
         if let Ok(state) = run(true) {
             return Ok(state);
         }
     }
     if !wanted(shared) {
-        return Ok(State::Idle);
+        return Ok(Exit::Idle);
     }
     run(false)
 }
@@ -430,7 +452,7 @@ fn run(
     shared: &Weak<Mutex<Slot>>,
     hardware: bool,
     recorder: Option<&Recorder>,
-) -> Result<State> {
+) -> Result<Exit> {
     let cam = &cfg.camera[camera];
     let codec = match cam.codec.as_str() {
         "h264" => "h264",
@@ -513,14 +535,20 @@ fn run(
     let bus = pipe.0.bus().context("Missing preview bus")?;
     // Setting Playing is what first opens RTSP. Returning Ok also prevents
     // GPU fallback from opening another session when capture needs its slot.
-    let mut refusal = State::Idle;
+    let mut refusal = Exit::Idle;
     let mut start = Instant::now();
+    #[cfg(test)]
+    if let Some(slot) = shared.upgrade() {
+        if let Some(arrived) = slot.lock().unwrap().before_start.take() {
+            let _ = arrived.send(());
+        }
+    }
     let Some(playing) = stream::play_if(&pipe.0, || {
         if !wanted(shared) {
             return false;
         }
         if recorder.is_some_and(|r| !r.allows(camera, true)) {
-            refusal = State::Retry(Instant::now() + RETRY);
+            refusal = Exit::Retry;
             return false;
         }
         start = Instant::now();
@@ -537,13 +565,13 @@ fn run(
                 gst::MessageView::Error(e)
                     if e.error().matches(gst::ResourceError::NotAuthorized) =>
                 {
-                    return Ok(State::Refused(Instant::now() + REFUSAL_RETRY))
+                    return Ok(Exit::Refused)
                 }
                 gst::MessageView::Error(e)
                     if msg.src() == Some(source.upcast_ref())
                         && e.error().is::<gst::ResourceError>() =>
                 {
-                    return Ok(State::Retry(Instant::now() + RETRY));
+                    return Ok(Exit::Retry);
                 }
                 gst::MessageView::Error(_) => anyhow::bail!("Preview failed"),
                 gst::MessageView::Eos(_) if sample.is_some() => {
@@ -554,7 +582,7 @@ fn run(
                         gst::ClockTime::ZERO,
                     )?;
                 }
-                gst::MessageView::Eos(_) => return Ok(State::Retry(Instant::now() + RETRY)),
+                gst::MessageView::Eos(_) => return Ok(Exit::Retry),
                 _ => (),
             }
         } else {
@@ -562,16 +590,16 @@ fn run(
         }
         // Yield even with continuous browser demand or no first keyframe.
         if recorder.is_some_and(|r| !r.allows(camera, false)) {
-            return Ok(State::Retry(Instant::now() + RETRY));
+            return Ok(Exit::Retry);
         }
         let Some(slot) = shared.upgrade() else {
-            return Ok(State::Idle);
+            return Ok(Exit::Idle);
         };
         let slot = slot
             .lock()
             .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
         if slot.requested.elapsed() >= IDLE {
-            return Ok(State::Idle);
+            return Ok(Exit::Idle);
         }
         let now = Instant::now();
         let ready = if let Some(progress) = &progress {
@@ -580,7 +608,7 @@ fn run(
                 .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
             if input.stalled(start, now) {
                 // Switching decoders cannot help a missing input or keyframe.
-                return Ok(State::Retry(now + RETRY));
+                return Ok(Exit::Retry);
             }
             input.first_keyframe
         } else {
@@ -667,11 +695,23 @@ mod tests {
         let result = try_decoders(true, &Arc::downgrade(&previews.slots[0]), |hardware| {
             ensure!(!hardware, "hardware unavailable");
             assert!(!recorder.allows(0, true));
-            Ok(State::Retry(Instant::now() + RETRY))
+            Ok(Exit::Retry)
         })?;
-        assert!(matches!(result, State::Retry(_)));
+        assert!(matches!(result, Exit::Retry));
         assert!(!recorder.allows(1, false));
         Ok(())
+    }
+
+    #[test]
+    fn retry_delays_start_only_after_the_pipeline_closed() {
+        let closed = Instant::now() + Duration::from_secs(2);
+        assert!(
+            matches!(Exit::Retry.after_close(closed), State::Retry(at) if at == closed + RETRY)
+        );
+        assert!(
+            matches!(Exit::Refused.after_close(closed), State::Refused(at) if at == closed + REFUSAL_RETRY)
+        );
+        assert!(matches!(Exit::Idle.after_close(closed), State::Idle));
     }
 
     #[test]
@@ -698,7 +738,7 @@ mod tests {
         blocker.bus().unwrap().set_sync_handler(move |_, _| {
             if let Some(wait) = gate.lock().unwrap().take() {
                 let _ = started.send(());
-                let _ = wait.recv_timeout(Duration::from_secs(3));
+                let _ = wait.recv_timeout(Duration::from_secs(10));
             }
             gst::BusSyncReply::Pass
         });
@@ -706,17 +746,25 @@ mod tests {
             let blocker = Pipeline(blocker);
             stream::play(&blocker.0)
         });
-        ready.recv_timeout(Duration::from_secs(3))?;
+        ready.recv_timeout(Duration::from_secs(5))?;
+        let (at_start, arrived) = mpsc::channel();
+        previews.slots[0].lock().unwrap().before_start = Some(at_start);
         let shared = Arc::downgrade(&previews.slots[0]);
         let cfg = previews.config.clone();
         let recorder = previews.recorder.clone().unwrap();
         let worker = thread::spawn(move || run(&cfg, 0, None, &shared, false, Some(&recorder)));
-        let until = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < until {
+        // Keep the recorder healthy through pipeline construction. Only
+        // switch to Retry once this worker reaches the held startup gate.
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
             server.publish(&report(activity::State::Watching))?;
-            thread::sleep(Duration::from_millis(5));
+            match arrived.recv_timeout(Duration::from_millis(5)) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
+                Err(error) => return Err(error.into()),
+            }
         }
-        assert!(!worker.is_finished());
+        server.publish(&report(activity::State::Retry))?;
         release.send(())?;
         holder.join().unwrap()?;
         let until = Instant::now() + Duration::from_secs(3);
@@ -725,7 +773,7 @@ mod tests {
             server.publish(&report(activity::State::Retry))?;
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(matches!(worker.join().unwrap()?, State::Retry(_)));
+        assert!(matches!(worker.join().unwrap()?, Exit::Retry));
         assert_eq!(
             socket.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
@@ -750,7 +798,7 @@ mod tests {
         // Even the first poll must not open a camera before the recorder.
         assert!(matches!(
             run(&previews.config, 0, None, &shared, false, Some(&recorder))?,
-            State::Retry(_)
+            Exit::Retry
         ));
         assert_eq!(
             socket.accept().unwrap_err().kind(),
@@ -779,7 +827,7 @@ mod tests {
             }))?;
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(matches!(worker.join().unwrap()?, State::Retry(_)));
+        assert!(matches!(worker.join().unwrap()?, Exit::Retry));
         let mut client = client.context("No healthy preview connection")?;
         client.set_nonblocking(false)?;
         client.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -798,15 +846,11 @@ mod tests {
         let result = try_decoders(true, &shared, |hw| {
             attempts.push(hw);
             ensure!(!hw, "Unsupported decoder");
-            Ok(State::Idle)
+            Ok(Exit::Idle)
         })?;
-        assert!(matches!(result, State::Idle));
+        assert!(matches!(result, Exit::Idle));
         assert_eq!(attempts, [true, false]);
-        for state in [
-            State::Refused(Instant::now() + REFUSAL_RETRY),
-            State::Idle,
-            State::Retry(Instant::now()),
-        ] {
+        for state in [Exit::Refused, Exit::Idle, Exit::Retry] {
             let mut value = Some(state);
             try_decoders(true, &shared, |hw| {
                 assert!(hw);
@@ -839,7 +883,7 @@ mod tests {
                 }
                 anyhow::bail!("late hardware error")
             })?;
-            assert!(matches!(result, State::Idle));
+            assert!(matches!(result, Exit::Idle));
         }
         Ok(())
     }

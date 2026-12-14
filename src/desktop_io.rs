@@ -7,7 +7,11 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     rc::Rc,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -82,6 +86,48 @@ struct Saves {
     pending: usize,
     unseen: HashSet<Setting>,
     closing: bool,
+    camera: Option<CameraSave>,
+}
+
+// One PUT and three readback calls each have a four-second transfer
+// timeout. Leave some margin for process startup and local checks, but a
+// stalled filesystem or transport must not hold the viewer indefinitely.
+const CAMERA_GRACE: Duration = Duration::from_secs(20);
+
+struct CameraSave {
+    available: Arc<AtomicBool>,
+    finished: Receiver<()>,
+    deadline: Option<Instant>,
+}
+
+impl CameraSave {
+    fn exit(&mut self, now: Instant) {
+        // Exactly one side wins. Once dispatch wins, the worker owns the
+        // per-device reservation through transport and readback.
+        if !self.available.swap(false, Ordering::AcqRel) {
+            self.deadline = Some(now + CAMERA_GRACE);
+        }
+    }
+
+    fn drain(self) -> bool {
+        let Some(until) = self.deadline else {
+            return true;
+        };
+        !matches!(
+            self.finished
+                .recv_timeout(until.saturating_duration_since(Instant::now())),
+            Err(RecvTimeoutError::Timeout)
+        )
+    }
+}
+
+// Called after the wall, browser session and any cleanup UI have closed.
+// The worker signals directly, without requiring another GTK callback.
+pub fn finish_camera() {
+    let camera = SAVES.with_borrow_mut(|state| state.camera.take());
+    if camera.is_some_and(|pending| !pending.drain()) {
+        eprintln!("Camera save still unconfirmed. Wait for the camera to settle and verify its settings before editing again.");
+    }
 }
 
 thread_local! {
@@ -128,9 +174,46 @@ pub fn save_for<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
     done: impl FnOnce(Result<T>) -> Outcome + 'static,
 ) {
+    save_job(setting, None, work, done);
+}
+
+pub fn save_camera<T: Send + 'static>(
+    camera: String,
+    section: kestrel_wall::inventory::isapi::controls::Section,
+    work: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static,
+    done: impl FnOnce(Result<T>) -> Outcome + 'static,
+) {
+    let available = Arc::new(AtomicBool::new(true));
+    let permit = available.clone();
+    let (finish, finished) = mpsc::channel();
+    save_job(
+        Setting::Camera(camera, section),
+        Some(CameraSave {
+            available,
+            finished,
+            deadline: None,
+        }),
+        move || {
+            let result = work(&|| permit.swap(false, Ordering::AcqRel));
+            let _ = finish.send(());
+            result
+        },
+        done,
+    );
+}
+
+fn save_job<T: Send + 'static>(
+    setting: Setting,
+    camera: Option<CameraSave>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+    done: impl FnOnce(Result<T>) -> Outcome + 'static,
+) {
     // Register before dispatch so Ctrl+Q in the very next event sees it.
     let busy = SAVES.with_borrow_mut(|state| {
         let busy = state.pending != 0 || state.closing;
+        if !busy {
+            state.camera = camera;
+        }
         state.pending += 1;
         busy
     });
@@ -143,7 +226,12 @@ pub fn save_for<T: Send + 'static>(
             run(&WRITES, work).await
         };
         let outcome = done(result);
-        SAVES.with_borrow_mut(|state| state.complete(setting, outcome));
+        SAVES.with_borrow_mut(|state| {
+            if !busy {
+                state.camera = None;
+            }
+            state.complete(setting, outcome);
+        });
     });
 }
 
@@ -207,6 +295,8 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
     body.set_border_width(20);
     body.set_spacing(14);
     let status = crate::widgets::label("Saving settings…", "zone-copy");
+    status.set_line_wrap(true);
+    status.set_max_width_chars(56);
     body.add(&status);
     let actions = crate::widgets::row(10);
     let back = gtk::Button::with_label("Return to wall");
@@ -221,7 +311,15 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
     exit.hide();
     let requested = Rc::new(Cell::new(false));
     let chosen = requested.clone();
-    exit.connect_clicked(move |_| chosen.set(true));
+    exit.connect_clicked(move |_| {
+        if !chosen.replace(true) {
+            SAVES.with_borrow_mut(|state| {
+                if let Some(camera) = &mut state.camera {
+                    camera.exit(Instant::now());
+                }
+            });
+        }
+    });
     let cancelled = Rc::new(Cell::new(false));
     let cancel = cancelled.clone();
     back.connect_clicked(move |_| cancel.set(true));
@@ -243,7 +341,7 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
     let started = Instant::now();
     let mut saved = preferences.is_none().then_some(true);
     glib::timeout_add_local(Duration::from_millis(40), move || {
-        if cancelled.get() {
+        if cancelled.get() && !requested.get() {
             SAVES.with_borrow_mut(|state| state.closing = false);
             dialog.hide();
             dialog.close();
@@ -269,8 +367,13 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
         }
         if saving() {
             if started.elapsed() >= Duration::from_secs(5) {
-                status.set_text("Still saving settings. Exiting now may lose your changes.");
-                exit.set_label("Exit anyway");
+                if SAVES.with_borrow(|state| state.camera.is_some()) {
+                    status.set_text("Exiting cancels a camera change if it hasn’t started. An active request can finish in the background for up to 20 seconds. The camera may still change later. Wait and verify its settings before editing again.");
+                    exit.set_label("Exit viewer");
+                } else {
+                    status.set_text("Still saving settings. Exiting now may lose your changes.");
+                    exit.set_label("Exit anyway");
+                }
                 exit.show();
             }
         } else {
@@ -392,6 +495,99 @@ mod tests {
         settled(Setting::Detection(2), Outcome::WarningShown);
         assert!(unconfirmed());
         SAVES.set(Saves::default());
+    }
+
+    #[test]
+    fn explicit_exit_cancels_a_check_or_drains_the_reserved_camera_write() -> Result<()> {
+        use kestrel_wall::inventory::isapi::controls::Section;
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        };
+
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| -> Result<()> {
+            for dispatched in [false, true] {
+                SAVES.set(Saves::default());
+                let name = format!("kestrel-test-handoff-{}", std::process::id());
+                let address = SocketAddr::from_abstract_name(name.as_bytes())?;
+                let reserve = address.clone();
+                let (started, ready) = sync_channel(1);
+                let (release, blocked) = sync_channel(1);
+                let (done, result) = tokio::sync::oneshot::channel();
+                save_camera(
+                    "gate".into(),
+                    Section::Video,
+                    move |allowed| {
+                        let _reservation = UnixDatagram::bind_addr(&reserve)?;
+                        if dispatched {
+                            assert!(allowed());
+                        }
+                        started.send(())?;
+                        blocked.recv_timeout(Duration::from_secs(3))?;
+                        // A slow final check must not start a PUT after exit.
+                        // A sent operation must never get a second permit.
+                        Ok(allowed())
+                    },
+                    move |outcome| {
+                        let _ = done.send(outcome);
+                        Outcome::Saved
+                    },
+                );
+                context.iteration(false);
+                ready.recv_timeout(Duration::from_secs(3))?;
+                // A rejected second job must not lose the active reservation.
+                let (other, rejected) = tokio::sync::oneshot::channel();
+                save(
+                    || Ok(()),
+                    move |answer| {
+                        let _ = other.send(answer.is_err());
+                        Outcome::WarningShown
+                    },
+                );
+                assert!(context.block_on(rejected)?);
+                let mut camera = SAVES.with_borrow_mut(|s| s.camera.take()).unwrap();
+                camera.exit(Instant::now());
+                assert_eq!(camera.deadline.is_some(), dispatched);
+                if dispatched {
+                    let (send, status) = sync_channel(1);
+                    let drain = std::thread::spawn(move || send.send(camera.drain()));
+                    assert!(matches!(
+                        status.recv_timeout(Duration::from_millis(50)),
+                        Err(RecvTimeoutError::Timeout)
+                    ));
+                    assert!(UnixDatagram::bind_addr(&address).is_err());
+                    release.send(())?;
+                    // No GTK iteration is needed for the worker handoff.
+                    assert!(status.recv_timeout(Duration::from_secs(3))?);
+                    drain.join().unwrap()?;
+                } else {
+                    assert!(camera.drain());
+                    release.send(())?;
+                }
+                assert!(!context.block_on(result)??);
+                assert!(!saving());
+                assert!(UnixDatagram::bind_addr(&address).is_ok());
+            }
+            SAVES.set(Saves::default());
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn blocked_camera_uses_only_the_remaining_exit_budget() {
+        let (_blocked, finished) = mpsc::channel();
+        let mut camera = CameraSave {
+            available: Arc::new(AtomicBool::new(false)),
+            finished,
+            deadline: None,
+        };
+        let now = Instant::now();
+        camera.exit(now);
+        assert_eq!(camera.deadline, Some(now + CAMERA_GRACE));
+        // Simulate the rest of viewer cleanup using the entire budget.
+        camera.deadline = Some(now);
+        assert!(!camera.drain());
     }
 
     #[test]
