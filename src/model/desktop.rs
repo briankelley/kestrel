@@ -272,27 +272,30 @@ impl Archive {
         let truncated = self.visit_clips(cam, scan, &active, |clip| clips.push(clip))?;
         // Only reaching the row budget permits this fallback. I/O errors,
         // cancellation and changes since discovery must still abort.
-        if truncated {
-            let target = wanted.ok_or_else(|| anyhow::anyhow!("Too many comparison recordings"))?;
+        if let Some(target) = wanted {
+            ensure!(active(), "Time search canceled");
+            if !truncated {
+                ensure!(
+                    clips
+                        .iter()
+                        .any(|clip| clip.end == target.end && clip.same_recording(target)),
+                    super::LookupFailure::ClipGone
+                );
+            }
             if let Err(error) = self.open_clip_active(target, &active) {
                 ensure!(active(), "Time search canceled");
-                // The file can disappear before its publication is checked.
-                // Keep permission, I/O and SQLite errors distinct.
+                // Only proven expiry can advance a bookmark to its next
+                // overlap. Do not hide I/O errors or a changed archive.
                 if error.downcast_ref() == Some(&nix::errno::Errno::ENOENT) {
                     return Err(super::LookupFailure::ClipGone.into());
                 }
                 return Err(error);
             }
-            return Ok(vec![target.clone()]);
-        }
-        if let Some(target) = wanted {
-            ensure!(
-                clips
-                    .iter()
-                    .any(|clip| clip.end == target.end && clip.same_recording(target)),
-                "Comparison target is no longer available"
-            );
-            self.open_clip_active(target, active)?;
+            if truncated {
+                return Ok(vec![target.clone()]);
+            }
+        } else {
+            ensure!(!truncated, "Too many comparison recordings");
         }
         Ok(clips)
     }
