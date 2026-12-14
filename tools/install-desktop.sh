@@ -7,7 +7,7 @@ data="${XDG_DATA_HOME:-$HOME/.local/share}"
 desktop="$data/applications/kestrel.desktop"
 cargo build --release --locked --target-dir target
 install -d "$bin" "$data/applications"
-for program in kestrel kestrel-record; do
+for program in kestrel kestrel-record kestrel-web; do
     install -m 755 "target/release/$program" "$bin/$program.new"
     mv -f "$bin/$program.new" "$bin/$program"
 done

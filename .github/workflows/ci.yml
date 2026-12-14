@@ -71,3 +71,4 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I .github/test_review.py
+      - run: python3 -I .github/test_web.py

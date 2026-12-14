@@ -1,0 +1,166 @@
+//! Older and newer pages of one authorized stream, with the same limits as Jump.
+use super::*;
+
+const PATH: &str = "/api/cameras/a/events";
+const POST: &str = "POST /api/cameras/a/events";
+
+fn record(f: &Fixture, db: &Connection, start: f64, origin: &str) -> Result<()> {
+    let path = f.store.join(format!("entry-{start}.mp4"));
+    fs::write(&path, b"clip")?;
+    let info = path.metadata()?;
+    let stamp = format!("{}-{}", info.mtime(), info.mtime_nsec());
+    let file = path.to_str().unwrap();
+    db.execute(
+        "INSERT INTO recordings VALUES('a',?1,?2,?2+10,4)",
+        (file, start),
+    )?;
+    db.execute(
+        "INSERT INTO motion_clips VALUES(?1,'a',?2,?2+10,4,?3,?4,1)",
+        (file, start, info.ino(), stamp),
+    )?;
+    db.execute(
+        "INSERT INTO motion_origins SELECT ?1,source FROM motion_origins WHERE path=?2",
+        (
+            file,
+            f.store
+                .join(format!("private-{origin}.mp4"))
+                .to_str()
+                .unwrap(),
+        ),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn pages_survive_new_publications_and_retention_on_one_stream() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    let start = |n| 1_797_163_200.123456 + f64::from(n) * 20.;
+    db.execute_batch("BEGIN")?;
+    for n in 0..101 {
+        record(&f, &db, start(n), "a")?;
+    }
+    record(&f, &db, start(50) + 10., "b")?; // Mustn't bridge two groups.
+    record(&f, &db, start(103), "b")?;
+    db.execute_batch("COMMIT")?;
+    let key = f.issue("reader", &["--events", "a", "--live", "b"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let query = |data: Value| server.request(POST, &cookie, Some(&data), &[]);
+    let latest = server.get(PATH, &cookie)?.json()?;
+    assert_eq!(latest["events"][0]["start"], start(100) as i64);
+    assert_eq!(latest["newer"], Value::Null);
+    assert_eq!(latest["older"], json!({"start":start(51), "id":null}));
+    let request = json!({"older":latest["older"]});
+    server.request(POST, "", Some(&request), &[])?.expect(401);
+    server
+        .request("POST /api/cameras/b/events", &cookie, Some(&request), &[])?
+        .expect(404);
+    server
+        .request(POST, &cookie, Some(&request), &[("Origin", "")])?
+        .expect(403);
+    for bad in [
+        json!({"older":{"start":-1}}),
+        json!({"newer":{"start":253402300800_i64}}),
+        json!({"older":{"start":105,"id":"b"}}),
+        json!({"older":{"start":105,"camera":"b"}}),
+        json!({"older":{"start":105},"at":105}),
+        json!({"older":{"start":105},"newer":{"start":105}}),
+    ] {
+        query(bad)?.expect(422);
+    }
+    record(&f, &db, start(101), "a")?;
+    let second = query(request)?.json()?;
+    assert_eq!(second["newer"]["start"], start(50));
+    assert_eq!(second["older"]["start"], start(1));
+    let back = query(json!({"newer":second["newer"]}))?.json()?;
+    assert_eq!(back["events"], latest["events"]);
+    assert_eq!(back["newer"]["start"], start(100));
+    let newest = query(json!({"newer":back["newer"]}))?.json()?;
+    assert_eq!(newest["events"].as_array().unwrap().len(), 1);
+    assert!(newest["newer"].is_null());
+    // The boundary itself no longer exists, but the older page still does.
+    db.execute("DELETE FROM recordings WHERE start_time=?1", [start(1)])?;
+    let oldest = query(json!({"older":second["older"]}))?.json()?;
+    assert_eq!(oldest["events"].as_array().unwrap().len(), 2);
+    assert_eq!(oldest["events"][1]["start"], 100);
+    assert!(oldest["older"].is_null());
+    let gap = query(json!({"at":1_000_000}))?.json()?;
+    assert_eq!(gap["events"], json!([]));
+    let before = query(json!({"older":gap["older"]}))?.json()?;
+    assert_eq!(before["events"][0]["start"], 100);
+    let after = query(json!({"newer":gap["newer"]}))?.json()?;
+    assert_eq!(after["events"][49]["start"], start(0) as i64);
+    Ok(())
+}
+
+#[test]
+fn tied_imported_events_and_a_page_of_missing_clips_do_not_strand_the_reader() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+         INSERT INTO event SELECT 'a','motion',printf('%03d',i),101.125,106 FROM n;
+         INSERT INTO event VALUES ('a','motion',NULL,101.125,106);
+         INSERT INTO event VALUES ('b','hidden','other',101.125,106);",
+    )?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let query = |data: Value| server.request(POST, &cookie, Some(&data), &[])?.json();
+    let first = server.get(PATH, &cookie)?.json()?;
+    assert_eq!(first["older"], json!({"start":101.125, "id":"051"}));
+    let second = query(json!({"older":first["older"]}))?;
+    assert_eq!(second["newer"]["id"], "050");
+    assert_eq!(second["older"]["id"], "001");
+    assert_eq!(query(json!({"newer":second["newer"]}))?, first);
+    let last = query(json!({"older":second["older"]}))?;
+    assert_eq!(last["events"].as_array().unwrap().len(), 1);
+    assert!(last["events"][0]["id"].is_null());
+    assert_eq!(query(json!({"newer":last["newer"]}))?, second);
+
+    db.execute(
+        "UPDATE event SET start_time=500,end_time=510 WHERE id>='051'",
+        [],
+    )?;
+    let missing = server.get(PATH, &cookie)?.json()?;
+    assert_eq!(missing["events"], json!([]));
+    assert_eq!(query(json!({"older":missing["older"]}))?, second);
+    Ok(())
+}
+
+#[test]
+fn clip_budget_does_not_hide_the_next_unexamined_event() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    for n in 1..12 {
+        record(&f, &db, 100. + f64::from(n) * 10., "a")?;
+    }
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE VIEW event AS WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<50)
+         SELECT 'a' AS camera,'motion' AS label,printf('%02d',i) AS id,
+            100 AS start_time,220 AS end_time FROM n;",
+    )?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let first = server.get(PATH, &cookie)?.json()?;
+    let rows = first["events"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["clips"].as_array().unwrap().len())
+            .sum::<usize>(),
+        512
+    );
+    assert_eq!(first["older"]["id"], "08");
+    let second = server
+        .request(POST, &cookie, Some(&json!({"older":first["older"]})), &[])?
+        .json()?;
+    assert_eq!(second["events"][0]["id"], "07");
+    assert_eq!(second["events"].as_array().unwrap().len(), 7);
+    assert!(second["older"].is_null());
+    Ok(())
+}
