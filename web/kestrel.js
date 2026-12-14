@@ -568,7 +568,7 @@ function chime() {
 }
 
 function activeMotion(tile, now) {
-  return Boolean(session?.motion_only && tile.highlight && tile.status?.state === "watching"
+  return Boolean(session?.motion_only && tile.camera.motion !== false && tile.highlight && tile.status?.state === "watching"
     && tile.motionUntil > now && tile.motionExpiry > Date.now());
 }
 
@@ -608,7 +608,7 @@ function motionLink(tile, active) {
 function motionSummary(active, watched, unavailable) {
   if (active) return "Motion · " + active;
   if (unavailable) return "Recorder unavailable";
-  if (!tiles.some(t => t.highlight)) return "No cameras selected";
+  if (!tiles.some(t => t.camera.motion !== false && t.highlight)) return "No cameras selected";
   if (watched) return "Waiting for motion";
   return tiles.some(t => t.status) ? "Check recorder" : "Checking recorder…";
 }
@@ -626,7 +626,7 @@ function renderActivity() {
   for (const tile of tiles) {
     const status = tile.status;
     const motion = activeMotion(tile, now);
-    if (tile.highlight && status?.state === "watching") watched++;
+    if (tile.camera.motion !== false && tile.highlight && status?.state === "watching") watched++;
     if (motion) active++;
     motionLink(tile, bar && motion);
     if (motion) next = Math.min(next, tile.motionUntil - now);

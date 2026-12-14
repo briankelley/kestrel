@@ -756,6 +756,22 @@ class WebInteractions(unittest.TestCase):
                     b.querySelector(".camera-name").clientWidth >= 55;
             })"""), width)
 
+    def test_continuous_camera_is_not_a_motion_selection(self):
+        page = self.page
+        self.zones = []
+        self.cameras = [self.cameras[0], dict(self.cameras[1], motion=False)]
+        statuses = [dict(id="0", state="watching", motion_ms=0),
+                    dict(id="1", state="recording", motion_ms=0)]
+        page.route("**/api/activity", lambda r: r.fulfill(json=dict(cameras=statuses)))
+        page.reload()
+        page.click("#show-activity")
+        page.wait_for_function("document.querySelector('#motion-count').textContent === 'Waiting for motion'")
+        page.click("#activity-options")
+        self.assertEqual(page.locator("#activity-list input:visible").count(), 1)
+        page.uncheck("#activity-list input:visible")
+        page.click("#close-activity")
+        self.assertEqual(page.inner_text("#motion-count"), "No cameras selected")
+
     def test_motion_bar_opens_allowed_live_feeds_and_drops_revoked_access(self):
         page = self.page
         self.zones = []
