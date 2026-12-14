@@ -1,7 +1,7 @@
 //! Save committed wall preferences on change. A scheduled reboot can end a
 //! desktop session without ever delivering the window's normal close event.
 use super::Wall;
-use crate::monitor::{AlertHours, Monitor, Notifications};
+use crate::monitor::{AlertHours, Monitor, NotificationEdits, Notifications};
 use anyhow::{ensure, Context, Result};
 use std::{
     cell::RefCell,
@@ -105,6 +105,7 @@ struct Edits {
     wall: WallEdits,
     alerts: Vec<String>,
     hours: bool,
+    notifications: NotificationEdits,
 }
 
 impl Edits {
@@ -114,6 +115,9 @@ impl Edits {
             wall: wall.edited.take(),
             alerts,
             hours,
+            notifications: monitor
+                .map(Monitor::take_notification_edits)
+                .unwrap_or_default(),
         }
     }
 }
@@ -144,8 +148,11 @@ impl ViewSettings {
         if edits.hours || before.alert_hours != now.alert_hours {
             self.alert_hours = now.alert_hours;
         }
-        self.notifications
-            .preserve_changes(before.notifications, now.notifications);
+        self.notifications.preserve_changes(
+            before.notifications,
+            now.notifications,
+            edits.notifications,
+        );
         if edits.wall.order || before.order != now.order {
             self.order.clone_from(&now.order);
         }
@@ -478,6 +485,40 @@ mod tests {
     }
 
     #[test]
+    fn explicit_notification_opt_out_survives_a_delayed_startup_read() {
+        let before = settings();
+        let choices = |enabled: bool, sound: bool, seconds: u64| {
+            toml::from_str::<Notifications>(&format!(
+                "enabled={enabled}\nsound={sound}\nrepeat_seconds={seconds}"
+            ))
+            .unwrap()
+        };
+        // Every edited option was changed and then returned to its initial
+        // value. Restore unrelated saved choices independently.
+        for (enabled, sound, repeat) in [
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let edits = Edits {
+                notifications: NotificationEdits {
+                    enabled,
+                    sound,
+                    repeat,
+                },
+                ..Edits::default()
+            };
+            let mut saved = before.clone();
+            saved.notifications = choices(true, true, 900);
+            saved.preserve_changes(&before, &before, &edits);
+            assert_eq!(
+                saved.notifications,
+                choices(!enabled, !sound, if repeat { 60 } else { 900 })
+            );
+        }
+    }
+
+    #[test]
     fn explicit_choices_can_return_to_their_starting_value_during_restore() {
         let before = settings();
         let mut saved = before.clone();
@@ -494,6 +535,7 @@ mod tests {
             },
             alerts: vec!["barn".into()],
             hours: true,
+            notifications: NotificationEdits::default(),
         };
         saved.preserve_changes(&before, &before, &edits);
         assert_eq!(saved.alerts, ["porch"]);
