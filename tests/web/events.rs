@@ -243,3 +243,107 @@ fn clip_budget_does_not_hide_the_next_unexamined_event() -> Result<()> {
     assert!(second["older"].is_null());
     Ok(())
 }
+
+#[test]
+fn jump_verifies_the_browser_winner_on_a_seek_tie_across_events() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    let path = f.store.join("private-a.mp4");
+    let original = fs::File::open(&path)?;
+    let info = original.metadata()?;
+    let stamp = kestrel_wall::seal::create(&original, &info)?;
+    db.execute(
+        "UPDATE motion_clips SET modified=?1 WHERE camera='a'",
+        [stamp],
+    )?;
+    fs::write(&path, b"012345678X")?;
+    original.set_modified(info.modified()?)?;
+    // This missing recording extends the first event past the playhead.
+    record(&f, &db, 110., "a")?;
+    fs::remove_file(f.store.join("entry-110.mp4"))?;
+    record(&f, &db, 150., "a")?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    // Jump seeks 100 ms back from a clip end. The browser first prefers
+    // smaller distance, then a containing event. The end is exclusive
+    // after rounding up for display, including at fractional playheads.
+    for (end, event_end, at, expected) in [
+        (110.0, 140., 130., 2),
+        (110.1, 140., 130., 1),
+        (110.2, 140., 130., 1),
+        (110.1, 130., 130., 2),
+        (111.1, 130.1, 130.5, 1),
+    ] {
+        for table in ["recordings", "motion_clips"] {
+            db.execute(
+                &format!(
+                    "UPDATE {table} SET end_time=CASE start_time WHEN 100 THEN ?1 ELSE ?2 END
+                         WHERE camera='a' AND start_time IN (100,110)"
+                ),
+                (end, event_end),
+            )?;
+        }
+        let response = server
+            .request(POST, &cookie, Some(&json!({"at":at})), &[])?
+            .json()?;
+        let rows = response["events"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            expected,
+            "clip ending at {end}, event ending at {event_end}"
+        );
+        assert_eq!(rows[0]["start"], 150);
+        let id = rows[0]["clips"][0]["id"].as_str().unwrap();
+        server
+            .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
+            .expect(200);
+    }
+    Ok(())
+}
+
+#[test]
+fn reverse_turn_includes_the_split_boundary_after_retention_removes_the_tail() -> Result<()> {
+    for (turn, reverse, unseen, neighbor) in
+        [("older", "newer", 1, -10), ("newer", "older", 513, 520)]
+    {
+        let f = Fixture::new()?;
+        let db = Connection::open(f.store.join("index.db"))?;
+        db.execute_batch(
+            "DROP VIEW event;
+             CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+             INSERT INTO event VALUES('a','motion','dense',1,514);
+             ALTER TABLE recordings RENAME TO old;
+             CREATE TABLE recordings AS SELECT * FROM old WHERE 0;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<513)
+             INSERT INTO recordings SELECT camera,path,i,i+1,bytes FROM old,n WHERE camera='a';",
+        )?;
+        db.execute(
+            "INSERT INTO event VALUES('a','motion','neighbor',?1,?1+1)",
+            [neighbor],
+        )?;
+        db.execute(
+            "INSERT INTO recordings SELECT camera,path,?1,?1+1,bytes FROM old WHERE camera='a'",
+            [neighbor],
+        )?;
+        let key = f.issue("reader", &["--events", "a"])?;
+        let server = f.server(true)?;
+        let cookie = server.login("reader", &key)?;
+        let query = |body: Value| server.request(POST, &cookie, Some(&body), &[])?.json();
+        let first = if turn == "older" {
+            server.get(PATH, &cookie)?.json()?
+        } else {
+            query(json!({"newer":{"start":0}}))?
+        };
+        assert_eq!(first["events"][0]["clips"].as_array().unwrap().len(), 512);
+        assert!(first[turn]["cursor"].is_string());
+        db.execute("DELETE FROM recordings WHERE start_time=?1", [unseen])?;
+        let beyond = query(json!({(turn):first[turn]}))?;
+        assert_eq!(beyond["events"][0]["start"], neighbor);
+        let back = query(json!({(reverse):beyond[reverse]}))?;
+        assert_eq!(back["events"].as_array().unwrap().len(), 1, "{reverse}");
+        assert_eq!(back["events"][0]["clips"].as_array().unwrap().len(), 512);
+        assert_eq!(back["events"], first["events"]);
+    }
+    Ok(())
+}
