@@ -120,13 +120,14 @@ fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> 
                 return Some(position);
             }
         } else if event.exact_start == selected.exact_start {
-            // A repeated imported ID can identify multiple detections. Use
-            // the end only to break otherwise identical ties. A unique row
-            // may grow, but never guess between multiple changed candidates.
+            // A reused import ID with no row identity may be the surviving
+            // peer of a deleted detection. Require both exact endpoints.
             if event.exact_end == selected.exact_end {
                 return Some(position);
             }
-            ambiguous |= found.replace(position).is_some();
+            if selected.id.is_none() || selected.row.is_some() {
+                ambiguous |= found.replace(position).is_some();
+            }
         }
     }
     found.filter(|_| !ambiguous)
@@ -835,6 +836,15 @@ impl Review {
         if filters.native == Some(true) && !self.source.set_active_id(Some("native")) {
             self.source.append(Some("native"), "Kestrel");
             self.source.set_active_id(Some("native"));
+        }
+        // Changing cameras can clear both filters. Reflect the request
+        // even if the scan later times out and only Retry remains.
+        for (combo, value) in [(&self.days, &filters.day), (&self.kind, &filters.kind)] {
+            if let Some(id) = value {
+                combo.set_active_id(Some(id));
+            } else {
+                combo.set_active(Some(0));
+            }
         }
         self.hours.set_active(Some(filters.hour.unwrap_or(0)));
         self.updating.set(false);
@@ -2038,10 +2048,7 @@ mod tests {
         repeated[1].exact_start = 100.5;
         repeated[2].label = "car".into();
         repeated[3].exact_end += 1.;
-        assert_eq!(
-            refreshed_position(&repeated, &[0, 1, 2, 3], &second),
-            Some(3)
-        );
+        assert_eq!(refreshed_position(&repeated, &[0, 1, 2, 3], &second), None);
         repeated.push(second.clone());
         assert_eq!(
             refreshed_position(&repeated, &[0, 1, 2, 3, 4], &second),

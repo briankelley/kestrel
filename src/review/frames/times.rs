@@ -211,6 +211,7 @@ mod tests {
         if std::env::var_os(ISOLATED).is_none() {
             let done = std::process::Command::new("/proc/self/exe")
                 .env_clear()
+                .envs(super::super::worker::plugin_paths())
                 .env(ISOLATED, "1")
                 .arg("stalled_demux_teardown_cannot_exhaust_private_readers")
                 .output()?;
@@ -258,7 +259,16 @@ mod tests {
         for task in tasks {
             assert!(task.join().unwrap().is_err());
         }
-        assert!(INDEXING.lock().unwrap().is_empty());
+        // The caller's timeout may fire before its supervisor reaps the
+        // helper. The permit covers the entire lifetime of that helper.
+        let cleanup = Instant::now();
+        while !INDEXING.lock().unwrap().is_empty() {
+            ensure!(
+                cleanup.elapsed() < Duration::from_secs(3),
+                "Index worker was not reaped"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for file in &files {
             file.try_lock()?;
             file.unlock()?;

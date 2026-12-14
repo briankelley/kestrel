@@ -1280,9 +1280,13 @@ impl Archive {
                 return Ok(clips);
             }
         }
-        clips.clear();
+        self.later_motion(cam, event, event.exact_start + Self::WINDOW_SECONDS)
+    }
+
+    fn later_motion(&self, cam: &Camera, event: &Event, from: f64) -> Result<Vec<Clip>> {
+        let active = || !self.canceled.as_ref().is_some_and(|cancel| cancel());
         ensure!(active(), "Archive scan canceled");
-        let from = event.exact_start + Self::WINDOW_SECONDS;
+        let mut clips = Vec::new();
         if from >= event.exact_end {
             return Ok(clips);
         }
@@ -1328,6 +1332,27 @@ impl Archive {
     /// Only open files around the requested time. Bound file probes even
     /// on an irregular journal full of overlapping or unreadable rows.
     pub fn motion_window(&self, cam: &Camera, event: &Event, at: f64) -> Result<Vec<Clip>> {
+        self.read_motion_window(cam, event, at, false)
+    }
+
+    /// Continuous playback and forward frame steps may skip a missing
+    /// region. Explicit seeks and refreshes never use this fallback.
+    pub fn advancing_motion_window(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        at: f64,
+    ) -> Result<Vec<Clip>> {
+        self.read_motion_window(cam, event, at, true)
+    }
+
+    fn read_motion_window(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        at: f64,
+        advance: bool,
+    ) -> Result<Vec<Clip>> {
         ensure!(
             self.identity.native && self.stream.is_none() && self.motion_listing,
             "Desktop motion archive required"
@@ -1361,6 +1386,15 @@ impl Archive {
             !truncated || at <= start || clips.iter().any(|clip| clip.end > at),
             "Too many overlapping recordings to locate this time"
         );
+        if advance && !truncated && at < end && hi < end {
+            for clip in clips.iter().filter(|clip| clip.end > at) {
+                ensure!(active(), "Archive scan canceled");
+                if self.open_clip(clip).is_ok() {
+                    return Ok(clips);
+                }
+            }
+            return self.later_motion(cam, event, hi);
+        }
         Ok(clips)
     }
 
