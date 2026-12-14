@@ -1084,10 +1084,14 @@ mod tests {
 
     #[test]
     fn blocked_playback_teardown_keeps_its_file_and_does_not_block_the_caller() -> Result<()> {
-        for ready in [true, false] {
-            blocked_transition(ready)?;
-        }
-        Ok(())
+        blocked_transition(false)
+    }
+
+    #[test]
+    #[ignore = "Run under a private Xvfb display"]
+    fn parked_feed_owns_the_clip_until_ready() -> Result<()> {
+        gtk::init()?;
+        blocked_transition(true)
     }
 
     fn blocked_transition(ready: bool) -> Result<()> {
@@ -1116,24 +1120,48 @@ mod tests {
         let slot = PLAYBACK_SLOTS.try_acquire()?;
         pipeline.set_state(gst::State::Playing)?;
         blocked.recv_timeout(Duration::from_secs(2))?;
-        if ready {
-            let parked = park_playback(pipeline.clone());
-            assert!(Path::new(&descriptor).exists());
-            release.send(())?;
-            let ctx = glib::MainContext::new();
-            assert!(ctx
-                .block_on(glib::future_with_timeout(Duration::from_secs(3), parked))?
-                .unwrap());
-            assert_eq!(pipeline.current_state(), gst::State::Ready);
-            pipeline.set_state(gst::State::Null)?;
-            return Ok(());
-        }
-        let stopped = stop_playback(pipeline, Some(file), slot);
-        // If shutdown was synchronous the probe timed out, dropping wait.
-        assert!(Path::new(&descriptor).exists());
-        release.send(())?;
         let ctx = glib::MainContext::new();
         ctx.with_thread_default(|| -> Result<()> {
+            if ready {
+                let feed = Feed {
+                    transform: None,
+                    gl_update: None,
+                    picture: None,
+                    zoom: Rc::new(Cell::new(ZoomState {
+                        zoom: Zoom::default(),
+                        editing: false,
+                    })),
+                    viewport_revision: 0,
+                    square_pixels: false,
+                    clip: Some(file),
+                    playback_slot: Some(slot),
+                    trim: None,
+                    sink: pipeline.by_name("output").unwrap(),
+                    pipeline,
+                    widget: gtk::DrawingArea::new().upcast(),
+                    hw: false,
+                    watch: None,
+                    live: false,
+                    frames: 0,
+                    counter: next_counter(),
+                    last: Instant::now(),
+                    state: Health::Waiting,
+                };
+                let parked = feed.park();
+                assert!(Path::new(&descriptor).exists());
+                release.send(())?;
+                let mut parked =
+                    ctx.block_on(glib::future_with_timeout(Duration::from_secs(3), parked))??;
+                assert_eq!(parked.pipeline.current_state(), gst::State::Ready);
+                assert!(parked.clip.is_none());
+                assert!(!Path::new(&descriptor).exists());
+                parked.playback_slot.take();
+                return Ok(());
+            }
+            let stopped = stop_playback(pipeline, Some(file), slot);
+            // If shutdown was synchronous the probe timed out, dropping wait.
+            assert!(Path::new(&descriptor).exists());
+            release.send(())?;
             let pipeline = ctx
                 .block_on(glib::future_with_timeout(Duration::from_secs(3), stopped))?
                 .unwrap();

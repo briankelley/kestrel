@@ -330,6 +330,35 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     res
 }
 
+const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(2);
+// Login checks include an optional wait for the account watcher. Keep
+// them separate from the requests made by already signed-in browsers.
+static SIGN_INS: Semaphore = Semaphore::const_new(4);
+static SESSION_CHECKS: Semaphore = Semaphore::const_new(16);
+
+async fn account_before<T: Send + 'static>(
+    slots: &'static Semaphore,
+    deadline: Instant,
+    check: impl FnOnce() -> WebResult<T> + Send + 'static,
+) -> WebResult<T> {
+    let permit = slots
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let result = open_before(deadline, move || {
+        let _permit = permit;
+        if Instant::now() >= deadline {
+            return Err(StatusCode::GATEWAY_TIMEOUT);
+        }
+        check()
+    })
+    .await?;
+    // The timer and a completed task may both be ready on the same poll.
+    if Instant::now() >= deadline {
+        return Err(StatusCode::GATEWAY_TIMEOUT);
+    }
+    Ok(result)
+}
+
 async fn authenticate(
     State(app): State<Shared>,
     mut req: Request,
@@ -343,13 +372,13 @@ async fn authenticate(
     });
     let headers = app.origin.session(req.headers(), clip)?;
     let terminal = app.access.terminal_grant();
-    let (profile, catalog) = tokio::task::spawn_blocking(move || {
+    let deadline = Instant::now() + ACCOUNT_TIMEOUT;
+    let (profile, catalog) = account_before(&SESSION_CHECKS, deadline, move || {
         let (profile, catalog) = app.access.user(&headers)?;
         app.location.check(&app.access)?;
         Ok::<_, StatusCode>((profile, catalog))
     })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    .await?;
     req.extensions_mut().insert(profile);
     req.extensions_mut().insert(catalog);
     let response = next.run(req).await;
@@ -380,13 +409,17 @@ async fn login(
     State(app): State<Shared>,
     Json(data): Json<access::Credentials>,
 ) -> WebResult<Response> {
-    let cookie = tokio::task::spawn_blocking(move || {
-        let cookie = app.access.login(data)?;
-        app.location.check(&app.access)?;
-        app.origin.issued(&cookie)
+    let deadline = Instant::now() + ACCOUNT_TIMEOUT;
+    let server = app.clone();
+    let checked = account_before(&SIGN_INS, deadline, move || {
+        let checked = server.access.check_login(data)?;
+        server.location.check(&server.access)?;
+        Ok(checked)
     })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    .await?;
+    let cookie = app
+        .origin
+        .issued(&app.access.admit_login(checked, deadline)?)?;
     Ok((StatusCode::NO_CONTENT, cookie).into_response())
 }
 
@@ -601,13 +634,25 @@ async fn set_zones(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
+fn archive_tab(headers: &HeaderMap) -> WebResult<u128> {
+    let Some(tab) = headers.get("X-Kestrel-Tab") else {
+        return Ok(0); // Older clients share a default history.
+    };
+    let tab = tab.to_str().map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    if tab.len() != 32 || !tab.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    u128::from_str_radix(tab, 16).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+}
+
 async fn events(
     State(app): State<Shared>,
     Extension(catalog): Extension<Arc<media::Catalog>>,
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> WebResult<Json<Value>> {
-    list_events(app, catalog, user, id, None).await
+    list_events(app, catalog, user, id, archive_tab(&headers)?, None).await
 }
 
 #[derive(serde::Deserialize)]
@@ -646,9 +691,10 @@ async fn find_events(
     Extension(catalog): Extension<Arc<media::Catalog>>,
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(search): Json<Search>,
 ) -> WebResult<Json<Value>> {
-    list_events(app, catalog, user, id, Some(search)).await
+    list_events(app, catalog, user, id, archive_tab(&headers)?, Some(search)).await
 }
 
 async fn list_events(
@@ -656,6 +702,7 @@ async fn list_events(
     catalog: Arc<media::Catalog>,
     user: access::Profile,
     id: String,
+    tab: u128,
     search: Option<Search>,
 ) -> WebResult<Json<Value>> {
     let index = app.authorize(&user, &id, Permission::Events)?;
@@ -664,7 +711,6 @@ async fn list_events(
         Saved(Arc<media::SavedKey>, fn(EventKey) -> EventPage),
     }
     let mut target = None;
-    let mut original = None;
     let query = match search {
         None => Query::Direct(EventPage::Latest),
         Some(Search::At { at }) => Query::Direct(EventPage::Near(
@@ -675,26 +721,29 @@ async fn list_events(
             target: expected,
             keep,
         }) => {
-            original = keep;
             let invalid =
                 |id: &String| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit());
-            if invalid(&expected) || original.as_ref().is_some_and(invalid) {
+            if invalid(&expected) || keep.as_ref().is_some_and(invalid) {
                 return Err(StatusCode::UNPROCESSABLE_ENTITY);
             }
             // Rank against the same instant used to select the comparison
             // frame. Rounding down can fill the page with earlier events.
-            target = Some((expected, at));
+            target = Some(media::Follow {
+                id: expected,
+                at,
+                keep,
+            });
             Query::Direct(EventPage::Near(
-                Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+                Moment::playhead(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             ))
         }
         Some(Search::Older { older }) => Query::Direct(EventPage::Older(older)),
         Some(Search::Newer { newer }) => Query::Direct(EventPage::Newer(newer)),
         Some(Search::OlderSaved { older }) => {
-            Query::Saved(catalog.cursor(index, &older.cursor)?, EventPage::Older)
+            Query::Saved(catalog.cursor(tab, index, &older.cursor)?, EventPage::Older)
         }
         Some(Search::NewerSaved { newer }) => {
-            Query::Saved(catalog.cursor(index, &newer.cursor)?, EventPage::Newer)
+            Query::Saved(catalog.cursor(tab, index, &newer.cursor)?, EventPage::Newer)
         }
     };
     if let Query::Direct(page) = &query {
@@ -715,14 +764,12 @@ async fn list_events(
     }
     let priority = target
         .as_ref()
-        .map(|(id, at)| catalog.follow_target(index, id, *at))
+        .map(|follow| catalog.follow_target(index, &follow.id, follow.at))
         .transpose()?;
     let permit = app.access.reader(&user)?;
-    if let Some(original) = original {
-        catalog.retain_original(original)?;
-    }
     catalog
         .list_before(
+            tab,
             Instant::now() + Duration::from_secs(10),
             move |active| {
                 let _permit = permit;
@@ -947,7 +994,10 @@ async fn main() -> Result<()> {
     if let Some(name) = args.revoke {
         let change = accounts::revoke_config(&launch, &name)?;
         println!("Web access revoked. Delete any saved copy of the old key.");
-        if change == accounts::Change::VisibleNotSynced {
+        if change.cleanup_pending() {
+            eprintln!("The change is visible. An old account file still needs cleanup.");
+        }
+        if change.sync_failed() {
             eprintln!("The profile folder failed to sync. Verify revocation after a restart.");
         }
         return Ok(());
@@ -969,7 +1019,10 @@ async fn main() -> Result<()> {
     if let (Some(name), Some(output)) = (args.issue, args.output) {
         let change = accounts::issue(&cfg, &dir, &name, &output, &args.rights)?;
         println!("Web account created. The new private key file is needed to sign in.");
-        if change == accounts::Change::VisibleNotSynced {
+        if change.cleanup_pending() {
+            eprintln!("The change is visible. An old account file still needs cleanup.");
+        }
+        if change.sync_failed() {
             eprintln!("The profile folder failed to sync. Keep the key and verify the account after a restart.");
         }
         return Ok(());

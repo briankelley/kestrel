@@ -54,6 +54,14 @@ pub struct Motion {
     pub sensitivity: Option<u8>,
 }
 
+impl Motion {
+    fn valid(&self) -> bool {
+        (1..=256).contains(&self.columns)
+            && (1..=256).contains(&self.rows)
+            && self.sensitivity.is_none_or(|s| s <= 100)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Survey {
@@ -107,12 +115,7 @@ impl Survey {
             "Invalid surveyed video format"
         );
         if let Some(m) = &self.motion {
-            ensure!(
-                (1..=256).contains(&m.columns)
-                    && (1..=256).contains(&m.rows)
-                    && m.sensitivity.is_none_or(|s| s <= 100),
-                "Invalid camera motion grid"
-            );
+            ensure!(m.valid(), "Invalid camera motion grid");
         }
         ensure!(
             self.image.len() <= CONTROLS.len()
@@ -470,6 +473,7 @@ mod tests {
                 json!({"enabled":false,"columns":22,"rows":1,"sensitivity":101}),
             ),
             ("motion", json!({"enabled":true,"columns":0,"rows":1})),
+            ("motion", json!({"enabled":true,"columns":1,"rows":257})),
             (
                 "motion",
                 json!({"enabled":true,"columns":1,"rows":1,"SECRET":"extra"}),

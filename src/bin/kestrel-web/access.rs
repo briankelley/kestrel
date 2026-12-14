@@ -43,6 +43,11 @@ pub struct Credentials {
     key: String,
 }
 
+pub(super) struct CheckedLogin {
+    profile: Profile,
+    id: String,
+}
+
 struct Session {
     catalog: Arc<super::media::Catalog>,
     username: String,
@@ -71,7 +76,7 @@ struct Active {
 impl Active {
     // Publish grants, session retirements and quota changes as one operation.
     // Never let a replacement account inherit cookies or old playback handles.
-    fn publish(&mut self, mut users: Grants) -> Result<()> {
+    fn publish(&mut self, mut users: Grants) -> Result<Vec<Session>> {
         // An unchanged account can keep its original key. A reappearing
         // proof retires only that account. Never revive its sessions or
         // block an unrelated new grant from this scan.
@@ -104,8 +109,11 @@ impl Active {
             "Restart to accept more keys"
         );
         self.issued.extend(fresh);
-        self.sessions
-            .retain(|_, s| unchanged(&s.username) && s.issued.elapsed() < TTL);
+        let mut retired = self
+            .sessions
+            .extract_if(|_, s| !unchanged(&s.username) || s.issued.elapsed() >= TTL)
+            .map(|(_, session)| session)
+            .collect::<Vec<_>>();
         let limit = PER_ACCOUNT_LIMIT.min(SESSION_LIMIT / users.len().max(1));
         if limit < PER_ACCOUNT_LIMIT {
             for name in users.keys() {
@@ -118,13 +126,21 @@ impl Active {
                 own.sort_unstable();
                 let excess = own.len().saturating_sub(limit);
                 for (_, id) in own.into_iter().take(excess) {
-                    self.sessions.remove(&id);
+                    retired.extend(self.sessions.remove(&id));
                 }
             }
         }
         self.users = users;
         self.update_quotas();
-        Ok(())
+        Ok(retired)
+    }
+
+    // Return ownership so anonymous cursor files close outside the lock.
+    fn expired(&mut self) -> Vec<Session> {
+        self.sessions
+            .extract_if(|_, s| s.issued.elapsed() >= TTL)
+            .map(|(_, session)| session)
+            .collect()
     }
 
     fn update_quotas(&mut self) {
@@ -148,10 +164,14 @@ impl Active {
         StatusCode::UNAUTHORIZED
     }
 
-    fn admit(&mut self, id: String, username: String, accounts: usize) -> Option<String> {
+    fn admit(
+        &mut self,
+        id: String,
+        username: String,
+        accounts: usize,
+    ) -> (Option<String>, Vec<Session>) {
         let issued = Instant::now();
-        self.sessions
-            .retain(|_, s| issued.duration_since(s.issued) < TTL);
+        let mut retired = self.expired();
         // A lost cookie must not lock out its owner for eight hours. Only
         // replace a session belonging to the account signing in.
         // Grants are capped at 64, so every account has
@@ -160,7 +180,7 @@ impl Active {
         let own = self.sessions.iter().filter(|(_, s)| s.username == username);
         if own.clone().count() >= limit {
             if let Some((oldest, _)) = own.min_by_key(|(_, s)| s.issued) {
-                self.sessions.remove(&oldest.clone());
+                retired.extend(self.sessions.remove(&oldest.clone()));
             }
         }
         // Sweep one other active account per sign-in, cycling through names.
@@ -183,7 +203,7 @@ impl Active {
                 catalog: Arc::default(),
             },
         );
-        other
+        (other, retired)
     }
 }
 
@@ -261,13 +281,16 @@ fn confirm(dir: &Path, active: &Mutex<Active>, profile: &Profile) -> Result<bool
         .get(&profile.username)
         .is_some_and(|u| &u.profile == profile)
     {
-        active
+        let retired = active
             .sessions
-            .retain(|_, session| session.username != profile.username);
+            .extract_if(|_, session| session.username == profile.username)
+            .collect::<Vec<_>>();
         // Stop treating a retired key as a valid in-memory proof, even if
         // damage to some other profile prevents publishing a full scan.
         active.users.remove(&profile.username);
         active.update_quotas();
+        drop(active);
+        drop(retired);
     }
     Ok(false)
 }
@@ -348,7 +371,9 @@ impl Access {
             if let Ok(mut state) = self.lock() {
                 // Stop redemption too, including a login in flight at EOF.
                 state.paired = true;
-                state.sessions.clear();
+                let retired = std::mem::take(&mut state.sessions);
+                drop(state);
+                drop(retired);
             }
         }
     }
@@ -400,7 +425,13 @@ impl Access {
         Ok(lease)
     }
 
-    pub fn login(&self, input: Credentials) -> Result<String, StatusCode> {
+    #[cfg(test)]
+    fn login(&self, input: Credentials) -> Result<String, StatusCode> {
+        let checked = self.check_login(input)?;
+        self.admit_login(checked, Instant::now() + super::ACCOUNT_TIMEOUT)
+    }
+
+    pub(super) fn check_login(&self, input: Credentials) -> Result<CheckedLogin, StatusCode> {
         // Only an in-memory proof match permits a named disk lookup. An
         // unrecognized key can ask the single watcher for an early poll.
         let proof = KeyDigest::hash(&input.key);
@@ -431,11 +462,25 @@ impl Access {
             return Err(self.lock()?.failed_login());
         }
         let id = token().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let other = {
+        Ok(CheckedLogin { profile, id })
+    }
+
+    // Only the waiting HTTP handler may admit a session. A detached
+    // account check can finish later without evicting an existing cookie.
+    pub(super) fn admit_login(
+        &self,
+        checked: CheckedLogin,
+        deadline: Instant,
+    ) -> Result<String, StatusCode> {
+        let CheckedLogin { profile, id } = checked;
+        let (other, retired) = {
             let mut active = self.lock()?;
+            if Instant::now() >= deadline {
+                return Err(StatusCode::GATEWAY_TIMEOUT);
+            }
             if active
                 .users
-                .get(&input.username)
+                .get(&profile.username)
                 .is_none_or(|grant| grant.profile != profile)
             {
                 return Err(active.failed_login());
@@ -449,10 +494,13 @@ impl Access {
                 active.paired = true;
             }
             let count = active.users.len();
-            active
-                .admit(id.clone(), input.username, count)
-                .map(|name| active.users[&name].profile.clone())
+            let (other, retired) = active.admit(id.clone(), profile.username, count);
+            (
+                other.map(|name| active.users[&name].profile.clone()),
+                retired,
+            )
         };
+        drop(retired);
         if let (Some(profile), Source::Saved(saved)) = (other, &self.source) {
             let _ = saved.sweep.try_send(watch::Work::Check(profile));
         }
@@ -471,7 +519,9 @@ impl Access {
             let mut active = self.lock()?;
             let record = active.sessions.get(id).ok_or(StatusCode::UNAUTHORIZED)?;
             if record.issued.elapsed() >= TTL {
-                active.sessions.remove(id);
+                let expired = active.sessions.remove(id);
+                drop(active);
+                drop(expired);
                 return Err(StatusCode::UNAUTHORIZED);
             }
             let grant = active
@@ -480,7 +530,13 @@ impl Access {
                 .ok_or(StatusCode::UNAUTHORIZED)?;
             (grant.profile.clone(), record.catalog.clone())
         };
-        if !self.current(&profile)? || !self.lock()?.sessions.contains_key(id) {
+        if !self.current(&profile)?
+            || self
+                .lock()?
+                .sessions
+                .get(id)
+                .is_none_or(|s| s.issued.elapsed() >= TTL || !Arc::ptr_eq(&s.catalog, &catalog))
+        {
             return Err(StatusCode::UNAUTHORIZED);
         }
         Ok((profile, catalog))
@@ -488,7 +544,8 @@ impl Access {
 
     pub fn logout(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
         let id = session(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-        self.lock()?.sessions.remove(id);
+        let retired = self.lock()?.sessions.remove(id);
+        drop(retired);
         Ok(())
     }
 }
@@ -800,6 +857,99 @@ camera = [
         }
     }
 
+    #[tokio::test]
+    async fn an_unfinished_browser_login_cannot_retire_the_oldest_cookie() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (access, reader, _) = two_accounts(root.path())?;
+        let access = Arc::new(access);
+        let first = sign_in(&access, "reader", &reader);
+        for _ in 1..PER_ACCOUNT_LIMIT {
+            sign_in(&access, "reader", &reader);
+        }
+        // Stall Location::check after successfully checking the account.
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let work = access.clone();
+        let valid = credentials("reader", &reader);
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let result = super::super::account_before(&POOL, deadline, move || {
+            let checked = work.check_login(valid)?;
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(checked)
+        })
+        .await;
+        assert!(matches!(result, Err(StatusCode::GATEWAY_TIMEOUT)));
+        ready.await?;
+        assert_eq!(POOL.available_permits(), 0);
+        let until = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            super::super::account_before(&POOL, until, || Ok(())).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        release.send(())?;
+        let _permit = tokio::time::timeout_at(until.into(), POOL.acquire()).await??;
+        let late = access.check_login(credentials("reader", &reader)).unwrap();
+        assert_eq!(
+            access.admit_login(late, deadline),
+            Err(StatusCode::GATEWAY_TIMEOUT)
+        );
+        assert!(access.user(&first).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_session_check_never_reuses_the_earlier_grant() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (access, reader, _) = two_accounts(root.path())?;
+        let access = Arc::new(access);
+        let headers = sign_in(&access, "reader", &reader);
+        let work = access.clone();
+        let proof = headers.clone();
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let result = super::super::account_before(&POOL, deadline, move || {
+            let grant = work.user(&proof)?;
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(grant)
+        })
+        .await;
+        assert!(matches!(result, Err(StatusCode::GATEWAY_TIMEOUT)));
+        assert_eq!(POOL.available_permits(), 0);
+        access.logout(&headers).unwrap();
+        release.send(())?;
+        let _permit = tokio::time::timeout(Duration::from_secs(2), POOL.acquire()).await??;
+        assert!(matches!(
+            access.user(&headers),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_maintenance_releases_expired_catalogs_without_a_login() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (access, reader, operator) = two_accounts(root.path())?;
+        let old = sign_in(&access, "reader", &reader);
+        let current = sign_in(&access, "operator", &operator);
+        let stale = {
+            let mut active = access.lock().unwrap();
+            let record = active.sessions.get_mut(session(&old).unwrap()).unwrap();
+            record.issued -= TTL;
+            Arc::downgrade(&record.catalog)
+        };
+        let until = Instant::now() + Duration::from_secs(3);
+        while stale.upgrade().is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(stale.upgrade().is_none());
+        assert_eq!(access.lock().unwrap().sessions.len(), 1);
+        assert!(access.user(&current).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn expiry_and_revocation_retire_idle_sessions() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -813,7 +963,8 @@ camera = [
             access.user(&expired),
             Err(StatusCode::UNAUTHORIZED)
         ));
-        assert_eq!(access.active.lock().unwrap().sessions.len(), 1);
+        // Periodic maintenance can already have removed the other stale session.
+        assert!(access.active.lock().unwrap().sessions.len() <= 1);
         let stale = sign_in(&access, "reader", &reader);
         assert_eq!(access.active.lock().unwrap().sessions.len(), 1);
         sign_in(&access, "reader", &reader);

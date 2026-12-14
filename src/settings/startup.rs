@@ -176,6 +176,10 @@ impl Login {
             }
         }
         sync(&dir)?;
+        ensure!(
+            self.enabled_at(&target)? == enable,
+            "Sign-in setting changed during save"
+        );
         check_folder()
     }
 }
@@ -195,6 +199,26 @@ mod tests {
         let config = root.join(".config");
         fs::create_dir_all(&config)?;
         Ok((dir, Login::new(&root, &config, &program)?))
+    }
+
+    #[test]
+    fn sign_in_entry_must_still_match_after_sync() -> Result<()> {
+        let (_temp, login) = fixture()?;
+        login.set(true)?;
+        for enable in [false, true] {
+            login.set(!enable)?;
+            let result = login.set_with_sync(enable, |dir| {
+                if enable {
+                    fs::remove_file(&login.target)?;
+                } else {
+                    fs::write(&login.target, &login.entry)?;
+                }
+                dir.sync_all()
+            });
+            assert!(result.is_err());
+            assert_eq!(login.enabled()?, !enable);
+        }
+        Ok(())
     }
 
     #[test]

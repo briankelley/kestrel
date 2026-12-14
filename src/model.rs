@@ -11,7 +11,7 @@ mod page;
 mod preview;
 pub use desktop::{Coverage, DesktopFilter, Overview, RecordingDay};
 pub use marks::{MARKED_ORIGINS, MAX_MARKS};
-pub use page::{EventKey, EventPage};
+pub use page::{ClipKey, EventKey, EventPage, Timeline};
 pub use preview::PreviewFrame;
 use std::{
     fs::{File, Metadata},
@@ -448,6 +448,19 @@ impl Moment {
             .then_some(Self(seconds, None))
     }
 
+    /// Compare and Follow operate on an existing recording. Imported
+    /// playback accepts the full JavaScript Date range, even where the
+    /// civil calendar used for manually entering a Jump cannot represent it.
+    pub fn playhead(seconds: f64, imported: bool) -> Option<Self> {
+        if imported {
+            (-8_640_000_000_000.0..8_640_000_000_000.0)
+                .contains(&seconds)
+                .then_some(Self(seconds, None))
+        } else {
+            Self::precise(seconds)
+        }
+    }
+
     pub fn following(self, target: &Clip) -> Self {
         Self(self.0, Some((target.start, target.end)))
     }
@@ -848,14 +861,14 @@ impl Archive {
                 // SQLite casts truncate toward zero. Floor the bucket for
                 // negative timestamps so it cannot span the Unix epoch.
                 format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
-                 FROM recordings WHERE typeof(start_time) IN ('integer','real')
-                   AND typeof(end_time) IN ('integer','real') AND end_time>start_time
-                   AND start_time>=-62135596800 AND end_time<=253402300800 {scope}
+                 FROM recordings r WHERE {} {scope}
                  GROUP BY camera, CAST(start_time/300 AS INTEGER)-(start_time<300*CAST(start_time/300 AS INTEGER))
-                 ORDER BY MIN(start_time) DESC {cap}")
+                 ORDER BY MIN(start_time) DESC {cap}", page::VALID_BOUNDS)
             }
             // Even a view or WITHOUT ROWID source has a stable content
             // key. Only indistinguishable duplicates need a position.
+            // Exclude events the browser cannot render before ordering.
+            // Within Date's range every integer also survives an f64 cursor.
             Listing::Imported if imported_page => format!(
                 "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
                  FROM (SELECT camera,label,start_time,COALESCE(end_time,start_time+10) AS end_time,id,
@@ -865,6 +878,7 @@ impl Archive {
                     AND typeof(start_time) IN ('integer','real')
                     AND typeof(end_time) IN ('integer','real','null')
                     AND (end_time IS NULL OR end_time>=start_time)
+                    AND start_time>=-8640000000000 AND COALESCE(end_time,start_time+10)<=8640000000000
                     AND typeof(id) IN ('text','null') AND typeof(label)='text')
                  WHERE 1 {window} ORDER BY {priority} start_time {direction},
                     id COLLATE BINARY {direction},{legacy_sort} {direction},
@@ -1177,7 +1191,9 @@ impl Archive {
                 && now.ino() == original.ino()
                 && now.len() == original.len()
                 && now.modified()? == original.modified()?
-                && (self.identity.native || seal::unchanged(original, &now)),
+                // Native desktop reads may span a rename. Browser handles
+                // bind the listed ctime even for metadata-only journals.
+                && ((self.identity.native && self.stream.is_none()) || seal::unchanged(original, &now)),
             "Recording changed after lookup"
         );
         Ok((file, now))
@@ -1480,8 +1496,9 @@ impl Archive {
         let filter = self.clip_filter(journal && motion);
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 {filter}
-             ORDER BY r.start_time,r.end_time DESC,r.path"
+             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} {filter}
+             ORDER BY r.start_time,r.end_time DESC,r.path",
+            page::VALID_BOUNDS
         ))?;
         let mut rows = match &self.stream {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
@@ -1605,8 +1622,11 @@ impl Archive {
     }
     fn sample_clip(&self, cam: &Camera) -> Result<Clip> {
         let t: i64 = self.db.query_row(
-            "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings
-             WHERE camera=? AND end_time-start_time>8",
+            &format!(
+                "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
+             WHERE camera=? AND end_time-start_time>8 AND {}",
+                page::VALID_BOUNDS
+            ),
             [&cam.id],
             |r| r.get(0),
         )?;
@@ -1870,6 +1890,50 @@ mod tests {
             assert_eq!((event.exact_start, event.exact_end), (10.125, 20.375));
             assert_eq!(reader.events[1].start, -1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_and_comparison_skip_impossible_times_before_the_scan_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','good.mp4',100,110),
+                 ('gate','bad.mp4',105,253402300801),
+                 ('gate','bad.mp4',-62135596801,100),
+                 ('gate','early.mp4',-2,-1);",
+        )?;
+        for name in ["good.mp4", "bad.mp4", "early.mp4"] {
+            fs::write(temp.path().join(name), name)?;
+        }
+        let cam = &cfg.camera[0];
+        let reader = Archive::desktop(&cfg, false, true, None)?;
+        assert_eq!(reader.events.len(), 2);
+        assert_eq!(reader.group(cam, &reader.events[0])?.len(), 1);
+        assert_eq!(reader.group(cam, &reader.events[1])?[0].start, -2.);
+        assert_eq!(
+            reader
+                .first_in_hour(cam, 0., 3600., || true)?
+                .unwrap()
+                .start,
+            100.
+        );
+        assert!(reader.adjacent_clip(cam, 101., false, || true)?.is_none());
+        assert_eq!(
+            std::io::read_to_string(reader.sample_file(cam)?)?,
+            "good.mp4"
+        );
+        db.execute_batch(
+            "WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<513)
+             INSERT INTO recordings SELECT 'gate','bad.mp4',95,253402300801 FROM many;",
+        )?;
+        let compared = reader.comparison_clips(cam, 105., || true)?;
+        assert_eq!(compared.len(), 1);
+        assert_eq!(compared[0].start, 100.);
         Ok(())
     }
 
@@ -2327,6 +2391,19 @@ mod tests {
         assert_eq!(io::read_to_string(reader.open_clip(&found)?)?, "first.mp4");
         assert!(reader.clip_at(gate, 110., || true)?.is_none());
         assert!(reader.clip_at(replacement, 100., || true).is_err());
+        // A legacy journal has no digest. A handle issued before an in-place
+        // rewrite must fail even when the writer restores its mtime.
+        let path = temp.path().join("first.mp4");
+        let modified = path.metadata()?.modified()?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "other.mp4")?;
+        File::open(path)?.set_modified(modified)?;
+        assert!(reader.open_clip(&found).is_err());
+        assert!(web
+            .follow_page_clips(gate, 0, Moment::new(100).unwrap(), 512, &found, || true)?
+            .is_empty());
+        let found = reader.clip_at(gate, 100.25, || true)?.unwrap();
+        assert!(reader.open_clip(&found).is_ok());
         db.execute(
             "UPDATE motion_origins SET source=?1 WHERE path='first.mp4'",
             [stream_identity(replacement)],

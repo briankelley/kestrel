@@ -28,14 +28,26 @@ fn settings<T: Send + 'static>(
 }
 
 const BUSY: &str = "Motion settings are busy. Close this window and try Test zones again.";
-type Decoded = (Vec<Frame>, String, anyhow::Result<Option<Draft>>);
+const DECODER_BUSY: &str =
+    "Replay decoders are busy. Close this window and try the same segment again.";
+enum Decoded {
+    Ready(Vec<Frame>, String, anyhow::Result<Option<Box<Draft>>>),
+    Busy,
+}
 fn replay_result(
     result: Result<Option<Decoded>, glib::FutureWithTimeoutError>,
 ) -> Result<(Vec<Frame>, String, Option<Draft>), &'static str> {
-    let (frames,name,settings)=result
+    let decoded = result
         .map_err(|_|"Testing this segment timed out. Close this window and try again.")?
         .ok_or("Couldn’t test this segment. Choose an available H.264 or H.265 recording up to 30 seconds long.")?;
-    Ok((frames, name, settings.map_err(|_| BUSY)?))
+    match decoded {
+        Decoded::Ready(frames, name, settings) => Ok((
+            frames,
+            name,
+            settings.map_err(|_| BUSY)?.map(|draft| *draft),
+        )),
+        Decoded::Busy => Err(DECODER_BUSY),
+    }
 }
 
 pub struct Replay {
@@ -168,6 +180,7 @@ impl Replay {
         if self.window.is_visible() || !review.replay_ready() {
             return;
         }
+        review.prepare_replay();
         let player = review.player.borrow();
         let Some(clip) = player.clips.get(player.active).cloned() else {
             return;
@@ -226,16 +239,19 @@ impl Replay {
             move |db, active| {
                 ensure!(clip.end - start <= 30., "Long segment");
                 let (file, matched) = db.open_for_replay(&clip, &cam)?;
-                let (frames, cam) = decode::isolated(active, move |active| {
-                    let frames = decode::analyze(&file, &cam, active)?;
+                let Some((frames, cam)) = decode::isolated(active, move |active| {
+                    let frames = decode::analyze_indexed(&file, &cam, clip.end - start, active)?;
                     ensure!(!frames.is_empty() && active(), "Empty replay");
                     Ok((frames, cam))
-                })?;
+                })?
+                else {
+                    return Ok(Decoded::Busy);
+                };
                 let (_, minute) = initial_frame(&frames, start, offset);
                 // Imported or unmatched footage is practice only. Do not wait
                 // on the settings pool or read anything from the profile.
                 let Some(path) = config.filter(|_| matched) else {
-                    return Ok((frames, cam.name, Ok(None)));
+                    return Ok(Decoded::Ready(frames, cam.name, Ok(None)));
                 };
                 let name = cam.name.clone();
                 // A busy settings pool is independent of a successful decode.
@@ -244,7 +260,11 @@ impl Replay {
                         .then(|| Draft::load_at(zones::camera_path_resolved(&path, &cam), minute))
                         .transpose()
                 });
-                Ok((frames, name, draft))
+                Ok(Decoded::Ready(
+                    frames,
+                    name,
+                    draft.map(|settings| settings.map(Box::new)),
+                ))
             },
             move |result| {
                 let Some(r) = weak.upgrade() else { return };
@@ -274,6 +294,12 @@ impl Replay {
 }
 
 impl Review {
+    pub(super) fn prepare_replay(&self) {
+        self.timeline.cancel_seek();
+        self.frames.cancel_lookup();
+        self.cancel_event_seek();
+    }
+
     pub fn replay_ready(&self) -> bool {
         self.open.get()
             && self.scanning.borrow().is_none()
