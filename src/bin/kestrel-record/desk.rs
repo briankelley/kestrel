@@ -306,7 +306,13 @@ fn edit(
                 if !available {
                     return Ok(Answer::Unavailable);
                 }
-                tx.execute("INSERT OR REPLACE INTO kestrel_classifiers(camera,source,threshold,status) VALUES(?1,?2,?3,'Waiting for motion')",(&cam.id,stream_identity(cam),value))?;
+                // An unchanged policy has no new waiting period. Leave the
+                // latest result and its timestamp together on the same row.
+                tx.execute(
+                    "INSERT OR REPLACE INTO main.kestrel_classifiers(camera,source,threshold,status)
+                     SELECT ?1,?2,?3,'Waiting for motion' WHERE NOT EXISTS(
+                        SELECT 1 FROM main.kestrel_classifiers WHERE camera=?1 AND source=?2 AND threshold=?3
+                     )", (&cam.id,stream_identity(cam),value))?;
             } else {
                 tx.execute("DELETE FROM kestrel_classifiers WHERE camera=?1", [&cam.id])?;
             }
@@ -554,6 +560,18 @@ mod tests {
             db.execute_batch("DROP TRIGGER alter_policy;")?;
         }
         assert_eq!(classify(Some(60))?, Answer::Saved);
+        db.execute_batch("UPDATE kestrel_classifiers SET status='Ready',last_seen=42;")?;
+        let last = || {
+            db.query_row(
+                "SELECT status,last_seen FROM kestrel_classifiers",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<f64>>(1)?)),
+            )
+        };
+        assert_eq!(classify(Some(60))?, Answer::Saved);
+        assert_eq!(last()?, ("Ready".to_owned(), Some(42.)));
+        assert_eq!(classify(Some(61))?, Answer::Saved);
+        assert_eq!(last()?, ("Waiting for motion".to_owned(), None));
         db.execute_batch("CREATE TEMP TRIGGER ignore_disable BEFORE DELETE ON kestrel_classifiers BEGIN SELECT RAISE(IGNORE); END;")?;
         assert!(classify(None).is_err());
         db.execute_batch("DROP TRIGGER ignore_disable")?;
