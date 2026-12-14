@@ -84,7 +84,9 @@ impl Archive {
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(selected.map(|c| &c.id)))?;
         while let Some(row) = rows.next()? {
-            let id = row.get_ref(0)?.as_str()?;
+            let Ok(id) = row.get_ref(0)?.as_str() else {
+                continue;
+            };
             let Some(camera) = cameras.iter().position(|c| c.id == id) else {
                 continue;
             };
@@ -369,7 +371,8 @@ impl<'a> Scan<'a> {
     }
 
     fn match_time(&mut self, label: &str, start: f64, end: f64) -> Option<i64> {
-        if !(0.0..253_402_300_800.0).contains(&start) || !(start..=253_402_300_800.0).contains(&end)
+        if !(-62_135_596_800.0..253_402_300_800.0).contains(&start)
+            || !(start..=253_402_300_800.0).contains(&end)
         {
             return None;
         }
@@ -393,7 +396,7 @@ impl<'a> Scan<'a> {
         }
         self.overview
             .seek
-            .push((target > start as i64).then_some(target));
+            .push((target > start.floor() as i64).then_some(target));
         true
     }
 
@@ -484,6 +487,53 @@ mod tests {
         db.execute_batch("ALTER TABLE motion_clips RENAME TO original")?;
         assert_eq!(all, list(&DesktopFilter::default())?);
         assert_eq!(filtered, list(&hour)?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_camera_values_do_not_hide_published_motion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(camera,start_time,end_time,state);
+             INSERT INTO motion_clips VALUES ('gate',100,110,1),(NULL,101,120,1),
+              (X'FF',103,125,1),(CAST(X'80' AS TEXT),0,80,1),(42,90,100,1);",
+        )?;
+        for camera in [None, Some(0)] {
+            let reader = Archive::desktop(&cfg, true, false, camera)?;
+            assert_eq!(reader.events.len(), 1);
+            let row = &reader.events[0];
+            assert_eq!((row.camera, row.start, row.end), (0, 100, 110));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pre_epoch_rows_have_a_date_and_remain_selectable() -> Result<()> {
+        let filter = DesktopFilter::default();
+        let mut scan = Scan::new(&filter, TimeZone::utc())?;
+        assert!(scan.accepts("person", -3600.5, -3599.));
+        for invalid in [
+            -62_135_596_801.,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            253_402_300_800.,
+        ] {
+            assert!(!scan.accepts("invalid", invalid, invalid));
+        }
+        let overview = scan.finish();
+        assert_eq!(overview.days, ["1969-12-31"]);
+        assert_eq!(overview.labels, ["person"]);
+        let filter = DesktopFilter {
+            day: Some(overview.days[0].clone()),
+            hour: Some(23),
+            label: None,
+        };
+        let mut scan = Scan::new(&filter, TimeZone::utc())?;
+        assert!(scan.accepts("person", -3600.5, -3599.));
+        assert_eq!(scan.finish().seek, [Some(-3600)]);
         Ok(())
     }
 
