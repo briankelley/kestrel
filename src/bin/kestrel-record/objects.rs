@@ -12,16 +12,103 @@ use std::{
     io::{Read, Seek, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         mpsc::{self, Receiver, SyncSender},
-        Arc, Weak,
+        Arc, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
 };
 
 const FRAME: usize = 320 * 320 * 3;
+
+// The writer can be blocked on disk and the classifier can be blocked on
+// a socket. Give the publisher its own way to stop and reap both helpers.
+// Only nonblocking operations run under this lock.
+#[derive(Clone, Default)]
+pub(super) struct Shutdown(Arc<Mutex<Children>>);
+
+#[derive(Default)]
+struct Children {
+    stopping: bool,
+    next: u64,
+    // A reserved slot also covers spawn and normal teardown. Shutdown
+    // cannot report success while a child is between owners.
+    processes: HashMap<u64, Option<Child>>,
+}
+
+struct Process {
+    shutdown: Shutdown,
+    id: u64,
+}
+
+impl Shutdown {
+    fn children(&self) -> std::sync::MutexGuard<'_, Children> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn spawn(&self, command: &mut Command) -> Result<Process> {
+        let id = {
+            let mut children = self.children();
+            ensure!(!children.stopping, "Analysis stopped");
+            let id = children.next;
+            children.next = id.checked_add(1).context("Too many analysis processes")?;
+            children.processes.insert(id, None);
+            id
+        };
+        let process = Process {
+            shutdown: self.clone(),
+            id,
+        };
+        let child = command.spawn()?;
+        let mut children = self.children();
+        children.processes.insert(id, Some(child));
+        ensure!(!children.stopping, "Analysis stopped");
+        Ok(process)
+    }
+
+    // Called once per drain tick, using the same deadline as the publisher.
+    pub(super) fn cancel_and_reap(&self) -> bool {
+        let mut children = self.children();
+        children.stopping = true;
+        children.processes.retain(|_, slot| {
+            let Some(child) = slot else { return true };
+            let _ = child.kill();
+            !matches!(child.try_wait(), Ok(Some(_)))
+        });
+        children.processes.is_empty()
+    }
+}
+
+impl Process {
+    fn try_wait(&self) -> Result<Option<ExitStatus>> {
+        let mut children = self.shutdown.children();
+        let child = children
+            .processes
+            .get_mut(&self.id)
+            .and_then(Option::as_mut)
+            .context("Analysis stopped")?;
+        Ok(child.try_wait()?)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let child = self
+            .shutdown
+            .children()
+            .processes
+            .get_mut(&self.id)
+            .and_then(Option::take);
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.shutdown.children().processes.remove(&self.id);
+    }
+}
+
 struct Service {
     program: PathBuf,
     assets: PathBuf,
@@ -44,20 +131,37 @@ impl Service {
             .all(|p| self.assets.join(p).is_file())
             && Path::new("/usr/bin/ffmpeg").is_file()
     }
-    fn start(&self) -> Result<Worker> {
+    fn start(&self, shutdown: &Shutdown) -> Result<Worker> {
         ensure!(self.installed(), "GPU worker unavailable");
-        let (input, output) = UnixStream::pair()?;
-        input.set_read_timeout(Some(Duration::from_secs(12)))?;
-        input.set_write_timeout(Some(Duration::from_secs(4)))?;
-        let child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .env_clear()
             .env("LD_LIBRARY_PATH", &self.assets)
             .env("CUDA_CACHE_DISABLE", "1")
-            .arg(&self.assets)
-            .stdin(Stdio::from(OwnedFd::from(output.try_clone()?)))
-            .stdout(Stdio::from(OwnedFd::from(output)))
-            .stderr(Stdio::null())
-            .spawn()?;
+            .arg(&self.assets);
+        Worker::start(command, shutdown)
+    }
+}
+
+struct Worker {
+    child: Process,
+    pipe: UnixStream,
+}
+
+impl Worker {
+    fn start(mut command: Command, shutdown: &Shutdown) -> Result<Self> {
+        let (input, output) = UnixStream::pair()?;
+        input.set_read_timeout(Some(Duration::from_secs(12)))?;
+        input.set_write_timeout(Some(Duration::from_secs(4)))?;
+        let child = shutdown.spawn(
+            command
+                .stdin(Stdio::from(OwnedFd::from(output.try_clone()?)))
+                .stdout(Stdio::from(OwnedFd::from(output)))
+                .stderr(Stdio::null()),
+        )?;
+        // Command keeps copies of the child's socket until dropped. Close
+        // them before waiting so cancellation can interrupt startup too.
+        drop(command);
         let mut worker = Worker { child, pipe: input };
         let mut ready = [0; 4];
         worker.pipe.read_exact(&mut ready)?;
@@ -65,28 +169,44 @@ impl Service {
         Ok(worker)
     }
 }
-struct Worker {
-    child: Child,
-    pipe: UnixStream,
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+
+#[cfg(test)]
+impl Shutdown {
+    pub(super) fn stalled_worker(&self) -> Result<(u32, thread::JoinHandle<std::io::Result<()>>)> {
+        let mut command = Command::new("/usr/bin/python3");
+        command.env_clear().args([
+            "-I",
+            "-c",
+            "import os, sys, time
+os.write(1, b'KOB1')
+assert len(sys.stdin.buffer.read(320 * 320 * 3)) == 320 * 320 * 3
+os.write(1, os.getpid().to_bytes(4, 'little'))
+time.sleep(30)",
+        ]);
+        let mut worker = Worker::start(command, self)?;
+        worker.pipe.write_all(&vec![0; FRAME])?;
+        let mut pid = [0; 4];
+        worker.pipe.read_exact(&mut pid)?;
+        let reader = thread::spawn(move || {
+            let result = worker.pipe.read_exact(&mut [0; 3]);
+            drop(worker);
+            result
+        });
+        Ok((u32::from_le_bytes(pid), reader))
     }
 }
 
-fn frame(clip: &File, ms: u32) -> Result<Vec<u8>> {
+fn frame(clip: &File, ms: u32, shutdown: &Shutdown) -> Result<Vec<u8>> {
     // Keep the raw frame in anonymous memory even on systems with a disk-backed /tmp.
     let mut rgb = File::from(memfd_create("kestrel-rgb", MFdFlags::MFD_CLOEXEC)?);
-    let mut child=Command::new("/usr/bin/ffmpeg")
+    let child=shutdown.spawn(Command::new("/usr/bin/ffmpeg")
         .env_clear().args(["-nostdin","-loglevel","error","-threads","1","-filter_threads","1",
         "-protocol_whitelist","file","-ss",&format!("{:.3}",f64::from(ms)/1000.),"-f","mp4",
         "-i","/proc/self/fd/0","-an","-sn","-frames:v","1","-vf",
         "scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x727272",
         "-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"])
         .stdin(Stdio::from(clip.try_clone()?)).stdout(Stdio::from(rgb.try_clone()?))
-        .stderr(Stdio::null()).spawn()?;
+        .stderr(Stdio::null()))?;
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Some(result) = child.try_wait()? {
@@ -94,8 +214,6 @@ fn frame(clip: &File, ms: u32) -> Result<Vec<u8>> {
             break;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             anyhow::bail!("Video decoder timed out");
         }
         thread::sleep(Duration::from_millis(10));
@@ -238,7 +356,7 @@ impl Job {
         for &ms in &self.frames {
             ensure!(self.active(), "Analysis cancelled");
             // A container may end just before its reported final mark.
-            let Ok(rgb) = frame(&self.clip, ms) else {
+            let Ok(rgb) = frame(&self.clip, ms, &worker.child.shutdown) else {
                 continue;
             };
             ensure!(self.active(), "Analysis cancelled");
@@ -292,7 +410,7 @@ struct Queue {
     rx: Receiver<Reply>,
 }
 impl Queue {
-    fn start() -> Result<Self> {
+    fn start(shutdown: Shutdown) -> Result<Self> {
         let service = Service::local()?;
         let (tx, jobs) = mpsc::sync_channel::<Job>(3);
         let (results, rx) = mpsc::sync_channel(2);
@@ -314,7 +432,7 @@ impl Queue {
                         continue;
                     }
                     if worker.is_none() && Instant::now() >= retry {
-                        worker = service.start().ok();
+                        worker = service.start(&shutdown).ok();
                     }
                     let scores = exchange(&mut worker, |w| job.analyze(w));
                     if !job.active() {
@@ -335,6 +453,7 @@ impl Queue {
 }
 
 pub(super) struct Objects {
+    pub(super) shutdown: Shutdown,
     enabled: HashMap<String, Arc<Policy>>,
     queue: Option<Queue>,
 }
@@ -342,6 +461,7 @@ pub(super) struct Objects {
 impl Objects {
     pub fn new(db: &Connection, cfg: &Config) -> Self {
         let mut s = Self {
+            shutdown: Shutdown::default(),
             enabled: HashMap::new(),
             queue: None,
         };
@@ -391,7 +511,7 @@ impl Objects {
         let Some(policy) = self.enabled.get(&camera.id) else {
             return;
         };
-        if !Classifier::supports_samples(db) {
+        if self.shutdown.children().stopping || !Classifier::supports_samples(db) {
             return;
         }
         let send = || -> Result<()> {
@@ -426,7 +546,7 @@ impl Objects {
                 "Fragment too large"
             );
             if self.queue.is_none() {
-                self.queue = Some(Queue::start()?);
+                self.queue = Some(Queue::start(self.shutdown.clone())?);
             }
             let queue = self.queue.as_ref().context("No GPU queue")?;
             queue
@@ -476,6 +596,33 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_reaps_idle_children_and_fences_new_spawns() -> Result<()> {
+        let shutdown = Shutdown::default();
+        let root = tempfile::tempdir()?;
+        assert!(shutdown
+            .spawn(&mut Command::new(root.path().join("absent")))
+            .is_err());
+        let idle = shutdown.spawn(Command::new("/bin/sleep").arg("30"))?;
+        let pid = shutdown.children().processes[&idle.id]
+            .as_ref()
+            .unwrap()
+            .id();
+        let child = PathBuf::from(format!("/proc/{pid}"));
+        assert!(child.exists());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shutdown.cancel_and_reap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!child.exists());
+        assert!(shutdown.spawn(&mut Command::new("/bin/true")).is_err());
+        drop(idle);
+        assert!(shutdown.cancel_and_reap());
+        Ok(())
+    }
+
     #[test]
     fn revocation_stops_queued_work_only_for_the_edited_stream() -> Result<()> {
         let mut cfg = Config::parse(
