@@ -15,7 +15,7 @@ impl Admitted {
             .indexed
             .as_ref()
             .map(|(_, _, path)| path.as_str())
-            .or_else(|| self.0.journal.as_ref().map(|(key, _)| key.path.as_str()))
+            .or_else(|| self.0.journal.as_ref().map(|key| key.path.as_str()))
     }
 }
 

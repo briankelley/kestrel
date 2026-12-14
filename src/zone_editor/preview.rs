@@ -558,6 +558,36 @@ mod tests {
     }
 
     #[test]
+    fn resume_rejects_inflight_or_queued_checks_but_keeps_latest() {
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let mut last = None;
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        let read = |at, id| Reading {
+            at,
+            id: Some(id),
+            running: None,
+            sample: Some(sample),
+        };
+        let now = Instant::now();
+        Reading::poll(&mut last, &mut trail, [read(now, 1)]);
+        trail.toggle();
+        let queued = read(now, 2);
+        let inflight = read(now, 3);
+        trail.toggle();
+        Reading::poll(&mut last, &mut trail, [queued, inflight]);
+        assert!(last.as_ref().unwrap().fresh().is_some());
+        assert!(trail.summary(&settings).is_none());
+        Reading::poll(&mut last, &mut trail, [read(Instant::now(), 3)]);
+        assert!(trail.summary(&settings).is_none());
+        Reading::poll(&mut last, &mut trail, [read(Instant::now(), 4)]);
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+    }
+
+    #[test]
     fn delayed_numbered_checks_still_reach_the_trail_in_order() {
         let now = Instant::now();
         let sample = Sample {

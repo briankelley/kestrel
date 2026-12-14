@@ -11,11 +11,26 @@ use std::{
 
 type Point = (usize, usize);
 
-/// A static map is independent of the live picture and the interactive
-/// overlay. No capability, pointer or keyboard path can change its cells.
-pub(super) fn reported(grid: &Grid) -> gtk::DrawingArea {
-    let grid = grid.clone();
-    cell_map(grid.size(), move |x, y| grid.watched(x, y))
+// Show the immutable device report while the editable overlay is hidden.
+// A preview outage must not turn an unsaved draft into the reported map.
+fn fallback(surface: &EventBox, map: &gtk::DrawingArea, count: Option<&str>) -> gtk::Box {
+    let report = col(6);
+    if let Some(count) = count {
+        report.add(&copy(count, "zone-camera"));
+    }
+    report.add(&copy(
+        "Last reported grid · read only. Green cells are watched.",
+        "dim",
+    ));
+    report.add(map);
+    report.show_all();
+    report.set_no_show_all(true);
+    surface
+        .bind_property("visible", &report, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    report
 }
 
 fn cell_map(
@@ -138,6 +153,8 @@ impl Mask {
         tools.add(&changes);
         let tip = "Drag a rectangle on the picture. Right-drag to erase. Use arrows and Space for individual cells.";
         tools.add(&copy(tip, "dim"));
+        tools.show_all();
+        tools.set_no_show_all(true);
         Self {
             surface,
             tools,
@@ -154,6 +171,22 @@ impl Mask {
             cursor: Cell::default(),
             history: RefCell::default(),
         }
+    }
+
+    fn summary(grid: &Grid) -> String {
+        let (cols, rows) = grid.size();
+        format!(
+            "{cols} × {rows} grid    ·    {} cells watched",
+            grid.count()
+        )
+    }
+
+    pub fn reported(&self, grid: &Grid) -> gtk::Box {
+        // Noneditable grids already include the device count in readings.
+        let count = self.grid.borrow().is_some().then(|| Self::summary(grid));
+        let grid = grid.clone();
+        let map = cell_map(grid.size(), move |x, y| grid.watched(x, y));
+        fallback(&self.surface, &map, count.as_deref())
     }
 
     pub fn load(&self, grid: Option<Grid>) {
@@ -182,6 +215,12 @@ impl Mask {
         }
     }
 
+    pub fn accept_preview(&self, current: Option<f64>) -> bool {
+        let unchanged = self.aspect.get() == current;
+        self.preview(current);
+        current.is_some() && unchanged
+    }
+
     fn frame(&self) -> Option<Frame> {
         Frame::fit(
             (
@@ -196,14 +235,11 @@ impl Mask {
         let grid = self.grid.borrow();
         let available = grid.is_some() && self.aspect.get().is_some();
         self.surface.set_visible(available);
+        self.tools.set_visible(available);
         self.tools.set_sensitive(available);
         self.undo.set_sensitive(!self.history.borrow().is_empty());
         if let Some(grid) = grid.as_ref() {
-            let (cols, rows) = grid.size();
-            self.count.set_text(&format!(
-                "{cols} × {rows} grid    ·    {} cells watched",
-                grid.count()
-            ));
+            self.count.set_text(&Self::summary(grid));
         }
         self.surface.queue_draw();
     }
@@ -312,7 +348,7 @@ impl Mask {
         for (btn, watch) in [(&m.all, true), (&m.none, false)] {
             let weak = Rc::downgrade(panel);
             btn.connect_clicked(move |_| {
-                if let Some(p) = weak.upgrade() {
+                if let Some(p) = weak.upgrade().filter(|p| p.grid_ready()) {
                     p.mask.edit(|g| {
                         let (w, h) = g.size();
                         fill(g, (0, 0), (w - 1, h - 1), watch);
@@ -324,7 +360,7 @@ impl Mask {
         }
         let weak = Rc::downgrade(panel);
         m.undo.connect_clicked(move |_| {
-            if let Some(p) = weak.upgrade() {
+            if let Some(p) = weak.upgrade().filter(|p| p.grid_ready()) {
                 if let Some(g) = p.mask.history.borrow_mut().pop() {
                     p.mask.grid.replace(Some(g));
                 }
@@ -341,7 +377,7 @@ impl Mask {
         });
         let weak = Rc::downgrade(panel);
         area.connect_button_press_event(move |area, e| {
-            if let Some(p) = weak.upgrade() {
+            if let Some(p) = weak.upgrade().filter(|p| p.grid_ready()) {
                 let m = &p.mask;
                 if matches!(e.button(), 1 | 3) && e.event_type() == gdk::EventType::ButtonPress {
                     if let (Some(frame), Some(grid)) = (m.frame(), m.grid.borrow().as_ref()) {
@@ -371,7 +407,7 @@ impl Mask {
         });
         let weak = Rc::downgrade(panel);
         area.connect_button_release_event(move |_, e| {
-            if let Some(p) = weak.upgrade() {
+            if let Some(p) = weak.upgrade().filter(|p| p.grid_ready()) {
                 p.mask.drag(e.position(), true);
                 p.mask.refresh();
                 p.changed();
@@ -389,7 +425,7 @@ impl Mask {
         let weak = Rc::downgrade(panel);
         area.connect_key_press_event(move |area, e| {
             use gdk::keys::constants as key;
-            let Some(p) = weak.upgrade() else {
+            let Some(p) = weak.upgrade().filter(|p| p.grid_ready()) else {
                 return glib::Propagation::Proceed;
             };
             let m = &p.mask;
@@ -444,6 +480,57 @@ mod tests {
         assert_ne!(cell(&left, 12), cell(&left, 38));
         assert_eq!(cell(&left, 12), cell(&right, 38));
         assert_eq!(cell(&left, 38), cell(&right, 12));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn preview_changes_cancel_grid_input_before_the_next_timer_tick() -> anyhow::Result<()> {
+        gtk::init()?;
+        let mask = Mask::new();
+        let old = 16. / 9.;
+        let new = 4. / 3.;
+        let start = (20., 100.);
+        let size = (10, 12);
+        let frame = Frame::fit((400, 400), old).unwrap();
+        let first = cell(frame, start, size, false).unwrap();
+        assert_eq!(first, (0, 0));
+        assert_eq!(
+            cell(Frame::fit((400, 400), new).unwrap(), start, size, false),
+            Some((0, 2))
+        );
+        let drag = Drag {
+            frame,
+            start: first,
+            end: first,
+            watch: true,
+        };
+        for current in [None, Some(new), Some(old)] {
+            mask.preview(Some(old));
+            mask.drag.set(Some(drag));
+            let stable = current == Some(old);
+            assert_eq!(mask.accept_preview(current), stable);
+            assert_eq!(mask.drag.get().is_some(), stable);
+        }
+        assert!(!mask.accept_preview(None));
+        assert!(!mask.accept_preview(None));
+
+        let window = gtk::OffscreenWindow::new();
+        let form = col(4);
+        let map = cell_map(size, |x, y| (x, y) == (1, 1));
+        let report = fallback(&mask.surface, &map, Some("1 cell watched"));
+        form.add(&mask.tools);
+        form.add(&report);
+        window.add(&form);
+        window.show_all();
+        assert!(report.is_visible() && map.is_visible());
+        assert!(!mask.tools.is_visible() && !mask.tools.is_sensitive());
+        mask.surface.show();
+        form.show_all();
+        assert!(!report.is_visible());
+        mask.surface.hide();
+        assert!(report.is_visible());
+        window.close();
         Ok(())
     }
 

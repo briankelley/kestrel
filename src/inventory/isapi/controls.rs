@@ -22,12 +22,13 @@ pub use fields::{Field, Limits};
 pub use grid::Grid;
 
 /// The reservation failed before any camera request. The draft is safe to retry.
+pub const MISSING_LOGIN: &str = "Add the top-level username and password fields to your private camera profile, then restart Kestrel.";
 pub const BUSY: &str =
     "Camera controls are busy. Your edits are still here. Try Apply again shortly.";
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
 const CONFIG: &str = "Camera setup changed or unavailable. Reopen Kestrel to use the latest setup.";
 const UNCONFIRMED: &str =
-    "Could not verify every change. Reload and check the camera before trying again.";
+    "The camera may have changed. Reload and check its settings before trying again.";
 pub(super) const UNSUPPORTED: &str = "This camera did not report editable controls for this page.";
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -132,6 +133,7 @@ pub struct Target {
     password: String,
     origin: String,
     mode: transport::WriteMode,
+    allow_legacy: bool,
     id: u16,
 }
 
@@ -143,7 +145,7 @@ impl Target {
         let origin = survey_origin(camera).ok_or(UNSUPPORTED)?;
         let id = channel(camera).ok_or(UNSUPPORTED)?;
         if config.username.is_empty() || config.password.is_empty() {
-            return Err("Set a camera login in Camera setup before using camera controls.");
+            return Err(MISSING_LOGIN);
         }
         Ok(Self {
             profile: path.to_owned(),
@@ -153,8 +155,16 @@ impl Target {
             password: config.password.clone(),
             origin,
             mode: transport::WriteMode::VerifiedHttps,
+            allow_legacy: true,
             id,
         })
+    }
+
+    /// The Settings permission covers only the displayed HTTPS origin.
+    pub fn for_settings(path: &Path, config: &Config, index: usize) -> Result<Self> {
+        let mut target = Self::new(path, config, index)?;
+        target.allow_legacy = false;
+        Ok(target)
     }
 
     pub fn legacy_http(&self) -> bool {
@@ -162,13 +172,16 @@ impl Target {
     }
 
     pub fn offer_legacy_http(&self, error: &str) -> bool {
-        error == transport::FAILED && self.camera.url.starts_with("rtsp://") && !self.legacy_http()
+        self.allow_legacy
+            && error == transport::FAILED
+            && self.camera.url.starts_with("rtsp://")
+            && !self.legacy_http()
     }
 
     /// Only after a separate operator confirmation for this editor. HTTP
     /// provides neither camera authentication nor message integrity.
     pub fn enable_legacy_http(&mut self) -> Result<()> {
-        if !self.camera.url.starts_with("rtsp://") || self.legacy_http() {
+        if !self.allow_legacy || !self.camera.url.starts_with("rtsp://") || self.legacy_http() {
             return Err(INVALID);
         }
         self.origin = self.origin.replacen("https://", "http://", 1);
@@ -263,26 +276,33 @@ impl Target {
         if self.fingerprint()? != page.fingerprint {
             return Err(CHANGED);
         }
-        transport::put(
+        let uncertain = match transport::put(
             &url,
             &self.user,
             &self.password,
             &body,
             page.revision.as_deref(),
             self.mode,
-        )
-        .map_err(|error| {
-            if error == transport::STALE {
-                CHANGED
-            } else {
-                UNCONFIRMED
-            }
-        })?;
+        ) {
+            Ok(()) => false,
+            // A lost reply can lead curl to resend a completed PUT. The
+            // first write may have changed the revision before the 412.
+            // Recheck the same device, never issue another PUT here.
+            Err(transport::STALE | transport::FAILED) => true,
+            Err(_) => return Err(UNCONFIRMED),
+        };
         let after = self.reported(page.section).map_err(|_| UNCONFIRMED)?;
         if page.fingerprint != after.fingerprint {
             return Err(UNCONFIRMED);
         }
-        let readback = page.readback(draft, &after)?;
+        let readback = if uncertain {
+            Confirmation {
+                status: Readback::Unconfirmed,
+                timing_warning: after.timing_warning(),
+            }
+        } else {
+            page.readback(draft, &after)?
+        };
         Ok((after, readback))
     }
 }
@@ -293,8 +313,10 @@ pub enum Readback {
     Verified,
     Adjusted,
     GridChanged,
-    /// Unsafe timing needs immediate recovery, even if the requested
-    /// settings did not take effect. Present the camera's actual values.
+    /// Current settings were read back but the write was not acknowledged.
+    Unconfirmed,
+    /// Keep the effective recorder timing visible even if an edited
+    /// setting did not take effect.
     Mismatch,
 }
 
@@ -498,7 +520,7 @@ impl Page {
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
                 if old.current() != new {
-                    if after.timing.is_err() {
+                    if timing_warning.is_some() {
                         return Ok(Confirmation {
                             status: Readback::Mismatch,
                             timing_warning,

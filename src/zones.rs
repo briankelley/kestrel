@@ -536,11 +536,6 @@ fn load_with(
         .context("Motion settings are busy. Try again shortly.")?;
     let dir = crate::LockedDirectory(dir);
     let target = pinned(&dir, path)?;
-    let guarded = || {
-        target
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 2)
-    };
     let current = || -> Result<()> {
         if !active_directory(path, &dir) {
             return Err(io::Error::new(
@@ -551,13 +546,13 @@ fn load_with(
         }
         Ok(())
     };
-    let recovering = guarded();
+    let recovering = guarded(&target);
     if recovering {
         // Another loader can finish recovery while we change locks.
         dir.unlock()?;
         dir.try_lock()
             .context("Motion settings are busy. Try again shortly.")?;
-        if guarded() {
+        if guarded(&target) {
             private(&dir)?;
             recover(&dir, &target, current)?;
         }
@@ -572,6 +567,12 @@ fn load_with(
     } else {
         Ok(settings.unwrap_or_default())
     }
+}
+
+fn guarded(target: &Path) -> bool {
+    target
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.nlink() == 2)
 }
 
 fn same_file(path: &Path, file: &File) -> bool {
@@ -839,8 +840,8 @@ impl std::fmt::Display for ProfileTooLarge {
 
 impl std::error::Error for ProfileTooLarge {}
 
-/// The rename completed, but the final read failed. Keep both identities
-/// pinned without holding the directory lock while the editor is waiting.
+/// Keep both published identities pinned without holding the directory lock
+/// while the editor is waiting to retry a failed sync or final read.
 #[derive(Debug)]
 pub struct UnconfirmedSave {
     dir: File,
@@ -884,6 +885,25 @@ fn save_with_sync(
     settings: &Profile,
     sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
+    publish(path, original, settings, sync_directory).map(|(outcome, _)| outcome)
+}
+
+/// Keep a receipt for the exact file that was installed. A visible but
+/// unsynced publication can then be retried without replacing that file.
+pub fn save_tracked(
+    path: &Path,
+    original: &Profile,
+    settings: &Profile,
+) -> Result<(SaveOutcome, Option<UnconfirmedSave>)> {
+    publish(path, original, settings, File::sync_all)
+}
+
+fn publish(
+    path: &Path,
+    original: &Profile,
+    settings: &Profile,
+    sync_directory: impl FnMut(&File) -> io::Result<()>,
+) -> Result<(SaveOutcome, Option<UnconfirmedSave>)> {
     settings.validate()?;
     if !settings.day.advanced() && (settings.night.is_some() || !settings.windows.is_empty()) {
         // Clearing the night checkbox must leave a writable legacy rule.
@@ -911,11 +931,22 @@ fn save_with_sync(
     let dir = directory(path, true)?.context("Missing motion settings directory")?;
     match dir.try_lock() {
         Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(SaveOutcome::Conflict),
+        Err(fs::TryLockError::WouldBlock) => return Ok((SaveOutcome::Conflict, None)),
         Err(e) => return Err(e).context("Cannot lock motion settings"),
     }
     let lock = crate::LockedDirectory(&dir);
     let target = pinned(&dir, path)?;
+    // A prior exchange can leave its guarded draft in place. Restore the
+    // verified baseline under the same exclusive lock before comparing it.
+    if guarded(&target) {
+        recover(&dir, &target, || {
+            ensure!(
+                active_directory(path, &dir),
+                "Motion settings directory changed"
+            );
+            Ok(())
+        })?;
+    }
     let mut tmp = stage(&target)?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -929,13 +960,13 @@ fn save_with_sync(
         != original
         || !active_directory(path, &dir)
     {
-        return Ok(SaveOutcome::Conflict);
+        return Ok((SaveOutcome::Conflict, None));
     }
     let published = tmp.as_file().try_clone()?;
     if let Some((_, checked)) = current {
         if !exchange(tmp, &target, original, &checked)? {
             dir.sync_all()?;
-            return Ok(SaveOutcome::Conflict);
+            return Ok((SaveOutcome::Conflict, None));
         }
     } else {
         // Never fall back to a link/unlink pair. Failure of the unlink
@@ -948,7 +979,7 @@ fn save_with_sync(
             RenameFlags::RENAME_NOREPLACE,
         ) {
             Ok(()) => tmp.disable_cleanup(true),
-            Err(nix::errno::Errno::EEXIST) => return Ok(SaveOutcome::Conflict),
+            Err(nix::errno::Errno::EEXIST) => return Ok((SaveOutcome::Conflict, None)),
             Err(e) => {
                 return Err(e)
                     .context("Cannot create motion settings without replacing an existing file")
@@ -957,7 +988,11 @@ fn save_with_sync(
     }
     let result = confirm(path, &dir, &published, settings, sync_directory);
     drop(lock);
-    result.with_context(|| UnconfirmedSave { dir, published })
+    let receipt = UnconfirmedSave { dir, published };
+    match result {
+        Ok(outcome) => Ok((outcome, Some(receipt))),
+        Err(error) => Err(error.context(receipt)),
+    }
 }
 
 fn confirm(
@@ -1699,6 +1734,32 @@ mod tests {
     }
 
     #[test]
+    fn retrying_save_recovers_the_guarded_pair_before_comparing_the_baseline() -> Result<()> {
+        for stale in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("gate.toml");
+            let (original, checked, previous, pending) = interrupt(&path)?;
+            let mut baseline = original.clone();
+            if stale {
+                baseline.day.sensitivity += 1;
+            }
+            let mut draft = original.clone();
+            draft.day.sensitivity = 91;
+            let outcome = save_profile_checked(&path, &baseline, &draft)?;
+            assert!(!pending.exists() && !previous.exists());
+            if stale {
+                assert_eq!(outcome, SaveOutcome::Conflict);
+                assert!(same_file(&path, &checked));
+                assert_eq!(load_profile(&path)?, original);
+            } else {
+                assert_eq!(outcome, SaveOutcome::Saved);
+                assert_eq!(load_profile(&path)?, draft);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replacement_during_recovery_survives_untouched() -> Result<()> {
         for replace_old in [false, true] {
             let dir = tempfile::tempdir()?;
@@ -2083,11 +2144,18 @@ mod tests {
             sensitivity: 90,
             ..base.clone()
         };
-        let outcome = save_with_sync(&path, &base.clone().into(), &changed.clone().into(), |_| {
-            Err(io::Error::other("synthetic sync failure"))
-        })?;
+        let (outcome, receipt) =
+            publish(&path, &base.clone().into(), &changed.clone().into(), |_| {
+                Err(io::Error::other("synthetic sync failure"))
+            })?;
         assert_eq!(outcome, SaveOutcome::VisibleNotSynced);
         assert_eq!(load(&path)?, changed);
+        let visible = File::open(&path)?;
+        assert_eq!(
+            receipt.unwrap().recheck(&path, &changed.clone().into())?,
+            SaveOutcome::Saved
+        );
+        assert!(same_file(&path, &visible));
         assert_eq!(save_checked(&path, &base, &base)?, SaveOutcome::Conflict);
         assert_eq!(save_checked(&path, &changed, &base)?, SaveOutcome::Saved);
         Ok(())

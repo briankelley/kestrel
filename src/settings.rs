@@ -74,9 +74,9 @@ fn startup(section: &gtk::Box, profile: Profile, saving: Rc<Cell<bool>>) {
             bind_login(&check, &retry, status, saving, move |enabled| {
                 let confirmed = login.set(enabled).is_ok();
                 let actual = if confirmed {
-                    enabled
+                    Some(enabled)
                 } else {
-                    login.enabled().unwrap_or(!enabled)
+                    login.enabled().ok()
                 };
                 (confirmed, actual)
             });
@@ -89,10 +89,11 @@ fn bind_login(
     retry: &Button,
     status: gtk::Label,
     saving: Rc<Cell<bool>>,
-    apply: impl Fn(bool) -> (bool, bool) + Send + Sync + 'static,
+    apply: impl Fn(bool) -> (bool, Option<bool>) + Send + Sync + 'static,
 ) {
     let apply = Arc::new(apply);
     let requested = Rc::new(Cell::new(check.is_active()));
+    let observed = Rc::new(Cell::new(check.is_active()));
     let submit = {
         let control = check.downgrade();
         let button = retry.downgrade();
@@ -114,13 +115,17 @@ fn bind_login(
             let button = button.clone();
             let status = status.clone();
             let apply = apply.clone();
+            let observed = observed.clone();
             let saving = saving.clone();
             desktop_io::save_for(
                 desktop_io::Setting::Login,
                 move || Ok(apply(enabled)),
                 move |result| {
                     saving.set(false);
-                    let (confirmed, actual) = result.unwrap_or((false, !enabled));
+                    let (confirmed, actual) = result.unwrap_or((false, None));
+                    if let Some(state) = actual {
+                        observed.set(state);
+                    }
                     let (Some(check), Some(retry)) = (control.upgrade(), button.upgrade()) else {
                         return if confirmed {
                             Outcome::Saved
@@ -128,7 +133,7 @@ fn bind_login(
                             Outcome::WarningUnseen
                         };
                     };
-                    check.set_active(actual);
+                    check.set_active(observed.get());
                     check.set_sensitive(true);
                     if confirmed {
                         status.style_context().remove_class("zone-warning");
@@ -180,7 +185,7 @@ pub(super) fn check_login_retry() {
         move |enabled| {
             let mut requests = requests.lock().unwrap();
             requests.push(enabled);
-            (requests.len() == 2, false)
+            (requests.len() == 2, Some(false))
         },
     );
     let wait = || {
@@ -198,6 +203,14 @@ pub(super) fn check_login_retry() {
         desktop_io::unconfirmed(),
         "hidden warning must reach the wall"
     );
+    desktop_io::save(|| Ok(()), |_| Outcome::Saved);
+    retry.emit_clicked();
+    wait();
+    assert!(!check.is_active() && retry.is_visible());
+    assert_eq!(*calls.lock().unwrap(), [false]);
+    while desktop_io::saving() {
+        glib::MainContext::default().iteration(true);
+    }
     retry.emit_clicked();
     wait();
     assert!(!check.is_active() && !retry.is_visible());
