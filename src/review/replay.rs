@@ -1,9 +1,9 @@
-//! Re-run a saved segment against a draft. A single private reader owns
-//! the file and decoder. Playback and recording never change their inputs.
+//! Re-run a saved segment against a draft. The reader verifies each clip
+//! before handing it to an isolated decoder. Playback and recording are independent.
 mod decode;
 
 use super::*;
-use crate::zone_editor::Editor;
+use crate::zone_editor::{Draft, Editor};
 use anyhow::ensure;
 use decode::Frame;
 use gtk::{
@@ -116,14 +116,17 @@ impl Replay {
         r
     }
 
-    fn close(&self, save: bool) {
-        if save
-            && !self
-                .session
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.editor.save.is_sensitive() && s.editor.commit())
-        {
+    fn close(self: &Rc<Self>, save: bool) {
+        let session = self.session.borrow().clone();
+        if save {
+            if let Some(session) = session {
+                let weak = Rc::downgrade(self);
+                session.editor.commit(move || {
+                    if let Some(replay) = weak.upgrade() {
+                        replay.close(false);
+                    }
+                });
+            }
             return;
         }
         self.reader.cancel();
@@ -198,30 +201,32 @@ impl Replay {
             let (file, matched) = db.open_for_replay(&clip, &cam)?;
             Ok((file, matched, cam))
         }, move |(file, matched, cam), active| {
-            let frames = decode::analyze(&file, &cam, active)?;
-            ensure!(!frames.is_empty() && active(), "Empty replay");
-            // Sample mode never even loads the real settings. Legacy or
-            // imported footage may show an entirely different camera.
-            let path = config.filter(|p| matched && Config::resolve(p).ok().as_ref()==Some(p))
-                .map(|p| zones::camera_path(&p, &cam));
-            Ok((frames, cam.name, path))
+            decode::isolated(active, move |active| {
+                let frames = decode::analyze(&file, &cam, active)?;
+                ensure!(!frames.is_empty() && active(), "Empty replay");
+                // Practice sessions never load real settings. Imported
+                // footage may show an entirely different camera.
+                let draft = config.filter(|p| matched && Config::resolve(p).ok().as_ref()==Some(p))
+                    .map(|p| Draft::load(zones::camera_path_resolved(&p, &cam)));
+                Ok((frames, cam.name, draft))
+            })
         }, move |result| {
             let Some(r) = weak.upgrade() else {return};
-            let Some((frames,name,path))=result else {
+            let Some((frames,name,draft))=result else {
                 r.state.set_text("Couldn’t test this segment. Choose an available H.264 or H.265 recording up to 30 seconds long.");
                 return;
             };
-            let mode = match (path.is_some(), motion) {
+            let mode = match (draft.is_some(), motion) {
                 (true, true) => "Save updates motion detection for this camera",
                 (true, false) => "Saved zones apply in motion mode",
                 (false, _) => "Practice only    ·    Starts with default zones",
             };
             r.heading.set_text(&format!("{stamp}    ·    {mode}"));
-            let session=Session::new(&r,frames,start,motion,path);
+            let session=Session::new(&r,frames,start,motion,draft.is_none());
             r.state.hide();
             r.body.pack_start(&session.view,true,true,0);
             session.view.show_all();
-            session.begin(&name, offset);
+            session.begin(&name, offset, draft.unwrap_or_default());
             r.session.replace(Some(session));
         });
     }
@@ -243,7 +248,6 @@ struct Session {
     editor: Rc<Editor>,
     frames: Vec<Frame>,
     start: f64,
-    path: Option<PathBuf>,
     picture: DrawingArea,
     still: RefCell<Option<Pixbuf>>,
     seek: Scale,
@@ -258,10 +262,10 @@ impl Session {
         frames: Vec<Frame>,
         start: f64,
         motion: bool,
-        path: Option<PathBuf>,
+        practice: bool,
     ) -> Rc<Self> {
         let hit = Button::with_label("Next trigger");
-        let editor = Editor::for_clip(path.is_none(), motion, &hit);
+        let editor = Editor::for_clip(practice, motion, &hit);
         let view = row(0);
         let display = col(0);
         view.pack_start(&display, true, true, 0);
@@ -311,7 +315,6 @@ impl Session {
             editor,
             frames,
             start,
-            path,
             picture,
             still: RefCell::default(),
             seek,
@@ -355,10 +358,10 @@ impl Session {
         s
     }
 
-    fn begin(&self, name: &str, offset: f64) {
+    fn begin(&self, name: &str, offset: f64, draft: Draft) {
         self.editor.recorded(
             name,
-            self.path.clone(),
+            draft,
             self.frames.iter().filter_map(|f| f.sample.as_ref()),
         );
         let nearest = self
@@ -395,10 +398,10 @@ impl Session {
         if valid {
             self.editor.replay_frame(frame.aspect, frame.sample);
             let time = self.start + frame.offset;
-            self.clock.set_text(&format!(
-                "{}.{:03}",
-                local(time.floor() as i64, "%H:%M:%S"),
-                (time.fract() * 1000.) as u32
+            self.clock.set_text(&timeline::format_timestamp(
+                time,
+                "%H:%M:%S",
+                &glib::TimeZone::local(),
             ));
         } else {
             self.editor.set_aspect(None);
@@ -483,4 +486,12 @@ fn sampled_playback_follows_clip_time_after_seeking_and_slow_redraws() {
     assert_eq!(sample_delay(4., 4.5, ms(0)), ms(500));
     assert_eq!(sample_delay(4., 5.5, ms(521)), ms(979));
     assert_eq!(sample_delay(4., 5.5, ms(1510)), ms(0));
+}
+
+#[test]
+fn replay_clock_rounds_before_splitting_at_second_boundaries() {
+    let zone = glib::TimeZone::utc();
+    let clock = |offset| timeline::format_timestamp(1_800_000_000. + offset, "%H:%M:%S", &zone);
+    assert_eq!(clock(0.6), "08:00:00.600");
+    assert_eq!(clock(0.999_9), "08:00:01.000");
 }

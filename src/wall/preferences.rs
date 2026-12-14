@@ -174,7 +174,7 @@ impl Preferences {
         monitor: Option<&Monitor>,
         samples: bool,
     ) -> Result<Option<Self>> {
-        let (mut store, previous) = Store::open(path)?;
+        let (store, previous) = Store::open(path)?;
         if let Some(view) = &previous {
             view.apply(wall, monitor);
         }
@@ -182,6 +182,10 @@ impl Preferences {
             return Ok(None);
         }
         let last = ViewSettings::capture(wall, monitor, previous.as_ref());
+        Ok(Some(Self::writer(store, last)?))
+    }
+
+    fn writer(mut store: Store, last: ViewSettings) -> Result<Self> {
         let latest = Arc::new(Mutex::new(None));
         let current = latest.clone();
         let (changes, pending) = mpsc::sync_channel(1);
@@ -194,20 +198,23 @@ impl Preferences {
                 let ok = write_pending(pending, &current, &failed, |view| store.write(view));
                 let _ = done.send(ok);
             })?;
-        Ok(Some(Self {
+        Ok(Self {
             last,
             changes,
             latest,
             finished,
             unsaved,
-        }))
+        })
     }
 
     pub fn update(&mut self, wall: &Wall, monitor: Option<&Monitor>) -> bool {
         if !matches!(self.finished.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             return false;
         }
-        let view = ViewSettings::capture(wall, monitor, Some(&self.last));
+        self.submit(ViewSettings::capture(wall, monitor, Some(&self.last)))
+    }
+
+    fn submit(&mut self, view: ViewSettings) -> bool {
         if view != self.last {
             *self.latest.lock().unwrap() = Some(view.clone());
             self.last = view;
@@ -222,11 +229,15 @@ impl Preferences {
         !self.unsaved.load(Ordering::Relaxed)
     }
 
-    pub fn finish(mut self, wall: &Wall, monitor: Option<&Monitor>) -> bool {
+    pub fn finish(mut self, wall: &Wall, monitor: Option<&Monitor>) -> Receiver<bool> {
         // Closing the channel wakes a delayed retry for one final attempt.
         self.update(wall, monitor);
+        self.drain()
+    }
+
+    fn drain(self) -> Receiver<bool> {
         drop(self.changes);
-        matches!(self.finished.recv_timeout(Duration::from_secs(1)), Ok(true))
+        self.finished
     }
 }
 
@@ -260,6 +271,29 @@ mod tests {
 
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
+    }
+
+    #[test]
+    fn close_stays_pending_while_another_viewer_holds_the_directory_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("view.toml");
+        let lock = File::open(temp.path())?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let (store, _) = Store::open(path.clone())?;
+        let mut prefs = Preferences::writer(store, settings())?;
+        let mut view = settings();
+        view.labels = !view.labels;
+        assert!(prefs.submit(view.clone()));
+        let finished = prefs.drain();
+        assert!(matches!(
+            finished.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!path.exists());
+        drop(lock);
+        assert!(finished.recv_timeout(Duration::from_secs(3))?);
+        assert!(Store::open(path)?.1 == Some(view));
+        Ok(())
     }
 
     #[test]
