@@ -14,7 +14,7 @@ Use a current stable Rust toolchain. On Ubuntu 24.04 or Linux Mint 22, install t
 sudo apt install build-essential pkg-config libgtk-3-dev libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-tools librsvg2-common webp-pixbuf-loader \
+  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-x gstreamer1.0-tools librsvg2-common webp-pixbuf-loader \
   python3-gi gir1.2-gst-rtsp-server-1.0 ffmpeg
 cargo build --locked
 /usr/bin/python3 tools/demo.py

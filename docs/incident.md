@@ -16,6 +16,8 @@ Open **index.html** in a local browser. Keep the whole folder together. The page
 - **Review video** opens the optional silent H.264 compilation. It uses a 960 × 540 frame, samples up to ten pictures per second and labels each excerpt with its camera ID and start in UTC. It skips gaps and repeated coverage of the same camera. The final sampled picture of each excerpt displays for one tenth of a second. Playback duration differs from the elapsed wall-clock time.
 - **Manifest and checksums** opens `manifest.json`. It includes the selected range, per-camera coverage and gaps, original recording times, excerpt boundaries, playback order, file sizes and SHA-256 checksums. When a compilation is available, each chapter maps back to a numbered original with the first and last source frame times.
 
+On Ubuntu and Linux Mint, install `gstreamer1.0-x` for the caption renderer. Run `gst-inspect-1.0 textoverlay` to check that the plugin is available.
+
 The review video uses the camera's configured codec and square-pixel correction. If a source cannot be decoded, required plugins are missing, or a selection contains no frame from a required excerpt, the player uses original files instead. The manifest records why the compilation is missing. Some browsers need a desktop player for H.265 originals.
 
 ## Selection and storage
