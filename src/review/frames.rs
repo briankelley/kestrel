@@ -111,6 +111,12 @@ struct Table {
 }
 
 impl Table {
+    // Crossing backward means the displayed picture is the first one
+    // in this table. It can arrive after the indexed clip start.
+    fn first_picture(&self) -> f64 {
+        self.clip.start + self.times[0]
+    }
+
     fn load(
         open: &dyn Fn(&Clip) -> Result<std::fs::File>,
         clip: &Clip,
@@ -229,6 +235,7 @@ impl Review {
         let Some((i, offset)) = self.timeline.motion_target(back, marker) else {
             return;
         };
+        self.event_bar.cancel_seek();
         if !paused {
             self.seek_clip(i, offset, false);
             // A playing seek also lands on the picture nearest the hit. Use
@@ -244,6 +251,7 @@ impl Review {
         if self.clip_list.get() != ClipList::Ready || self.compare.switching() {
             return;
         }
+        self.event_bar.cancel_seek();
         let steps = &self.frames;
         if steps.loading.get() {
             let delta = if back { -1 } else { 1 };
@@ -319,7 +327,7 @@ impl Review {
                     t
                 } else if back {
                     if let Some((earlier, j, t)) =
-                        first_earlier(&clips[..i], clips[i].start, active, |clip| {
+                        first_earlier(&clips[..i], table.first_picture(), active, |clip| {
                             Table::load(&open, clip, active)
                         })?
                     {
@@ -516,6 +524,20 @@ mod tests {
         })?
         .unwrap();
         assert_eq!((i, t), (1, 0.9));
+        // The previous recording overlaps the first displayed frame.
+        // An equal timestamp is not a step. The nearer earlier one wins.
+        let current = Table {
+            clip: nested[1].clone(),
+            times: vec![0.12],
+        };
+        let (_, i, t) = first_earlier(&nested[..1], current.first_picture(), &|| true, |clip| {
+            Ok(Table {
+                clip: clip.clone(),
+                times: vec![0.9, 1.05, 1.12],
+            })
+        })?
+        .unwrap();
+        assert_eq!((i, t), (0, 1.05));
         let active = Cell::new(true);
         assert!(first_later(&clips, 0, 1., &|| active.get(), |clip| {
             assert!(active.replace(false));

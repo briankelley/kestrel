@@ -196,7 +196,7 @@ impl Replay {
         let weak = Rc::downgrade(self);
         let motion = review.cfg.motion_only;
         let config = self.config.clone();
-        self.reader.request_private(index,&review.cfg,decode::TIMEOUT, move |db, active| {
+        self.reader.request_private_timed(index,&review.cfg,decode::TIMEOUT, move |db, active| {
             ensure!(clip.end - start <= 30., "Long segment");
             let (file, matched) = db.open_for_replay(&clip, &cam)?;
             decode::isolated(active, move |active| {
@@ -210,8 +210,12 @@ impl Replay {
             })
         }, move |result| {
             let Some(r) = weak.upgrade() else {return};
-            let Some((frames,name,draft))=result else {
-                r.state.set_text("Couldn’t test this segment. Choose an available H.264 or H.265 recording up to 30 seconds long.");
+            let Ok(Some((frames,name,draft)))=result else {
+                r.state.set_text(if result.is_err() {
+                    "Testing this segment timed out. Close this window and try again."
+                } else {
+                    "Couldn’t test this segment. Choose an available H.264 or H.265 recording up to 30 seconds long."
+                });
                 return;
             };
             let mode = match (draft.is_some(), motion) {
