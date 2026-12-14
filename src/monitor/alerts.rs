@@ -123,10 +123,11 @@ impl Alerts {
         now: u64,
         enabled: bool,
         selected: &gtk::CheckButton,
+        timing: (Option<u64>, std::time::Instant),
     ) -> bool {
         let mut history = self.history.borrow_mut();
         let before = history.generation;
-        let lit = history.observe(camera, at, now, enabled);
+        let lit = history.observe_report(camera, at, now, enabled, timing.0, timing.1);
         if history.generation != before {
             let hit = history.entries[0];
             let weak = Rc::downgrade(self);

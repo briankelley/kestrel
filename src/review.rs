@@ -635,7 +635,7 @@ impl Review {
                 let review = state.upgrade()?;
                 let player = review.player.borrow();
                 let feed = player.feed.as_ref()?;
-                (!player.finished && player.zoom.scale() > 1.).then(|| feed.widget.clone())
+                (!player.finished && player.zoom.scale() > 1.).then(|| feed.pan_target())
             },
             move |button| {
                 if button == 1 {
