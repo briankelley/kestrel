@@ -12,7 +12,7 @@ use std::{
 pub(super) const FAILED: &str = "Camera did not respond. Check its connection and web service.";
 pub(super) const MAX_XML: usize = 64 * 1024;
 const MAX_TAG: usize = 256;
-pub(super) const STALE: &str = "The camera rejected a stale revision. Reload before editing.";
+const STALE: &str = "The camera rejected a stale revision. Reload before editing.";
 
 // The stream's security preference must never authorize an HTTP write.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -32,6 +32,27 @@ impl WriteMode {
             .ok_or(super::INVALID)
     }
 }
+
+// Keep dispatch state separate from the user-facing message. For instance,
+// invalid XML can mean a rejected local draft or an unreadable PUT reply.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Failure {
+    NotSent(&'static str),
+    Rejected(&'static str),
+    Ambiguous(&'static str),
+}
+
+impl Failure {
+    fn message(self) -> &'static str {
+        match self {
+            Self::NotSent(message) | Self::Rejected(message) | Self::Ambiguous(message) => message,
+        }
+    }
+}
+
+use Failure::{Ambiguous, NotSent, Rejected};
+
+type Transfer<T> = std::result::Result<T, Failure>;
 
 pub(super) struct Response {
     pub text: String,
@@ -76,6 +97,7 @@ pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String
         return Err("Camera surveys require verified HTTPS.");
     }
     request(url, user, password, None, None)
+        .map_err(Failure::message)
         .map(|response| response.map(|r| r.text))
         .map_err(|error| match error {
             FAILED => {
@@ -88,12 +110,16 @@ pub(super) fn get(url: &str, user: &str, password: &str) -> Result<Option<String
 #[cfg(test)]
 pub(super) fn loopback(url: &str, user: &str, password: &str) -> Result<Option<String>> {
     assert!(url.starts_with("http://127.0.0.1:"));
-    Ok(request(url, user, password, None, None)?.map(|r| r.text))
+    Ok(request(url, user, password, None, None)
+        .map_err(Failure::message)?
+        .map(|r| r.text))
 }
 
 pub(super) fn page(url: &str, user: &str, password: &str, mode: WriteMode) -> Result<Response> {
     mode.validate(url)?;
-    request(url, user, password, None, None)?.ok_or(super::controls::UNSUPPORTED)
+    request(url, user, password, None, None)
+        .map_err(Failure::message)?
+        .ok_or(super::controls::UNSUPPORTED)
 }
 
 pub(super) fn put(
@@ -103,8 +129,8 @@ pub(super) fn put(
     body: &str,
     revision: Option<&str>,
     mode: WriteMode,
-) -> Result<()> {
-    mode.validate(url)?;
+) -> Transfer<()> {
+    mode.validate(url).map_err(NotSent)?;
     if user.is_empty()
         || password.is_empty()
         || body.len() > MAX_XML
@@ -114,15 +140,15 @@ pub(super) fn put(
             .starts_with('<')
         || body.contains('\0')
     {
-        return Err(super::INVALID);
+        return Err(NotSent(super::INVALID));
     }
     let reply = request(url, user, password, Some(body), revision)?
-        .ok_or(FAILED)?
+        .ok_or(Ambiguous(super::controls::UNSUPPORTED))?
         .text;
     if !reply.trim().is_empty() {
-        let status = super::xml(&reply, "ResponseStatus")?;
-        if super::number(status.root_element(), "statusCode")? != 1 {
-            return Err("The camera rejected these changes.");
+        let status = super::xml(&reply, "ResponseStatus").map_err(Ambiguous)?;
+        if super::number(status.root_element(), "statusCode").map_err(Ambiguous)? != 1 {
+            return Err(Rejected("The camera rejected these changes."));
         }
     }
     Ok(())
@@ -134,11 +160,11 @@ fn request(
     password: &str,
     body: Option<&str>,
     revision: Option<&str>,
-) -> Result<Option<Response>> {
-    let mut config = settings(url, user, password)?;
+) -> Transfer<Option<Response>> {
+    let mut config = settings(url, user, password).map_err(NotSent)?;
     if let Some(xml) = body {
         if let Some(header) = revision {
-            let tag = strong_tag(header).ok_or(super::INVALID)?;
+            let tag = strong_tag(header).ok_or(NotSent(super::INVALID))?;
             config.push_str(&format!("header = \"If-Match: \\\"{tag}\\\"\"\n"));
         }
         // Keep the entire document off argv. Quote for curl's config grammar,
@@ -157,7 +183,7 @@ fn request(
     // Keep curl's status and ETag on a separate, anonymous descriptor. A
     // long header must neither consume XML space nor block a second pipe.
     let metadata = File::from(
-        memfd_create("kestrel-http", MFdFlags::MFD_CLOEXEC).map_err(|_| super::INVALID)?,
+        memfd_create("kestrel-http", MFdFlags::MFD_CLOEXEC).map_err(|_| NotSent(super::INVALID))?,
     );
     let mut curl = Command::new("/usr/bin/curl")
         .env_clear()
@@ -187,9 +213,9 @@ fn request(
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(metadata.try_clone().map_err(|_| super::INVALID)?)
+        .stderr(metadata.try_clone().map_err(|_| NotSent(super::INVALID))?)
         .spawn()
-        .map_err(|_| "Install curl to read camera details.")?;
+        .map_err(|_| NotSent("Install curl to read camera details."))?;
     let mut response = Vec::new();
     let mut transfer = || -> Option<()> {
         curl.stdin.take()?.write_all(config.as_bytes()).ok()?;
@@ -203,41 +229,49 @@ fn request(
     if transfer().is_none() {
         let _ = curl.kill();
         let _ = curl.wait();
-        return Err(super::INVALID);
+        return Err(Ambiguous(super::INVALID));
     }
-    let status = curl.wait().map_err(|_| super::INVALID)?;
+    let status = curl.wait().map_err(|_| Ambiguous(super::INVALID))?;
     if !status.success() {
         // Offer the operator legacy transport only for a connection or TLS
         // failure. A rejected or oversized response isn't evidence for HTTP.
-        return Err(match status.code() {
+        return Err(Ambiguous(match status.code() {
             Some(6 | 7 | 28 | 35 | 52 | 56 | 60) => FAILED,
             _ => super::INVALID,
-        });
+        }));
     }
     let mut status = [0; 4];
     metadata
         .read_exact_at(&mut status, 0)
-        .map_err(|_| super::INVALID)?;
+        .map_err(|_| Ambiguous(super::INVALID))?;
     match &status {
         b"204\n" | b"200\n" => {
             if &status == b"204\n" && (body.is_none() || !response.is_empty()) {
-                return Err(super::INVALID);
+                return Err(Ambiguous(super::INVALID));
             }
             let mut tag = [0; MAX_TAG + 1];
-            let n = metadata.read_at(&mut tag, 4).map_err(|_| super::INVALID)?;
+            let n = metadata
+                .read_at(&mut tag, 4)
+                .map_err(|_| Ambiguous(super::INVALID))?;
             let revision = std::str::from_utf8(&tag[..n])
                 .ok()
                 .filter(|tag| strong_tag(tag).is_some())
                 .map(str::to_owned);
             Ok(Some(Response {
-                text: String::from_utf8(response).map_err(|_| super::INVALID)?,
+                text: String::from_utf8(response).map_err(|_| Ambiguous(super::INVALID))?,
                 revision,
             }))
         }
-        b"412\n" if revision.is_some() => Err(STALE),
-        b"401\n" | b"403\n" => Err("Access denied. Check the camera login and Digest support."),
+        b"412\n" if revision.is_some() => Err(Ambiguous(STALE)),
+        b"401\n" | b"403\n" => Err(Rejected(
+            "Access denied. Check the camera login and Digest support.",
+        )),
         b"404\n" | b"405\n" | b"501\n" => Ok(None),
-        [b'3', _, _, b'\n'] => Err("The camera requested a redirect. Survey stopped."),
-        _ => Err("The camera web service rejected the request."),
+        // A redirect can describe where to look after a successful write.
+        // Never follow it or infer whether a PUT committed from it.
+        [b'3', _, _, b'\n'] => Err(Ambiguous(
+            "The camera requested a redirect. Survey stopped.",
+        )),
+        _ => Err(Ambiguous("The camera web service rejected the request.")),
     }
 }

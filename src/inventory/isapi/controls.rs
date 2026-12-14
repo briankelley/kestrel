@@ -286,13 +286,12 @@ impl Target {
             self.mode,
         ) {
             Ok(()) => false,
-            // A lost reply can lead curl to resend a completed PUT. The
-            // first write may have changed the revision before the 412.
-            // A truncated transfer or malformed status XML (INVALID)
-            // can also follow a committed write. Recheck the same device
-            // without resubmitting or offering a transport downgrade.
-            Err(transport::STALE | transport::FAILED | INVALID) => true,
-            Err(_) => return Err(UNCONFIRMED),
+            // A committed write can precede an HTTP error, a lost reply,
+            // or a 412 after curl internally replayed the request. Read the
+            // same endpoint without retrying the PUT or changing transport.
+            Err(transport::Failure::Ambiguous(_)) => true,
+            Err(transport::Failure::NotSent(message)) => return Err(message),
+            Err(transport::Failure::Rejected(_)) => return Err(UNCONFIRMED),
         };
         let after = self.reported(page.section).map_err(|_| UNCONFIRMED)?;
         if page.fingerprint != after.fingerprint {
@@ -318,8 +317,7 @@ pub enum Readback {
     GridChanged,
     /// Current settings were read back but the write was not acknowledged.
     Unconfirmed,
-    /// Keep the effective recorder timing visible even if an edited
-    /// setting did not take effect.
+    /// The camera acknowledged the write but reported different settings.
     Mismatch,
 }
 
@@ -523,20 +521,17 @@ impl Page {
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
                 if old.current() != new {
-                    if timing_warning.is_some() {
-                        return Ok(Confirmation {
-                            status: Readback::Mismatch,
-                            timing_warning,
-                        });
-                    }
-                    return Err(UNCONFIRMED);
+                    return Ok(Confirmation {
+                        status: Readback::Mismatch,
+                        timing_warning,
+                    });
                 }
                 feedback = Readback::Adjusted;
             }
         }
         if self.editable_grid && self.grid != draft.grid {
             if draft.grid != after.grid {
-                return Err(UNCONFIRMED);
+                feedback = Readback::Mismatch;
             }
         } else if self.grid.is_some() && self.grid != after.grid {
             feedback = Readback::GridChanged;
