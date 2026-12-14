@@ -370,6 +370,10 @@ impl Sweep {
         self.cameras.clear();
     }
 
+    pub fn retrying(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn scanning(&self, camera: Option<&str>) -> bool {
         match camera {
             Some(id) => self.cameras.contains_key(id),

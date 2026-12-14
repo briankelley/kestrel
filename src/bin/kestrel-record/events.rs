@@ -28,8 +28,15 @@ pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) 
 
 pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Result<()> {
     store.verify_catalog(cfg, db)?;
-    super::desk::schema(db)?;
-    if let Err(error) = super::desk::repair(db) {
+    let prepare_desk = || -> Result<()> {
+        // Leave no partial protection schema if an upgrade runs out of
+        // pages. Reclaiming a legacy claim requires proving the old layout.
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        super::desk::schema(&tx)?;
+        tx.commit()?;
+        super::desk::repair(db)
+    };
+    if let Err(error) = prepare_desk() {
         if !db.is_autocommit()
             || error
                 .downcast_ref::<rusqlite::Error>()
@@ -54,7 +61,7 @@ pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Res
             }
         }
         store.verify_catalog(cfg, db)?;
-        super::desk::repair(db)?;
+        prepare_desk()?;
     }
     super::continuous::recover_for(db, store, cfg.any_continuous())?;
     if cfg.any_motion() || db.table_exists(Some("main"), "motion_clips")? {
@@ -146,6 +153,22 @@ pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
 // During a failed repair, require an indexed candidate and check the
 // bookmarks themselves. A standalone pin always prevents deletion too.
 pub(super) fn unheld(tx: &Transaction<'_>, path: &str) -> Result<bool> {
+    if !tx.table_exists(Some("main"), "kestrel_protected")?
+        || !tx.table_exists(Some("main"), "kestrel_bookmarks")?
+    {
+        // A pre-desk motion journal had neither table. A partial schema,
+        // a replacement view or any later desk table cannot prove absence
+        // of a hold. Only the exact indexed claim is eligible below.
+        return Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)
+              AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
+                 WHERE lower(name) IN ('kestrel_protected','kestrel_bookmarks',
+                   'kestrel_notebook','kestrel_objects','kestrel_classifiers',
+                   'kestrel_continuous_clips'))",
+            [path],
+            |row| row.get(0),
+        )?);
+    }
     Ok(!protected(tx, path)?
         && tx
             .prepare_cached(
@@ -1006,7 +1029,9 @@ fn finish_with_metadata(
         live.is_none() || state == 0,
         "Unexpected motion publication state"
     );
-    let restoring = state == 2 && protected(&tx, path)?;
+    // Reclaim already checked both protections (or the pre-desk layout)
+    // in this same writer transaction. It never restores a held claim.
+    let restoring = state == 2 && !matches!(job, Completion::Reclaim) && protected(&tx, path)?;
     if restoring && (indexed != Some(true) || !active_hold(&tx, path)?) {
         return Ok(Outcome::Held);
     }
@@ -1482,6 +1507,10 @@ pub(super) struct Interrupted {
 }
 
 impl Interrupted {
+    pub fn scanning(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub fn take_restored(&mut self) -> bool {
         std::mem::take(&mut self.restored)
     }

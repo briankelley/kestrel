@@ -165,6 +165,45 @@ fn clips(
     Ok(Some(paths))
 }
 
+// Capture required sibling pins before the bookmark INSERT, pin INSERT
+// or flag UPDATE can fire a trigger. Use the same bounded overlap as clips.
+fn siblings(
+    tx: &Transaction<'_>,
+    camera: &str,
+    start: f64,
+    end: f64,
+    except: Option<i64>,
+) -> Result<()> {
+    tx.execute(
+        "CREATE TEMP TABLE kestrel_sibling_holds AS
+         SELECT r.path,b.id,b.camera,b.start_time,b.end_time FROM
+            (SELECT path,camera,start_time,end_time FROM main.recordings
+             WHERE camera=?1 AND end_time>?2 AND start_time<?3 LIMIT 10001) r
+         JOIN main.kestrel_bookmarks b ON b.camera=r.camera
+         WHERE b.id IS NOT ?4 AND b.protected=1
+           AND r.end_time>b.start_time AND r.start_time<b.end_time",
+        (camera, start, end, except),
+    )?;
+    Ok(())
+}
+
+fn verify_siblings(tx: &Transaction<'_>) -> Result<()> {
+    let lost: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM temp.kestrel_sibling_holds h
+         WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
+           JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
+           JOIN main.recordings r ON r.path=p.path AND r.camera=b.camera
+           WHERE p.path=h.path AND p.bookmark_id=h.id AND b.protected=1
+             AND b.camera=h.camera AND b.start_time=h.start_time AND b.end_time=h.end_time
+             AND r.end_time>b.start_time AND r.start_time<b.end_time))",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(!lost, "Another bookmark lost its protection");
+    tx.execute_batch("DROP TABLE temp.kestrel_sibling_holds")?;
+    Ok(())
+}
+
 // Check exact coverage after the last write. A row count cannot detect a
 // trigger replacing a pin with an unrelated path or reverting the flag.
 fn verify_pins(
@@ -234,6 +273,9 @@ fn edit(
             {
                 return Ok(Answer::Invalid);
             }
+            if protect {
+                siblings(&tx, &cam.id, start, end, None)?;
+            }
             let id: i64 = tx.query_row(
                 "INSERT INTO main.kestrel_bookmarks(camera,title,start_time,end_time,protected)
                  VALUES(?1,?2,?3,?4,?5) RETURNING id",
@@ -244,6 +286,9 @@ fn edit(
                 return Ok(Answer::Missing);
             };
             verify_pins(&tx, id, protect, (&cam.id, start, end, Some(title)), &paths)?;
+            if protect {
+                verify_siblings(&tx)?;
+            }
         }
         Action::Protect { id, protect } => {
             let current: Option<(bool, String, f64, f64)> = tx
@@ -258,6 +303,7 @@ fn edit(
                 return Ok(Answer::Missing);
             };
             let paths = if protect {
+                siblings(&tx, &camera, start, end, Some(id))?;
                 let Some(paths) = clips(&tx, store, id, true)? else {
                     return Ok(Answer::Missing);
                 };
@@ -268,7 +314,7 @@ fn edit(
                 // this to the released paths, not the entire archive.
                 tx.execute(
                     "CREATE TEMP TABLE kestrel_sibling_holds AS
-                     SELECT r.path, b.id FROM main.kestrel_protected p
+                     SELECT r.path,b.id,b.camera,b.start_time,b.end_time FROM main.kestrel_protected p
                      JOIN main.recordings r ON r.path=p.path
                      JOIN main.kestrel_bookmarks b ON b.camera=r.camera
                      WHERE p.bookmark_id=?1 AND b.id<>?1 AND b.protected=1
@@ -291,18 +337,7 @@ fn edit(
                 );
             }
             verify_pins(&tx, id, protect, (&camera, start, end, None), &paths)?;
-            if !protect {
-                let lost: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM temp.kestrel_sibling_holds h
-                     WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
-                       JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
-                       WHERE p.path=h.path AND p.bookmark_id=h.id AND b.protected=1))",
-                    [],
-                    |r| r.get(0),
-                )?;
-                ensure!(!lost, "Another bookmark lost its protection");
-                tx.execute_batch("DROP TABLE temp.kestrel_sibling_holds")?;
-            }
+            verify_siblings(&tx)?;
         }
         Action::Remove { id } => {
             // Protected footage must be explicitly released before deletion.
@@ -508,6 +543,60 @@ mod tests {
                 .get::<_, usize>(0))?,
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn new_or_enabled_hold_cannot_displace_an_existing_sibling_pin() -> Result<()> {
+        for enable in [false, true] {
+            let (_temp, store, db, cfg) = fixture()?;
+            let apply = |command| edit(&db, &cfg, &store, command, false);
+            assert_eq!(apply(pin())?, Answer::Saved);
+            if enable {
+                db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(2,'a','Second',8,9,0)")?;
+            }
+            let add = || {
+                if enable {
+                    Action::Protect {
+                        id: 2,
+                        protect: true,
+                    }
+                } else {
+                    pin()
+                }
+            };
+            db.execute_batch(
+                "CREATE TEMP TRIGGER lose_pin AFTER INSERT ON kestrel_protected
+                 WHEN NEW.bookmark_id=2 BEGIN DELETE FROM kestrel_protected
+                 WHERE bookmark_id=1 AND path=NEW.path; END;",
+            )?;
+            assert!(apply(add()).is_err());
+            assert_eq!(
+                db.query_one(
+                    "SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=1",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                2
+            );
+            assert_eq!(
+                db.query_one(
+                    "SELECT COUNT(*) FROM kestrel_bookmarks WHERE protected=1",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                1
+            );
+            db.execute_batch("DROP TRIGGER lose_pin")?;
+            assert_eq!(apply(add())?, Answer::Saved);
+            assert_eq!(
+                apply(Action::Protect {
+                    id: 2,
+                    protect: false
+                })?,
+                Answer::Saved
+            );
+        }
         Ok(())
     }
 
