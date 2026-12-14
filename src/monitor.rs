@@ -46,6 +46,7 @@ pub struct Monitor {
     health: Option<std::rc::Rc<health::Health>>,
     alerts: Option<std::rc::Rc<alerts::Alerts>>,
     quiet: bool,
+    hours: AlertHours,
     rows: Vec<Row>,
     changes: Receiver<Report>,
     report: Report,
@@ -54,6 +55,7 @@ pub struct Monitor {
 struct Report {
     received: Instant,
     snapshot: Option<Snapshot>,
+    ticks: Vec<u64>,
 }
 
 impl Report {
@@ -393,10 +395,14 @@ impl Monitor {
                         return;
                     };
                     loop {
-                        let snapshot = addr.desktop_snapshot().ok();
+                        let (snapshot, ticks) = addr
+                            .desktop_observation()
+                            .map(|(status, ticks)| (Some(status), ticks))
+                            .unwrap_or_default();
                         let report = Report {
                             received: Instant::now(),
                             snapshot,
+                            ticks,
                         };
                         if send.send(report).is_err() {
                             break;
@@ -418,11 +424,13 @@ impl Monitor {
             alerts,
             health,
             quiet: false,
+            hours: AlertHours::default(),
             rows,
             changes,
             report: Report {
                 received: Instant::now(),
                 snapshot: None,
+                ticks: Vec::new(),
             },
         }
     }
@@ -549,11 +557,13 @@ impl Monitor {
         }
         // A boundary can fall between recorder snapshots.
         let crossed = self.quiet != quiet;
+        if let Some(alerts) = &self.alerts {
+            alerts.schedule_changed(self.hours, hours, now);
+        }
+        self.hours = hours;
         self.quiet = quiet;
-        let refresh = self
-            .report
-            .refresh(self.changes.try_recv().ok(), Instant::now())
-            || crossed;
+        let clock = Instant::now();
+        let refresh = self.report.refresh(self.changes.try_recv().ok(), clock) || crossed;
         let snapshot = self.report.snapshot.as_ref();
         if refresh {
             if let Some(health) = &self.health {
@@ -572,7 +582,14 @@ impl Monitor {
                     .filter(|s| s.state == State::Watching)
                     .and_then(|s| s.last_motion);
                 let enabled = !quiet && row.alert.is_active() && recent(status, now, hours);
-                a.observe(i, at, now, enabled, &row.alert)
+                a.observe(
+                    i,
+                    at,
+                    self.report.ticks.get(i).copied(),
+                    (now, clock),
+                    enabled,
+                    &row.alert,
+                )
             });
             flagged |= lit;
             wall.highlight(i, lit);
@@ -643,6 +660,7 @@ mod tests {
         let start = Instant::now();
         let report = |received| Report {
             received,
+            ticks: Vec::new(),
             snapshot: Some(Snapshot {
                 cameras: Vec::new(),
                 pending: 1,
@@ -733,6 +751,16 @@ mod tests {
             last_motion: Some(start - 1),
             invalid_zones: false,
         };
+        let mut manual = history::History::new(1);
+        let edit = start - 10;
+        manual.schedule_changed(hours, AlertHours::default(), edit);
+        assert!(!manual.observe_report(0, Some(edit - 1), edit, true, None, Instant::now()));
+        assert!(!manual.observe_report(0, Some(edit), edit + 1, true, None, Instant::now()));
+        assert!(manual.entries.is_empty());
+        assert!(manual.observe_report(0, Some(edit + 1), edit + 1, true, None, Instant::now()));
+        let mut automatic = history::History::new(1);
+        automatic.schedule_changed(hours, hours, start);
+        assert!(automatic.observe_report(0, Some(start), start, true, None, Instant::now()));
         assert!(!hours.allows(start - 1));
         assert!(hours.allows(start));
         assert!(!recent(Some(&status), start, hours));

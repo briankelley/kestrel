@@ -119,7 +119,7 @@ struct Detector {
     after: Duration,
     last_frame: Option<Instant>,
     analyzed_through: Option<Duration>,
-    last_motion: Option<u64>,
+    last_motion: Option<(u64, u64)>,
     settings: Settings,
     mask: CompiledMask,
     tracker: Tracker,
@@ -368,7 +368,7 @@ impl Detector {
         self.comparison_id = kestrel_wall::activity::next_comparison(self.comparison_id);
         if self.qualified(time) {
             self.hits.push_back(time);
-            self.last_motion = Some(super::now() as u64);
+            self.last_motion = Some((super::now() as u64, glib::monotonic_time() as u64));
             if self.hits.len() > MAX_MARKS {
                 self.hits.pop_front();
             }
@@ -692,7 +692,7 @@ impl Motion {
         Ok(())
     }
 
-    pub fn last_motion(&self) -> Option<u64> {
+    pub fn last_motion(&self) -> Option<(u64, u64)> {
         self.detector.lock().ok()?.last_motion
     }
 

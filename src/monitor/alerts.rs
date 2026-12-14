@@ -116,17 +116,29 @@ impl Alerts {
         self.history.borrow_mut().alert_changed(camera, now());
     }
 
+    pub(super) fn schedule_changed(
+        &self,
+        previous: super::AlertHours,
+        current: super::AlertHours,
+        now: u64,
+    ) {
+        self.history
+            .borrow_mut()
+            .schedule_changed(previous, current, now);
+    }
+
     pub fn observe(
         self: &Rc<Self>,
         camera: usize,
         at: Option<u64>,
-        now: u64,
+        tick: Option<u64>,
+        (now, clock): (u64, Instant),
         enabled: bool,
         selected: &gtk::CheckButton,
     ) -> bool {
         let mut history = self.history.borrow_mut();
         let before = history.generation;
-        let lit = history.observe(camera, at, now, enabled);
+        let lit = history.observe_report(camera, at, now, enabled, tick, clock);
         if history.generation != before {
             let hit = history.entries[0];
             let weak = Rc::downgrade(self);
