@@ -125,6 +125,13 @@ impl Identity {
         (pending == self.pending_stamp(path, camera, start, end)).then_some(self)
     }
 
+    fn verify(&self, path: &Path, parent: &Metadata) -> Result<bool> {
+        let Some(info) = inspect(path)? else {
+            return Ok(false);
+        };
+        Ok(self.matches(&info, parent) && seal::verify(path, &info, &self.modified)?)
+    }
+
     fn matches(&self, file: &Metadata, parent: &Metadata) -> bool {
         file.is_file()
             && file.uid() == Uid::effective().as_raw()
@@ -223,7 +230,7 @@ impl Stage {
             let part = target(store, &self.path, &self.camera)
                 .context("Unexpected continuous fragment path")?
                 .with_extension("part");
-            Ok(inspect(&part)?.is_some_and(|info| self.identity.matches(&info, &parent)))
+            self.identity.verify(&part, &parent)
         };
         ensure!(
             self.identity.matches(&self.file.metadata()?, &parent),
@@ -613,13 +620,18 @@ mod tests {
         let file = part(&store, 0);
         fs::write(&file, b"clip")?;
         let stage = Stage::open(&store, CAMERA, &file)?;
+        stage.journal(&db, &store, 1., 2.)?;
         let modified = file.metadata()?.modified()?;
         fs::write(&file, b"edit")?;
         File::open(&file)?.set_modified(modified)?;
-        assert!(stage.publish(&db, &store, 1., 2.).is_err());
+        assert!(stage.complete(&db, &store, 1., 2.).is_err());
         assert_eq!(counts(&db)?, (0, 1));
         assert_eq!(fs::read(&file)?, b"edit");
         assert!(!file.with_extension("mp4").exists());
+        fs::write(&file, b"clip")?;
+        File::open(&file)?.set_modified(modified)?;
+        Stage::open(&store, CAMERA, &file)?.publish(&db, &store, 1., 2.)?;
+        assert_eq!(counts(&db)?, (1, 0));
         Ok(())
     }
 
