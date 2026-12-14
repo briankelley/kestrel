@@ -2155,6 +2155,9 @@ class WebInteractions(unittest.TestCase):
             const v = document.querySelector("video");
             return v.currentSrc.endsWith("/511") && !v.seeking && v.currentTime > 7.8;
         }""")
+        # The playhead can settle before the new clip's first decoded
+        # frame enables zoom. A disabled control ignores the shortcut.
+        page.wait_for_selector("#inspect-in:enabled")
         page.keyboard.press("=")
         self.assertEqual(page.inner_text("#inspect-level"), "1.25×")
         page.keyboard.press("ArrowLeft")
