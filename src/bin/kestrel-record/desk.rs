@@ -35,9 +35,29 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS kestrel_objects(
             path TEXT PRIMARY KEY REFERENCES recordings(path) ON DELETE CASCADE,
             camera TEXT NOT NULL, stamp TEXT NOT NULL, start_time REAL NOT NULL,
-            person INTEGER NOT NULL, vehicle INTEGER NOT NULL, animal INTEGER NOT NULL);
+            person INTEGER NOT NULL, vehicle INTEGER NOT NULL, animal INTEGER NOT NULL,
+            end_time REAL, bytes INTEGER, inode INTEGER, source TEXT, trigger_ms BLOB);
          CREATE INDEX IF NOT EXISTS kestrel_by_time ON kestrel_objects(camera,start_time);",
     )?;
+    // Never infer a historical score's provenance from today's recording.
+    // Unbound old rows stay on disk but do not match the playback query.
+    for (column, kind) in [
+        ("end_time", "REAL"),
+        ("bytes", "INTEGER"),
+        ("inode", "INTEGER"),
+        ("source", "TEXT"),
+        ("trigger_ms", "BLOB"),
+    ] {
+        if !db
+            .prepare("SELECT 1 FROM pragma_table_info('kestrel_objects','main') WHERE name=?1")?
+            .exists([column])?
+        {
+            db.execute(
+                &format!("ALTER TABLE main.kestrel_objects ADD COLUMN {column} {kind}"),
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
 
