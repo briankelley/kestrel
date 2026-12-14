@@ -283,12 +283,17 @@ function invalidateTab(message) {
   if (signal === "retired" && (!id || id !== logoutId || match[3])) return;
   // A delayed lock must never move a newer login's proof into a retry.
   if (signal === "lock" && proof && (!loginId || match?.[3] !== loginId)) return;
-  // Overlapping sign-outs must not invalidate both in-flight confirmations.
-  if (signal === "lock" && !session && logoutPending()) return;
-  const unconfirmed = signal === "reset" && logoutPending();
+  // The wall is already cleared. Neither another lock nor a delayed login
+  // reset proves retirement. Keep this request and its retry proof intact
+  // until our own 204 or its matching retirement acknowledgment arrives.
+  if (!session && logoutPending() && signal !== "retired") {
+    if (signal === "reset" && $("retry-logout").hidden) {
+      $("login-message").textContent = "Another tab signed in. Sign-out is not confirmed yet.";
+    }
+    return;
+  }
   markLogout(signal === "lock" ? id || randomId() : null);
-  signIn(unconfirmed ? "Session changed in another tab. Previous sign-out was not confirmed."
-    : "Session changed in another tab. Sign in again.", signal === "lock");
+  signIn("Session changed in another tab. Sign in again.", signal === "lock");
   if (signal === "lock") retryLogout("Sign-out started in another tab. Retry if needed.");
 }
 try {

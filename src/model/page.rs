@@ -116,7 +116,7 @@ impl EventPage {
                     )
                 } else if imported {
                     format!(
-                        "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,position) {op}
+                        "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,legacy_position) {op}
                              (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
                     )
                 } else {

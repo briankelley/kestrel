@@ -753,6 +753,16 @@ impl Archive {
             (Some(_), Some(_)) if imported => "WHERE camera COLLATE BINARY=:camera",
             (Some(_), Some(_)) => "WHERE camera=?2",
         };
+        // Old browser tabs sent an ordinal across the whole start/ID
+        // group. New session keys count only indistinguishable copies.
+        // Compute the old ordinal only for those inline requests.
+        let (legacy_key, legacy_sort) = if imported_page
+            && page.boundary().is_some_and(|key| key.details.is_none())
+        {
+            (",ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY ORDER BY end_time,label COLLATE BINARY) AS legacy_position","legacy_position")
+        } else {
+            ("", "end_time")
+        };
         let (window, priority, direction) = page.sql(imported);
         let sql = match listing {
             Listing::Motion => {
@@ -786,14 +796,14 @@ impl Archive {
                 "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
                  FROM (SELECT camera,label,start_time,COALESCE(end_time,start_time+10) AS end_time,id,
                     ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY,
-                        COALESCE(end_time,start_time+10),label COLLATE BINARY) AS position
+                        COALESCE(end_time,start_time+10),label COLLATE BINARY) AS position {legacy_key}
                     FROM event {filter}
                     AND typeof(start_time) IN ('integer','real')
                     AND typeof(end_time) IN ('integer','real','null')
                     AND (end_time IS NULL OR end_time>=start_time)
                     AND typeof(id) IN ('text','null') AND typeof(label)='text')
                  WHERE 1 {window} ORDER BY {priority} start_time {direction},
-                    id COLLATE BINARY {direction},end_time {direction},
+                    id COLLATE BINARY {direction},{legacy_sort} {direction},
                     label COLLATE BINARY {direction},position {direction}"),
             Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10),NULL
              FROM event {filter} ORDER BY start_time DESC, id DESC")
