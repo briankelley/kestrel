@@ -240,6 +240,61 @@ fn replay_directory(db: &Connection, store: &Store, root: &Path, create: bool) -
     Ok(held)
 }
 
+// A drain deadline ends the pipeline, not the writer's responsibility
+// for timed closes. Retain the refused close and any later mux callbacks
+// for this input. Retry one at a time, never walking the live store.
+pub(crate) struct Deferred {
+    closes: Arc<Handoffs>,
+    waiting: Option<crate::Closed>,
+    reply: Option<std::sync::mpsc::Receiver<crate::Finalized>>,
+}
+
+impl Deferred {
+    pub(crate) fn new(closes: Arc<Handoffs>, waiting: Option<crate::Closed>) -> Self {
+        Self {
+            closes,
+            waiting,
+            reply: None,
+        }
+    }
+
+    // Empty is definitive only once the old session has also been reaped.
+    pub(crate) fn flush(&mut self, output: &crate::Output, camera: &str) -> Result<bool> {
+        if let Some(reply) = &self.reply {
+            match reply.try_recv() {
+                Ok(_) => self.reply = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    anyhow::bail!("Continuous finalization failed")
+                }
+            }
+        }
+        if self.waiting.is_none() {
+            let mut pending = self
+                .closes
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Continuous handoff unavailable"))?;
+            let Some(path) = pending.keys().next().cloned() else {
+                return Ok(true);
+            };
+            self.waiting = Some(
+                pending
+                    .remove(&path)
+                    .context("Missing continuous close")??,
+            );
+        }
+        let closed = self.waiting.take().context("Missing deferred close")?;
+        if closed.receipt.is_some() {
+            match output.close(camera, closed)? {
+                crate::Admission::Queued(reply) => self.reply = Some(reply),
+                crate::Admission::Busy(closed) => self.waiting = Some(closed),
+            }
+        }
+        Ok(false)
+    }
+}
+
 // The muxer's own posting thread, never the poller, syncs the receipt before
 // the close is visible on the bus. No mutex spans a filesystem operation.
 #[derive(Default)]
