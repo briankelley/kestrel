@@ -28,9 +28,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - &ubuntu_packages
+        name: Refresh Ubuntu package lists
+        run: |
+          # Some hosted runners exhaust the whole job downloading from
+          # the Azure mirror. Keep the image's suites, keys and signatures.
+          for list in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            if [ -f "$list" ]; then
+              sudo sed -Ei 's|https?://azure\.archive\.ubuntu\.com/ubuntu\b|https://archive.ubuntu.com/ubuntu|g' "$list"
+            fi
+          done
+          sudo apt-get update -qq
       - name: Install dependencies
         run: |
-          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav \
@@ -72,9 +82,9 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I .github/test_review.py
+      - *ubuntu_packages
       - name: Prepare isolated browser tests
         run: |
-          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-venv ffmpeg
           /usr/bin/python3 -I -m venv "$RUNNER_TEMP/browser"
           "$RUNNER_TEMP/browser/bin/python" -I -m pip install --only-binary=:all: playwright==1.66.0
