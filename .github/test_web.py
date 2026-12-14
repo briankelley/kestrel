@@ -1444,7 +1444,7 @@ class WebInteractions(unittest.TestCase):
             dict(id="unrelated", start=90, end=104), dict(target, motion=[[1250, 1250]])])]
         with page.expect_request("**/2/events") as search:
             page.click("#compare-open")
-        self.assertEqual(search.value.post_data_json, {"at": 103, "target": "other"})
+        self.assertEqual(search.value.post_data_json, {"at": 103.5, "target": "other"})
         page.wait_for_function("""() => {
             const v = document.querySelector("video");
             return v.currentSrc.endsWith("/2/clips/other/compatible") && v.readyState >= 2 &&
@@ -1455,7 +1455,9 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(self.calls["/api/cameras/2/clips/unrelated"], 0)
         self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/2/clips/other")
         self.assertTrue(page.locator(".event[aria-current]:focus").count())
-        page.click("#refresh")
+        with page.expect_request("**/2/events") as refresh:
+            page.click("#refresh")
+        self.assertEqual(refresh.value.post_data_json, search.value.post_data_json)
         page.wait_for_selector("#refresh:enabled")
         self.assertAlmostEqual(page.locator("video").evaluate("v => v.currentTime"), 7.95, delta=.01)
         page.click("#next-motion")
@@ -1465,6 +1467,10 @@ class WebInteractions(unittest.TestCase):
                 v.paused && Math.abs(v.currentTime - 1.25) < 0.01;
         }""")
         self.assertEqual(self.calls["/api/cameras/2/clips/unrelated"], 0)
+        self.events = []
+        with page.expect_request("**/4/events") as switched:
+            page.select_option("#camera", "4")
+        self.assertEqual(switched.value.post_data_json, {"at": 103})
 
     def test_compare_never_substitutes_an_adjacent_or_replaced_clip(self):
         page = self.start_comparison_fixture()
