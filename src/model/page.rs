@@ -15,6 +15,12 @@ pub(super) const VALID_BOUNDS: &str = "typeof(r.start_time) IN ('integer','real'
     AND typeof(r.end_time) IN ('integer','real') AND r.end_time>r.start_time
     AND r.start_time>=-62135596800 AND r.end_time<=253402300800";
 
+// JS Date accepts a wider range than the native calendar. Imported
+// playback pages can list such clips even though Jump cannot select them.
+const IMPORTED_BOUNDS: &str = "typeof(r.start_time) IN ('integer','real')
+    AND typeof(r.end_time) IN ('integer','real') AND r.end_time>r.start_time
+    AND r.start_time>=-8640000000000 AND r.end_time<=8640000000000";
+
 pub(super) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
@@ -384,12 +390,17 @@ impl Archive {
         } else {
             ""
         };
+        let bounds = if self.identity.native {
+            VALID_BOUNDS
+        } else {
+            IMPORTED_BOUNDS
+        };
         let mut query = self.db.prepare_cached(&format!(
             "WITH windows(pos,first,lo,hi) AS (VALUES {})
              SELECT r.path,r.start_time,r.end_time,w.pos
              FROM windows w JOIN recordings r ON r.camera=? {lower}
                 AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
-                AND r.end_time>w.lo AND {VALID_BOUNDS} {}
+                AND r.end_time>w.lo AND {bounds} {}
              ORDER BY {priority}{order} LIMIT {}",
             spans.join(","),
             self.clip_filter(journal && self.motion_listing),
