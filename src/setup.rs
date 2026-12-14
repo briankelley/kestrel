@@ -387,9 +387,12 @@ fn save(
     let mut quitting = false;
     loop {
         let response = dialog.run();
-        quitting |= response == ResponseType::Close;
+        let quit_requested = matches!(
+            response,
+            ResponseType::Close | ResponseType::Cancel | ResponseType::DeleteEvent
+        );
         if let Some(result) = output.take() {
-            if quitting {
+            if quitting || quit_requested {
                 if !matches!(result, Ok(Saved::Done | Saved::Unchanged)) {
                     note(None, "Couldn’t confirm the camera profile save. Check the file before reopening.");
                 }
@@ -401,8 +404,69 @@ fn save(
             return None;
         }
         // During first run there is no outer viewer to keep the save alive.
-        // Keep servicing GTK until the write has a result.
+        // Wait for ordinary writes. A stalled sync should never trap the user.
+        if quitting && response == ResponseType::Reject {
+            return None;
+        }
+        if !quitting && quit_requested {
+            quitting = true;
+            let pending = Rc::downgrade(&output);
+            let weak = dialog.downgrade();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+                let (Some(dialog), Some(_)) = (weak.upgrade(), pending.upgrade()) else {
+                    return;
+                };
+                let warning = text(
+                    "Still saving. Exiting now may leave your camera profile incomplete.",
+                    "zone-warning",
+                );
+                dialog.content_area().add(&warning);
+                warning.show();
+                let exit = dialog.add_button("Exit anyway", ResponseType::Reject);
+                class(&exit, "quit");
+                exit.show();
+            });
+        }
     }
+}
+
+#[cfg(test)]
+pub(super) fn check_stalled_exit() {
+    use std::time::{Duration, Instant};
+    let dialog = Dialog::new();
+    dialog.show_all();
+    let request = dialog.clone();
+    glib::idle_add_local_once(move || quit(&request));
+    let (finish, stalled) = std::sync::mpsc::channel();
+    let observed = Rc::new(std::cell::Cell::new(None));
+    let clicked = observed.clone();
+    let pending = dialog.downgrade();
+    let started = Instant::now();
+    glib::timeout_add_local(Duration::from_millis(40), move || {
+        let Some(dialog) = pending.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let Some(exit) = dialog
+            .widget_for_response(ResponseType::Reject)
+            .and_then(|w| w.downcast::<Button>().ok())
+            .filter(|w| w.is_mapped())
+        else {
+            return glib::ControlFlow::Continue;
+        };
+        clicked.set(Some(started.elapsed()));
+        exit.emit_clicked();
+        glib::ControlFlow::Break
+    });
+    let result = save(&dialog, Section::Cameras, false, move || {
+        let _ = stalled.recv_timeout(Duration::from_secs(10));
+        Ok(Saved::Done)
+    });
+    dialog.close();
+    assert!(result.is_none());
+    assert!(observed
+        .get()
+        .is_some_and(|delay| delay >= Duration::from_secs(5)));
+    finish.send(()).unwrap();
 }
 
 fn editor(profile: Arc<Profile>, parent: Option<&Window>) -> Option<Saved> {

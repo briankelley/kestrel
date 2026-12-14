@@ -45,12 +45,16 @@ fn startup(section: &gtk::Box, profile: Profile, saving: Rc<Cell<bool>>) {
             .set_text("Finishing the previous sign-in change. Reopen settings to check it.");
     }
     status.set_text("Checking the desktop sign-in item…");
+    let retry = Button::new();
+    retry.set_halign(gtk::Align::Start);
+    retry.set_no_show_all(true);
+    section.add(&retry);
     let control = enable.downgrade();
     desktop_io::read(
         || {
             let login = Login::installed()?;
             let enabled = login.enabled();
-            Ok((Arc::new(login), enabled))
+            Ok((login, enabled))
         },
         move |result| {
             let Some(check) = control.upgrade() else {
@@ -65,56 +69,129 @@ fn startup(section: &gtk::Box, profile: Profile, saving: Rc<Cell<bool>>) {
             check.set_active(enabled);
             check.set_sensitive(true);
             status.set_text("Opens the grid on this desktop. Recording runs separately.");
-            check.connect_toggled(move |check| {
-                if !check.is_sensitive() || saving.replace(true) {
-                    return;
-                }
-                let enabled = check.is_active();
-                check.set_sensitive(false);
-                status.set_text("Saving the sign-in setting…");
-                let control = check.downgrade();
-                let status = status.clone();
-                let login = login.clone();
-                let saving = saving.clone();
-                desktop_io::save_for(
-                    desktop_io::Setting::Login,
-                    move || {
-                        let confirmed = login.set(enabled).is_ok();
-                        let actual = if confirmed {
-                            enabled
-                        } else {
-                            login.enabled().unwrap_or(!enabled)
-                        };
-                        Ok((confirmed, actual))
-                    },
-                    move |result| {
-                        saving.set(false);
-                        let (confirmed, actual) = result.unwrap_or((false, !enabled));
-                        if confirmed {
-                            if let Some(check) = control.upgrade() {
-                                check.set_sensitive(true);
-                                status.style_context().remove_class("zone-warning");
-                                status.set_text(if enabled {
-                                    "The wall will open after your next desktop sign-in."
-                                } else {
-                                    "Open Kestrel from the desktop menu when you need it."
-                                });
-                            }
-                            return Outcome::Saved;
-                        }
-                        let Some(check) = control.upgrade() else {
-                            return Outcome::WarningUnseen;
-                        };
-                        check.set_active(actual);
-                        check.set_sensitive(true);
-                        class(&status, "zone-warning");
-                        status.set_text("Couldn’t confirm the change. Check Startup Applications.");
-                        Outcome::WarningShown
-                    },
-                );
+            bind_login(&check, &retry, status, saving, move |enabled| {
+                let confirmed = login.set(enabled).is_ok();
+                let actual = if confirmed {
+                    enabled
+                } else {
+                    login.enabled().unwrap_or(!enabled)
+                };
+                (confirmed, actual)
             });
         },
     );
+}
+
+fn bind_login(
+    check: &CheckButton,
+    retry: &Button,
+    status: gtk::Label,
+    saving: Rc<Cell<bool>>,
+    apply: impl Fn(bool) -> (bool, bool) + Send + Sync + 'static,
+) {
+    let apply = Arc::new(apply);
+    let requested = Rc::new(Cell::new(check.is_active()));
+    let submit = {
+        let control = check.downgrade();
+        let button = retry.downgrade();
+        let requested = requested.clone();
+        move |enabled| {
+            let (Some(check), Some(retry)) = (control.upgrade(), button.upgrade()) else {
+                return;
+            };
+            if !check.is_sensitive() || saving.replace(true) {
+                return;
+            }
+            // The observed state can already match a change whose directory
+            // flush failed. Retry that same request, independent of the toggle.
+            requested.set(enabled);
+            check.set_sensitive(false);
+            retry.hide();
+            status.set_text("Saving the sign-in setting…");
+            let control = control.clone();
+            let button = button.clone();
+            let status = status.clone();
+            let apply = apply.clone();
+            let saving = saving.clone();
+            desktop_io::save_for(
+                desktop_io::Setting::Login,
+                move || Ok(apply(enabled)),
+                move |result| {
+                    saving.set(false);
+                    let (confirmed, actual) = result.unwrap_or((false, !enabled));
+                    let (Some(check), Some(retry)) = (control.upgrade(), button.upgrade()) else {
+                        return if confirmed {
+                            Outcome::Saved
+                        } else {
+                            Outcome::WarningUnseen
+                        };
+                    };
+                    check.set_active(actual);
+                    check.set_sensitive(true);
+                    if confirmed {
+                        status.style_context().remove_class("zone-warning");
+                        status.set_text(if enabled {
+                            "The wall will open after your next desktop sign-in."
+                        } else {
+                            "Open Kestrel from the desktop menu when you need it."
+                        });
+                        Outcome::Saved
+                    } else {
+                        class(&status, "zone-warning");
+                        status.set_text(
+                            "Couldn’t confirm the change. Retry or check Startup Applications.",
+                        );
+                        retry.set_label(if enabled {
+                            "Retry enabling automatic launch"
+                        } else {
+                            "Retry disabling automatic launch"
+                        });
+                        retry.show();
+                        Outcome::WarningShown
+                    }
+                },
+            );
+        }
+    };
+    let toggle = submit.clone();
+    check.connect_toggled(move |check| toggle(check.is_active()));
+    retry.connect_clicked(move |_| submit(requested.get()));
+}
+
+#[cfg(test)]
+pub(super) fn check_login_retry() {
+    let check = CheckButton::new();
+    check.set_active(true);
+    let retry = Button::new();
+    let saving = Rc::new(Cell::new(false));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = calls.clone();
+    bind_login(
+        &check,
+        &retry,
+        line("", "dim"),
+        saving.clone(),
+        move |enabled| {
+            let mut requests = requests.lock().unwrap();
+            requests.push(enabled);
+            (requests.len() == 2, false)
+        },
+    );
+    let wait = || {
+        let start = std::time::Instant::now();
+        while saving.get() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    check.set_active(false);
+    wait();
+    assert!(!check.is_active() && retry.is_visible());
+    retry.emit_clicked();
+    wait();
+    assert!(!check.is_active() && !retry.is_visible());
+    assert_eq!(*calls.lock().unwrap(), [false, false]);
 }
 
 fn layout(section: &gtk::Box, wall: &Rc<Wall>) {

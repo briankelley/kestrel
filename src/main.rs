@@ -681,6 +681,15 @@ mod tests {
     use std::fs;
 
     #[test]
+    #[ignore = "Run under a private test display with xvfb-run -a cargo test --bin kestrel desktop_save_recovery -- --ignored"]
+    fn desktop_save_recovery() {
+        // GTK requires both cases to use the same initialization thread.
+        gtk::init().unwrap();
+        settings::check_login_retry();
+        setup::check_stalled_exit();
+    }
+
+    #[test]
     fn launch_recognizes_the_missing_default_and_equivalent_existing_paths() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let default = dir.path().join("kestrel/cameras.toml");
