@@ -533,6 +533,9 @@ class WebInteractions(unittest.TestCase):
         page.clock.install()
         page.set_viewport_size(dict(width=320, height=568))
         page.reload()
+        # With wide digits the 8/8 and 10/10 captions wrap differently.
+        # The footer must not resize the wall and restart the fifth row.
+        page.add_style_tag(content="#overview-health { font-family: monospace; }")
         page.wait_for_selector("#health.ready")
         self.assertFalse(page.is_visible("#motion-bar"))
         page.click("#show-activity")
