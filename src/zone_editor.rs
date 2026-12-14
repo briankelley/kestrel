@@ -706,7 +706,8 @@ impl Editor {
             .set_text("Saving… Closing won’t cancel this save.");
         self.feedback.show();
         let weak = Rc::downgrade(self);
-        desktop_io::save(
+        desktop_io::save_for(
+            desktop_io::Setting::Zones(snapshot.path.clone()),
             move || snapshot.save(),
             move |result| {
                 let Some(editor) = weak.upgrade().filter(|_| current.upgrade().is_some()) else {

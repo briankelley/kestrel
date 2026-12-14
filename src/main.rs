@@ -605,18 +605,22 @@ fn main() -> anyhow::Result<()> {
         {
             return glib::Propagation::Stop;
         }
-        on_close.cancel();
-        let finished = close_settings.take().map(|p| {
+        let on_close = on_close.clone();
+        let finished = close_settings.borrow_mut().as_mut().map(|p| {
             p.finish(
                 &close_wall,
                 motion.then(|| close_monitor.borrow()).as_deref(),
             )
         });
         let session = closing.clone();
-        desktop_io::finish(window, finished, move || session.quit());
+        desktop_io::finish(window, finished, move || {
+            on_close.cancel();
+            session.quit();
+        });
         glib::Propagation::Stop
     });
     let autosave = settings.clone();
+    let initial_warning = unsaved.is_visible();
     let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
     let status = monitor.clone();
@@ -631,13 +635,21 @@ fn main() -> anyhow::Result<()> {
         }
         if last_check.elapsed() >= std::time::Duration::from_millis(400) {
             last_check = std::time::Instant::now();
-            if let Some(p) = autosave.borrow_mut().as_mut() {
-                unsaved.set_visible(!p.update(&wa, motion.then(|| status.borrow()).as_deref()));
-            }
+            let view_warning = initial_warning
+                || autosave
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|p| !p.update(&wa, motion.then(|| status.borrow()).as_deref()));
             if desktop_io::unconfirmed() {
                 unsaved.set_text("Check settings");
                 unsaved.set_tooltip_text(Some("A background save could not be confirmed. Reopen the affected settings to check them."));
                 unsaved.show();
+            } else {
+                unsaved.set_visible(view_warning);
+                if view_warning {
+                    unsaved.set_text("View not saved");
+                    unsaved.set_tooltip_text(Some("Check view.toml for errors or changes from another viewer. Your current choices will last for this session."));
+                }
             }
         }
         wa.tick();
