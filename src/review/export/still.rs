@@ -61,7 +61,18 @@ impl Still {
         start: f64,
         reserve: u64,
     ) -> Result<()> {
-        let sample = self.sample(input, control)?;
+        let mut frame = self;
+        if !frame.exact {
+            let original = super::super::frames::covering_frame(input, self.offset, &|| {
+                control.check().is_ok()
+            });
+            control.check()?;
+            frame.offset = original
+                .filter(|start| (self.offset - start).abs() <= 0.5)
+                .ok_or(DECODE)?;
+            frame.exact = true;
+        }
+        let sample = frame.sample(input, control)?;
         let buffer = sample.buffer().ok_or(DECODE)?;
         let offset = sample
             .segment()
@@ -70,7 +81,7 @@ impl Still {
             .ok_or(DECODE)?
             .nseconds() as f64
             / 1e9;
-        if (offset - self.offset).abs() > if self.exact { 0.001 } else { 0.5 } {
+        if (offset - frame.offset).abs() > 0.001 {
             return Err(DECODE);
         }
         if !(1..=MAX_BYTES as usize).contains(&buffer.size()) {
@@ -91,9 +102,9 @@ impl Still {
             left -= chunk.len();
         }
         out.sync_all().map_err(|_| WRITE)?;
-        stage.seal("frame.jpg", &out)?;
-        control.copied.store(jpeg.len() as u64, Ordering::Relaxed);
         let digest = format!("{:x}", Sha256::digest(jpeg));
+        stage.seal_media("frame.jpg", &out, jpeg.len() as u64, &digest, control)?;
+        control.copied.store(jpeg.len() as u64, Ordering::Relaxed);
         let mut index = stage.create("index.txt")?;
         if reserve != 0 {
             control.space(&index, 0, 1, reserve)?;

@@ -94,6 +94,10 @@ struct Control {
 }
 
 impl Control {
+    fn source_error(&self) -> &'static str {
+        self.check().err().unwrap_or(SOURCE)
+    }
+
     fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
             Err(CANCELLED)
@@ -205,8 +209,6 @@ impl Drop for Job {
 
 #[derive(Clone)]
 struct Request {
-    // Derived endpoint and login binding only. No plaintext credentials.
-    recorder: Option<kestrel_wall::activity::Address>,
     still: Option<Still>,
     config: Config,
     config_path: PathBuf,
@@ -274,7 +276,6 @@ impl Request {
             recordings: cfg.recordings.clone(),
         };
         Ok(Self {
-            recorder: kestrel_wall::activity::Address::from_resolved(config_path, cfg).ok(),
             still: None,
             config,
             config_path: config_path.to_owned(),
@@ -303,13 +304,13 @@ impl Request {
         Ok(())
     }
 
-    fn archive(&self) -> Result<Archive> {
+    fn archive(&self, control: &Control) -> Result<Archive> {
         if self.native {
             Archive::motion_reader(&self.config)
         } else {
             Archive::imported_reader(&self.config)
         }
-        .map_err(|_| SOURCE)
+        .map_err(|_| control.source_error())
     }
 
     fn parent(&self) -> Result<File> {
@@ -322,6 +323,7 @@ impl Request {
         }
         let dir = open_folder(path)?;
         let destination = VolumePath::read(&dir)?;
+        destination.check_recorders(&dir, path)?;
         let protected = |root: &Path, tree: bool| -> Result<bool> {
             if root == path || (tree && path.starts_with(root)) {
                 return Ok(true);
@@ -386,33 +388,22 @@ impl Request {
         Ok(dir)
     }
 
-    fn reserve(&self, parent: &File) -> Result<u64> {
-        if self.config.store.is_none() {
-            return Ok(0);
-        }
-        // A viewer reopened after Save for next launch can point at a
-        // different disk from the running recorder. Waive the reserve only
-        // for a separate, checked directory confirmed by that recorder.
-        let separate = || -> Option<bool> {
-            self.config.store_identity.as_ref()?;
-            let store = kestrel_wall::storage::Location::for_recorder(&self.config).ok()?;
-            if store.shares_volume(parent).ok()? {
-                return Some(false);
-            }
-            let storage = self.recorder.as_ref()?.desktop_snapshot().ok()?.storage?;
-            store.check_mount(&self.config).ok()?;
-            Some(!storage.stale)
-        };
-        Ok(if separate() == Some(true) {
-            0
-        } else {
+    fn reserve(&self, destination: &File) -> Result<u64> {
+        // A status snapshot cannot lease a separate volume. The recorder
+        // can restart on this disk while any source read or sync is stalled.
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", destination.as_raw_fd()))
+            .map_err(|_| DESTINATION)?;
+        VolumePath::read(destination)?.check_recorders(destination, &path)?;
+        Ok(if self.config.store.is_some() {
             RECORDING_RESERVE_BYTES
+        } else {
+            0
         })
     }
 
     fn save(&self, control: &Control) -> Result<Status> {
         control.check()?;
-        let archive = self.archive()?;
+        let archive = self.archive(control)?;
         let parent = self.parent()?;
         let start = self.clips[0].start;
         let (first, suffix) = match self.still {
@@ -508,7 +499,7 @@ impl Request {
                 control,
                 reserve,
             )?;
-            stage.seal(&name, &output)?;
+            stage.seal_media(&name, &output, bytes, &digest, control)?;
             if reserve != 0 {
                 control.space(
                     &index,
@@ -558,9 +549,9 @@ impl Request {
         // Retention can retire an earlier file while we copy a later one.
         // Check every identity and journal row again before making the bundle visible.
         control.check()?;
-        let current = self.archive()?;
+        let current = self.archive(control)?;
         if !archive.same_archive(&current) {
-            return Err(SOURCE);
+            return Err(control.source_error());
         }
         for clip in &self.clips {
             control.check()?;
@@ -575,13 +566,15 @@ impl Request {
         // retires a source. Recheck membership and file identity after it
         // without hashing the entire selection for a third time.
         control.check()?;
-        let latest = self.archive()?;
+        let latest = self.archive(control)?;
         if !archive.same_archive(&latest) {
-            return Err(SOURCE);
+            return Err(control.source_error());
         }
         for clip in &self.clips {
             control.check()?;
-            latest.recheck_publication(clip).map_err(|_| SOURCE)?;
+            latest
+                .recheck_publication(clip)
+                .map_err(|_| control.source_error())?;
         }
         // A rename during the space probe preserves the pinned directory
         // identity but may have moved it into a protected tree.
@@ -611,14 +604,11 @@ fn source(archive: &Archive, clip: &Clip, control: &Control) -> Result<File> {
     // the last publication check. Let Cancel interrupt that work too.
     let file = archive
         .open_clip_active(clip, || control.check().is_ok())
-        .or_else(|_| {
-            control.check()?;
-            Err(SOURCE)
-        })?;
-    let now = file.metadata().map_err(|_| SOURCE)?;
+        .map_err(|_| control.source_error())?;
+    let now = file.metadata().map_err(|_| control.source_error())?;
     let was = clip.metadata();
     if (now.ctime(), now.ctime_nsec()) != (was.ctime(), was.ctime_nsec()) {
-        return Err(SOURCE);
+        return Err(control.source_error());
     }
     Ok(file)
 }
@@ -635,7 +625,9 @@ fn copy_clip(
     while left != 0 {
         control.check()?;
         let n = left.min(buffer.len() as u64) as usize;
-        input.read_exact(&mut buffer[..n]).map_err(|_| SOURCE)?;
+        input
+            .read_exact(&mut buffer[..n])
+            .map_err(|_| control.source_error())?;
         // A source read can stall while other writers consume space. Check
         // immediately before each bounded write to a shared recording disk.
         if reserve != 0 {
@@ -647,8 +639,8 @@ fn copy_clip(
         control.copied.fetch_add(n as u64, Ordering::Relaxed);
         left -= n as u64;
     }
-    if input.read(&mut [0]).map_err(|_| SOURCE)? != 0 {
-        return Err(SOURCE);
+    if input.read(&mut [0]).map_err(|_| control.source_error())? != 0 {
+        return Err(control.source_error());
     }
     control.check()?;
     output.sync_all().map_err(|_| WRITE)?;
@@ -727,37 +719,78 @@ impl VolumePath {
         Self::resolve(&mounts, id.as_bytes(), &path)
     }
 
-    fn resolve(mounts: &[u8], id: &[u8], path: &Path) -> Result<Self> {
+    fn decode(mut field: &[u8]) -> Result<PathBuf> {
         use std::os::unix::ffi::OsStringExt;
-        let decode = |mut field: &[u8]| -> Result<PathBuf> {
-            let mut out = Vec::with_capacity(field.len());
-            while let Some((&byte, rest)) = field.split_first() {
-                if byte == b'\\' {
-                    let digits = rest.get(..3).ok_or(PRIVATE)?;
-                    let value = match digits {
-                        b"040" => b' ',
-                        b"011" => b'\t',
-                        b"012" => b'\n',
-                        b"134" => b'\\',
-                        _ => return Err(PRIVATE),
-                    };
-                    out.push(value);
-                    field = &rest[3..];
-                } else {
-                    out.push(byte);
-                    field = rest;
+
+        let mut out = Vec::with_capacity(field.len());
+        while let Some((&byte, rest)) = field.split_first() {
+            if byte == b'\\' {
+                let digits = rest.get(..3).ok_or(PRIVATE)?;
+                let value = match digits {
+                    b"040" => b' ',
+                    b"011" => b'\t',
+                    b"012" => b'\n',
+                    b"134" => b'\\',
+                    _ => return Err(PRIVATE),
+                };
+                out.push(value);
+                field = &rest[3..];
+            } else {
+                out.push(byte);
+                field = rest;
+            }
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+
+    // Saving a different store for next launch does not move the active
+    // writer. All supported recorder versions create recorder.lock directly
+    // in the store. Protect marked trees even when that writer is offline.
+    // Never take either recorder lock, which could interfere with startup.
+    fn check_recorders(&self, dir: &File, path: &Path) -> Result<()> {
+        let check = |location: &Path| -> Result<()> {
+            for parent in location.ancestors() {
+                match parent.join("recorder.lock").symlink_metadata() {
+                    Ok(marker) if marker.is_file() && marker.uid() == Uid::effective().as_raw() => {
+                        return Err(PRIVATE)
+                    }
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(_) => return Err(PRIVATE),
                 }
             }
-            Ok(PathBuf::from(std::ffi::OsString::from_vec(out)))
+            Ok(())
         };
+        check(path)?;
+        // A bind mount can conceal the root marker above a selected
+        // subtree. Inspect other visible names for this same directory.
+        let mounts = std::fs::read("/proc/self/mountinfo").map_err(|_| PRIVATE)?;
+        for line in mounts.split(|b| *b == b'\n') {
+            let mut fields = line.split(|b| *b == b' ');
+            if fields.nth(2) != Some(self.device.as_slice()) {
+                continue;
+            }
+            let root = Self::decode(fields.next().ok_or(PRIVATE)?)?;
+            let Ok(suffix) = self.path.strip_prefix(root) else {
+                continue;
+            };
+            let other = Self::decode(fields.next().ok_or(PRIVATE)?)?.join(suffix);
+            if other != path && open_folder(&other).is_ok_and(|folder| same(dir, &folder)) {
+                check(&other)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(mounts: &[u8], id: &[u8], path: &Path) -> Result<Self> {
         for line in mounts.split(|b| *b == b'\n') {
             let mut fields = line.split(|b| *b == b' ');
             if fields.next() != Some(id) {
                 continue;
             }
             let device = fields.nth(1).ok_or(PRIVATE)?.to_vec();
-            let root = decode(fields.next().ok_or(PRIVATE)?)?;
-            let mount = decode(fields.next().ok_or(PRIVATE)?)?;
+            let root = Self::decode(fields.next().ok_or(PRIVATE)?)?;
+            let mount = Self::decode(fields.next().ok_or(PRIVATE)?)?;
             let relative = path.strip_prefix(mount).map_err(|_| PRIVATE)?;
             return Ok(Self {
                 device,
@@ -789,7 +822,7 @@ struct Stage {
     name: String,
     dir: Arc<File>,
     created: Vec<(String, u64, u64)>,
-    sealed: std::collections::HashMap<String, std::fs::Metadata>,
+    sealed: std::collections::HashMap<String, Option<std::fs::Metadata>>,
     finished: bool,
 }
 
@@ -864,7 +897,7 @@ impl Stage {
 
     fn create(&mut self, name: &str) -> Result<File> {
         let flags =
-            OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+            OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_RDWR | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
         let fd = openat(
             self.dir.as_ref(),
             name,
@@ -884,16 +917,47 @@ impl Stage {
         if info.len() == 0 || !info.is_file() || info.nlink() != 1 {
             return Err(WRITE);
         }
-        self.sealed.insert(name.to_owned(), info);
+        self.sealed.insert(name.to_owned(), Some(info));
         Ok(())
+    }
+
+    fn seal_media(
+        &mut self,
+        name: &str,
+        file: &File,
+        bytes: u64,
+        digest: &str,
+        control: &Control,
+    ) -> Result<()> {
+        // A failed content check disputes ownership even if the inode
+        // still matches. Neither publication nor cleanup may claim it.
+        self.sealed.insert(name.to_owned(), None);
+        let info = file.metadata().map_err(|_| WRITE)?;
+        if !info.is_file() || info.nlink() != 1 || info.len() != bytes {
+            return Err(WRITE);
+        }
+        let hash = kestrel_wall::seal::sha256_while(file, &info, || control.check().is_ok());
+        if hash.as_deref().is_ok_and(|hash| hash != digest) {
+            return Err(WRITE);
+        }
+        if hash.is_err() && control.check().is_ok() {
+            return Err(WRITE);
+        }
+        // A cancelled read may clean up only the unchanged original.
+        self.sealed.insert(name.to_owned(), Some(info));
+        control.check()
     }
 
     fn intact(&self, name: &str) -> bool {
         let path = PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd())).join(name);
-        self.sealed.get(name).is_some_and(|original| {
-            std::fs::symlink_metadata(path)
-                .is_ok_and(|info| info.is_file() && kestrel_wall::seal::unchanged(original, &info))
-        })
+        self.sealed
+            .get(name)
+            .and_then(Option::as_ref)
+            .is_some_and(|original| {
+                std::fs::symlink_metadata(path).is_ok_and(|info| {
+                    info.is_file() && kestrel_wall::seal::unchanged(original, &info)
+                })
+            })
     }
 
     fn in_place(&self) -> bool {
@@ -1099,18 +1163,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn one_verified_jpeg_uses_the_frame_clock_and_preserves_its_source() {
+    fn jpeg_fixture(fps: u32) -> (Fixture, PathBuf, Vec<u8>) {
         use gst::prelude::*;
         gst::init().unwrap();
         let f = Fixture::new();
         let source = f.config.store.as_ref().unwrap().join("private-1.mp4");
-        let pipe = gst::parse_launch(
+        let pipe = gst::parse_launch(&format!(
             "videotestsrc num-buffers=10 pattern=blink ! \
-             video/x-raw,width=160,height=90,framerate=5/1,format=I420 ! \
+             video/x-raw,width=160,height=90,framerate={fps}/1,format=I420 ! \
              x265enc option-string=pools=none:frame-threads=1 tune=zerolatency speed-preset=ultrafast ! \
              h265parse ! mp4mux ! filesink name=output",
-        ).unwrap().downcast::<gst::Pipeline>().unwrap();
+        )).unwrap().downcast::<gst::Pipeline>().unwrap();
         pipe.by_name("output")
             .unwrap()
             .set_property("location", source.to_str().unwrap());
@@ -1135,6 +1198,23 @@ mod tests {
             )
             .unwrap();
 
+        (f, source, original)
+    }
+
+    #[test]
+    fn a_clipped_pts_cannot_make_a_distant_picture_acceptable() {
+        let (f, _, _) = jpeg_fixture(1);
+        let mut request = f.request(true);
+        request.clips.truncate(1);
+        request
+            .select_frame(&f.config.camera[0], 0.75, false)
+            .unwrap();
+        assert_eq!(request.save(&ample()), Err(still::DECODE));
+        assert!(f.empty());
+    }
+    #[test]
+    fn one_verified_jpeg_uses_the_frame_clock_and_preserves_its_source() {
+        let (f, source, original) = jpeg_fixture(5);
         let mut request = f.request(true);
         let camera = &f.config.camera[0];
         assert_eq!(request.select_frame(camera, 0.2, true), Err(INVALID));
@@ -1166,6 +1246,22 @@ mod tests {
             assert_eq!(request.save(&ample()), Err(EXISTS));
             assert_eq!(fs::read(&source).unwrap(), original);
         }
+        request.select_frame(camera, 0.75, false).unwrap();
+        let Status::Complete(path) = request.save(&ample()).unwrap() else {
+            panic!()
+        };
+        let report = fs::read_to_string(path.join("index.txt")).unwrap();
+        // At 5 fps the frame at 0.6 is still on screen at 0.75.
+        assert!(
+            report.contains(&still::timestamp(1.25 + 0.6).unwrap()),
+            "{report}"
+        );
+        assert_eq!(
+            gtk::gdk_pixbuf::Pixbuf::from_file(path.join("frame.jpg"))
+                .unwrap()
+                .read_pixel_bytes()[0],
+            colors[0]
+        );
         assert!(colors[0].abs_diff(colors[1]) > 200);
         assert_eq!(
             still::timestamp(1_800_000_000.56).unwrap(),
@@ -1460,10 +1556,10 @@ mod tests {
             .unwrap();
         let mut request = fixture.request(false);
         request.config.store = Some(other.path().to_owned());
-        let dir = request.parent().unwrap();
+        let parent = request.parent().unwrap();
         let store = kestrel_wall::storage::Location::for_recorder(&request.config).unwrap();
         request.config.store_identity = Some(store.identity().unwrap());
-        assert_eq!(request.reserve(&dir), Ok(RECORDING_RESERVE_BYTES));
+        assert_eq!(request.reserve(&parent), Ok(RECORDING_RESERVE_BYTES));
     }
 
     #[test]
@@ -1505,6 +1601,37 @@ mod tests {
     }
 
     #[test]
+    fn a_recorder_using_last_launches_store_protects_only_its_tree() {
+        let fixture = Fixture::new();
+        let root = fixture.temp.path().join("old");
+        let child = root.join("day");
+        fs::create_dir_all(&child).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut request = fixture.request(false);
+        request.destination = child.clone();
+        let lock = File::create(root.join("recorder.lock")).unwrap();
+        lock.try_lock().unwrap();
+        fs::write(root.join("index.db"), []).unwrap();
+        assert!(matches!(request.parent(), Err(PRIVATE)));
+        request.destination = fixture.destination.clone();
+        assert!(request.parent().is_ok());
+        // Recorder startup after the first check also blocks publication.
+        let mut control = ample();
+        control.available = Some(|_, dir, files| {
+            if files == 0 {
+                let path = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+                let parent = path.parent().unwrap();
+                File::create(parent.join("recorder.lock")).unwrap();
+                File::create(parent.join("index.db")).unwrap();
+            }
+            64 << 30
+        });
+        assert_eq!(request.save(&control), Err(PRIVATE));
+        assert_eq!(fs::read_dir(&fixture.destination).unwrap().count(), 2);
+    }
+
+    #[test]
     fn shared_disk_reserve_applies_at_publish_time() {
         let fixture = Fixture::new();
         let mut control = ample();
@@ -1530,6 +1657,39 @@ mod tests {
             assert_eq!(request.reserve(&parent), Ok(10 << 30));
             request.config.store = None;
             assert_eq!(request.reserve(&parent), Ok(0));
+        }
+    }
+
+    #[test]
+    fn archive_errors_respect_cancel_without_hiding_active_failures() {
+        let fixture = Fixture::new();
+        let request = fixture.request(false);
+        let control = ample();
+        fs::remove_file(fixture.config.archive_db.as_ref().unwrap()).unwrap();
+        assert_eq!(request.archive(&control).err(), Some(SOURCE));
+        control.cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(request.archive(&control).err(), Some(CANCELLED));
+        assert_eq!(control.source_error(), CANCELLED);
+    }
+
+    #[test]
+    fn in_place_edits_before_sealing_are_never_published_or_deleted() {
+        for name in ["frame.jpg", "000001.mp4"] {
+            let fixture = Fixture::new();
+            let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+            let mut file = stage.create(name).unwrap();
+            file.write_all(b"source").unwrap();
+            file.sync_all().unwrap();
+            let digest = format!("{:x}", Sha256::digest(b"source"));
+            let path = fixture.destination.join(&stage.name).join(name);
+            fs::write(&path, b"edited").unwrap();
+            assert_eq!(
+                stage.seal_media(name, &file, 6, &digest, &ample()),
+                Err(WRITE)
+            );
+            assert_eq!(stage.publish("bundle", &ample()), Err(WRITE));
+            assert!(!stage.cleanup());
+            assert_eq!(fs::read(&path).unwrap(), b"edited");
         }
     }
 
