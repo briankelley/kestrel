@@ -274,6 +274,7 @@ impl Job {
         policy: &Policy,
         scores: Result<[u8; 3], &'static str>,
     ) -> Result<()> {
+        store.check_catalog(db)?;
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         store.check_catalog(&tx)?;
         let current = || {
@@ -299,6 +300,28 @@ impl Job {
             // Expiry or a policy change can legitimately win this race.
             return Ok(());
         }
+        // Failure and skip statuses must not create evidence or alter
+        // previously verified labels, even through catalog triggers.
+        let labels = || {
+            tx.query_row(
+                "SELECT path,camera,stamp,start_time,person,vehicle,animal
+                 FROM main.kestrel_objects WHERE path=?1",
+                [&self.path],
+                |r| {
+                    Ok([
+                        r.get::<_, rusqlite::types::Value>(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ])
+                },
+            )
+            .optional()
+        };
+        let previous = if scores.is_err() { labels()? } else { None };
         let expected = scores.ok().map(|[person, vehicle, animal]| {
             (
                 &self.path,
@@ -344,6 +367,11 @@ impl Job {
                 |r| r.get(0),
             )?;
             ensure!(verified, "Object labels changed during save");
+        } else {
+            ensure!(
+                labels()? == previous,
+                "Object labels changed while reporting failure"
+            );
         }
         store.check_catalog(&tx)?;
         tx.commit()?;
@@ -474,9 +502,11 @@ impl Objects {
     }
 
     pub fn reload(&mut self, db: &Connection, cfg: &Config) {
+        // Revoke policy tokens, not the worker. Disconnecting while a
+        // frame is in flight would let a quick re-enable start a second
+        // GPU session. The worker releases its model on idle timeout.
         let mut previous = std::mem::take(&mut self.enabled);
         if !Classifier::supports_samples(db) {
-            self.queue = None;
             return;
         }
         for cam in cfg.camera.iter().filter(|cam| cfg.is_motion(&cam.id)) {
@@ -494,10 +524,6 @@ impl Objects {
                 self.enabled.insert(cam.id.clone(), policy);
             }
         }
-        drop(previous);
-        if self.enabled.is_empty() {
-            self.queue = None;
-        }
     }
 
     pub fn submit(
@@ -514,7 +540,7 @@ impl Objects {
         if self.shutdown.children().stopping || !Classifier::supports_samples(db) {
             return;
         }
-        let send = || -> Result<()> {
+        let prepare = || -> Result<Option<Job>> {
             let stem = segment
                 .path
                 .file_stem()
@@ -537,35 +563,43 @@ impl Objects {
                     |r| Ok((Binding::read(r)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            let Some((binding, stamp, packed)) = sample else {
-                return Ok(());
-            };
-            // Bound the amount of temporary video retained after publication.
-            ensure!(
-                file.metadata()?.len() <= 32 * 1024 * 1024,
-                "Fragment too large"
-            );
-            if self.queue.is_none() {
-                self.queue = Some(Queue::start(self.shutdown.clone())?);
-            }
-            let queue = self.queue.as_ref().context("No GPU queue")?;
-            queue
-                .tx
-                .try_send(Job {
-                    binding,
-                    path,
-                    stamp,
-                    frames: samples(&packed),
-                    clip: file,
-                    camera: camera.id.clone(),
-                    threshold: policy.threshold,
-                    policy: Arc::downgrade(policy),
-                })
-                .map_err(|_| anyhow::anyhow!("GPU queue full"))?;
-            Ok(())
+            Ok(sample.map(|(binding, stamp, packed)| Job {
+                binding,
+                path,
+                stamp,
+                frames: samples(&packed),
+                clip: file,
+                camera: camera.id.clone(),
+                threshold: policy.threshold,
+                policy: Arc::downgrade(policy),
+            }))
         };
-        if send().is_err() {
-            let _=db.execute("UPDATE kestrel_classifiers SET status='Skipped a clip · busy or too large' WHERE camera=?1",[&camera.id]);
+        // No identity means there is no safe status update to make.
+        let Ok(Some(job)) = prepare() else { return };
+        let skipped = |job: Job| {
+            let _ = job.save_result(db, store, policy, Err("Skipped a clip · busy or too large"));
+        };
+        // Bound the amount of temporary video retained after publication.
+        if !job
+            .clip
+            .metadata()
+            .is_ok_and(|m| m.len() <= 32 * 1024 * 1024)
+        {
+            return skipped(job);
+        }
+        if self.queue.is_none() {
+            self.queue = Queue::start(self.shutdown.clone()).ok();
+        }
+        let Some(queue) = self.queue.as_ref() else {
+            return skipped(job);
+        };
+        match queue.tx.try_send(job) {
+            Ok(()) => (),
+            Err(mpsc::TrySendError::Full(job)) => skipped(job),
+            Err(mpsc::TrySendError::Disconnected(job)) => {
+                self.queue = None;
+                skipped(job);
+            }
         }
     }
 
@@ -693,8 +727,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn classifier_verifies_label_scores_and_identity_after_publication() -> Result<()> {
+    fn fixture() -> Result<(tempfile::TempDir, Config, Store, Connection, Segment)> {
         let mut cfg = Config::parse(
             "motion_only=true
              [[camera]]
@@ -729,17 +762,128 @@ mod tests {
              VALUES('a',?1,50,'Waiting for motion')",
             [&source],
         )?;
-        // Feed a synthetic reply through the writer without starting any GPU worker.
-        let mut objects = Objects::new(&db, &cfg);
-        let (results, rx) = mpsc::sync_channel(1);
-        let (tx, jobs) = mpsc::sync_channel(1);
-        objects.queue = Some(Queue { tx, rx });
         let segment = Segment {
             path: "clip.part".into(),
             start: 1.,
             end: 2.,
             triggers: None,
         };
+        Ok((temp, cfg, store, db, segment))
+    }
+
+    #[test]
+    fn turning_the_last_policy_off_and_back_on_reuses_one_queue() -> Result<()> {
+        let (_temp, cfg, store, db, segment) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        let (results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        let camera = &cfg.camera[0];
+        objects.submit(&db, &store, camera, &segment, tempfile::tempfile()?);
+        let in_flight = jobs.try_recv()?;
+        db.execute("DELETE FROM kestrel_classifiers", [])?;
+        objects.reload(&db, &cfg);
+        assert!(!in_flight.active());
+        assert!(objects.queue.is_some());
+        db.execute(
+            "INSERT INTO kestrel_classifiers(camera,source,threshold) VALUES('a',?1,50)",
+            [stream_identity(camera)],
+        )?;
+        objects.reload(&db, &cfg);
+        assert!(!in_flight.active());
+        objects.submit(&db, &store, camera, &segment, tempfile::tempfile()?);
+        assert!(jobs.try_recv()?.active());
+        results.send((in_flight, Some([93, 0, 0]))).unwrap();
+        objects.receive(&db, &store, &cfg);
+        assert!(!db.prepare("SELECT 1 FROM kestrel_objects")?.exists([])?);
+        db.execute_batch("DROP TABLE motion_origins")?;
+        objects.reload(&db, &cfg);
+        assert!(objects.enabled.is_empty() && objects.queue.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_inference_cannot_insert_or_replace_object_evidence() -> Result<()> {
+        let (_temp, cfg, store, db, segment) = fixture()?;
+        let mut objects = Objects::new(&db, &cfg);
+        let (results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        db.execute_batch("CREATE TEMP TRIGGER forge AFTER UPDATE OF status ON kestrel_classifiers
+            WHEN NEW.status='Check GPU, model and decoder' BEGIN
+            INSERT OR REPLACE INTO kestrel_objects SELECT path,camera,modified,start_time,93,0,0 FROM motion_clips; END;")?;
+        for previous in [None, Some(51)] {
+            if previous.is_some() {
+                db.execute_batch("INSERT INTO kestrel_objects SELECT path,camera,modified,start_time,51,0,0 FROM motion_clips;")?;
+            }
+            objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
+            results.send((jobs.try_recv()?, None)).unwrap();
+            objects.receive(&db, &store, &cfg);
+            assert_eq!(
+                db.query_row("SELECT person FROM kestrel_objects", [], |r| r
+                    .get::<_, u8>(0))
+                    .optional()?,
+                previous
+            );
+            assert_eq!(
+                db.query_row("SELECT status FROM kestrel_classifiers", [], |r| r
+                    .get::<_, String>(0))?,
+                "Waiting for motion"
+            );
+        }
+        db.execute_batch("DROP TRIGGER forge")?;
+        objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
+        results.send((jobs.try_recv()?, None)).unwrap();
+        objects.receive(&db, &store, &cfg);
+        assert_eq!(
+            db.query_row("SELECT status FROM kestrel_classifiers", [], |r| r
+                .get::<_, String>(0))?,
+            "Check GPU, model and decoder"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_clip_status_requires_the_current_policy_and_catalog() -> Result<()> {
+        let (_temp, cfg, store, db, segment) = fixture()?;
+        db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        let mut objects = Objects::new(&db, &cfg);
+        let mut skip = || -> Result<String> {
+            let file = tempfile::tempfile()?;
+            file.set_len((32 << 20) + 1)?;
+            objects.submit(&db, &store, &cfg.camera[0], &segment, file);
+            Ok(db.query_row("SELECT status FROM kestrel_classifiers", [], |r| r.get(0))?)
+        };
+        assert_eq!(skip()?, "Skipped a clip · busy or too large");
+        db.execute_batch("UPDATE kestrel_classifiers SET status='Waiting',threshold=70;")?;
+        let revoked = skip()?;
+        db.execute_batch(
+            "UPDATE kestrel_classifiers SET status='Waiting',threshold=50;
+            CREATE TEMP TRIGGER change AFTER UPDATE OF status ON kestrel_classifiers BEGIN
+                UPDATE motion_clips SET modified='other'; END;",
+        )?;
+        let altered = skip()?;
+        db.execute_batch("DROP TRIGGER change; UPDATE kestrel_classifiers SET status='Waiting';UPDATE motion_clips SET modified='stamp';")?;
+        let active = store.root.join("index.db");
+        let moved = store.root.join("old.db");
+        std::fs::rename(&active, &moved)?;
+        std::fs::copy(&moved, &active)?;
+        assert!(store.check_catalog(&db).is_err());
+        let replaced = skip()?;
+        assert_eq!([revoked, altered, replaced], ["Waiting"; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_verifies_label_scores_and_identity_after_publication() -> Result<()> {
+        let (_temp, cfg, store, db, segment) = fixture()?;
+        let file = store.root.join("motion-clip.mp4");
+        let path = file.to_str().unwrap();
+        // Feed a synthetic reply through the writer without starting any GPU worker.
+        let mut objects = Objects::new(&db, &cfg);
+        let (results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
         let mut classify = |change: &str| -> Result<String> {
             objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
             let job = jobs.try_recv()?;
