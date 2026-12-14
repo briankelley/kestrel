@@ -101,12 +101,33 @@ fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<st
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--kestrel-frame-index"))
+    {
+        return review::frame_index_worker();
+    }
     let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
         return Ok(());
     };
     let samples = options.samples;
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
-    let default_profile = is_default_profile(&options.path, &default_path)?;
+    // A device import never claims the desktop or needs its session key.
+    let default_profile = if options.import_device.is_some() {
+        false
+    } else {
+        desktop()?;
+        if std::path::absolute(&options.path)? == default_path {
+            true
+        } else {
+            let custom = options.path.clone();
+            let default = default_path.clone();
+            let Some(same) = setup::check_alias(std::time::Duration::from_secs(2), move || {
+                Ok(is_default_profile(&custom, &default)?)
+            }) else {
+                return Ok(());
+            };
+            same
+        }
+    };
     let default_live = !samples && options.import_device.is_none() && default_profile;
     // Equivalent default paths can have different spellings (extra slashes or ./).
     let launch_path = if default_live {
@@ -116,7 +137,6 @@ fn main() -> anyhow::Result<()> {
     };
     let interactive = default_live || options.setup;
     let (launch, path, cfg) = if interactive {
-        desktop()?;
         let edit_path = options.setup.then_some(options.path.as_path());
         let Some(start) = setup::start(&launch_path, edit_path, default_live)? else {
             return Ok(());
@@ -143,9 +163,6 @@ fn main() -> anyhow::Result<()> {
         cfg.check_transport()?;
     }
     gst::init()?;
-    if !interactive {
-        desktop()?;
-    }
     let archive = if samples {
         Archive::open(&cfg).ok()
     } else {
@@ -740,6 +757,17 @@ mod tests {
         gtk::init().unwrap();
         settings::check_login_retry();
         setup::check_stalled_exit();
+        let (release, stall) = std::sync::mpsc::channel();
+        let same = setup::check_alias(std::time::Duration::from_millis(100), move || {
+            let _ = stall.recv_timeout(std::time::Duration::from_secs(4));
+            Ok(true)
+        });
+        assert_eq!(same, Some(false));
+        release.send(()).unwrap();
+        assert_eq!(
+            setup::check_alias(std::time::Duration::from_secs(2), || Ok(true)),
+            Some(true)
+        );
     }
 
     #[test]

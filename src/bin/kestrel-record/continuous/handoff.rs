@@ -6,7 +6,7 @@ use crate::{Fragment, InputActivity, Session};
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use nix::{fcntl::OFlag, unistd::Uid};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -87,6 +87,11 @@ impl Record {
     }
 }
 
+enum Replay {
+    Staged(Receipt),
+    Finished(Receipt),
+}
+
 pub(crate) struct Receipt {
     stage: Stage,
     start: f64,
@@ -123,6 +128,40 @@ impl Receipt {
         if !self.stage.claim(db, store, self.start, self.end, create)? {
             return Ok(false);
         }
+        self.retire(db, store)
+    }
+
+    // A conflicting receipt name can outlive publication. In this case
+    // only remove the matching receipt. Never recreate a pending entry.
+    fn retire_finished(&self, db: &Connection, store: &Store) -> Result<bool> {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        store.check_catalog(&tx)?;
+        let stage = &self.stage;
+        let path = target(store, &stage.path, &stage.camera).context("Nonlocal receipt path")?;
+        if !matches!(super::journal(&tx)?, super::Journal::Present)
+            || super::inspect(&path.with_extension("part"))?.is_some()
+            || !tx.query_one(
+                "SELECT count(*)=1 AND count(CASE WHEN camera=?2 AND start_time=?3
+                  AND end_time=?4 AND bytes=?5 THEN 1 END)=1
+                  AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)
+                 FROM main.recordings WHERE path=?1",
+                (
+                    &stage.path,
+                    &stage.camera,
+                    self.start,
+                    self.end,
+                    stage.identity.bytes,
+                ),
+                |row| row.get::<_, bool>(0),
+            )?
+            || !stage.identity.verify(&path, &store.media.metadata()?)?
+        {
+            return Ok(false);
+        }
+        self.retire(&tx, store)
+    }
+
+    fn retire(&self, db: &Connection, store: &Store) -> Result<bool> {
         let record = Record::new(&self.stage, self.start, self.end);
         let name = marker(store, &record.path);
         let identify = |path: &Path| -> Result<events::Identity> {
@@ -158,7 +197,7 @@ impl Receipt {
         self.stage.complete(db, store, self.start, self.end)
     }
 
-    fn replay(path: &Path, store: &Store) -> Result<Self> {
+    fn replay(path: &Path, store: &Store) -> Result<Replay> {
         let written = fs::symlink_metadata(path)?;
         let record = Record::read(path, &written)?;
         ensure!(
@@ -172,25 +211,48 @@ impl Receipt {
             start >= 0. && end > start && end - start <= 3600.,
             "Invalid receipt span"
         );
-        let part = target(store, &record.path, &record.camera)
-            .context("Nonlocal receipt path")?
-            .with_extension("part");
+        let target =
+            target(store, &record.path, &record.camera).context("Nonlocal receipt path")?;
+        let part = target.with_extension("part");
         let original = record
             .identity
             .unpack(&record.path, &record.camera, start, end, false)
             .context("Changed receipt")?;
+        let staged = super::inspect(&part)?;
+        let (name, info) = if let Some(info) = staged.as_ref() {
+            (&part, info)
+        } else {
+            (&target, &fs::symlink_metadata(&target)?)
+        };
         ensure!(
-            seal::present(&original.modified)
-                && original.matches(&fs::symlink_metadata(&part)?, &store.media.metadata()?),
+            seal::present(&original.modified) && original.matches(info, &store.media.metadata()?),
             "Changed receipt stage"
         );
-        let stage = Stage::open(store, &record.camera, &part)?;
-        ensure!(original == stage.identity, "Changed receipt contents");
-        Ok(Self {
-            stage,
+        // Pin the recorded inode. Both paths verify its digest under
+        // the writer transaction before authorizing receipt retirement.
+        let file = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(name)?;
+        ensure!(
+            seal::unchanged(info, &file.metadata()?),
+            "Replaced receipt stage"
+        );
+        let receipt = Self {
+            stage: Stage {
+                file,
+                path: record.path,
+                camera: record.camera,
+                identity: original,
+            },
             start,
             end,
             written,
+        };
+        Ok(if staged.is_some() {
+            Replay::Staged(receipt)
+        } else {
+            Replay::Finished(receipt)
         })
     }
 }
@@ -244,10 +306,11 @@ fn replay_directory(db: &Connection, store: &Store, root: &Path, create: bool) -
         };
         // A verified receipt must reach a durable journal. A busy, full or
         // damaged catalog is an operational failure, not an identity conflict.
-        if !receipt
-            .transfer(db, store, create)
-            .context("Cannot recover continuous close receipt")?
-        {
+        let retired = match receipt {
+            Replay::Staged(receipt) => receipt.transfer(db, store, create),
+            Replay::Finished(receipt) => receipt.retire_finished(db, store),
+        };
+        if !retired.context("Cannot recover continuous close receipt")? {
             held += 1;
         }
     }
@@ -401,6 +464,41 @@ mod tests {
         Ok((part, Receipt::persist(stage, store, start, start + 1.)?))
     }
 
+    fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+        let time = path.metadata()?.modified()?;
+        fs::write(path, bytes)?;
+        File::open(path)?.set_modified(time)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restored_mtime_cannot_transfer_a_changed_stage_to_a_new_or_existing_claim() -> Result<()> {
+        for committed in [false, true] {
+            let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+            db.execute_batch(super::super::SCHEMA)?;
+            let (part, receipt) = receipt(&store, 0)?;
+            if committed {
+                receipt
+                    .stage
+                    .journal(&db, &store, receipt.start, receipt.end)?;
+            }
+            let path = marker(&store, &receipt.stage.path);
+            replace_bytes(&part, b"edit")?;
+            assert!(!receipt.transfer(&db, &store, true)?);
+            assert!(path.exists());
+            assert_eq!(
+                db.query_one("SELECT count(*) FROM kestrel_continuous_pending", [], |r| r
+                    .get::<_, usize>(0))?,
+                usize::from(committed)
+            );
+            replace_bytes(&part, b"clip")?;
+            super::super::recover(&db, &store)?;
+            assert!(!path.exists());
+            assert_eq!(fs::read(part.with_extension("mp4"))?, b"clip");
+        }
+        Ok(())
+    }
+
     #[test]
     fn moved_stage_cannot_retire_a_receipt_or_commit_a_claim() -> Result<()> {
         let (_dir, _cfg, store, db) = super::super::tests::setup()?;
@@ -471,6 +569,40 @@ mod tests {
         blocker.execute_batch("ROLLBACK")?;
         super::super::recover(&db, &store)?;
         assert!(!path.exists() && part.with_extension("mp4").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_retires_a_blocked_receipt_only_for_the_exact_finished_recording() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+        let private = store.media.join(".kestrel-expiring");
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let (part, pending) = receipt(&store, 0)?;
+        pending
+            .stage
+            .journal(&db, &store, pending.start, pending.end)?;
+        let path = marker(&store, &pending.stage.path);
+        let held = private.join(path.file_name().unwrap());
+        fs::rename(&path, &held)?;
+        fs::write(&path, b"unrelated")?;
+        super::super::recover(&db, &store)?;
+        let final_name = part.with_extension("mp4");
+        assert!(final_name.exists() && !part.exists() && held.exists());
+        assert_eq!(fs::read(&path)?, b"unrelated");
+        fs::remove_file(&path)?;
+        db.execute_batch("CREATE TEMP TRIGGER forbid BEFORE INSERT ON kestrel_continuous_pending BEGIN SELECT RAISE(ABORT,'new claim'); END;
+            UPDATE recordings SET camera='other';")?;
+        super::super::recover(&db, &store)?;
+        assert!(held.exists());
+        db.execute_batch("UPDATE recordings SET camera='sample'")?;
+        replace_bytes(&final_name, b"edit")?;
+        super::super::recover(&db, &store)?;
+        assert!(held.exists());
+        replace_bytes(&final_name, b"clip")?;
+        super::super::recover(&db, &store)?;
+        assert!(!held.exists());
+        assert_eq!(fs::read(&final_name)?, b"clip");
         Ok(())
     }
 
