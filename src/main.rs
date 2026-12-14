@@ -101,6 +101,10 @@ fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<st
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--kestrel-frame-index"))
+    {
+        return review::frame_index_worker();
+    }
     let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
         return Ok(());
     };

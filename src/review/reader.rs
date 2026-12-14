@@ -211,6 +211,19 @@ impl Selection {
         let clip = &clips[index];
         anyhow::ensure!(!advancing || clip.end > at, "No later recording available");
         let (index, offset, file) = open_at(archive, &clips, (index, offset))
+            .or_else(|| {
+                // Only automatic playback can skip unverified footage.
+                // Explicit seeks stay at their selected instant.
+                if !advancing {
+                    return None;
+                }
+                clips.iter().enumerate().find_map(|(i, candidate)| {
+                    if candidate.start - clip.start <= offset {
+                        return None;
+                    }
+                    archive.open_clip(candidate).ok().map(|file| (i, 0., file))
+                })
+            })
             .ok_or_else(|| anyhow::anyhow!("No verified clip at this time"))?;
         Ok(Self {
             event,
@@ -518,6 +531,22 @@ mod tests {
         assert_eq!(first[0].start, 19.);
         let initial = open_at(&archive, &verified.clips, (1, 0.)).unwrap();
         assert_eq!((initial.0, initial.1), (1, 0.));
+        let window = |at, advancing| {
+            Selection::window(
+                &archive,
+                &cfg.camera[0],
+                event.clone(),
+                at,
+                false,
+                advancing,
+            )
+        };
+        assert!(window(18., false).is_err());
+        let next = window(18., true)?;
+        assert_eq!((next.index, next.offset), (1, 0.));
+        let overlap = window(20., true)?;
+        assert_eq!((overlap.index, overlap.offset), (1, 1.));
+        assert!(window(25., true).is_err());
         Ok(())
     }
 

@@ -224,9 +224,11 @@ static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 pub(super) fn isolated<T: Send + 'static>(
     active: &dyn Fn() -> bool,
     run: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let slot = DECODERS.try_acquire().context("Replay decoders busy")?;
-    super::super::isolated("replay-decoder", slot, active, run)
+) -> Result<Option<T>> {
+    let Ok(slot) = DECODERS.try_acquire() else {
+        return Ok(None);
+    };
+    super::super::isolated("replay-decoder", slot, active, run).map(Some)
 }
 
 pub(super) fn analyze_indexed(
@@ -401,7 +403,8 @@ mod tests {
             blocked.push(release);
         }
         let busy = super::super::settings(&|| true, |_| Ok(None));
-        let result = super::super::replay_result(Ok(Some((vec![], "test".into(), busy))));
+        use super::super::{replay_result, Decoded, DECODER_BUSY};
+        let result = replay_result(Ok(Some(Decoded::Ready(vec![], "test".into(), busy))));
         assert_eq!(result.err(), Some(super::super::BUSY));
         assert_ne!(
             super::super::replay_result(Ok(None)).err(),
@@ -411,7 +414,7 @@ mod tests {
             super::super::replay_result(Err(glib::FutureWithTimeoutError)).err(),
             Some(super::super::BUSY)
         );
-        assert_eq!(isolated(&|| true, |_| Ok(18))?, 18);
+        assert_eq!(isolated(&|| true, |_| Ok(18))?, Some(18));
         for release in blocked {
             release.send(())?;
         }
@@ -430,10 +433,19 @@ mod tests {
             assert!(result.is_err());
             stalled.push((release, finished));
             if stalled.len() == 1 {
-                assert_eq!(isolated(&|| true, |_| Ok(17))?, 17);
+                assert_eq!(isolated(&|| true, |_| Ok(17))?, Some(17));
             }
         }
-        assert!(isolated(&|| true, |_| Ok(0)).is_err());
+        assert_eq!(isolated(&|| true, |_| Ok(0))?, None);
+        assert_eq!(
+            replay_result(Ok(Some(Decoded::Busy))).err(),
+            Some(DECODER_BUSY)
+        );
+        assert_ne!(replay_result(Ok(None)).err(), Some(DECODER_BUSY));
+        assert_ne!(
+            replay_result(Err(glib::FutureWithTimeoutError)).err(),
+            Some(DECODER_BUSY)
+        );
         for (release, finished) in stalled {
             release.send(())?;
             assert!(!finished.recv_timeout(Duration::from_secs(2))?);
