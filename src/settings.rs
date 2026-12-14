@@ -1,11 +1,14 @@
 //! Viewer-only preferences stay independent of camera and recording setup.
 mod startup;
-use crate::setup::Section;
-
-use crate::{wall::Wall, widgets::*};
+use crate::{
+    desktop_io::{self, Outcome},
+    setup::Section,
+    wall::Wall,
+    widgets::*,
+};
 use gtk::{gdk, prelude::*, Button, CheckButton, Window};
 use startup::Login;
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy)]
 pub enum Profile {
@@ -22,7 +25,7 @@ fn line(text: &str, style: &str) -> gtk::Label {
     value
 }
 
-fn startup(section: &gtk::Box, profile: Profile) {
+fn startup(section: &gtk::Box, profile: Profile, saving: Rc<Cell<bool>>) {
     let enable = CheckButton::with_label("Open the wall when I sign in");
     enable.set_sensitive(false);
     section.add(&enable);
@@ -37,33 +40,78 @@ fn startup(section: &gtk::Box, profile: Profile) {
         }
         Profile::Default => (),
     }
-    let Ok(login) = Login::installed() else {
-        return status.set_text("Use the installed viewer to set up automatic launch.");
-    };
-    let Ok(enabled) = login.enabled() else {
-        return status.set_text("Manage this item in your desktop’s Startup Applications.");
-    };
-    enable.set_active(enabled);
-    enable.set_sensitive(true);
-    status.set_text("Opens the grid on this desktop. Recording runs separately.");
-    enable.connect_toggled(move |check| {
-        if !check.is_sensitive() {
-            return;
-        }
-        let enabled = check.is_active();
-        if login.set(enabled).is_ok() {
-            status.set_text(if enabled {
-                "The wall will open after your next desktop sign-in."
-            } else {
-                "Open Kestrel from the desktop menu when you need it."
+    if saving.get() {
+        return status
+            .set_text("Finishing the previous sign-in change. Reopen settings to check it.");
+    }
+    status.set_text("Checking the desktop sign-in item…");
+    let control = enable.downgrade();
+    desktop_io::read(
+        || {
+            let login = Login::installed()?;
+            let enabled = login.enabled();
+            Ok((Arc::new(login), enabled))
+        },
+        move |result| {
+            let Some(check) = control.upgrade() else {
+                return;
+            };
+            let Ok((login, enabled)) = result else {
+                return status.set_text("Use the installed viewer to set up automatic launch.");
+            };
+            let Ok(enabled) = enabled else {
+                return status.set_text("Manage this item in your desktop’s Startup Applications.");
+            };
+            check.set_active(enabled);
+            check.set_sensitive(true);
+            status.set_text("Opens the grid on this desktop. Recording runs separately.");
+            check.connect_toggled(move |check| {
+                if !check.is_sensitive() || saving.replace(true) {
+                    return;
+                }
+                let enabled = check.is_active();
+                check.set_sensitive(false);
+                status.set_text("Saving the sign-in setting…");
+                let control = check.downgrade();
+                let status = status.clone();
+                let login = login.clone();
+                let saving = saving.clone();
+                desktop_io::save(
+                    move || {
+                        let confirmed = login.set(enabled).is_ok();
+                        let actual = if confirmed {
+                            enabled
+                        } else {
+                            login.enabled().unwrap_or(!enabled)
+                        };
+                        Ok((confirmed, actual))
+                    },
+                    move |result| {
+                        saving.set(false);
+                        let (confirmed, actual) = result.unwrap_or((false, !enabled));
+                        if confirmed {
+                            if let Some(check) = control.upgrade() {
+                                check.set_sensitive(true);
+                                status.set_text(if enabled {
+                                    "The wall will open after your next desktop sign-in."
+                                } else {
+                                    "Open Kestrel from the desktop menu when you need it."
+                                });
+                            }
+                            return Outcome::Saved;
+                        }
+                        let Some(check) = control.upgrade() else {
+                            return Outcome::WarningUnseen;
+                        };
+                        check.set_active(actual);
+                        class(&status, "zone-warning");
+                        status.set_text("Couldn’t confirm the change. Check Startup Applications.");
+                        Outcome::WarningShown
+                    },
+                );
             });
-        } else {
-            check.set_sensitive(false);
-            check.set_active(login.enabled().unwrap_or(!enabled));
-            class(&status, "zone-warning");
-            status.set_text("Couldn’t confirm the change. Check Startup Applications.");
-        }
-    });
+        },
+    );
 }
 
 fn layout(section: &gtk::Box, wall: &Rc<Wall>) {
@@ -102,7 +150,7 @@ fn layout(section: &gtk::Box, wall: &Rc<Wall>) {
 
 type Editor = Rc<dyn Fn(&Window, Section)>;
 
-fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor) {
+fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor, saving: Rc<Cell<bool>>) {
     if wall.arranging() || wall.editing() {
         return;
     }
@@ -150,7 +198,7 @@ fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor) {
     body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let login = col(7);
     login.add(&line("Desktop sign-in", "zone-camera"));
-    startup(&login, profile);
+    startup(&login, profile, saving);
     body.add(&login);
     if !matches!(profile, Profile::Samples) {
         body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -221,6 +269,7 @@ pub fn control(
     edit: impl Fn(&Window, Section) + 'static,
 ) -> Button {
     let edit = Rc::new(edit);
+    let saving = Rc::new(Cell::new(false));
     let settings = button("settings", "Settings", "Wall settings  (Ctrl+,)");
     class(&settings, "preferences");
     settings.set_can_focus(true);
@@ -231,7 +280,7 @@ pub fn control(
     let wall = Rc::downgrade(wall);
     settings.connect_clicked(move |_| {
         if let (Some(parent), Some(wall)) = (parent.upgrade(), wall.upgrade()) {
-            show(&parent, &wall, profile, edit.clone());
+            show(&parent, &wall, profile, edit.clone(), saving.clone());
         }
     });
     settings
