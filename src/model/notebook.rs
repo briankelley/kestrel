@@ -36,6 +36,8 @@ pub struct Bookmark {
     pub end: f64,
     pub title: String,
     pub protected: bool,
+    /// Specific hold shown in this snapshot. Older archives stay readable.
+    pub activation: Option<[u8; 16]>,
     /// Matching index rows. Only opening the media verifies availability.
     pub clips: usize,
 }
@@ -133,13 +135,19 @@ impl Archive {
         // remain readable but cannot supply a bound protection or removal.
         let snapshot = self.db.unchecked_transaction()?;
         let source = self.bookmark_source()?;
-        let mut statement = snapshot.prepare(
+        let activation = if snapshot.table_exists(Some("main"), "kestrel_hold_tokens")? {
+            "(SELECT activation FROM main.kestrel_hold_tokens
+              WHERE bookmark_id=b.id AND typeof(activation)='blob' AND length(activation)=16)"
+        } else {
+            "NULL"
+        };
+        let mut statement = snapshot.prepare(&format!(
             "SELECT id,camera,start_time,end_time,substr(title,1,120),protected,
             (SELECT COUNT(*) FROM recordings r WHERE r.camera=b.camera AND
                 r.end_time>b.start_time AND r.start_time<b.end_time),
-            (SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=b.id)
+            (SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=b.id), {activation}
             FROM kestrel_bookmarks b ORDER BY id DESC",
-        )?;
+        ))?;
         let mut rows = statement.query([])?;
         let mut list = Vec::new();
         while let Some(r) = rows.next()? {
@@ -156,6 +164,7 @@ impl Archive {
                 protected: r.get(5)?,
                 clips: r.get(6)?,
                 pinned: r.get(7)?,
+                activation: r.get(8)?,
                 camera_id: name.to_owned(),
             });
         }
@@ -246,6 +255,7 @@ mod tests {
                 .map(|(clip, _)| entry.start.max(clip.start)))
         };
         assert_eq!(items.len(), 4);
+        assert!(items.iter().all(|b| b.activation.is_none()));
         assert_eq!(items[0].clips, 0);
         assert_eq!(first(&items[0])?, None);
         assert_eq!(first(&items[1])?, Some(15.5));

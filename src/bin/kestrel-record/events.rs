@@ -49,6 +49,7 @@ pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Res
         // existing claims with neither a pin nor a matching bookmark, with
         // both checked under the same writer lock as the actual removal.
         store.verify_catalog(cfg, db)?;
+        super::desk::verify_activations(db)?;
         super::continuous::Sweep::reclaim(db, store)?;
         let mut claims = Interrupted {
             repairing: true,
@@ -163,7 +164,7 @@ pub(super) fn unheld(tx: &Transaction<'_>, path: &str) -> Result<bool> {
             "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)
               AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
                  WHERE lower(name) IN ('kestrel_protected','kestrel_bookmarks',
-                   'kestrel_notebook','kestrel_objects','kestrel_classifiers',
+                   'kestrel_notebook','kestrel_hold_tokens','kestrel_objects','kestrel_classifiers',
                    'kestrel_continuous_clips'))",
             [path],
             |row| row.get(0),

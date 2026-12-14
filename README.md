@@ -167,6 +167,10 @@ The bookmark list counts overlapping index entries and shows protection pins sep
 
 **Protect** adds a hold. **Release** removes that bookmark’s hold, so overdue clips can expire immediately unless another bookmark still protects them. **Remove** deletes only the bookmark. The recorder must be running to make these changes. Imported archives support export only.
 
+Release applies only to the protection you reviewed. If someone releases and protects the same bookmark again, Kestrel keeps the new hold and refreshes the list. Check the updated bookmark and confirm **Release** again only if you still want to remove that hold.
+
+Update the viewer and recorder together. The recorder preserves existing holds and gives each one an identity during startup. Viewers and recorders with incompatible bookmark protocols keep the list read-only. You can still review available footage and export it.
+
 If the recorder restarts or the recording disk changes while **Bookmarks** is open, Kestrel rejects changes to the old list and loads it again. Check the refreshed bookmark before protecting, releasing or removing it. If **Add bookmark** is unavailable after the archive changes, close Bookmarks, refresh playback and select the recording again.
 
 Choose **Export incident** beside playback or a saved bookmark to [create a multi-camera incident](docs/incident.md) with a chronological video, offline review page, checksums, and complete original clips. Edge clips can extend beyond the selected time. Save a copy on another disk for long-term safekeeping.
