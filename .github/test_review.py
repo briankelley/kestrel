@@ -34,6 +34,33 @@ class Review(unittest.TestCase):
             self.assertFalse(tree["allowed_path"](path))
         self.assertTrue(tree["allowed_path"]("docs/devices.md"))
 
+    def test_squashed_stack_comparison_requires_every_page(self):
+        commits = [dict(sha=f"{i:040x}") for i in range(250)] + [dict(sha=self.head)]
+        pages = [dict(self.diff, total_commits=251, commits=commits[i:i+100])
+                 for i in range(0, 251, 100)]
+        for page in pages[1:]:
+            del page["files"]
+
+        def fetch(middle):
+            responses = iter((pages[0], middle, pages[2]))
+            paths = []
+
+            def api(path):
+                paths.append(path)
+                return next(responses)
+
+            diff = gate["fetch_comparison"]("comparison", api)
+            self.assertEqual(paths, [f"comparison?per_page=100&page={n}" for n in range(1, 4)])
+            gate["check_comparison"](self.owner_pr, diff)
+            return diff
+
+        self.assertEqual(fetch(pages[1])["commits"], commits)
+        for change in (dict(total_commits=2001), dict(commits=[]), dict(commits=pages[0]["commits"]),
+                       dict(merge_base_commit={"sha": self.head})):
+            self.assertRaises(ValueError, fetch, dict(pages[1], **change))
+        pages[2]["commits"][-1] = dict(sha="d" * 40)
+        self.assertRaises(ValueError, fetch, pages[1])
+
     def test_revision_binding(self):
         gate["check_comparison"](self.request, self.diff)
         for change in (dict(merge_base_commit={"sha": self.head}), dict(base_commit={"sha": self.head}),
@@ -55,7 +82,7 @@ class Review(unittest.TestCase):
                 return next(snapshots)
             if path == "repos/org/test/git/ref/heads/main":
                 return {"object": {"sha": main or self.base}}
-            if path == f"repos/org/test/compare/{self.base}...{self.head}":
+            if path == f"repos/org/test/compare/{self.base}...{self.head}?per_page=100&page=1":
                 return self.diff
             if path == f"repos/org/test/commits/{self.head}/statuses?per_page=100":
                 self.assertIsNotNone(approvals, "Ordinary changes must not need owner authorization")
@@ -271,7 +298,8 @@ class Review(unittest.TestCase):
     def test_review_summaries(self):
         bot = dict(user={"id": 3, "login": "coderabbitai[bot]"}, state="COMMENTED", commit_id=self.head)
         for body in ("**4 actionable comments inline**", "**1 actionable comment inline**",
-                     "**Actionable comments posted: 12**"):
+                     "### Additional findings (1)", "Additional comments: 2",
+                     "### Architecture review (1)", "**Actionable comments posted: 12**"):
             self.assertRaises(ValueError, gate["check_reviews"], self.owner_pr, [dict(bot, body=body)])
             gate["check_reviews"](self.owner_pr, [dict(bot, body=body, commit_id=self.base)])
         gate["check_reviews"](self.owner_pr, [dict(bot, body="**0 actionable comments inline**")])
@@ -284,6 +312,7 @@ class Review(unittest.TestCase):
         for reviews in ([clean, finding], [finding, dict(clean, commit_id=self.base)],
                         [finding, dict(clean, user={"id": 2, "login": "someone"})],
                         [finding, dict(bot, body="Other update\n**0 actionable comments inline**")],
+                        [dict(bot, body="### Additional findings (1)"), clean],
                         [dict(bot, body="actionable-architecture-row:start"), clean]):
             self.assertRaises(ValueError, gate["check_reviews"], self.owner_pr, reviews)
 
