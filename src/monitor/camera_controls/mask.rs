@@ -11,6 +11,48 @@ use std::{
 
 type Point = (usize, usize);
 
+/// A static map is independent of the live picture and the interactive
+/// overlay. No capability, pointer or keyboard path can change its cells.
+pub(super) fn reported(grid: &Grid) -> gtk::DrawingArea {
+    let grid = grid.clone();
+    cell_map(grid.size(), move |x, y| grid.watched(x, y))
+}
+
+fn cell_map(
+    (cols, rows): Point,
+    watched: impl Fn(usize, usize) -> bool + 'static,
+) -> gtk::DrawingArea {
+    let map = gtk::DrawingArea::new();
+    // Even a 128 × 128 map has room for a cell and its border.
+    map.set_size_request(256, (rows as i32 * 3).clamp(92, 320));
+    if let Some(a) = map.accessible() {
+        a.set_name("Camera motion grid, read only");
+    }
+    map.connect_draw(move |area, cr| {
+        let width = area.allocated_width() as f64 / cols as f64;
+        let height = area.allocated_height() as f64 / rows as f64;
+        cr.set_source_rgb(0.05, 0.08, 0.10);
+        let _ = cr.paint();
+        for y in 0..rows {
+            for x in 0..cols {
+                if watched(x, y) {
+                    cr.set_source_rgb(0.08, 0.84, 0.58);
+                } else {
+                    cr.set_source_rgb(0.19, 0.25, 0.28);
+                }
+                let left = (x as f64 * width).round();
+                let top = (y as f64 * height).round();
+                let right = ((x + 1) as f64 * width).round();
+                let bottom = ((y + 1) as f64 * height).round();
+                cr.rectangle(left, top, right - left - 1., bottom - top - 1.);
+                let _ = cr.fill();
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    map
+}
+
 #[derive(Clone, Copy)]
 struct Drag {
     frame: Frame,
@@ -377,6 +419,34 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn read_only_grid_distinguishes_equal_cell_counts_without_a_preview() -> anyhow::Result<()> {
+        gtk::init()?;
+        let draw = |watched: usize| -> anyhow::Result<Vec<u8>> {
+            let window = gtk::OffscreenWindow::new();
+            let map = cell_map((10, 2), move |x, y| (x, y) == (watched, 0));
+            assert!(!map.can_focus());
+            window.add(&map);
+            window.show_all();
+            let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, 256, 92)?;
+            map.draw(&cairo::Context::new(&image)?);
+            let pixels = image.data()?.to_vec();
+            window.close();
+            Ok(pixels)
+        };
+        let left = draw(0)?;
+        let right = draw(1)?;
+        let cell = |buf: &[u8], x: usize| {
+            let n = (20 * 256 + x) * 4;
+            u32::from_ne_bytes(buf[n..n + 4].try_into().unwrap())
+        };
+        assert_ne!(cell(&left, 12), cell(&left, 38));
+        assert_eq!(cell(&left, 12), cell(&right, 38));
+        assert_eq!(cell(&left, 38), cell(&right, 12));
+        Ok(())
+    }
+
     #[test]
     fn edges_hit_last_cell_and_letterbox_cannot_start_a_drag() {
         let frame = Frame::fit((1000, 800), 2.).unwrap();

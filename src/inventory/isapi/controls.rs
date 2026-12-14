@@ -290,13 +290,15 @@ impl Target {
     }
 }
 
-/// The requested edits matched. Firmware may also update other controls,
-/// for example the gain in automatic exposure mode.
+/// Compare the values requested with the same camera's effective settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Readback {
     Verified,
     Adjusted,
     GridChanged,
+    /// Unsafe timing needs immediate recovery, even if the requested
+    /// settings did not take effect. Present the camera's actual values.
+    Mismatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,6 +424,12 @@ impl Page {
         &self.readings
     }
 
+    /// Only draft().grid authorizes edits. A reported layout may still
+    /// be needed to check a previous write after a capability outage.
+    pub fn reported_grid(&self) -> Option<&Grid> {
+        self.grid.as_ref()
+    }
+
     pub fn timing_warning(&self) -> Option<&'static str> {
         self.timing.unwrap_or_else(Some)
     }
@@ -488,11 +496,17 @@ impl Page {
         let read = xml(&after.source, self.section.root())?;
         let root = read.root_element();
         // Even a codec-only edit can reset timing values in firmware.
-        let timing_warning = after.timing?;
+        let timing_warning = after.timing_warning();
         let mut feedback = Readback::Verified;
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
                 if old.current() != new {
+                    if after.timing.is_err() {
+                        return Ok(Confirmation {
+                            status: Readback::Mismatch,
+                            timing_warning,
+                        });
+                    }
                     return Err(UNCONFIRMED);
                 }
                 feedback = Readback::Adjusted;

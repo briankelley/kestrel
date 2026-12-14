@@ -16,7 +16,7 @@ pub enum Limits {
 }
 
 impl Limits {
-    fn accepts(&self, text: &str) -> bool {
+    pub fn accepts(&self, text: &str) -> bool {
         match self {
             Self::Options(options) => options.iter().any(|s| s == text),
             Self::Range { min, max, step } => {
@@ -49,6 +49,12 @@ impl Field {
 
     pub fn frame_rate(&self) -> bool {
         self.key == FPS
+    }
+
+    /// Keep the reported number as the unchanged draft. A widget whose
+    /// range excludes that number must wait for an explicit replacement.
+    pub fn replacement_only(&self) -> bool {
+        !self.limits.accepts(self.current())
     }
 
     pub fn display(&self, text: &str) -> String {
@@ -373,7 +379,15 @@ pub(super) fn discover(section: Section, root: Node<'_, '_>, caps: Node<'_, '_>)
                     kind.limits(at(caps, key)?)?,
                 )
             };
-            let current = if limits.accepts(&current) {
+            // A firmware reset can leave the GOP outside the advertised
+            // choices. Allow replacing a literal decimal, never adding the
+            // reported number to the device's permitted outgoing values.
+            let repair = key == GOP
+                && current.len() <= 20
+                && current.bytes().all(|b| b.is_ascii_digit())
+                && current.parse::<u64>().is_ok()
+                && !matches!(&limits, Limits::Options(options) if options.is_empty());
+            let current = if limits.accepts(&current) || repair {
                 current
             } else {
                 let Limits::Options(options) = &limits else {

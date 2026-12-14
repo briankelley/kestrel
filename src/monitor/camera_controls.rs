@@ -35,6 +35,40 @@ fn action(icon: &str, text: &str, tip: &str) -> Button {
     result
 }
 
+// A scale or spin button would silently clamp a reported outlier. Leave
+// this field empty until an operator chooses a replacement explicitly.
+fn replacement_entry(
+    current: &str,
+    min: u32,
+    max: u32,
+    step: u32,
+    changed: impl Fn(String) + 'static,
+) -> gtk::Entry {
+    let entry = gtk::Entry::new();
+    entry.set_input_purpose(gtk::InputPurpose::Digits);
+    entry.set_width_chars(12);
+    let hint = if step == 1 {
+        format!("{min}–{max} frames")
+    } else {
+        format!("{min}–{max} · step {step}")
+    };
+    entry.set_placeholder_text(Some(&hint));
+    entry.set_tooltip_text(Some(&hint));
+    if let Some(a) = entry.accessible() {
+        a.set_name("Replacement keyframe interval");
+    }
+    let unchanged = current.to_owned();
+    entry.connect_changed(move |entry| {
+        let text = entry.text();
+        changed(if text.is_empty() {
+            unchanged.clone()
+        } else {
+            text.to_string()
+        });
+    });
+    entry
+}
+
 // Keep values in the device's units until a widget renders them, and
 // reconstruct whole advertised steps from the lower endpoint on input.
 fn add_range(
@@ -174,6 +208,20 @@ impl Panel {
             return;
         }
         if let Some(edit) = self.edit.borrow().as_ref() {
+            if edit
+                .page
+                .fields()
+                .iter()
+                .zip(&edit.values)
+                .any(|(field, value)| field.current() != value && !field.limits.accepts(value))
+            {
+                self.apply.set_sensitive(false);
+                self.message(
+                    "Choose a keyframe interval in the advertised range and step.",
+                    true,
+                );
+                return;
+            }
             let warning = edit.page.timing_warning();
             let read_only = edit.page.fields().is_empty() && self.mask.grid.borrow().is_none();
             match (dirty, warning) {
@@ -381,11 +429,18 @@ impl Panel {
                 "Read only. Editable controls are unavailable. Reload to check again.",
                 "signal",
             ));
-        } else if self.section.get() == Section::Motion {
+        }
+        if self.section.get() == Section::Motion {
             if self.mask.grid.borrow().is_some() {
                 self.form
                     .add(&gtk::Separator::new(gtk::Orientation::Horizontal));
                 self.form.add(&self.mask.tools);
+            } else if let Some(grid) = page.reported_grid() {
+                self.form.add(&copy(
+                    "Reported grid · read only. Green cells are watched.",
+                    "dim",
+                ));
+                self.form.add(&mask::reported(grid));
             } else {
                 self.form.add(&copy(
                     "This camera did not report a supported motion grid.",
@@ -419,6 +474,10 @@ impl Panel {
         let name = copy(field.label, "zone-copy");
         name.set_width_chars(15);
         name.set_max_width_chars(16);
+        if field.replacement_only() {
+            name.set_text(&format!("{}\nCamera · {}", field.label, field.current()));
+            name.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+        }
         line.add(&name);
         let weak = Rc::downgrade(self);
         match &field.limits {
@@ -432,7 +491,7 @@ impl Panel {
                     }
                 }
                 combo.set_active(selected);
-                combo.set_sensitive(options.len() > 1);
+                combo.set_sensitive(options.len() > 1 || field.replacement_only());
                 if let Some(a) = combo.accessible() {
                     a.set_name(field.label);
                 }
@@ -442,6 +501,14 @@ impl Panel {
                     }
                 });
                 line.pack_start(&combo, true, true, 0);
+            }
+            Limits::Range { min, max, step } if field.replacement_only() => {
+                let entry = replacement_entry(field.current(), *min, *max, *step, move |value| {
+                    if let Some(panel) = weak.upgrade() {
+                        panel.set(i, value);
+                    }
+                });
+                line.pack_start(&entry, true, true, 0);
             }
             Limits::Range { min, max, step } => {
                 let Ok(current) = field.current().parse::<u32>() else {
@@ -641,6 +708,9 @@ impl Panel {
                     Ok((page, readback)) => {
                         if panel.section.get() == Section::Video {
                             panel.stop_preview();
+                            if codec && page.codec().is_none() {
+                                panel.encoding.set(Encoding::CheckVideo);
+                            }
                             panel.start_preview(&page);
                         }
                         panel.display(page);
@@ -651,6 +721,7 @@ impl Panel {
                             .is_ok_and(Target::legacy_http);
                         let codec = codec && panel.encoding.get() == Encoding::Restart;
                         let text = match (readback.status, codec) {
+                            (Readback::Mismatch, _) => "The requested values did not match. Check the reported settings.",
                             (Readback::Verified | Readback::Adjusted, true) if legacy => "HTTP reported the new encoding. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Verified, false) if legacy => "HTTP readback matches. Camera identity is unverified.",
                             (Readback::GridChanged, _) => "Edits applied. The camera also changed or stopped reporting its grid. Check the motion area.",
@@ -927,6 +998,26 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
 #[cfg(test)]
 mod tests {
     use super::Encoding;
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn a_reported_keyframe_outlier_never_stages_a_clamped_value() -> anyhow::Result<()> {
+        use gtk::prelude::*;
+        use std::{cell::RefCell, rc::Rc};
+        gtk::init()?;
+        let value = Rc::new(RefCell::new("5000".to_owned()));
+        let draft = value.clone();
+        let entry = super::replacement_entry("5000", 1, 4096, 1, move |v| {
+            draft.replace(v);
+        });
+        assert!(entry.text().is_empty());
+        assert_eq!(value.borrow().as_str(), "5000");
+        entry.set_text("30");
+        assert_eq!(value.borrow().as_str(), "30");
+        entry.set_text("");
+        assert_eq!(value.borrow().as_str(), "5000");
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a disposable GTK display"]

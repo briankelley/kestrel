@@ -8,7 +8,7 @@ Press **I** on the live wall, choose **Device** beside a camera, then **Camera c
 - **Video** offers supported resolution pairs, H.264 or H.265 encoding, frame rate, rate control, bitrate, quality and keyframe interval. Use **CBR** for constant bitrate or **VBR limit** for the variable bitrate ceiling. The camera may ignore a setting that belongs to an inactive mode.
 - **Motion** edits the camera’s built-in detector, sensitivity, highlight setting and grid. Kestrel’s recording triggers and zones stay separate. To edit those, right-click a tile on the live wall.
 
-Controls depend on the camera’s reported settings and capabilities. A field with only one available option is read-only. When a camera reports its current settings but stops advertising controls, **Reload** still shows recognized values as read-only. Check these after an interrupted save before attempting another change.
+Controls depend on the camera’s reported settings and capabilities. A field with a single option that matches its current value is read-only. When a camera reports its current settings but stops advertising controls, **Reload** still shows recognized values as read-only. Check these after an interrupted save before attempting another change.
 
 **Reset edits** restores the values read when you opened the page. **Reload** fetches them again. Switching pages or closing asks before discarding unsaved changes.
 
@@ -22,6 +22,8 @@ Green cells mark the area the camera watches. Wait for the live preview, choose 
 
 A preview requires an available stream connection. If the camera refuses another connection, close an unused viewer and choose **Reload**. Drawing stays disabled without a live picture. Some firmware uses regions or proprietary layouts that cannot be edited as a grid.
 
+If the camera reports a grid but withholds editing, the controls show a read-only map of the watched cells. You can inspect the layout even without a live picture.
+
 ## Apply and verify
 
 The preview shows what the camera currently sends. Moving controls only changes a draft. Choose **Apply…**, check the camera name and changes, then **Apply to camera**. This changes the device for everyone using it.
@@ -30,7 +32,9 @@ The preview shows what the camera currently sends. Moving controls only changes 
 
 Kestrel checks the serial number just before sending the page and includes an HTTP `If-Match` condition when the camera supplies a usable strong ETag. Firmware can omit or ignore this condition. The device serial check and the write are separate requests. Replacing or reassigning the device between them can direct the change to the replacement. If you cannot keep the device and editor stable, cancel the change.
 
-Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. Kestrel can verify a value even if the camera no longer offers it for editing. For example, a camera may report H265 after you select H.265. A timeout or a failed verification can mean the new values took effect. **Reload** and inspect them before trying again. Kestrel never automatically retries or rolls back a write.
+Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. Kestrel can verify a value even if the camera no longer offers it for editing. For example, a camera may report H265 after you select H.265.
+
+**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. Kestrel does not roll back camera changes. After a timeout or a failed verification, choose **Reload** and check the values before trying again.
 
 **Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
 
@@ -43,6 +47,8 @@ Before writing, Kestrel checks the local camera entry, the device identity and t
 3. Check the live tile and any web preview. For motion recording, trigger an event. Wait for a new clip to finish and verify playback. Check an older clip as well.
 
 The keyframe interval is a frame count. Divide it by the frame rate to get seconds between keyframes. At 15 fps, 30 frames gives two seconds. Kestrel warns when an edited pair exceeds the ten-second recording target or timing information is unavailable. It rejects edits to these fields that would put keyframes 30 seconds or more apart, allowing two groups of frames within the recorder’s 60-second timeout. Kestrel checks the reported timing after any Video edit and on each **Reload**, including when the page is read-only. Firmware may change the timing along with another setting. Actual frame rates can fall below the configured maximum. If live video works but clips stop finishing, restore a shorter interval and verify a fresh clip. Restarting alone leaves the camera setting unchanged.
+
+When the camera reports an unsafe interval after a save, check the refreshed Video page. If the current interval falls outside the advertised choices, Kestrel shows the camera’s value beside an empty replacement field. Enter or select an allowed interval, then choose **Apply…**. Clearing the entry keeps the reported value.
 
 ## Compatibility and privacy
 
