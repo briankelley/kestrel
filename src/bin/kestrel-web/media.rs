@@ -50,6 +50,7 @@ pub struct Conversions {
     converter: Mutex<()>,
 }
 
+#[derive(Clone)]
 struct Handle {
     camera: usize,
     clip: Clip,
@@ -62,6 +63,9 @@ struct Handles {
     // A tab can inspect several other cameras while paused. Keep these
     // one-clip lookups separate so they never evict either playback page.
     comparisons: VecDeque<(String, Handle)>,
+    // A successful page response can still fail the browser's grant
+    // recheck. Keep a bounded set of originals through that handoff.
+    originals: VecDeque<(String, Handle)>,
     // Current and previous displayed pages. An empty turn only advances
     // one edge, leaving both the displayed page and the other edge live.
     cursors: [Vec<Arc<SavedKey>>; 2],
@@ -83,26 +87,41 @@ pub(super) struct SavedKey {
 
 enum SavedText {
     Inline(String),
-    Large { file: File, length: usize },
+    Large {
+        file: File,
+        length: usize,
+        _slot: tokio::sync::SemaphorePermit<'static>,
+    },
 }
 
 impl SavedText {
     fn save(text: String) -> Result<Self> {
+        // Page boundaries live beyond their reader permits. Limit open
+        // spill files across all sessions, including pages still in flight.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+        Self::save_with_budget(text, &SLOTS)
+    }
+
+    fn save_with_budget(text: String, slots: &'static tokio::sync::Semaphore) -> Result<Self> {
         if text.len() <= INLINE_ID {
             return Ok(Self::Inline(text));
         }
+        let slot = slots
+            .try_acquire()
+            .context("Imported cursor storage is busy")?;
         let file = tempfile::tempfile()?;
         file.write_all_at(text.as_bytes(), 0)?;
         Ok(Self::Large {
             file,
             length: text.len(),
+            _slot: slot,
         })
     }
 
     fn read(&self) -> Result<String> {
         match self {
             Self::Inline(text) => Ok(text.clone()),
-            Self::Large { file, length } => {
+            Self::Large { file, length, .. } => {
                 let mut bytes = vec![0; *length];
                 file.read_exact_at(&mut bytes, 0)?;
                 Ok(String::from_utf8(bytes)?)
@@ -170,14 +189,19 @@ impl Handles {
         self.current = index;
     }
 
-    fn get(&self, camera: usize, id: &str) -> Option<&Clip> {
-        let entry = self.current.get(id).or_else(|| {
+    fn lookup(&self, id: &str) -> Option<&Handle> {
+        self.current.get(id).or_else(|| {
             self.recent
                 .iter()
                 .chain(&self.comparisons)
+                .chain(&self.originals)
                 .find(|(key, _)| key == id)
                 .map(|(_, entry)| entry)
-        })?;
+        })
+    }
+
+    fn get(&self, camera: usize, id: &str) -> Option<&Clip> {
+        let entry = self.lookup(id)?;
         (entry.camera == camera).then_some(&entry.clip)
     }
 }
@@ -335,6 +359,8 @@ fn fingerprint(cam: &Camera, clip: &Clip) -> [u8; 32] {
     hash.update(m.len().to_be_bytes());
     hash.update(m.mtime().to_be_bytes());
     hash.update(m.mtime_nsec().to_be_bytes());
+    hash.update(m.ctime().to_be_bytes());
+    hash.update(m.ctime_nsec().to_be_bytes());
     hash.update(clip.path.as_os_str().as_encoded_bytes());
     hash.finalize().into()
 }
@@ -565,6 +591,18 @@ impl Catalog {
             .ok_or(StatusCode::CONFLICT)
     }
 
+    pub(super) fn retain_original(&self, id: String) -> Result<(), StatusCode> {
+        let mut handles = self
+            .handles
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let original = handles.lookup(&id).cloned().ok_or(StatusCode::CONFLICT)?;
+        handles.originals.retain(|(other, _)| other != &id);
+        handles.originals.push_front((id, original));
+        handles.originals.truncate(QUOTA_SIZE);
+        Ok(())
+    }
+
     fn publish(&self, page: Page, target: Option<(String, f64)>) -> Result<Value, StatusCode> {
         let salt = self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut index = HashMap::new();
@@ -727,13 +765,11 @@ impl Catalog {
         };
         let file = archive.open_clip_versioned(&clip, &self.checksums, active)?;
         let millis = (clip.start * 1000.).round() as i64;
-        let when =
-            glib::DateTime::from_unix_utc(millis.div_euclid(1000))?.format("%Y%m%dT%H%M%S")?;
-        let name = format!(
-            "kestrel-{}-{when}.{:03}Z.mp4",
-            cfg.camera[camera].id,
-            millis.rem_euclid(1000)
-        );
+        let stamp = glib::DateTime::from_unix_utc(millis.div_euclid(1000))
+            .and_then(|when| when.format("%Y%m%dT%H%M%S"))
+            .map(|when| format!("{when}.{:03}Z", millis.rem_euclid(1000)))
+            .unwrap_or_else(|_| format!("unix-{millis}ms"));
+        let name = format!("kestrel-{}-{stamp}.mp4", cfg.camera[camera].id);
         Ok((file, name))
     }
 }
@@ -1627,6 +1663,85 @@ mod tests {
                 .sum::<usize>(),
             MAX_CLIPS
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_files_hold_a_shared_permit_for_their_entire_lifetime() -> Result<()> {
+        static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let long = "ü".repeat(INLINE_ID);
+        let save = || SavedText::save_with_budget(long.clone(), &ONE);
+        let saved = save()?;
+        assert!(save().is_err());
+        assert_eq!(
+            SavedText::save_with_budget("ok".into(), &ONE)?.read()?,
+            "ok"
+        );
+        assert_eq!(saved.read()?, long);
+        drop(saved);
+        assert_eq!(save()?.read()?, long);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_handle_rejects_rewrites_even_if_mtime_was_restored() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        let catalog = Catalog::default();
+        let page = catalog.list(&cfg, 0, true, None)?;
+        let old = &page["events"][0]["clips"][0]["id"];
+        let path = root.path().join("fixture.mp4");
+        let file = File::options().write(true).open(path)?;
+        let stamp = file.metadata()?.modified()?;
+        std::thread::sleep(Duration::from_millis(20));
+        file.write_all_at(b"edit", 0)?;
+        file.set_modified(stamp)?;
+        assert!(catalog.file(&cfg, 0, true, old.as_str().unwrap()).is_err());
+        let page = catalog.list(&cfg, 0, true, None)?;
+        let new = &page["events"][0]["clips"][0]["id"];
+        assert_ne!(old, new);
+        catalog.file(&cfg, 0, true, new.as_str().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn imported_playback_outside_glib_calendar_uses_a_numeric_filename() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        rusqlite::Connection::open(root.path().join("index.db"))?
+            .execute_batch("UPDATE recordings SET start_time=253402300800,end_time=253402300802")?;
+        let catalog = Catalog::default();
+        let page = catalog.list(&cfg, 0, true, None)?;
+        let id = page["events"][0]["clips"][0]["id"]
+            .as_str()
+            .context("missing imported clip")?;
+        let (_, name) = catalog.file(&cfg, 0, true, id)?;
+        assert_eq!(name, "kestrel-gate-unix-253402300800000ms.mp4");
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_original_survives_displacement_but_stays_scoped() -> Result<()> {
+        let (_root, cfg) = playback_fixture()?;
+        let catalog = Catalog::default();
+        let page = catalog.list(&cfg, 0, true, None)?;
+        let id = page["events"][0]["clips"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            Catalog::default().retain_original(id.into()),
+            Err(StatusCode::CONFLICT)
+        );
+        {
+            let mut index = catalog.handles.lock().unwrap();
+            let handle = index.current[id].clone();
+            index.publish(
+                (0..MAX_CLIPS)
+                    .map(|i| (i.to_string(), handle.clone()))
+                    .collect(),
+            );
+        }
+        catalog.retain_original(id.into()).unwrap();
+        catalog.handles.lock().unwrap().publish(HashMap::new());
+        assert!(catalog.file(&cfg, 0, true, id).is_ok());
+        assert!(catalog.file(&cfg, 1, true, id).is_err());
+        assert!(Catalog::default().file(&cfg, 0, true, id).is_err());
         Ok(())
     }
 

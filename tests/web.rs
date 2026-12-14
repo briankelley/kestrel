@@ -1098,10 +1098,29 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     let tile = preview(&[small, ("If-None-Match", &full.headers["etag"])])?.expect(200);
     assert_eq!(dimensions(&tile)?, (512, 288));
     assert_ne!(tile.headers["etag"], full.headers["etag"]);
-    let headers = [small, ("If-None-Match", tile.headers["etag"].as_str())];
-    let unchanged = preview(&headers)?.expect(304);
-    assert!(unchanged.body.is_empty());
-    assert_eq!(unchanged.headers["etag"], tile.headers["etag"]);
+    let mut tag = tile.headers["etag"].clone();
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        ensure!(Instant::now() < until, "Tile validator never stabilized");
+        let response = server.request(route, &session, None, &[small, ("If-None-Match", &tag)])?;
+        match response.code {
+            204 => thread::sleep(Duration::from_millis(50)),
+            200 => {
+                // An idle preview worker can restart between requests.
+                assert_eq!(response.headers["content-type"], "image/jpeg");
+                assert_eq!(dimensions(&response)?, (512, 288));
+                assert_ne!(response.headers["etag"], tag);
+                tag = response.headers["etag"].clone();
+            }
+            _ => {
+                let unchanged = response.expect(304);
+                assert!(unchanged.body.is_empty());
+                assert_eq!(unchanged.headers["etag"], tag);
+                break;
+            }
+        }
+    }
+    let headers = [small, ("If-None-Match", tag.as_str())];
     // A validator is never an authorization token.
     server.request(route, "", None, &headers)?.expect(401);
     server.request(route, &missing, None, &headers)?.expect(404);
@@ -1266,6 +1285,7 @@ fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> R
         json!({"at":-62_135_596_801_i64}),
         json!({"at":110.5,"target":null}),
         json!({"at":110.5,"target":"malformed"}),
+        json!({"at":110.5,"target":id,"keep":"malformed"}),
         json!({"at":-62_135_596_801_i64,"target":id}),
         json!({"at":253402300800_i64,"target":id}),
     ] {
@@ -1566,6 +1586,35 @@ fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session
         );
     }
     request(&session, "a", &page)?.expect(410);
+    Ok(())
+}
+
+#[test]
+fn empty_native_row_at_calendar_limit_cannot_escape_as_a_cursor() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    let updated = db.execute(
+        "UPDATE motion_clips SET start_time=253402300800,end_time=253402300800 WHERE camera='a'",
+        [],
+    )?;
+    assert!(updated > 0);
+    db.execute(
+        "UPDATE recordings SET start_time=253402300800,end_time=253402300800 WHERE camera='a'",
+        [],
+    )?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(false)?;
+    let cookie = server.login("reader", &key)?;
+    let page = server
+        .request(
+            "POST /api/cameras/a/events",
+            &cookie,
+            Some(&json!({"newer":{"start":253402300799_i64}})),
+            &[],
+        )?
+        .json()?;
+    assert_eq!(page["events"], json!([]));
+    assert!(page["older"].is_null());
     Ok(())
 }
 

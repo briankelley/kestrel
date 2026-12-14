@@ -1183,7 +1183,8 @@ impl Archive {
                 && now.dev() == original.dev()
                 && now.ino() == original.ino()
                 && now.len() == original.len()
-                && now.modified()? == original.modified()?,
+                && now.modified()? == original.modified()?
+                && (self.identity.native || seal::unchanged(original, &now)),
             "Recording changed after lookup"
         );
         Ok((file, now))
