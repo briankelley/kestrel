@@ -256,6 +256,7 @@ pub(crate) struct Dialog {
     cameras: Vec<CheckButton>,
     count: Label,
     status: Label,
+    location_error: Label,
     progress: ProgressBar,
     choose: Button,
     close: Button,
@@ -377,6 +378,9 @@ pub(crate) fn show(
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status.set_selectable(true);
     body.add(&status);
+    let location_error = text("", "zone-warning");
+    location_error.set_no_show_all(true);
+    body.add(&location_error);
     let actions = row(8);
     let close = button("Close", "outline");
     let hide = button("Hide and finish in background", "outline");
@@ -399,6 +403,7 @@ pub(crate) fn show(
         cameras,
         count,
         status,
+        location_error,
         progress,
         choose,
         close,
@@ -702,6 +707,11 @@ impl Dialog {
         true
     }
 
+    fn location_problem(&self, message: &str) {
+        self.location_error.set_text(message);
+        self.location_error.set_visible(!message.is_empty());
+    }
+
     fn reveal(self: &Rc<Self>) {
         let Some(bundle) = self.saved.borrow().clone() else {
             return;
@@ -715,7 +725,7 @@ impl Dialog {
             let checked = bundle.verify_location(|| {
                 if let Some(ui) = weak.upgrade() {
                     if ui.saved.borrow().as_ref() == Some(&bundle) {
-                        ui.message("The folder check is taking longer than expected. Check the destination.", true);
+                        ui.location_problem("The folder check is taking longer than expected. Check the destination.");
                     }
                 }
             }).await;
@@ -724,8 +734,8 @@ impl Dialog {
                 return;
             }
             dialog.open.set_sensitive(true);
-            if let Err(message) = checked {
-                dialog.message(message, true);
+            dialog.location_problem(checked.err().unwrap_or_default());
+            if checked.is_err() {
                 return;
             }
             if let Some(parent) = dialog.window.upgrade().filter(|window| window.is_visible()) {
@@ -882,6 +892,49 @@ mod tests {
         rusqlite::Connection::open(dir.path().join("index.db")).unwrap();
         let db = crate::model::Archive::motion_reader(&cfg).unwrap();
         (dir, Arc::new(cfg), Source::Current(db.identity()))
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_location_retry_preserves_the_disk_sync_warning() {
+        gtk::init().unwrap();
+        let (dir, cfg, source) = fixture();
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        parent.show();
+        let ui = show(&parent, cfg, PathBuf::new(), source, Some(0), 100., 120.);
+        let path = dir.path().join("saved");
+        let moved = dir.path().join("moved");
+        std::fs::create_dir(&path).unwrap();
+        let bundle = Bundle::pinned_fixture(path.clone());
+        assert!(!ui.poll(Status::SavedUnsynced(bundle)));
+        let warning = ui.status.text();
+        assert!(warning.contains("disk sync failed"));
+        let check = || {
+            ui.open.emit_clicked();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !ui.open.is_sensitive() {
+                assert!(std::time::Instant::now() < deadline);
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(ui.status.text(), warning);
+            assert!(ui.status.style_context().has_class("zone-warning"));
+        };
+        std::fs::rename(&path, &moved).unwrap();
+        check();
+        assert!(ui.location_error.is_visible());
+        assert!(ui.location_error.text().contains("Could not verify"));
+        std::fs::rename(&moved, &path).unwrap();
+        check();
+        assert!(!ui.location_error.is_visible());
+        assert!(ui.location_error.text().is_empty());
+        let dialog = ui.window.upgrade().unwrap();
+        assert!(Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
+            .any(|w| w.is_visible() && w.transient_for().as_ref() == Some(&dialog)));
+        dialog.close();
+        parent.close();
     }
 
     #[test]
