@@ -21,8 +21,9 @@ mod tests;
 pub use fields::{Field, Limits};
 pub use grid::Grid;
 
-/// The reservation failed before any camera request. The draft is safe to retry.
 pub const MISSING_LOGIN: &str = "Add the top-level username and password fields to your private camera profile, then restart Kestrel.";
+
+/// The reservation failed before any camera request. The draft is safe to retry.
 pub const BUSY: &str =
     "Camera controls are busy. Your edits are still here. Try Apply again shortly.";
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
