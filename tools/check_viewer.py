@@ -259,7 +259,7 @@ def exercise(viewer):
     send("key", "ctrl+s")
     dialog = wait("Save a copy dialog", lambda: window(title))
     send("windowfocus", dialog, "key", "Escape")
-    wait("Save a copy cancellation", lambda: not window(title))
+    wait("Save a copy chooser dismissal", lambda: not window(title))
     send("windowfocus", main, "key", "ctrl+q")
     if viewer.wait(timeout=5):
         raise RuntimeError("Viewer failed to close cleanly")
@@ -290,7 +290,7 @@ def check():
             log.seek(0)
             sys.stderr.write(log.read())
             raise
-    print("Verified live keyboard pan, full-screen zone editing, sample playback, paused zoom and pan, camera comparison, day view, recorded zone test, time search, timeline hover, frame stepping across gaps, 4x playback and copy cancellation.")
+    print("Verified live keyboard pan, full-screen zone editing, sample playback, paused zoom and pan, camera comparison, day view, recorded zone test, time search, timeline hover, frame stepping across gaps, 4x playback and dismissal of the Save a copy chooser.")
 
 
 if __name__ == "__main__":

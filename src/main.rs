@@ -83,8 +83,15 @@ fn desktop() -> anyhow::Result<()> {
 fn is_default_profile(path: &std::path::Path, default: &std::path::Path) -> std::io::Result<bool> {
     // First launch may have no file. Resolve both existing paths before
     // claiming the desktop session, including .. across linked directories.
-    Ok(std::path::absolute(path)? == default
-        || matches!((path.canonicalize(), default.canonicalize()), (Ok(p), Ok(d)) if p == d))
+    if std::path::absolute(path)? == default {
+        return Ok(true);
+    }
+    let resolve = |file: &std::path::Path| match file.canonicalize() {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok(matches!((resolve(path)?, resolve(default)?), (Some(p), Some(d)) if p == d))
 }
 
 fn sample_files(
@@ -144,17 +151,16 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let default_live = !samples && options.import_device.is_none() && default_profile;
-    // Equivalent default paths can have different spellings (extra slashes or ./).
-    let launch_path = if default_live {
-        default_path.clone()
-    } else {
-        options.path.clone()
-    };
     let interactive = default_live || options.setup;
     let (launch, path, cfg) = if interactive {
         display?;
         let edit_path = options.setup.then_some(options.path.as_path());
-        let Some(start) = setup::start(&launch_path, edit_path, default_live)? else {
+        let Some(start) = setup::start(
+            &options.path,
+            edit_path,
+            default_live.then_some(default_path.as_path()),
+        )?
+        else {
             return Ok(());
         };
         start
@@ -772,13 +778,40 @@ mod tests {
         sharing::check_refresh();
         settings::check_login_retry();
         setup::check_stalled_exit();
+        // Retarget the default name after identifying an explicit alias.
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("chosen.toml");
+        let default = dir.path().join("default.toml");
+        fs::write(
+            &chosen,
+            include_str!("../cameras.example.toml").replace("rtsp://", "rtsps://"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&chosen, &default).unwrap();
+        assert!(is_default_profile(&chosen, &default).unwrap());
+        fs::remove_file(&default).unwrap();
+        fs::write(&default, "not a profile").unwrap();
+        let (_, opened, _) = setup::start(&chosen, None, Some(&default))
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened, chosen);
         let (release, stall) = std::sync::mpsc::channel();
         let same = setup::check_alias(std::time::Duration::from_millis(100), move || {
             let _ = stall.recv_timeout(std::time::Duration::from_secs(4));
             Ok(true)
         });
-        assert_eq!(same, Some(false));
+        assert_eq!(same, None);
         release.send(()).unwrap();
+        assert_eq!(
+            setup::check_alias(std::time::Duration::from_secs(2), || anyhow::bail!(
+                "read failed"
+            )),
+            None
+        );
+        assert_eq!(
+            setup::check_alias(std::time::Duration::from_secs(2), || Ok(false)),
+            Some(false)
+        );
         assert_eq!(
             setup::check_alias(std::time::Duration::from_secs(2), || Ok(true)),
             Some(true)
@@ -800,6 +833,9 @@ mod tests {
         fs::remove_file(&default)?;
         std::os::unix::fs::symlink(&other, &default)?;
         assert!(is_default_profile(&Config::resolve(&default)?, &default)?);
+        fs::remove_file(&default)?;
+        std::os::unix::fs::symlink(&default, &default)?;
+        assert!(is_default_profile(&other, &default).is_err());
         Ok(())
     }
 
