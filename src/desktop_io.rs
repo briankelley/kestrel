@@ -78,6 +78,7 @@ pub enum Setting {
 struct Saves {
     pending: usize,
     unseen: HashSet<Setting>,
+    recording_revision: u64,
     closing: bool,
 }
 
@@ -94,6 +95,9 @@ pub enum Outcome {
 impl Saves {
     fn complete(&mut self, setting: Setting, result: Outcome) {
         self.pending -= 1;
+        if setting == Setting::Recording {
+            self.recording_revision = self.recording_revision.wrapping_add(1);
+        }
         match result {
             Outcome::Saved => {
                 self.unseen.remove(&setting);
@@ -143,6 +147,26 @@ pub fn saving() -> bool {
 
 pub fn unconfirmed() -> bool {
     SAVES.with_borrow(|state| !state.unseen.is_empty())
+}
+
+// A recording profile can change even when its directory sync failed.
+// Acknowledge a specific warning after a read-only review, never a new
+// result that arrived while opening the profile or showing the dialog.
+pub fn recording_warning() -> Option<u64> {
+    SAVES.with_borrow(|state| {
+        state
+            .unseen
+            .contains(&Setting::Recording)
+            .then_some(state.recording_revision)
+    })
+}
+
+pub fn acknowledge_recording(revision: u64) {
+    SAVES.with_borrow_mut(|state| {
+        if state.recording_revision == revision && !state.closing {
+            state.unseen.remove(&Setting::Recording);
+        }
+    });
 }
 
 pub fn closing() -> bool {
@@ -303,6 +327,26 @@ mod tests {
             SAVES.set(Saves::default());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn recording_acknowledgement_is_limited_to_the_reviewed_warning() {
+        SAVES.set(Saves {
+            pending: 3,
+            ..Saves::default()
+        });
+        let report =
+            |setting| SAVES.with_borrow_mut(|s| s.complete(setting, Outcome::WarningUnseen));
+        report(Setting::Login);
+        report(Setting::Recording);
+        let first = recording_warning().unwrap();
+        report(Setting::Recording);
+        acknowledge_recording(first);
+        assert!(recording_warning().is_some());
+        acknowledge_recording(recording_warning().unwrap());
+        assert!(recording_warning().is_none());
+        assert!(unconfirmed());
+        SAVES.set(Saves::default());
     }
 
     #[test]

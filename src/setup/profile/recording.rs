@@ -3,7 +3,11 @@
 use super::{replace, Config, Profile, Saved, MAX_BYTES};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::storage::Location;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    time::{Duration, Instant},
+};
 use toml_edit::value;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -14,6 +18,10 @@ pub(in crate::setup) struct Draft {
 }
 
 impl Draft {
+    pub fn recorded(profile: &Profile) -> Option<Self> {
+        profile.config.as_ref().map(Self::initial)
+    }
+
     pub fn initial(config: &Config) -> Self {
         Self {
             path: config.store.clone().unwrap_or_default(),
@@ -24,11 +32,11 @@ impl Draft {
 
     pub fn policy(&self) -> String {
         if !self.motion {
-            "Continuous recording  ·  No automatic deletion".into()
+            "Continuous recording  ·  No new automatic deletions".into()
         } else if let Some(hours) = self.hours {
             format!("Motion only  ·  Delete after {hours} h")
         } else {
-            "Motion only  ·  No automatic deletion".into()
+            "Motion only  ·  No new automatic deletions".into()
         }
     }
 }
@@ -100,7 +108,7 @@ impl Plan {
         {
             cfg.store_identity = Some(location.identity()?);
         }
-        let available = check_destination(&profile.path, &location, current, &cfg)?;
+        let available = check_destination(&profile, &location, &cfg)?;
         let mut doc = profile.document()?;
         let root = doc.as_table_mut();
         if changed_folder {
@@ -145,8 +153,12 @@ impl Plan {
         })
     }
 
-    pub fn guarded(&self) -> bool {
+    pub fn has_uuid(&self) -> bool {
         self.config.store_uuid.is_some()
+    }
+
+    pub fn protected(&self) -> bool {
+        self.has_uuid() || self.config.store_identity.is_some()
     }
 
     pub fn changed(&self) -> bool {
@@ -154,10 +166,19 @@ impl Plan {
     }
 
     pub fn requires_confirmation(&self) -> bool {
-        self.new_expiry || self.changed_folder && !self.guarded()
+        self.new_expiry || self.changed_folder && !self.has_uuid()
     }
 
     pub fn save(self, confirmed: bool) -> Result<Saved> {
+        self.save_with(confirmed, Duration::from_secs(4), check_destination)
+    }
+
+    fn save_with(
+        self,
+        confirmed: bool,
+        timeout: Duration,
+        check: impl FnOnce(&Profile, &Location, &Config) -> Result<u64> + Send + 'static,
+    ) -> Result<Saved> {
         ensure!(
             confirmed || !self.requires_confirmation(),
             "Confirm the recording changes before saving."
@@ -171,41 +192,71 @@ impl Plan {
         if !self.changed() {
             return Ok(Saved::Unchanged);
         }
+        let profile = self.profile.clone();
+        // Keep the selected directory pinned until publication finishes,
+        // even after the checking thread has returned its verdict.
+        let pin = Arc::new(self.location);
         folder
             .replace(
                 &self.profile.path,
                 &self.profile.original,
                 &self.data,
                 || {
-                    check_destination(
-                        &self.profile.path,
-                        &self.location,
-                        self.profile
-                            .config
-                            .as_ref()
-                            .context("Missing camera profile")?,
-                        &self.config,
-                    )?;
-                    if self.changed_folder {
-                        require_empty(&self.location)?;
-                    }
-                    Ok(())
+                    let location = pin.clone();
+                    recheck(timeout, move || {
+                        check(&profile, &location, &self.config)?;
+                        if self.changed_folder {
+                            require_empty(&location)?;
+                        }
+                        Ok(())
+                    })
                 },
             )
             .map(|(saved, _)| saved)
     }
 }
 
-fn check_destination(
-    profile: &std::path::Path,
-    location: &Location,
-    old: &Config,
-    cfg: &Config,
-) -> Result<u64> {
-    let mut keys = profile.as_os_str().to_owned();
+// Only this caller holds the profile publication lock. A blocked recording
+// disk keeps one read slot until it responds, never the pending save itself.
+fn recheck(timeout: Duration, read: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+    static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let start = Instant::now();
+    let slot = CHECKS
+        .try_acquire()
+        .context("Recording disk checks are busy. Nothing saved.")?;
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("recording-recheck".into())
+        .spawn(move || {
+            let result = read();
+            drop(slot);
+            let _ = send.send(result);
+        })?;
+    match receive.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+        Ok(result) if start.elapsed() < timeout => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("Recording check interrupted. Nothing saved.")
+        }
+        _ => {
+            anyhow::bail!("Recording disk check timed out. Nothing saved. Check the folder again.")
+        }
+    }
+}
+
+fn check_destination(profile: &Profile, location: &Location, cfg: &Config) -> Result<u64> {
+    let old = profile.config.as_ref().context("Missing camera profile")?;
+    // An ancestor of the profile can be an alias. Sharing names both
+    // sidecars beside the resolved file, even before the folders exist.
+    let resolved = Config::resolve(&profile.path)?;
+    profile
+        .folder
+        .as_ref()
+        .context("Camera folder unavailable.")?
+        .check(&resolved, &profile.original)?;
+    let mut keys = resolved.as_os_str().to_owned();
     keys.push(".web-keys");
     for sidecar in [
-        kestrel_wall::accounts::resolved_directory(profile),
+        kestrel_wall::accounts::resolved_directory(&resolved),
         PathBuf::from(keys),
     ] {
         ensure!(
@@ -287,6 +338,136 @@ mod tests {
 
     fn plan(file: &std::path::Path, draft: &Draft) -> Result<Plan> {
         Plan::build(Arc::new(Profile::read(file)?), draft.clone(), |_| None)
+    }
+
+    #[test]
+    fn stopping_retention_warns_about_pending_deletions_in_both_modes() -> Result<()> {
+        let (_root, _file, mut draft) = fixture()?;
+        assert!(draft.policy().contains("72 h"));
+        draft.hours = None;
+        for motion in [false, true] {
+            draft.motion = motion;
+            assert!(draft.policy().contains("No new automatic deletions"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folder_identity_protects_the_store_even_without_a_uuid() -> Result<()> {
+        let (_root, file, mut draft) = fixture()?;
+        let source = fs::read_to_string(&file)?;
+        let store = format!(
+            "store = {:?}\nmotion_only = true\nretention_hours = 72\n",
+            draft.path
+        );
+        fs::write(&file, format!("{store}{source}"))?;
+        draft.hours = None;
+        assert!(!plan(&file, &draft)?.protected());
+        let id = Location::inspect(&Config::load(&file)?)?.identity()?;
+        fs::write(&file, format!("{store}store_identity = '{id}'\n{source}"))?;
+        let checked = plan(&file, &draft)?;
+        assert!(!checked.has_uuid() && checked.protected());
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_sidecars_exclude_archives_even_with_an_aliased_ancestor() -> Result<()> {
+        let (root, file, mut draft) = fixture()?;
+        let real = root.path().join("real/config");
+        fs::create_dir_all(&real)?;
+        fs::rename(&file, real.join("cameras.toml"))?;
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(real.parent().unwrap(), &alias)?;
+        let name = alias.join("config/cameras.toml");
+        for suffix in ["web-keys", "web-access"] {
+            draft.path = real.join(format!("cameras.toml.{suffix}"));
+            fs::DirBuilder::new().mode(0o700).create(&draft.path)?;
+            assert!(plan(&name, &draft)
+                .err()
+                .is_some_and(|error| error.to_string().contains("separate")));
+            assert_eq!(fs::read_dir(&draft.path)?.count(), 0);
+            fs::remove_dir(&draft.path)?;
+        }
+        // A legacy store may contain the profile itself. The private
+        // folders must be kept clear even before Sharing creates them.
+        let source = fs::read_to_string(&name)?;
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+        fs::write(
+            &name,
+            format!("store = {real:?}\nmotion_only = true\nretention_hours = 72\n{source}"),
+        )?;
+        draft.path = real;
+        draft.hours = None;
+        assert!(plan(&name, &draft)
+            .err()
+            .is_some_and(|error| error.to_string().contains("separate")));
+        Ok(())
+    }
+
+    #[test]
+    fn expired_recheck_releases_other_saves_and_cannot_publish_later() -> Result<()> {
+        use crate::desktop_io::{self, Outcome, Setting};
+        use std::sync::mpsc::sync_channel;
+        let (_root, file, mut draft) = fixture()?;
+        let source = fs::read_to_string(&file)?;
+        let old = format!(
+            "store = {:?}\nmotion_only = true\nretention_hours = 72\n{source}",
+            draft.path
+        );
+        fs::write(&file, &old)?;
+        draft.hours = None;
+        let delayed = plan(&file, &draft)?;
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| -> Result<()> {
+            let (release, wait) = sync_channel(1);
+            let (late, finished) = sync_channel(1);
+            let (send, reply) = tokio::sync::oneshot::channel();
+            desktop_io::save_for(
+                Setting::Recording,
+                move || {
+                    delayed.save_with(
+                        false,
+                        Duration::from_millis(100),
+                        move |_, location, cfg| {
+                            wait.recv_timeout(Duration::from_secs(3))?;
+                            location.verify(cfg)?;
+                            late.send(())?;
+                            Ok(0)
+                        },
+                    )
+                },
+                move |result| {
+                    let _ = send.send(result);
+                    Outcome::WarningShown
+                },
+            );
+            assert!(desktop_io::saving());
+            let error = context.block_on(reply)?.err().unwrap();
+            assert!(
+                error.to_string().contains("Recording disk check timed out"),
+                "{error}"
+            );
+            assert!(!desktop_io::saving());
+            assert_eq!(fs::read_to_string(&file)?, old);
+            let profile = Profile::read(&file)?;
+            let mut rows = profile.rows();
+            rows[0].name = "Renamed".into();
+            let (send, reply) = tokio::sync::oneshot::channel();
+            desktop_io::save(
+                move || profile.save(&rows, &Login::default()),
+                move |result| {
+                    let _ = send.send(result);
+                    Outcome::Saved
+                },
+            );
+            assert!(context.block_on(reply)?? == Saved::Done);
+            release.send(())?;
+            finished.recv_timeout(Duration::from_secs(2))?;
+            let saved = Config::load(&file)?;
+            assert_eq!(saved.camera[0].name, "Renamed");
+            assert_eq!(saved.retention_hours, Some(72));
+            Ok(())
+        })?
     }
 
     #[test]
