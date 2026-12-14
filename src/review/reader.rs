@@ -235,6 +235,33 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub fn window(
+        archive: &Archive,
+        cam: &Camera,
+        event: Event,
+        at: f64,
+        backwards: bool,
+        advancing: bool,
+    ) -> Result<Self> {
+        let clips = archive.motion_window(cam, &event, at)?;
+        let (index, offset) = super::seek_target(
+            clips.iter().map(|clip| (clip.start, clip.end)),
+            at,
+            backwards,
+        )
+        .ok_or_else(|| anyhow::anyhow!("No clips left in the window"))?;
+        let clip = &clips[index];
+        anyhow::ensure!(!advancing || clip.end > at, "No later recording available");
+        let file = Some(archive.open_clip(clip)?);
+        Ok(Self {
+            event,
+            clips,
+            index,
+            offset,
+            file,
+        })
+    }
+
     pub fn read(
         archive: &Archive,
         cam: &Camera,
@@ -248,7 +275,11 @@ impl Selection {
             archive.group(cam, &event)
         } else if native {
             // Motion segments already include pre-roll and tail footage.
-            archive.event_tail(cam, &event, i64::MAX)
+            archive.motion_window(
+                cam,
+                &event,
+                matching_time.map_or(event.exact_start, |s| s as f64),
+            )
         } else {
             archive.clips(
                 cam,
@@ -317,6 +348,40 @@ mod tests {
         fs::write(root.join("first.mp4"), b"first")?;
         fs::write(root.join("next.mp4"), b"second")?;
         Ok(cfg)
+    }
+
+    #[test]
+    fn a_week_of_motion_opens_in_small_windows_without_changing_event_bounds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        cfg.store = cfg.recordings.clone();
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "DELETE FROM recordings;
+          WITH RECURSIVE segment(t) AS (VALUES(0) UNION ALL SELECT t+10 FROM segment WHERE t<604790)
+          INSERT INTO recordings SELECT 'gate','first.mp4',t,t+10 FROM segment;
+          CREATE TABLE motion_events(camera,start_time,end_time);
+          INSERT INTO motion_events VALUES('gate',0,604800);",
+        )?;
+        let archive = Archive::motion(&cfg)?;
+        let event = archive.events[0].clone();
+        let cam = &cfg.camera[0];
+        let first = Selection::read(&archive, cam, event.clone(), false, true, false, None)?;
+        assert_eq!(first.clips.len(), 60);
+        assert_eq!(first.event.exact_end, 604800.);
+        let next = Selection::window(&archive, cam, event.clone(), 600., false, true)?;
+        assert_eq!(next.clips[next.index].start, 600.);
+        let late = Selection::window(&archive, cam, event.clone(), 604799.25, false, false)?;
+        assert_eq!(late.clips.len(), 60);
+        assert_eq!(late.clips[late.index].start, 604790.);
+        assert_eq!(late.offset, 9.25);
+        assert!(Selection::window(&archive, cam, event.clone(), 604800., false, true).is_err());
+        db.execute_batch(
+            "WITH RECURSIVE extra(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM extra WHERE t<513)
+           INSERT INTO recordings SELECT 'gate','first.mp4',0,10 FROM extra;",
+        )?;
+        assert!(archive.motion_window(cam, &event, 0.).is_err());
+        Ok(())
     }
 
     #[test]

@@ -527,6 +527,7 @@ impl Review {
             self.frames
                 .restore(original.exact.then_some(original.offset), original.marker);
         }
+        self.event_bar.clear();
         self.timeline.pin(&original.clips, original.at);
         self.compare.show(original, None);
         self.refresh_comparison();
@@ -736,6 +737,7 @@ impl Review {
         }
         self.scale.set_sensitive(true);
         self.scale.set_value(elapsed);
+        self.event_bar.position(point.at);
         self.time.set_text(&format!(
             "{}  /  {}",
             stamp(elapsed),

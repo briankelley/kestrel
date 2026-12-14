@@ -122,6 +122,8 @@ Open **Events** or **Recordings** from a focused live camera to see that camera�
 
 Use **↑** and **↓** to move between results, including across pages. Use **Refresh** or **F5** to pick up new clips in a growing recording. The player keeps your position, zoom and pause state while that part of the recording remains available. Switching to Live and back remembers the selected result for this session.
 
+For motion events longer than ten minutes, **Full event** lets you jump anywhere in the event. The lower timeline shows the loaded clips around your position. Playback loads the next section automatically. Motion markers and **Save a copy** apply to the clips on the lower timeline. Check the times in the copy dialog before saving.
+
 An event spanning midnight or an hour boundary appears on both sides of it. When a filter lands partway through an event, the list shows the matching time in green. Hover over the time to check the original start. The timeline shows the local playback time. Hover to inspect any moment. The green marker shows the event start. Amber lines mark gaps with no recording. Playback skips gaps and avoids replaying sections where segments overlap.
 
 Use the speed menu next to Play to review at 0.25×, 0.5×, 1×, 2× or 4×. You can change speed while paused. Events and Recordings each keep their own speed until you close the viewer. Changing speed leaves the live wall, recording and saved copies alone.

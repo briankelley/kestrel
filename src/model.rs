@@ -1133,6 +1133,38 @@ impl Archive {
         };
         self.query_clips(cam, from, end, grouped, self.motion_listing)
     }
+    /// Keep the original motion event bounds available for navigation.
+    /// Only open files around the requested time. Bound file probes even
+    /// on an irregular journal full of overlapping or unreadable rows.
+    pub fn motion_window(&self, cam: &Camera, event: &Event, at: f64) -> Result<Vec<Clip>> {
+        ensure!(
+            self.identity.native && self.stream.is_none() && self.motion_listing,
+            "Desktop motion archive required"
+        );
+        let span = Self::WINDOW_SECONDS;
+        let (start, end) = (event.exact_start, event.exact_end);
+        ensure!(
+            at.is_finite() && start.is_finite() && end.is_finite() && start < end,
+            "Invalid event time"
+        );
+        let lo = (at - span / 2.).clamp(start, (end - span).max(start));
+        let hi = (lo + span).min(end);
+        let inspected = std::cell::Cell::new(0);
+        let active = || {
+            inspected.set(inspected.get() + 1);
+            inspected.get() <= 512 && !self.canceled.as_ref().is_some_and(|cancel| cancel())
+        };
+        let mut clips = Vec::new();
+        self.visit_clips(cam, lo..hi, lo == start, true, active, |clip| {
+            if clip.start >= start && clip.end <= end {
+                clips.push(clip);
+            }
+        })?;
+        Ok(clips)
+    }
+
+    pub const WINDOW_SECONDS: f64 = 600.;
+
     pub fn event_near(&self, cam: &Camera, event: &Event, at: Moment) -> Result<Vec<Clip>> {
         let mut clips = Vec::new();
         self.visit_event_clips(cam, event, Some(at), || true, |clip| clips.push(clip))?;

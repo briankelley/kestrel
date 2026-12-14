@@ -146,6 +146,111 @@ impl DragSeek {
     }
 }
 
+/// Long motion runs retain an event-wide navigator above the precise
+/// clip timeline. Its thumb never implies coverage in unloaded intervals.
+pub(super) struct EventBar {
+    pub widget: gtk::Box,
+    pub scale: Scale,
+    time: gtk::Label,
+    event: RefCell<Option<crate::model::Event>>,
+    pending: Cell<Option<glib::SourceId>>,
+}
+
+impl EventBar {
+    pub fn new() -> Self {
+        let widget = crate::widgets::row(8);
+        let scale = Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 1.);
+        scale.set_draw_value(false);
+        scale.set_tooltip_text(Some("Seek anywhere in this event. The timeline below shows the loaded clips for playback and saving."));
+        if let Some(label) = scale.accessible() {
+            label.set_name("Full motion event");
+        }
+        let time = crate::widgets::label("", "clock");
+        widget.add(&crate::widgets::label("Full event", "footstrong"));
+        widget.pack_start(&scale, true, true, 0);
+        widget.add(&time);
+        widget.show_all();
+        widget.hide();
+        widget.set_no_show_all(true);
+        Self {
+            widget,
+            scale,
+            time,
+            event: RefCell::default(),
+            pending: Cell::default(),
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Some(timer) = self.pending.take() {
+            timer.remove();
+        }
+        self.event.take();
+        self.widget.hide();
+    }
+
+    pub fn show(&self, event: &crate::model::Event, at: f64) {
+        self.clear();
+        self.scale.set_sensitive(true);
+        self.scale
+            .set_range(0., event.exact_end - event.exact_start);
+        self.event.replace(Some(event.clone()));
+        self.position(at);
+        self.widget.show();
+    }
+
+    pub fn current(&self) -> Option<crate::model::Event> {
+        self.event.borrow().clone()
+    }
+
+    pub fn position(&self, at: f64) {
+        if let Some(timer) = self.pending.take() {
+            self.pending.set(Some(timer));
+            return;
+        }
+        if let Some(event) = self.event.borrow().as_ref() {
+            self.scale.set_value(at - event.exact_start);
+            let text = format!(
+                "{}  /  {}",
+                super::stamp(self.scale.value()),
+                super::stamp(event.exact_end - event.exact_start)
+            );
+            if self.time.text() != text {
+                self.time.set_text(&text);
+            }
+        }
+    }
+
+    pub fn connect(&self, weak: std::rc::Weak<super::Review>) {
+        self.scale.connect_change_value(move |scale, _, value| {
+            let Some(review) = weak.upgrade() else {
+                return glib::Propagation::Stop;
+            };
+            let bar = &review.event_bar;
+            let Some(event) = bar.current() else {
+                return glib::Propagation::Stop;
+            };
+            if let Some(timer) = bar.pending.take() {
+                timer.remove();
+            }
+            let value = value.clamp(0., event.exact_end - event.exact_start);
+            let at = event.exact_start + value;
+            bar.position(at);
+            let weak = weak.clone();
+            bar.pending.set(Some(glib::timeout_add_local_once(
+                Duration::from_millis(120),
+                move || {
+                    let Some(review) = weak.upgrade() else { return };
+                    review.event_bar.pending.take();
+                    review.shift_window(event, at, false, false);
+                },
+            )));
+            scale.set_value(value);
+            glib::Propagation::Stop
+        });
+    }
+}
+
 pub(super) struct Timeline {
     pub widget: Overlay,
     pub motion: gtk::Button,
