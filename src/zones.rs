@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
         io::AsRawFd,
     },
     path::{Path, PathBuf},
@@ -260,13 +260,26 @@ fn directory(path: &Path, create: bool) -> Result<Option<File>> {
         other => other.context("Cannot open motion settings directory")?,
     };
     if create {
-        let info = dir.metadata()?;
-        ensure!(
-            info.uid() == Uid::effective().as_raw() && info.mode() & 0o022 == 0,
-            "Use a private motion settings directory"
-        );
+        private(&dir)?;
     }
     Ok(Some(dir))
+}
+
+fn private(dir: &File) -> Result<()> {
+    let info = dir.metadata()?;
+    ensure!(
+        info.uid() == Uid::effective().as_raw() && info.mode() & 0o022 == 0,
+        "Use a private motion settings directory"
+    );
+    Ok(())
+}
+
+fn active_directory(path: &Path, dir: &File) -> bool {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    same_file(parent, dir)
 }
 
 fn pinned(dir: &File, path: &Path) -> Result<PathBuf> {
@@ -279,8 +292,13 @@ fn pinned(dir: &File, path: &Path) -> Result<PathBuf> {
 }
 
 fn read(path: &Path) -> Result<Option<(Profile, File)>> {
+    read_with_links(path, 1)
+}
+
+fn read_with_links(path: &Path, links: u64) -> Result<Option<(Profile, File)>> {
     let result = File::options()
         .read(true)
+        .write(links == 2)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
         .open(path);
     let file = match result {
@@ -289,18 +307,29 @@ fn read(path: &Path) -> Result<Option<(Profile, File)>> {
     };
     let info = file.metadata()?;
     ensure!(
-        info.is_file() && info.nlink() == 1 && info.uid() == Uid::effective().as_raw(),
+        info.is_file() && info.nlink() == links && info.uid() == Uid::effective().as_raw(),
         "Use a regular motion settings file owned by this user"
     );
-    let mut text = String::new();
-    (&file).take(MAX_PAIR_BYTES + 1).read_to_string(&mut text)?;
+    Ok(Some((decode(&contents(&file)?)?, file)))
+}
+
+fn contents(file: &File) -> Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    ensure!(size <= MAX_PAIR_BYTES, "Motion settings file is too large");
+    let mut bytes = vec![0; size as usize];
+    file.read_exact_at(&mut bytes, 0)?;
     ensure!(
-        text.len() as u64 <= MAX_PAIR_BYTES,
-        "Motion settings file is too large"
+        size == file.metadata()?.len(),
+        "Motion settings file changed"
     );
+    Ok(bytes)
+}
+
+fn decode(bytes: &[u8]) -> Result<Profile> {
+    let text = std::str::from_utf8(bytes).context("Invalid motion settings file")?;
     // Never include an excerpt of unknown file contents in diagnostics.
     let doc: Document =
-        toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid motion settings file"))?;
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("Invalid motion settings file"))?;
     let profile = Profile {
         day: doc.settings,
         night: doc.night,
@@ -314,7 +343,16 @@ fn read(path: &Path) -> Result<Option<(Profile, File)>> {
         "Motion settings file is too large"
     );
     profile.validate()?;
-    Ok(Some((profile, file)))
+    Ok(profile)
+}
+
+/// An editor can retry a contended directory without treating a camera's
+/// own file as damaged. Other lock failures are not transient contention.
+pub fn busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<fs::TryLockError>(),
+        Some(fs::TryLockError::WouldBlock)
+    )
 }
 
 pub fn load_profile(path: &Path) -> Result<Profile> {
@@ -323,9 +361,40 @@ pub fn load_profile(path: &Path) -> Result<Profile> {
     };
     // A recorder reload keeps the last accepted mask on errors and retries.
     // Do not block its other cameras behind a potentially slow disk sync.
-    dir.try_lock_shared().context("Motion settings busy")?;
-    let _lock = DirectoryLock(&dir);
-    Ok(read(&pinned(&dir, path)?)?
+    dir.try_lock_shared()
+        .context("Motion settings are busy. Try again shortly.")?;
+    let mut _lock = DirectoryLock(&dir);
+    let target = pinned(&dir, path)?;
+    let guarded = || {
+        target
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.nlink() == 2)
+    };
+    if guarded() {
+        // Another loader can finish recovery while we change locks.
+        drop(_lock);
+        dir.try_lock()
+            .context("Motion settings are busy. Try again shortly.")?;
+        _lock = DirectoryLock(&dir);
+        if guarded() {
+            private(&dir)?;
+            recover(&dir, &target, || {
+                ensure!(
+                    active_directory(path, &dir),
+                    "Motion settings directory changed"
+                );
+                Ok(())
+            })?;
+        }
+        ensure!(
+            active_directory(path, &dir),
+            "Motion settings directory changed"
+        );
+        return read(&target)?
+            .map(|(settings, _)| settings)
+            .context("Motion settings changed during recovery");
+    }
+    Ok(read(&target)?
         .map(|(settings, _)| settings)
         .unwrap_or_default())
 }
@@ -333,6 +402,113 @@ pub fn load_profile(path: &Path) -> Result<Profile> {
 fn same_file(path: &Path, file: &File) -> bool {
     matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b))
         if a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+fn prefix(target: &Path) -> String {
+    let key = Sha256::digest(target.file_name().unwrap().as_encoded_bytes());
+    format!(".kestrel-{key:x}-")
+}
+
+fn stage(target: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(&prefix(target))
+        .suffix(".previous")
+        .tempfile_in(target.parent().unwrap())
+}
+
+// Persist the identity and contents of both sides in the guard's name
+// before the exchange. A pair of similarly named files is not proof that
+// the displaced settings are the ones accepted by the editor.
+fn guard_path(
+    previous: &Path,
+    original: &Profile,
+    checked: &File,
+    draft: &File,
+) -> Result<PathBuf> {
+    let accepted = contents(checked)?;
+    ensure!(
+        decode(&accepted)? == *original,
+        "Previous motion settings changed"
+    );
+    let proof = Sha256::new()
+        .chain_update(previous.file_name().unwrap().as_encoded_bytes())
+        .chain_update(checked.metadata()?.ino().to_be_bytes())
+        .chain_update(Sha256::digest(&accepted))
+        .chain_update(draft.metadata()?.ino().to_be_bytes())
+        .chain_update(contents(draft)?)
+        .finalize();
+    Ok(previous.with_extension(format!("{proof:x}.pending")))
+}
+
+fn recover(dir: &File, target: &Path, before_swap: impl FnOnce() -> Result<()>) -> Result<()> {
+    let (_, draft) = read_with_links(target, 2)?.context("Missing motion draft")?;
+    let prefix = prefix(target);
+    for entry in target.parent().unwrap().read_dir()? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with(&prefix) && s.ends_with(".pending"))
+        {
+            continue;
+        }
+        let pending = entry.path();
+        if !same_file(&pending, &draft) {
+            continue;
+        }
+        let previous = pending.with_extension("").with_extension("previous");
+        let (original, checked) = read(&previous)?.context("Missing previous motion settings")?;
+        let verified = || -> Result<bool> {
+            Ok(
+                guard_path(&previous, &original, &checked, &draft)? == pending
+                    && same_file(&pending, &draft)
+                    && checked.metadata()?.nlink() == 1
+                    && draft.metadata()?.nlink() == 2,
+            )
+        };
+        let mut first = Some(before_swap);
+        rollback(target, &previous, &draft, || {
+            if let Some(before_swap) = first.take() {
+                before_swap()?;
+                ensure!(
+                    verified()? && same_file(&previous, &checked) && same_file(target, &draft),
+                    "Cannot verify interrupted motion settings"
+                );
+            }
+            Ok(())
+        })?;
+        // An unlocked restore may have won during rollback. Leave all
+        // disputed files alone and read the winner under the same lock.
+        // Sync the recovery before dropping either link. Cleanup failure
+        // must not hide a successfully restored mask.
+        if dir.sync_all().is_ok()
+            && same_file(target, &checked)
+            && same_file(&previous, &draft)
+            && verified().unwrap_or(false)
+            && draft.set_len(0).is_ok()
+        {
+            for path in [&previous, &pending] {
+                if same_file(path, &draft) && fs::remove_file(path).is_err() {
+                    eprintln!("Could not remove a discarded motion draft");
+                }
+            }
+            if dir.sync_all().is_err() {
+                eprintln!("Could not sync motion draft cleanup");
+            }
+        }
+        return Ok(());
+    }
+    anyhow::bail!("Cannot verify interrupted motion settings")
+}
+
+fn swap(target: &Path, other: &Path) -> nix::Result<()> {
+    renameat2(
+        AT_FDCWD,
+        other,
+        AT_FDCWD,
+        target,
+        RenameFlags::RENAME_EXCHANGE,
+    )
 }
 
 // A restore outside Kestrel may ignore the directory lock. Exchange the
@@ -362,29 +538,20 @@ fn exchange_with_cleanup(
     checked: &File,
     cleanup: impl FnOnce(&Path) -> io::Result<()>,
     before_validation: impl FnOnce() -> io::Result<()>,
-    mut before_rollback: impl FnMut() -> io::Result<()>,
+    before_rollback: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
-    let swap = |other: &Path| {
-        renameat2(
-            AT_FDCWD,
-            other,
-            AT_FDCWD,
-            target,
-            RenameFlags::RENAME_EXCHANGE,
-        )
-    };
     // Even older readers that do not lock refuse files with multiple
     // links. Keep this second link until the displaced file is accepted.
     // An interrupted exchange leaves the .pending and .previous pair for
     // recovery, never an apparently valid but unconfirmed mask.
-    let pending = tmp.path().with_extension("pending");
+    let pending = guard_path(tmp.path(), original, checked, tmp.as_file())?;
     fs::hard_link(tmp.path(), &pending)?;
     // Persist the guard before the draft can occupy the configured path.
     if let Err(error) = File::open(target.parent().unwrap()).and_then(|dir| dir.sync_all()) {
         fs::remove_file(&pending)?;
         return Err(error.into());
     }
-    match swap(tmp.path()) {
+    match swap(target, tmp.path()) {
         Ok(()) => (),
         Err(e) => {
             fs::remove_file(&pending)?;
@@ -412,19 +579,31 @@ fn exchange_with_cleanup(
     // An old reader may already hold a descriptor to the rejected draft.
     // Invalidate it before dropping either of its links.
     tmp.as_file().set_len(0)?;
-    let mut installed = tmp.as_file().try_clone()?;
+    rollback(target, tmp.path(), tmp.as_file(), before_rollback)?;
+    for path in [tmp.path(), &pending] {
+        if same_file(path, tmp.as_file()) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(false)
+}
+
+fn rollback(
+    target: &Path,
+    previous: &Path,
+    draft: &File,
+    mut before_rollback: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut installed = draft.try_clone()?;
     while same_file(target, &installed) {
         // Pin even an unreadable file or symlink without following it.
         let restoring = File::options()
             .read(true)
             .custom_flags((OFlag::O_PATH | OFlag::O_NOFOLLOW).bits())
-            .open(tmp.path())?;
+            .open(previous)?;
         before_rollback()?;
-        swap(tmp.path())?;
-        if same_file(tmp.path(), &installed) {
-            if same_file(tmp.path(), tmp.as_file()) {
-                fs::remove_file(tmp.path())?;
-            }
+        swap(target, previous)?;
+        if same_file(previous, &installed) {
             break;
         }
         // An unlocked restore won the interval between check and exchange.
@@ -433,10 +612,7 @@ fn exchange_with_cleanup(
         // unlink a displaced restore, even if another one races this repair.
         installed = restoring;
     }
-    if same_file(&pending, tmp.as_file()) {
-        fs::remove_file(&pending)?;
-    }
-    Ok(false)
+    Ok(())
 }
 
 /// Single-rule clients must not mistake a schedule for an all-day rule.
@@ -507,30 +683,18 @@ fn save_with_sync(
     }
     let _lock = DirectoryLock(&dir);
     let target = pinned(&dir, path)?;
-    let key = Sha256::digest(target.file_name().unwrap().as_encoded_bytes());
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".kestrel-{key:x}-"))
-        .suffix(".previous")
-        .tempfile_in(target.parent().unwrap())?;
+    let mut tmp = stage(&target)?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
     // Replace only a recognized Kestrel sidecar. Refuse any other file, including
     // unknown versions, symlinks and hard links. Publish new files without clobbering.
-    let identity = dir.metadata()?;
-    let still_active = || {
-        directory(path, false)
-            .ok()
-            .flatten()
-            .and_then(|dir| dir.metadata().ok())
-            .is_some_and(|m| (m.dev(), m.ino()) == (identity.dev(), identity.ino()))
-    };
     let current = read(&target)?;
     if current
         .as_ref()
         .map(|(s, _)| s)
         .unwrap_or(&Profile::default())
         != original
-        || !still_active()
+        || !active_directory(path, &dir)
     {
         return Ok(SaveOutcome::Conflict);
     }
@@ -563,9 +727,11 @@ fn save_with_sync(
     let synced = sync_directory(&dir)
         .and_then(|()| File::open(format!("/proc/self/fd/{}/..", dir.as_raw_fd())))
         .and_then(|parent| sync_directory(&parent));
-    // A restore can move the pinned directory without touching its lock.
-    // Do not claim that a publication in the old directory is visible.
-    if !still_active() || !same_file(&target, &published) || published.metadata()?.nlink() != 1 {
+    // An unlocked restore may rewrite the very same inode during sync.
+    // Recheck the submitted settings as well as both pinned identities.
+    let confirmed = matches!(read(&target), Ok(Some((s, file)))
+        if s == *settings && same_file(&target, &file) && same_file(&target, &published));
+    if !confirmed || !active_directory(path, &dir) || published.metadata()?.nlink() != 1 {
         return Ok(SaveOutcome::Conflict);
     }
     Ok(if synced.is_ok() {
@@ -962,46 +1128,157 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn an_interrupted_exchange_leaves_the_previous_mask_recoverable() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("gate.toml");
-        let original = Settings {
-            sensitivity: 81,
+    fn interrupt(path: &Path) -> Result<(Profile, File, PathBuf, PathBuf)> {
+        let mut original = pair();
+        original.day = Settings {
+            zones: vec![Zone {
+                x: 0.,
+                y: 0.,
+                w: 1. / WIDTH as f64,
+                h: 1. / HEIGHT as f64,
+                exclude: false,
+            }],
             ..Settings::default()
         };
-        save(&path, &original)?;
-        let (_, checked) = read(&path)?.unwrap();
-        let replacement = dir.path().join("replacement.toml");
+        assert_eq!(
+            save_profile_checked(path, &Profile::default(), &original)?,
+            SaveOutcome::Saved
+        );
+        let (_, checked) = read(path)?.unwrap();
+        let replacement = path.with_extension("replacement");
         save(&replacement, &Settings::default())?;
-        let tmp = tempfile::Builder::new()
-            .suffix(".previous")
-            .tempfile_in(dir.path())?;
+        let tmp = stage(path)?;
         fs::copy(&replacement, tmp.path())?;
         let previous = tmp.path().to_owned();
-        let pending = previous.with_extension("pending");
-        let lock = File::open(dir.path())?;
+        let pending = guard_path(&previous, &original, &checked, tmp.as_file())?;
+        let lock = File::open(path.parent().unwrap())?;
         lock.lock()?;
         let result = exchange_with_cleanup(
             tmp,
-            &path,
-            &original.clone().into(),
+            path,
+            &original,
             &checked,
             |path| fs::remove_file(path),
             || {
                 assert_eq!(path.metadata()?.nlink(), 2);
-                assert!(read(&path).is_err());
+                assert!(read(path).is_err());
                 Err(io::Error::other("interruption before validation"))
             },
             || Ok(()),
         );
         assert!(result.is_err());
+        assert!(busy(&load(path).unwrap_err()));
         drop(lock);
+        assert!(same_file(&pending, &File::open(path)?));
+        Ok((original, checked, previous, pending))
+    }
+
+    #[test]
+    fn an_interrupted_exchange_restores_the_previous_mask_on_load() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let (original, checked, previous, pending) = interrupt(&path)?;
+        let reader = File::open(dir.path())?;
+        reader.lock_shared()?;
+        assert!(busy(&load(&path).unwrap_err()));
+        assert!(same_file(&previous, &checked));
+        drop(reader);
+        assert_eq!(load_profile(&path)?, original);
         assert!(load(&path).is_err());
-        assert_eq!(load(&previous)?, original);
-        assert!(same_file(&pending, &File::open(&path)?));
-        fs::rename(&previous, &path)?;
-        assert_eq!(load(&path)?, original);
+        let mut sample = crate::changes::Sample::default();
+        sample.current[0] = 1;
+        sample.previous[0] = 1;
+        assert!(sample.score(load_profile(&path)?.at(720)).triggered);
+        assert!(!sample.score(load_profile(&path)?.at(0)).triggered);
+        assert!(!sample.score(&Settings::default()).triggered);
+        assert!(same_file(&path, &checked));
+        assert!(!pending.exists() && !previous.exists());
+        assert_eq!(
+            save_profile_checked(&path, &original, &Profile::default())?,
+            SaveOutcome::Saved
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_during_recovery_survives_untouched() -> Result<()> {
+        for replace_old in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("gate.toml");
+            let (_, checked, previous, pending) = interrupt(&path)?;
+            let other = dir.path().join("other.toml");
+            let replacement = Settings {
+                sensitivity: 23,
+                ..Settings::default()
+            };
+            save(&other, &replacement)?;
+            let lock = File::open(dir.path())?;
+            lock.lock()?;
+            let replaced = if replace_old { &previous } else { &path };
+            let draft = File::open(&pending)?;
+            assert!(recover(&lock, &path, || Ok(fs::rename(&other, replaced)?)).is_err());
+            assert_eq!(read(replaced)?.unwrap().0, replacement.into());
+            assert!(same_file(&pending, &draft));
+            if replace_old {
+                assert!(same_file(&path, &draft));
+            } else {
+                assert!(same_file(&previous, &checked));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_save_never_promotes_a_replaced_or_modified_pair() -> Result<()> {
+        for case in [
+            "same bytes",
+            "old contents",
+            "draft contents",
+            "symlink",
+            "unknown guard",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("gate.toml");
+            let (_, _checked, previous, mut pending) = interrupt(&path)?;
+            let other = dir.path().join("other.toml");
+            save(
+                &other,
+                &Settings {
+                    sensitivity: 45,
+                    ..Settings::default()
+                },
+            )?;
+            match case {
+                "same bytes" => {
+                    fs::copy(&previous, &other)?;
+                    fs::rename(&other, &previous)?;
+                }
+                "old contents" => {
+                    fs::copy(&other, &previous)?;
+                }
+                "draft contents" => {
+                    fs::copy(&other, &pending)?;
+                }
+                "symlink" => {
+                    fs::remove_file(&previous)?;
+                    symlink(&other, &previous)?;
+                }
+                _ => {
+                    let legacy = previous.with_extension("pending");
+                    fs::rename(&pending, &legacy)?;
+                    pending = legacy;
+                }
+            }
+            let before = || -> Result<_> {
+                Ok([path.as_path(), &previous, &pending]
+                    .into_iter()
+                    .map(|p| Ok((p.symlink_metadata()?.ino(), fs::read(p)?)))
+                    .collect::<io::Result<Vec<_>>>()?)
+            };
+            let files = before()?;
+            assert!(load_profile(&path).is_err(), "{case}");
+            assert_eq!(before()?, files);
+        }
         Ok(())
     }
 
@@ -1116,6 +1393,42 @@ mod tests {
         assert!(load(&path).is_err());
         drop(lock);
         assert_eq!(load(&path)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_restore_during_sync_conflicts_with_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let backup = dir.path().join("restored.toml");
+        let original = Settings::default();
+        let submitted = Settings {
+            sensitivity: 77,
+            ..original.clone()
+        };
+        let restored = Settings {
+            sensitivity: 72,
+            ..original.clone()
+        };
+        save(&backup, &restored)?;
+        for existing in [false, true] {
+            if existing {
+                save(&path, &original)?;
+            }
+            let outcome = save_with_sync(
+                &path,
+                &original.clone().into(),
+                &submitted.clone().into(),
+                |_| {
+                    let file = File::open(&path)?;
+                    fs::copy(&backup, &path)?;
+                    assert!(same_file(&path, &file));
+                    Ok(())
+                },
+            )?;
+            assert_eq!(outcome, SaveOutcome::Conflict);
+            assert_eq!(load(&path)?, restored);
+        }
         Ok(())
     }
 
