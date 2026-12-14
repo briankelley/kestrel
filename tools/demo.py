@@ -103,6 +103,55 @@ def zone_fixture(cfg, enable=False):
     return False
 
 
+def schedule_fixture(cfg, minute, switched=False):
+    directory = cfg.with_name(cfg.name + ".motion-zones")
+    directory.mkdir(mode=0o700, exist_ok=True)
+
+    def clock(offset):
+        hour, mins = divmod((minute + offset) % 1440, 60)
+        return f"{hour:02d}:{mins:02d}"
+
+    def rule(section, watch_left):
+        # Only the left half moves. Leave a margin around the video seam.
+        x, width = ("0.0", "0.625") if watch_left else ("0.625", "0.375")
+        return (f"[{section}]\nsensitivity = 50\n[[{section}.zones]]\n"
+                f"x = {x}\ny = 0.0\nw = {width}\nh = 1.0\nexclude = false\n")
+
+    for i, camera in enumerate(tomllib.loads(cfg.read_text())["camera"]):
+        key = hashlib.sha256(camera["url"].encode()).hexdigest()[:32]
+        path = directory / f"sim{i}-{key}.toml"
+        # Adjacent H.264/H.265 pairs start in opposite phases. Shift only
+        # the schedule, keeping the real clock hours from either boundary.
+        night = (i % 4 >= 2) != switched
+        center = 0 if night else 720
+        day_left = i >= 4
+        text = ('format = "kestrel-motion-zones-v2"\n'
+                + rule("settings", day_left)
+                + f'[night]\nstart = "{clock(center - 180)}"\nend = "{clock(center + 180)}"\n'
+                + rule("night.settings", not day_left))
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.replace(path)
+
+
+def verify_schedule(store, switched_at):
+    # Buffered clips can straddle the switch by design. Use the recorder's
+    # trigger offsets, allowing for decode latency and the 3 s reload poll.
+    marks = {f"sim{i}": [] for i in range(COUNT - 2)}
+    for row in published(store, final=True):
+        _, camera, start, *_, packed = row
+        marks[camera].extend(start + ms / 1000 - switched_at
+                             for (ms,) in struct.iter_unpack("<I", packed))
+    for camera, times in marks.items():
+        assert times, f"No trigger offsets for {camera}"
+        first, last = min(times), max(times)
+        if camera in {"sim2", "sim3", "sim4", "sim5"}:
+            assert first < -8 and last < 6, ("Expected early motion only", camera, first, last)
+        else:
+            assert first > -6 and last > 8, ("Expected late motion only", camera, first, last)
+    print("Verified opposite day/night masks and live schedule changes on H.264 and H.265.")
+
+
 def partial_fingerprints(paths):
     result = {}
     for path in paths:
@@ -256,16 +305,28 @@ def restart(binary, cfg):
 
 
 def run(args, root, recorder_env=None):
-    server = serve(args.test_motion, args.test_zones)
-    cfg = write_config(root, server.get_bound_port(), args.test_motion, args.test_zones)
+    unique_routes = args.test_zones or args.test_schedule
+    server = serve(args.test_motion, unique_routes)
+    cfg = write_config(root, server.get_bound_port(), args.test_motion, unique_routes)
     clients = []
     played = []
-    if args.test_zones:
+    if unique_routes:
         def connected(_, client):
             clients.append(True)
             client.connect("play-request", lambda _, ctx: played.append(ctx.uri.abspath))
         server.connect("client-connected", connected)
+    if args.test_zones:
         zone_fixture(cfg)
+    if args.test_schedule:
+        now = time.localtime()
+        minute = now.tm_hour * 60 + now.tm_min
+        schedule_fixture(cfg, minute)
+        changes = []
+
+        def switch_schedule():
+            schedule_fixture(cfg, minute, switched=True)
+            changes.append(time.time())
+            return False
     target = Path("target/release" if args.release else "target/debug")
     if args.test_restart:
         return restart(target / "kestrel-record", cfg)
@@ -303,9 +364,14 @@ def run(args, root, recorder_env=None):
 
     try:
         if args.test_recorder:
+            duration = 17
             if args.test_zones:
                 GLib.timeout_add_seconds(18, zone_fixture, cfg, True)
-            GLib.timeout_add_seconds(36 if args.test_zones else 17, stop)
+                duration = 36
+            if args.test_schedule:
+                GLib.timeout_add_seconds(20, switch_schedule)
+                duration = 44
+            GLib.timeout_add_seconds(duration, stop)
             if args.with_viewer:
                 viewer = subprocess.Popen([target / "kestrel", cfg])
         GLib.timeout_add(200, watch)
@@ -319,7 +385,10 @@ def run(args, root, recorder_env=None):
                 process.wait(timeout=15)
     if args.test_recorder and app.returncode == 0:
         verify(root / "store", args.test_motion, args.test_zones)
-        if args.test_zones and not args.with_viewer:
+        if args.test_schedule:
+            [switched_at] = changes
+            verify_schedule(root / "store", switched_at)
+        if unique_routes and not args.with_viewer:
             assert len(clients) == COUNT, "Unexpected reconnect or extra RTSP session"
             assert sorted(played) == sorted(route_for(i, True) for i in range(COUNT)), played
     return app.returncode
@@ -329,6 +398,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test-motion", action="store_true", help="Record moving sources and exclude still ones")
     parser.add_argument("--test-zones", action="store_true", help="Verify inclusion, exclusion and live reload")
+    parser.add_argument("--test-schedule", action="store_true", help="Verify day/night masks and schedule reload without changing the clock")
     parser.add_argument("--test-recorder", action="store_true", help="Check saved segments and exit")
     parser.add_argument("--test-restart", action="store_true", help="Check motion clips across a forced recorder exit and restart")
     parser.add_argument("--with-viewer", action="store_true", help="Display the wall during recording")
@@ -336,7 +406,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.test_restart and (args.test_zones or args.with_viewer):
         parser.error("--test-restart runs headless with its own motion fixture")
-    if args.test_zones or args.test_restart:
+    if args.test_schedule and (args.test_zones or args.test_restart or args.with_viewer):
+        parser.error("--test-schedule runs headless with its own motion fixture")
+    if args.test_zones or args.test_restart or args.test_schedule:
         args.test_motion = True
     if args.test_motion:
         args.test_recorder = True
