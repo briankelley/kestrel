@@ -197,13 +197,13 @@ impl Claim {
         &self,
         db: &Connection,
         store: &Store,
-        repairing: bool,
+        phase: Phase,
         stopped: impl Fn() -> bool,
     ) -> Result<Option<bool>> {
         let result = self.finish_with(
             db,
             store,
-            repairing,
+            phase,
             &stopped,
             |p| std::fs::symlink_metadata(p),
             |path, info, stamp| seal::verify_while(path, info, stamp, || !stopped()),
@@ -218,7 +218,7 @@ impl Claim {
         &self,
         db: &Connection,
         store: &Store,
-        repairing: bool,
+        phase: Phase,
         stopped: impl Fn() -> bool,
         metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
         checksum: impl Fn(&Path, &std::fs::Metadata, &str) -> Result<bool>,
@@ -238,14 +238,18 @@ impl Claim {
         if !self.matches(&tx, 2)? || !self.eligible(store)? {
             return Ok(false);
         }
-        if repairing && !events::unheld(&tx, &self.path)? {
+        if phase == Phase::Reclaim && !events::unheld(&tx, &self.path)? {
             return Ok(false);
         }
         let protected = events::protected(&tx, &self.path)?;
         let inspect = |p: &Path| events::clip_info(metadata(p), store, &tx);
+        // A crash after restoring the public name may have interrupted
+        // either directory sync. Recheck it at startup, not on every
+        // periodic retry while the recording remains protected.
         if protected
             && (!events::active_hold(&tx, &self.path)?
-                || !matches!(inspect(&file)?, events::ClipInfo::Missing))
+                || (phase != Phase::Startup
+                    && !matches!(inspect(&file)?, events::ClipInfo::Missing)))
         {
             return Ok(false);
         }
@@ -280,7 +284,7 @@ impl Claim {
         if protected {
             // Continuous playback uses the existing recording row. Keep
             // the interrupted claim available for retry after release.
-            events::restore_held(&file, identify, verify)?;
+            events::restore_held(&file, identify, verify, std::fs::File::sync_all)?;
             return Ok(false);
         }
         if !events::retire(&file, identify(&file)?, true, identify, verify)? {
@@ -328,13 +332,21 @@ const COLUMNS: &str =
 
 const PAGE: usize = 32;
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Runtime,
+    Startup,
+    Reclaim,
+}
+
 // Interrupted operations have already passed their own policy check. Retry
 // them independently of later camera deletions or policy changes. The partial
 // index seeks only claims, including when the file has already been moved.
 #[derive(Default)]
 pub(crate) struct Sweep {
     pending: Option<i64>,
-    repairing: bool,
+    phase: Phase,
     cameras: std::collections::HashMap<String, (f64, i64)>,
 }
 
@@ -353,7 +365,7 @@ impl Sweep {
             return Ok(());
         }
         let mut sweep = Self {
-            repairing: true,
+            phase: Phase::Reclaim,
             ..Self::default()
         };
         loop {
@@ -423,7 +435,7 @@ impl Sweep {
             if let Some(claim) = claim {
                 // Pass zero inside a claim. Queue pressure yields between
                 // clips, while shutdown can interrupt a checksum block.
-                let Some(removed) = claim.finish(db, store, self.repairing, || stopped(0))? else {
+                let Some(removed) = claim.finish(db, store, self.phase, || stopped(0))? else {
                     self.pending = Some(rowid);
                     break;
                 };
@@ -493,7 +505,7 @@ impl Sweep {
             }
             cursor = (claim.end, rowid);
             if claim.claim(db, store)? {
-                let Some(removed) = claim.finish(db, store, false, || stopped(0))? else {
+                let Some(removed) = claim.finish(db, store, Phase::Runtime, || stopped(0))? else {
                     self.cameras.insert(camera.to_owned(), cursor);
                     break;
                 };
@@ -517,7 +529,10 @@ pub(crate) fn recover_expiry(
     mut service: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     init(db)?;
-    let mut sweep = Sweep::default();
+    let mut sweep = Sweep {
+        phase: Phase::Startup,
+        ..Sweep::default()
+    };
     loop {
         if stopped() {
             return Ok(());
@@ -548,6 +563,91 @@ pub(crate) fn expire(
 mod tests {
     use super::*;
     use std::{fs, io};
+
+    #[test]
+    fn startup_retries_interrupted_sync_of_public_protected_continuous_clip() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let (_temp, cfg, store, db) = super::super::tests::setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let stage = store.media.join("continuous-gate-1-00000000.part");
+        fs::write(&stage, b"video")?;
+        super::super::Stage::open(&store, "gate", &stage)?.publish(&db, &store, 1., 2.)?;
+        let file = stage.with_extension("mp4");
+        let private = store.media.join(".kestrel-expiring");
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let held = private.join(file.file_name().unwrap());
+        let claim = db.query_one(
+            &format!("SELECT {COLUMNS} FROM kestrel_continuous_clips c"),
+            [],
+            Claim::decode,
+        )?;
+        assert!(claim.claim(&db, &store)?);
+        db.execute_batch(
+            "INSERT INTO kestrel_bookmarks VALUES(1,'gate','Hold',1,2,1);
+            INSERT INTO kestrel_protected SELECT path,1 FROM kestrel_continuous_clips;",
+        )?;
+
+        for fail_at in [0, 1] {
+            fs::rename(&file, &held)?;
+            let mut syncs = 0;
+            let failed = events::restore_held(
+                &file,
+                |p| {
+                    Ok(if p.exists() {
+                        events::Identity::Owned
+                    } else {
+                        events::Identity::Missing
+                    })
+                },
+                || Ok(()),
+                |dir| {
+                    syncs += 1;
+                    if syncs == fail_at + 1 {
+                        Err(io::Error::other("interrupted directory sync"))
+                    } else {
+                        dir.sync_all()
+                    }
+                },
+            );
+            assert!(failed.is_err());
+            assert_eq!(syncs, fail_at + 1);
+            assert!(file.exists() && !held.exists());
+
+            // A second public identity check happens only after both syncs.
+            let checks = Cell::new(0);
+            assert!(!claim.finish_with(
+                &db,
+                &store,
+                Phase::Startup,
+                || false,
+                |p| fs::symlink_metadata(p),
+                |p, info, stamp| {
+                    checks.set(checks.get() + 1);
+                    seal::verify(p, info, stamp)
+                },
+            )?);
+            assert_eq!(checks.get(), 2);
+            assert!(!claim.finish_with(
+                &db,
+                &store,
+                Phase::Runtime,
+                || false,
+                |p| fs::symlink_metadata(p),
+                |_, _, _| panic!("periodic retry rehashed a restored clip"),
+            )?);
+            assert_eq!(fs::read(&file)?, b"video");
+            let tx = db.unchecked_transaction()?;
+            assert!(claim.matches(&tx, 2)?);
+            assert!(events::active_hold(&tx, &claim.path)?);
+        }
+        fs::rename(&file, &held)?;
+        fs::write(&file, b"replacement")?;
+        recover_expiry(&db, &store, || false, || Ok(()))?;
+        assert_eq!(fs::read(&file)?, b"replacement");
+        assert_eq!(fs::read(&held)?, b"video");
+        Ok(())
+    }
 
     #[test]
     fn stopping_inside_a_continuous_hash_preserves_the_claim_for_retry() -> Result<()> {
@@ -638,7 +738,7 @@ mod tests {
             let removed = claim.finish_with(
                 &db,
                 &store,
-                false,
+                Phase::Runtime,
                 || false,
                 |p| fs::symlink_metadata(p),
                 |path, info, stamp| {
@@ -663,7 +763,7 @@ mod tests {
             assert!(!claim.finish_with(
                 &db,
                 &store,
-                false,
+                Phase::Runtime,
                 || false,
                 |path| {
                     if calls.replace(calls.get() + 1) == fail_at {
@@ -691,7 +791,7 @@ mod tests {
             .finish_with(
                 &db,
                 &store,
-                false,
+                Phase::Runtime,
                 || false,
                 |p| fs::symlink_metadata(p),
                 |_, _, _| {
@@ -702,7 +802,10 @@ mod tests {
             .is_err());
         assert_eq!(fs::read(original)?, b"video");
         fs::rename(temp.path().join("previous"), &store.root)?;
-        assert_eq!(claim.finish(&db, &store, false, || false)?, Some(true));
+        assert_eq!(
+            claim.finish(&db, &store, Phase::Runtime, || false)?,
+            Some(true)
+        );
         Ok(())
     }
 }

@@ -528,6 +528,7 @@ pub(super) fn restore_held(
     path: &Path,
     identify: impl Fn(&Path) -> Result<Identity>,
     verify: impl Fn() -> Result<()>,
+    mut sync: impl FnMut(&fs::File) -> io::Result<()>,
 ) -> Result<bool> {
     let parent = path.parent().context("Missing recording directory")?;
     let public = identify(path)?;
@@ -548,8 +549,8 @@ pub(super) fn restore_held(
         (Identity::Owned, Identity::Missing) => (),
         _ => return Ok(false),
     }
-    dir.sync_all()?;
-    fs::File::open(parent)?.sync_all()?;
+    sync(&dir)?;
+    sync(&fs::File::open(parent)?)?;
     verify()?;
     Ok(identify(path)? == Identity::Owned)
 }
@@ -1089,7 +1090,7 @@ fn finish_with_metadata(
         }
     };
     if restoring {
-        if !restore_held(&target, identify, verify)? {
+        if !restore_held(&target, identify, verify, fs::File::sync_all)? {
             return Ok(Outcome::Held);
         }
         // Motion playback requires state 1. Cancel only this exact, still
