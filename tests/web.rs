@@ -1559,6 +1559,46 @@ fn consecutive_empty_turns_keep_the_playing_pages_refresh_and_reverse_keys() -> 
 }
 
 #[test]
+fn duplicated_tabs_keep_independent_bounded_paging_history() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<101)
+         INSERT INTO event SELECT 'a','motion',printf('%03d',i),101,106 FROM n;",
+    )?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let request = |tab: &str, data: Option<&Value>| {
+        let method = if data.is_some() { "POST" } else { "GET" };
+        server.request(
+            &format!("{method} /api/cameras/a/events"),
+            &session,
+            data,
+            &[("X-Kestrel-Tab", tab)],
+        )
+    };
+    let tab = &"a".repeat(32);
+    let other = &"b".repeat(32);
+    let first = request(tab, None)?.json()?;
+    let turn = json!({"older":first["older"]});
+    for _ in 0..3 {
+        assert_eq!(request(other, None)?.json()?["events"], first["events"]);
+    }
+    let second = request(tab, Some(&turn))?.json()?;
+    assert_eq!(second["events"].as_array().unwrap().len(), 50);
+    request(other, Some(&turn))?.expect(410);
+    request("malformed", None)?.expect(422);
+    for n in 0..8 {
+        request(&format!("{n:032x}"), None)?.expect(200);
+    }
+    request(tab, Some(&turn))?.expect(410);
+    Ok(())
+}
+
+#[test]
 fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session() -> Result<()> {
     let f = Fixture::new()?;
     let db = Connection::open(f.store.join("index.db"))?;

@@ -30,6 +30,7 @@ pub(super) use quota::{Lease, Quota};
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
+const MAX_TABS: usize = 8;
 pub(super) const INLINE_ID: usize = 4096;
 const SEARCH_EVENTS: usize = 1024;
 // More than enough for every possible burst in a 30-second recording.
@@ -66,6 +67,12 @@ struct Handles {
     // A successful page response can still fail the browser's grant
     // recheck. Keep a bounded set of originals through that handoff.
     originals: VecDeque<(String, Handle)>,
+    tabs: Vec<History>,
+}
+
+#[derive(Default)]
+struct History {
+    tab: u128,
     // Current and previous displayed pages. An empty turn only advances
     // one edge, leaving both the displayed page and the other edge live.
     cursors: [Vec<Arc<SavedKey>>; 2],
@@ -611,15 +618,25 @@ impl Catalog {
         Ok(self.salt.get_or_init(|| salt))
     }
 
-    pub(super) fn cursor(&self, camera: usize, token: &str) -> Result<Arc<SavedKey>, StatusCode> {
+    pub(super) fn cursor(
+        &self,
+        tab: u128,
+        camera: usize,
+        token: &str,
+    ) -> Result<Arc<SavedKey>, StatusCode> {
         let handles = self
             .handles
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        handles
+        let history = handles
+            .tabs
+            .iter()
+            .find(|history| history.tab == tab)
+            .ok_or(StatusCode::GONE)?;
+        history
             .cursors
             .iter()
-            .chain(&handles.empty_turns)
+            .chain(&history.empty_turns)
             .flatten()
             .find(|key| key.camera == camera && key.token == token)
             .cloned()
@@ -641,7 +658,7 @@ impl Catalog {
             .ok_or(StatusCode::CONFLICT)
     }
 
-    fn publish(&self, page: Page, target: Option<Follow>) -> Result<Value, StatusCode> {
+    fn publish(&self, tab: u128, page: Page, target: Option<Follow>) -> Result<Value, StatusCode> {
         let salt = self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut index = HashMap::new();
         let mut events = Vec::with_capacity(page.events.len());
@@ -679,16 +696,29 @@ impl Catalog {
             handles.originals.push_front((id, original));
             handles.originals.truncate(QUOTA_SIZE);
         }
+        // Rotate only the requesting document's cursors. Evict the least
+        // recently used history when a new tab exceeds the session limit.
+        let mut history = handles
+            .tabs
+            .iter()
+            .position(|entry| entry.tab == tab)
+            .map(|i| handles.tabs.remove(i))
+            .unwrap_or_else(|| History {
+                tab,
+                ..Default::default()
+            });
         if let Some(turn) = page.turn.filter(|_| events.is_empty()) {
             // Keep at most the last response and its query per direction.
             // This is bounded even across arbitrarily many missing pages.
-            handles.empty_turns[turn as usize] = page.cursors;
+            history.empty_turns[turn as usize] = page.cursors;
         } else {
             handles.publish(index);
-            handles.cursors.rotate_right(1);
-            handles.cursors[0] = page.cursors;
-            handles.empty_turns = Default::default();
+            history.cursors.rotate_right(1);
+            history.cursors[0] = page.cursors;
+            history.empty_turns = Default::default();
         }
+        handles.tabs.insert(0, history);
+        handles.tabs.truncate(MAX_TABS);
         drop(handles);
         let mut body = json!({"older":page.older,"newer":page.newer});
         body["events"] = Value::Array(events);
@@ -713,12 +743,13 @@ impl Catalog {
 
     pub(super) async fn list_before(
         &self,
+        tab: u128,
         deadline: Instant,
         build: impl FnOnce(&dyn Fn() -> bool) -> Result<Page> + Send + 'static,
         target: Option<Follow>,
     ) -> Result<Value, StatusCode> {
         let page = Self::read_before(deadline, build).await?;
-        self.publish(page, target)
+        self.publish(tab, page, target)
     }
 
     pub(super) async fn comparison(
@@ -780,7 +811,7 @@ impl Catalog {
     #[cfg(test)]
     fn list(&self, cfg: &Config, camera: usize, sample: bool, at: Option<Moment>) -> Result<Value> {
         let page = at.map_or(EventPage::Latest, EventPage::Near);
-        self.publish(Page::build(cfg, camera, sample, &page, &|| true)?, None)
+        self.publish(0, Page::build(cfg, camera, sample, &page, &|| true)?, None)
             .map_err(|_| anyhow::anyhow!("Archive unavailable"))
     }
 
@@ -975,6 +1006,7 @@ mod tests {
         let job = tokio::spawn(async move {
             Catalog::default()
                 .list_before(
+                    0,
                     Instant::now() + Duration::from_secs(5),
                     move |_| {
                         let _permit = permit;
@@ -1523,7 +1555,7 @@ mod tests {
         assert_eq!(first["events"].as_array().unwrap().len(), 1);
         let key = |cursor: &Value| {
             catalog
-                .cursor(0, cursor["cursor"].as_str().unwrap())
+                .cursor(0, 0, cursor["cursor"].as_str().unwrap())
                 .unwrap()
                 .read()
         };
@@ -1535,7 +1567,7 @@ mod tests {
             &|| true,
         )?;
         assert_eq!(other.events.len(), 1);
-        let other = catalog.publish(other, None).unwrap();
+        let other = catalog.publish(0, other, None).unwrap();
         assert_ne!(first["events"][0]["id"], other["events"][0]["id"]);
         let back = Page::build(
             &cfg,
@@ -1545,7 +1577,7 @@ mod tests {
             &|| true,
         )?;
         assert_eq!(
-            catalog.publish(back, None).unwrap()["events"],
+            catalog.publish(0, back, None).unwrap()["events"],
             first["events"]
         );
         db.execute(
@@ -1599,10 +1631,10 @@ mod tests {
         assert_eq!(page.events.len(), 2);
         let mut reached = false;
         let catalog = Catalog::default();
-        let page = catalog.publish(page, None).unwrap();
+        let page = catalog.publish(0, page, None).unwrap();
         let key = |direction: &str| {
             catalog
-                .cursor(0, page[direction]["cursor"].as_str().unwrap())
+                .cursor(0, 0, page[direction]["cursor"].as_str().unwrap())
                 .unwrap()
                 .read()
         };
@@ -1807,19 +1839,25 @@ mod tests {
         // Retention removed the target after the original was nominated.
         let mut gone = page()?;
         gone.events.clear();
-        assert_eq!(catalog.publish(gone, follow()), Err(StatusCode::CONFLICT));
+        assert_eq!(
+            catalog.publish(0, gone, follow()),
+            Err(StatusCode::CONFLICT)
+        );
         assert!(catalog.file(&cfg, 0, true, "0").is_ok());
         let unknown = Some(Follow {
             id: id.into(),
             at: 2.,
             keep: Some("absent".into()),
         });
-        assert_eq!(catalog.publish(page()?, unknown), Err(StatusCode::CONFLICT));
+        assert_eq!(
+            catalog.publish(0, page()?, unknown),
+            Err(StatusCode::CONFLICT)
+        );
         assert_eq!(
             catalog.handles.lock().unwrap().originals.back().unwrap().0,
             (QUOTA_SIZE - 1).to_string()
         );
-        catalog.publish(page()?, follow()).unwrap();
+        catalog.publish(0, page()?, follow()).unwrap();
         {
             let mut index = catalog.handles.lock().unwrap();
             assert_eq!(index.originals.front().unwrap().0, id);
@@ -1946,7 +1984,7 @@ mod tests {
         let before = catalog.list(&cfg, 0, true, Moment::new(2))?;
         assert!(!before.to_string().contains("private label"));
         let boundary = catalog
-            .cursor(0, before["newer"]["cursor"].as_str().unwrap())
+            .cursor(0, 0, before["newer"]["cursor"].as_str().unwrap())
             .unwrap();
         db.execute_batch(
             "INSERT INTO event VALUES('same','gate','test',1,1.5),('same','gate','early',1,3);",
@@ -2122,6 +2160,7 @@ mod tests {
         let initial = cfg.clone();
         let page = catalog
             .list_before(
+                0,
                 Instant::now() + Duration::from_secs(3),
                 move |active| Page::build(&initial, 0, true, &EventPage::Latest, active),
                 None,
@@ -2140,6 +2179,7 @@ mod tests {
         };
         assert_eq!(
             catalog.publish(
+                0,
                 empty,
                 Some(Follow {
                     id: id.to_owned(),
@@ -2164,6 +2204,7 @@ mod tests {
             let task = tokio::spawn(async move {
                 worker
                     .list_before(
+                        0,
                         Instant::now() + wait,
                         move |active| {
                             let _ = entered.send(());

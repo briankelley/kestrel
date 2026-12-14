@@ -533,13 +533,25 @@ async fn set_zones(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
+fn archive_tab(headers: &HeaderMap) -> WebResult<u128> {
+    let Some(tab) = headers.get("X-Kestrel-Tab") else {
+        return Ok(0); // Older clients share a default history.
+    };
+    let tab = tab.to_str().map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    if tab.len() != 32 || !tab.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    u128::from_str_radix(tab, 16).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+}
+
 async fn events(
     State(app): State<Shared>,
     Extension(catalog): Extension<Arc<media::Catalog>>,
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> WebResult<Json<Value>> {
-    list_events(app, catalog, user, id, None).await
+    list_events(app, catalog, user, id, archive_tab(&headers)?, None).await
 }
 
 #[derive(serde::Deserialize)]
@@ -578,9 +590,10 @@ async fn find_events(
     Extension(catalog): Extension<Arc<media::Catalog>>,
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(search): Json<Search>,
 ) -> WebResult<Json<Value>> {
-    list_events(app, catalog, user, id, Some(search)).await
+    list_events(app, catalog, user, id, archive_tab(&headers)?, Some(search)).await
 }
 
 async fn list_events(
@@ -588,6 +601,7 @@ async fn list_events(
     catalog: Arc<media::Catalog>,
     user: access::Profile,
     id: String,
+    tab: u128,
     search: Option<Search>,
 ) -> WebResult<Json<Value>> {
     let index = app.authorize(&user, &id, Permission::Events)?;
@@ -625,10 +639,10 @@ async fn list_events(
         Some(Search::Older { older }) => Query::Direct(EventPage::Older(older)),
         Some(Search::Newer { newer }) => Query::Direct(EventPage::Newer(newer)),
         Some(Search::OlderSaved { older }) => {
-            Query::Saved(catalog.cursor(index, &older.cursor)?, EventPage::Older)
+            Query::Saved(catalog.cursor(tab, index, &older.cursor)?, EventPage::Older)
         }
         Some(Search::NewerSaved { newer }) => {
-            Query::Saved(catalog.cursor(index, &newer.cursor)?, EventPage::Newer)
+            Query::Saved(catalog.cursor(tab, index, &newer.cursor)?, EventPage::Newer)
         }
     };
     if let Query::Direct(page) = &query {
@@ -654,6 +668,7 @@ async fn list_events(
     let permit = app.access.reader(&user)?;
     catalog
         .list_before(
+            tab,
             Instant::now() + Duration::from_secs(10),
             move |active| {
                 let _permit = permit;
