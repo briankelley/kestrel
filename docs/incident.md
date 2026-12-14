@@ -26,6 +26,8 @@ Times include the selected start and exclude the end. Recordings touching only t
 
 The exporter accepts up to 100,000 matching index rows and camera IDs up to 128 characters. Choose fewer cameras or a shorter interval for especially large archives. Duplicate rows for the same camera, time and file produce one original. Conflicting assignments of one file to different cameras or intervals stop the export.
 
+Kestrel checks the archive again before publishing. For ordinary imported SQLite tables, it uses the original row number to find each recording and verifies its camera, path, times and file identity. If a row moves or the archive uses a view, a `WITHOUT ROWID` table or its own `_rowid_` column, these checks can take longer without an index on the recording path.
+
 Use a writable local folder that supports private permissions, outside the archive and configuration folders. Symbolic links are rejected. Kestrel stages all files privately, respects the recorder's free-space reserve and checks the source identities again before publishing the folder. Existing exports are never replaced. Cancel while the export is running to discard the partial copy. A cleanup warning means you should check the destination for a remaining partial folder.
 
 Exports do not change the archive or protect recordings from the recorder's expiry policy. If a source is retired or replaced during the copy, refresh the archive and retry. The export folder and its contents are independent of the original store.

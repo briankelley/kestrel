@@ -1,5 +1,5 @@
 //! Read only desktop annotations on the same native recording disk.
-use super::{stream_identity, Archive, Camera, Clip};
+use super::{stream_identity, Archive, Camera, Clip, ClipScan};
 use anyhow::{ensure, Result};
 use rusqlite::OptionalExtension;
 use std::{fs::File, ops::Range};
@@ -100,17 +100,23 @@ impl Archive {
             window.start.is_finite() && window.end.is_finite() && window.start < window.end,
             "Invalid bookmark window"
         );
-        self.scan_clips(camera, window, false, &active, |journal, row| {
-            let Some(clip) = self.checked_media(camera, journal, false, row, false)? else {
-                return Ok(None);
-            };
-            if clip.metadata().len() == 0 {
-                return Ok(None);
-            }
-            let file = self.open_clip_active(&clip, &active);
-            ensure!(active(), "Bookmark lookup canceled");
-            Ok(file.ok().map(|file| (clip, file)))
-        })
+        self.scan_clips(
+            camera,
+            window,
+            ClipScan::Overlap,
+            &active,
+            |journal, row| {
+                let Some(clip) = self.checked_media(camera, journal, false, row, false)? else {
+                    return Ok(None);
+                };
+                if clip.metadata().len() == 0 {
+                    return Ok(None);
+                }
+                let file = self.open_clip_active(&clip, &active);
+                ensure!(active(), "Bookmark lookup canceled");
+                Ok(file.ok().map(|file| (clip, file)))
+            },
+        )
     }
 }
 
