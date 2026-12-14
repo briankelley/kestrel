@@ -16,7 +16,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 #[path = "media/quota.rs"]
@@ -33,6 +33,7 @@ const MAX_INTERVALS: usize = 32;
 /// Looking up different days in another session cannot evict this page.
 #[derive(Default)]
 pub struct Catalog {
+    salt: OnceLock<[u8; 32]>,
     handles: Mutex<Handles>,
 }
 
@@ -162,11 +163,24 @@ impl Conversions {
 }
 
 pub(super) struct Page {
-    body: Value,
-    index: HashMap<String, Handle>,
+    events: Vec<PendingEvent>,
+    older: Option<EventKey>,
+    newer: Option<EventKey>,
 }
 
-fn clip_id(cam: &Camera, clip: &Clip) -> String {
+struct PendingEvent {
+    row: Value,
+    clips: Vec<PendingClip>,
+}
+
+struct PendingClip {
+    fingerprint: [u8; 32],
+    row: Value,
+    handle: Handle,
+}
+
+// File identity is internal. Only the owning session can turn it into a URL.
+fn fingerprint(cam: &Camera, clip: &Clip) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(cam.id.as_bytes());
     hash.update(clip.start.to_be_bytes());
@@ -178,11 +192,18 @@ fn clip_id(cam: &Camera, clip: &Clip) -> String {
     hash.update(m.mtime().to_be_bytes());
     hash.update(m.mtime_nsec().to_be_bytes());
     hash.update(clip.path.as_os_str().as_encoded_bytes());
+    hash.finalize().into()
+}
+
+fn clip_id(salt: &[u8; 32], fingerprint: &[u8; 32]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(fingerprint);
+    hash.update(salt);
     format!("{:x}", hash.finalize())
 }
 
-fn clip_row(id: &str, clip: &Clip) -> Value {
-    json!({"id":id,"start":clip.start,"end":clip.end})
+fn clip_row(clip: &Clip) -> Value {
+    json!({"start":clip.start,"end":clip.end})
 }
 
 impl Page {
@@ -216,26 +237,30 @@ impl Page {
         }
         let mut selected = selected.into_iter().peekable();
         let mut events = Vec::new();
-        let mut index = HashMap::new();
         for (i, event) in archive.events.iter().enumerate() {
             let mut clips = Vec::new();
             while let Some((_, mut clip)) = selected.next_if(|(j, _)| *j == i) {
-                let id = clip_id(cam, &clip);
-                let mut row = clip_row(&id, &clip);
+                let mut row = clip_row(&clip);
                 let motion = clip.take_motion_intervals(MAX_INTERVALS);
                 if !motion.is_empty() {
                     row["motion"] = json!(motion);
                 }
-                clips.push(row);
-                index.insert(id, Handle { camera, clip });
+                clips.push(PendingClip {
+                    fingerprint: fingerprint(cam, &clip),
+                    row,
+                    handle: Handle { camera, clip },
+                });
             }
             if !clips.is_empty() {
                 events.push((
                     event,
-                    json!({
-                        "id": event.id, "duration": event.duration,
-                        "start": event.start, "end": event.end, "clips": clips,
-                    }),
+                    PendingEvent {
+                        row: json!({
+                            "id": event.id, "duration": event.duration,
+                            "start": event.start, "end": event.end,
+                        }),
+                        clips,
+                    },
                 ));
             }
         }
@@ -268,21 +293,49 @@ impl Page {
                 ),
             ),
         };
-        let events: Vec<_> = events.into_iter().map(|(_, row)| row).collect();
         Ok(Self {
-            body: json!({"events":events, "older":older, "newer":newer}),
-            index,
+            events: events.into_iter().map(|(_, row)| row).collect(),
+            older,
+            newer,
         })
     }
 }
 
 impl Catalog {
+    fn salt(&self) -> Result<&[u8; 32]> {
+        if let Some(salt) = self.salt.get() {
+            return Ok(salt);
+        }
+        let mut salt = [0u8; 32];
+        getrandom::fill(&mut salt)
+            .map_err(|_| anyhow::anyhow!("Cannot initialize clip handles"))?;
+        // Concurrent first requests must use the same winning value. On a
+        // random source failure, never publish a predictable fallback.
+        Ok(self.salt.get_or_init(|| salt))
+    }
+
     fn publish(&self, page: Page) -> Result<Value> {
+        let salt = self.salt()?;
+        let mut index = HashMap::new();
+        let mut events = Vec::with_capacity(page.events.len());
+        for mut event in page.events {
+            let mut clips = Vec::with_capacity(event.clips.len());
+            for mut clip in event.clips {
+                let id = clip_id(salt, &clip.fingerprint);
+                clip.row["id"] = Value::String(id.clone());
+                index.insert(id, clip.handle);
+                clips.push(clip.row);
+            }
+            event.row["clips"] = Value::Array(clips);
+            events.push(event.row);
+        }
         self.handles
             .lock()
             .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
-            .publish(page.index);
-        Ok(page.body)
+            .publish(index);
+        let mut body = json!({"older":page.older,"newer":page.newer});
+        body["events"] = Value::Array(events);
+        Ok(body)
     }
 
     async fn read_before<T: Send + 'static>(
@@ -336,13 +389,18 @@ impl Catalog {
             } else {
                 Archive::stream_reader(&cfg, camera)?.clip_at(cam, at, active)?
             };
-            Ok(clip.map(|clip| (clip_id(cam, &clip), clip)))
+            Ok(clip.map(|clip| (fingerprint(cam, &clip), clip)))
         })
         .await?;
-        let Some((id, clip)) = found else {
+        let Some((identity, clip)) = found else {
             return Ok(Value::Null);
         };
-        let value = clip_row(&id, &clip);
+        let id = clip_id(
+            self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            &identity,
+        );
+        let mut value = clip_row(&clip);
+        value["id"] = Value::String(id.clone());
         let mut handles = self
             .handles
             .lock()
@@ -952,8 +1010,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn canceled_or_timed_out_pages_cannot_evict_the_current_page() -> Result<()> {
+    fn playback_fixture() -> Result<(tempfile::TempDir, Config)> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
@@ -965,6 +1022,44 @@ mod tests {
              INSERT INTO recordings VALUES('gate','fixture.mp4',1,3);
              CREATE VIEW event AS SELECT 'e' AS id,'test' AS label,* FROM recordings;",
         )?;
+        Ok((temp, cfg))
+    }
+
+    #[tokio::test]
+    async fn handles_are_stable_within_one_session_and_private_across_sessions() -> Result<()> {
+        let (_archive, cfg) = playback_fixture()?;
+        let cfg = Arc::new(cfg);
+        let first = Catalog::default();
+        let second = Catalog::default();
+        let page = first.list(&cfg, 0, true, None)?;
+        let a = page["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let comparison = second
+            .comparison(cfg.clone(), 0, true, 2.0, solo().acquire("reader").unwrap())
+            .await
+            .unwrap();
+        let b = comparison["id"].as_str().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            first
+                .comparison(cfg.clone(), 0, true, 2.0, solo().acquire("reader").unwrap())
+                .await
+                .unwrap()["id"],
+            a
+        );
+        for (catalog, own, other) in [(&first, a, b), (&second, b, a)] {
+            for at in [None, Moment::new(2)] {
+                let page = catalog.list(&cfg, 0, true, at)?;
+                assert_eq!(page["events"][0]["clips"][0]["id"], own);
+                assert!(catalog.file(&cfg, 0, true, own).is_ok());
+                assert!(catalog.file(&cfg, 0, true, other).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canceled_or_timed_out_pages_cannot_evict_the_current_page() -> Result<()> {
+        let (_archive, cfg) = playback_fixture()?;
         let catalog = Arc::new(Catalog::default());
         let initial = cfg.clone();
         let page = catalog
@@ -991,8 +1086,9 @@ mod tests {
                         blocked.recv_timeout(Duration::from_secs(3))?;
                         let _ = finished.send(active());
                         Ok(Page {
-                            body: json!({"events":[]}),
-                            index: HashMap::new(),
+                            events: Vec::new(),
+                            older: None,
+                            newer: None,
                         })
                     })
                     .await
