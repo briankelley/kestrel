@@ -1,6 +1,7 @@
 use kestrel_wall::model;
 mod desktop_io;
 mod monitor;
+mod recording_settings;
 mod review;
 mod session;
 mod settings;
@@ -300,19 +301,6 @@ fn main() -> anyhow::Result<()> {
     } else {
         settings::Profile::Custom
     };
-    let config = cfg.clone();
-    let camera_file = path.clone();
-    let preferences_button = settings::control(&window, &wall, profile, move |window, section| {
-        setup::open(&launch_path, window, &camera_file, &config, section);
-    });
-    for panel in [&wall.arrange.bar, &wall.editor.panel] {
-        let b = preferences_button.clone();
-        panel.connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
-    }
-    bottom.add(&preferences_button);
-    let guide = shortcuts::Shortcuts::new(&window);
-    bottom.add(&guide.button);
-    root.pack_end(&bottom, false, false, 0);
     let toggle = {
         let screen = screen.clone();
         let wall = wall.clone();
@@ -400,6 +388,52 @@ fn main() -> anyhow::Result<()> {
     }
     let latest = navigate.clone();
     footer.connect(move |i, t| latest("review", Some((i, Some(t)))));
+    let config = cfg.clone();
+    let camera_file = path.clone();
+    let guide = shortcuts::Shortcuts::new(&window);
+    let help = guide.clone();
+    let go = navigate.clone();
+    let current = Rc::downgrade(&wall);
+    let status = Rc::downgrade(&monitor);
+    let web = sharing.as_ref().map(Rc::downgrade);
+    let preferences_button = settings::control(
+        &window,
+        &wall,
+        profile,
+        cfg.clone(),
+        move |window, route| {
+            use settings::Route::*;
+            match route {
+                Setup(section) => setup::open(&launch_path, window, &camera_file, &config, section),
+                Recording => recording_settings::present(window, &camera_file, &config),
+                Devices(i) => monitor::camera_controls::show(window, &camera_file, &config, i),
+                Zones(i) => {
+                    if let Some(wall) = current.upgrade() {
+                        go("live", None);
+                        wall.edit(i);
+                    }
+                }
+                Streams | Alerts => {
+                    if let Some(m) = status.upgrade() {
+                        m.borrow().show(matches!(route, Streams));
+                    }
+                }
+                Web => {
+                    if let Some(panel) = web.as_ref().and_then(|p| p.upgrade()) {
+                        panel.show();
+                    }
+                }
+                Shortcuts => help.show(),
+            }
+        },
+    );
+    for panel in [&wall.arrange.bar, &wall.editor.panel] {
+        let b = preferences_button.clone();
+        panel.connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
+    }
+    bottom.add(&preferences_button);
+    bottom.add(&guide.button);
+    root.pack_end(&bottom, false, false, 0);
     let set_page = Rc::new(move |page: &str| navigate(page, None));
     let set = set_page.clone();
     live.connect_clicked(move |_| set("live"));

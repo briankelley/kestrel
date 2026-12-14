@@ -1,5 +1,7 @@
 //! Viewer-only preferences stay independent of camera and recording setup.
+mod detection;
 mod startup;
+use crate::model::Config;
 use crate::{
     desktop_io::{self, Outcome},
     setup::Section,
@@ -148,29 +150,142 @@ fn layout(section: &gtk::Box, wall: &Rc<Wall>) {
     section.add(&options);
 }
 
-type Editor = Rc<dyn Fn(&Window, Section)>;
+#[derive(Clone, Copy)]
+pub enum Route {
+    Setup(Section),
+    Devices(usize),
+    Streams,
+    Zones(usize),
+    Recording,
+    Alerts,
+    Web,
+    Shortcuts,
+}
+type Editor = Rc<dyn Fn(&Window, Route)>;
 
-fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor, saving: Rc<Cell<bool>>) {
+fn picker(parent: &gtk::Box, cfg: &Config, selected: usize) -> gtk::ComboBoxText {
+    let line = row(10);
+    line.add(&label("Camera", "footstrong"));
+    let choose = gtk::ComboBoxText::new();
+    if let Some(a) = choose.accessible() {
+        a.set_name("Camera");
+    }
+    for camera in &cfg.camera {
+        choose.append_text(&camera.name);
+    }
+    choose.set_active(Some(selected as u32));
+    if let Some(cell) = choose
+        .cells()
+        .first()
+        .and_then(|c| c.downcast_ref::<gtk::CellRendererText>())
+    {
+        cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        cell.set_max_width_chars(30);
+    }
+    line.pack_start(&choose, true, true, 0);
+    parent.add(&line);
+    choose
+}
+
+struct Pages {
+    window: Window,
+    nav: gtk::Box,
+    stack: gtk::Stack,
+    route: Editor,
+}
+impl Pages {
+    fn page(&self, id: &'static str, symbol: &str, title: &str) -> gtk::Box {
+        let button = button(symbol, title, title);
+        class(&button, "side-tab");
+        button.set_can_focus(true);
+        let content = col(15);
+        content.set_border_width(21);
+        content.add(&line(title, "heading"));
+        let viewport = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        viewport.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        viewport.add(&content);
+        self.stack.add_named(&viewport, id);
+        let stack = self.stack.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(stack) = stack.upgrade() {
+                stack.set_visible_child_name(id)
+            }
+        });
+        let weak = button.downgrade();
+        self.stack.connect_visible_child_name_notify(move |s| {
+            if let Some(btn) = weak.upgrade() {
+                active(&btn, s.visible_child_name().as_deref() == Some(id));
+            }
+        });
+        self.nav.add(&button);
+        active(&button, id == "wall");
+        content
+    }
+    fn action(
+        &self,
+        page: &gtk::Box,
+        title: &str,
+        detail: &str,
+        route: impl Fn() -> Route + 'static,
+    ) -> Button {
+        let button = Button::new();
+        button.set_can_focus(true);
+        class(&button, "setup-link");
+        let group = row(12);
+        let names = col(5);
+        names.add(&line(title, "evtitle"));
+        names.add(&line(detail, "dim"));
+        group.pack_start(&names, true, true, 0);
+        group.add(&icon("right", 15));
+        button.add(&group);
+        if let Some(a) = button.accessible() {
+            a.set_name(title);
+        }
+        let owner = self.window.downgrade();
+        let edit = self.route.clone();
+        button.connect_clicked(move |_| {
+            let Some(window) = owner.upgrade() else {
+                return;
+            };
+            let action = route();
+            let Some(parent) = window.transient_for() else {
+                return;
+            };
+            window.close();
+            edit(&parent, action);
+        });
+        page.add(&button);
+        button
+    }
+}
+
+fn show(
+    parent: &Window,
+    wall: &Rc<Wall>,
+    profile: Profile,
+    cfg: Rc<Config>,
+    edit: Editor,
+    saving: Rc<Cell<bool>>,
+) {
     if wall.arranging() || wall.editing() {
         return;
     }
     let window = Window::new(gtk::WindowType::Toplevel);
-    window.set_title("Kestrel · Wall settings");
+    window.set_title("Kestrel · Settings");
     window.set_transient_for(Some(parent));
     window.set_destroy_with_parent(true);
     window.set_modal(true);
     window.set_decorated(false);
-    window.set_resizable(false);
+    window.set_default_size(785, 490);
     window.set_type_hint(gdk::WindowTypeHint::Dialog);
     window.set_position(gtk::WindowPosition::CenterOnParent);
     class(&window, "sharing");
     class(&window, "wall-settings");
-    let body = col(16);
-    body.set_border_width(20);
-    body.set_size_request(445, -1);
+    let body = col(0);
     let header = row(10);
+    header.set_border_width(12);
     header.add(&icon("settings", 21));
-    header.add(&label("Wall settings", "heading"));
+    header.add(&label("Settings", "heading"));
     spacer(&header);
     let close = button("close", "Close  ·  Esc", "Close settings");
     close.set_can_focus(true);
@@ -178,61 +293,143 @@ fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor, saving
     header.add(&close);
     body.add(&header);
     body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-    let look = col(10);
-    look.add(&line("Camera grid", "zone-camera"));
-    layout(&look, wall);
+    let content = row(0);
+    body.pack_start(&content, true, true, 0);
+    let stack = gtk::Stack::new();
+    stack.set_size_request(490, 360);
+    let nav = col(5);
+    nav.set_border_width(12);
+    nav.set_width_request(178);
+    content.add(&nav);
+    content.add(&gtk::Separator::new(gtk::Orientation::Vertical));
+    content.pack_start(&stack, true, true, 0);
+    let pages = Pages {
+        window: window.clone(),
+        stack,
+        nav,
+        route: edit,
+    };
+    let look = pages.page("wall", "wall", "Camera wall");
+    let appearance = col(10);
+    class(&appearance, "device-card");
+    appearance.add(&line("Layout and labels", "device-title"));
+    layout(&appearance, wall);
     let labels = CheckButton::with_label("Show camera names and live indicators");
     labels.set_active(wall.labels_visible());
+    let selected = wall.focus.get().unwrap_or(0);
     let wall = wall.clone();
     labels.connect_toggled(move |control| {
         if control.is_active() != wall.labels_visible() {
             wall.toggle_labels();
         }
     });
-    look.add(&labels);
+    appearance.add(&labels);
     if !matches!(profile, Profile::Default) {
-        look.add(&line("Grid changes last for this session.", "dim"));
+        appearance.add(&line("Grid changes last for this session.", "dim"));
     }
-    body.add(&look);
-    body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let login = col(7);
-    login.add(&line("Desktop sign-in", "zone-camera"));
+    look.add(&appearance);
+    let login = col(5);
+    class(&login, "device-card");
+    login.add(&line("Desktop sign-in", "device-title"));
     startup(&login, profile, saving);
-    body.add(&login);
+    look.add(&login);
+    pages.action(
+        &look,
+        "Mouse and keyboard",
+        "Shortcuts for the wall, playback and zones",
+        || Route::Shortcuts,
+    );
     if !matches!(profile, Profile::Samples) {
-        body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let controls = row(8);
-        controls.set_homogeneous(true);
-        for (icon, title, tip, section) in [
-            (
-                "camera",
-                "Camera setup",
-                "Edit the camera list or add a stream",
-                Section::Cameras,
-            ),
-            (
-                "save",
-                "Recording setup",
-                "Check storage or edit the recording policy",
-                Section::Recording,
-            ),
-        ] {
-            let setup = button(icon, title, tip);
-            setup.set_can_focus(true);
-            class(&setup, "outline");
-            let weak = window.downgrade();
-            let edit = edit.clone();
-            setup.connect_clicked(move |_| {
-                if let Some(window) = weak.upgrade() {
-                    edit(&window, section);
-                }
+        let devices = pages.page("devices", "camera", "Cameras");
+        let which = picker(&devices, &cfg, selected);
+        let target = which.clone();
+        let controls = pages.action(
+            &devices,
+            "Camera controls",
+            "Image, exposure, day/night, encoding and motion grid",
+            move || Route::Devices(target.active().unwrap_or(0) as usize),
+        );
+        let cameras = cfg.clone();
+        let update = move |combo: &gtk::ComboBoxText| {
+            let ok = combo.active().is_some_and(|i| {
+                kestrel_wall::inventory::isapi::supported(&cameras.camera[i as usize])
             });
-            controls.add(&setup);
+            controls.set_sensitive(ok);
+            controls
+                .set_tooltip_text((!ok).then_some("This camera needs a supported ISAPI address."));
+        };
+        update(&which);
+        which.connect_changed(update);
+        pages.action(
+            &devices,
+            "Stream details",
+            "See live decoding, resolution, health and device surveys",
+            || Route::Streams,
+        );
+        pages.action(
+            &devices,
+            "Camera setup",
+            "Add or edit cameras and login details",
+            || Route::Setup(Section::Cameras),
+        );
+        let capture = pages.page("recording", "save", "Recording");
+        pages
+            .action(
+                &capture,
+                "Per-camera recording",
+                "Motion or continuous capture, retention and trigger buffers",
+                || Route::Recording,
+            )
+            .set_sensitive(cfg.store.is_some());
+        pages.action(
+            &capture,
+            "Storage and defaults",
+            "Set the recording location and default policy",
+            || Route::Setup(Section::Recording),
+        );
+        capture.add(&line(
+            "Protect footage from automatic expiry by bookmarking a range in Events or Recordings.",
+            "dim",
+        ));
+        let motion = pages.page("motion", "zones", "Motion zones");
+        let which = picker(&motion, &cfg, selected);
+        motion.add(&line("Draw over full-frame video. Choose independent Watch and Ignore regions, sensitivity and detection rules for each schedule.","dim"));
+        pages.action(
+            &motion,
+            "Edit on live video",
+            "Open the selected camera’s zone editor",
+            move || Route::Zones(which.active().unwrap_or(0) as usize),
+        );
+        motion.add(&line(
+            "To try a rule on a saved clip, open Events and press Z during playback.",
+            "dim",
+        ));
+        let detection = pages.page("objects", "pulse", "Object labels");
+        if cfg.store.is_some() && cfg.any_motion() {
+            detection::Panel::new(&detection, cfg.clone(), selected).connect();
+        } else {
+            detection.add(&line(
+                "Enable motion recording on a camera to classify events.",
+                "dim",
+            ));
         }
-        body.add(&controls);
+        let notices = pages.page("alerts", "bell", "Alerts & access");
+        pages
+            .action(
+                &notices,
+                "Recorder and alerts",
+                "Choose cameras, quiet hours, desktop notices and sound",
+                || Route::Alerts,
+            )
+            .set_sensitive(cfg.store.is_some());
+        pages.action(
+            &notices,
+            "Web access",
+            "Manage existing viewing permissions and temporary access",
+            || Route::Web,
+        );
     }
-
+    pages.stack.set_visible_child_name("wall");
     window.add(&body);
     let weak = window.downgrade();
     close.connect_clicked(move |_| {
@@ -266,21 +463,29 @@ pub fn control(
     parent: &Window,
     wall: &Rc<Wall>,
     profile: Profile,
-    edit: impl Fn(&Window, Section) + 'static,
+    cfg: Rc<Config>,
+    edit: impl Fn(&Window, Route) + 'static,
 ) -> Button {
     let edit = Rc::new(edit);
     let saving = Rc::new(Cell::new(false));
-    let settings = button("settings", "Settings", "Wall settings  (Ctrl+,)");
+    let settings = button("settings", "Settings", "Settings  (Ctrl+,)");
     class(&settings, "preferences");
     settings.set_can_focus(true);
     if let Some(accessible) = settings.accessible() {
-        accessible.set_name("Wall settings");
+        accessible.set_name("Settings");
     }
     let parent = parent.downgrade();
     let wall = Rc::downgrade(wall);
     settings.connect_clicked(move |_| {
         if let (Some(parent), Some(wall)) = (parent.upgrade(), wall.upgrade()) {
-            show(&parent, &wall, profile, edit.clone(), saving.clone());
+            show(
+                &parent,
+                &wall,
+                profile,
+                cfg.clone(),
+                edit.clone(),
+                saving.clone(),
+            );
         }
     });
     settings
