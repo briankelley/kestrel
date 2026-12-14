@@ -666,6 +666,13 @@ impl Feed {
                 state.apply_gl(filter);
             }
         } else {
+            // The next full-frame paint uses the existing software buffer.
+            // Until then the old cropped coordinates cannot accept edits.
+            if previous.visible().scale() > 1. && state.visible().scale() == 1. {
+                if let Some(mut picture) = self.picture.as_ref().and_then(|p| p.lock().ok()) {
+                    picture.painted = false;
+                }
+            }
             self.widget.queue_draw();
         }
     }
@@ -1187,6 +1194,20 @@ mod tests {
         assert!(feed.editing_aspect().is_none());
         feed.picture.as_ref().unwrap().lock().unwrap().draw();
         assert_eq!(feed.editing_aspect(), Some(4. / 3.));
+        if !feed.hw {
+            // An already full-size picture can accept input immediately.
+            feed.editing(true);
+            assert_eq!(feed.editing_aspect(), Some(4. / 3.));
+            feed.editing(false);
+            let mut state = feed.zoom.get();
+            state.zoom.scroll(4., (0.5, 0.5));
+            feed.set_zoom(state);
+            feed.picture.as_ref().unwrap().lock().unwrap().draw();
+            feed.editing(true);
+            assert_eq!(feed.editing_aspect(), None);
+            feed.picture.as_ref().unwrap().lock().unwrap().draw();
+            assert_eq!(feed.editing_aspect(), Some(4. / 3.));
+        }
         Ok(())
     }
 

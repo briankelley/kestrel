@@ -613,7 +613,7 @@ async fn events(
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Search {
-    At { at: i64 },
+    At { at: f64 },
     Follow { at: f64, target: String },
     Older { older: EventKey },
     Newer { newer: EventKey },
@@ -653,7 +653,7 @@ async fn list_events(
     let query = match search {
         None => Query::Direct(EventPage::Latest),
         Some(Search::At { at }) => Query::Direct(EventPage::Near(
-            Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+            Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         )),
         Some(Search::Follow {
             at,
@@ -666,7 +666,7 @@ async fn list_events(
             // frame. Rounding down can fill the page with earlier events.
             target = Some((expected, at));
             Query::Direct(EventPage::Near(
-                Moment::precise(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+                Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             ))
         }
         Some(Search::Older { older }) => Query::Direct(EventPage::Older(older)),
@@ -769,12 +769,14 @@ async fn clip(
             .file_active(&app.config, index, app.sample, &handle, active)
             .map_err(|_| StatusCode::NOT_FOUND)?;
         let file = if route.as_str().ends_with("/compatible") {
-            app.conversions
+            let file = app
+                .conversions
                 .compatible(&app.config.camera[index], source, deadline, active)
                 .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?
-                .ok_or(StatusCode::TOO_MANY_REQUESTS)?
+                .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
+            media::StreamFile::Compatible(file)
         } else {
-            source.into_file()
+            media::StreamFile::Original(source)
         };
         // Include file length and range preparation in the same deadline.
         // Response-body reads are driven separately by the browser.
@@ -986,11 +988,12 @@ async fn main() -> Result<()> {
     let port = listener.local_addr()?.port();
     let mut zone_epoch = [0; 16];
     getrandom::fill(&mut zone_epoch).map_err(|_| anyhow::anyhow!("Cannot initialize zone tags"))?;
+    let activity = (!args.sample)
+        .then(|| activity::Address::from_resolved(&path, &cfg))
+        .transpose()?;
     let app = Arc::new(App {
-        previews: preview::Previews::new(cfg.clone(), samples),
-        activity: (!args.sample)
-            .then(|| activity::Address::from_resolved(&path, &cfg))
-            .transpose()?,
+        previews: preview::Previews::new(cfg.clone(), samples, activity.clone()),
+        activity,
         status_cache: Arc::default(),
         probe_slots: Arc::new(Semaphore::new(4)),
         camera_probes: cfg

@@ -110,7 +110,7 @@ fn imported_pagination_before_the_epoch_preserves_exact_row_identity() -> Result
     let server = f.server(true)?;
     let cookie = server.login("reader", &key)?;
     let query = |data: Value| server.request(POST, &cookie, Some(&data), &[]);
-    query(json!({"at":-1}))?.expect(422);
+    query(json!({"at":-1}))?.expect(200);
     // Existing browser tabs can send a legacy inline boundary.
     let previous = query(json!({"older":{"start":-50.25,"id":"same-imported-id","row":2}}))?
         .expect(200)

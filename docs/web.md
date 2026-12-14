@@ -117,6 +117,8 @@ By default, small tiles use compact previews and larger tiles and focused camera
 
 ### Recorded video
 
+When the profile has a recording store, **Live** previews wait for the matching recorder to report that camera is watching for motion or recording. If that camera stalls, reconnects, rejects the login or loses recorder status, Kestrel closes its browser stream and waits at least ten seconds before another attempt. Stopping the recorder or pausing capture also pauses the affected previews. Other healthy cameras keep streaming. Muting alerts has no effect. The check gives recording priority during recovery, but a camera that evicts its existing connection when another opens can still interrupt capture. Leave Live off for cameras with no spare connection. Profiles without a recording store do not require a recorder.
+
 Playback first tries the original MP4. If the browser cannot decode it, Kestrel can produce an H.264 copy in memory, one conversion at a time. Input clips are limited to 30 seconds and 128 MiB for conversion, and the output limit is 16 MiB. Hardware codecs are preferred when available. A small cache supports seeking. **Download** keeps the original file. Nothing is transcoded in the recording store.
 
 For offline practice, run `kestrel-web --sample` with an imported archive and issued accounts. This mode uses archived previews and events. Camera connections, recorder status and zone edits are disabled.
