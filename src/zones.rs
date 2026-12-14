@@ -259,16 +259,25 @@ fn decode(bytes: &[u8]) -> Result<Settings> {
     Ok(doc.settings)
 }
 
-/// An editor can retry a contended directory without treating a camera's
-/// own file as damaged. Other lock failures are not transient contention.
+/// Retry contention and directory switches without installing a default
+/// or treating a camera's file as damaged.
 pub fn busy(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<fs::TryLockError>(),
         Some(fs::TryLockError::WouldBlock)
-    )
+    ) || error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
 }
 
 pub fn load(path: &Path) -> Result<Settings> {
+    load_with(path, read)
+}
+
+fn load_with(
+    path: &Path,
+    read_file: impl FnOnce(&Path) -> Result<Option<(Settings, File)>>,
+) -> Result<Settings> {
     let Some(dir) = directory(path, false)? else {
         return Ok(Settings::default());
     };
@@ -283,7 +292,18 @@ pub fn load(path: &Path) -> Result<Settings> {
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.nlink() == 2)
     };
-    if guarded() {
+    let current = || -> Result<()> {
+        if !active_directory(path, &dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Motion settings directory changed. Try again shortly.",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    let recovering = guarded();
+    if recovering {
         // Another loader can finish recovery while we change locks.
         drop(_lock);
         dir.try_lock()
@@ -291,25 +311,19 @@ pub fn load(path: &Path) -> Result<Settings> {
         _lock = DirectoryLock(&dir);
         if guarded() {
             private(&dir)?;
-            recover(&dir, &target, || {
-                ensure!(
-                    active_directory(path, &dir),
-                    "Motion settings directory changed"
-                );
-                Ok(())
-            })?;
+            recover(&dir, &target, current)?;
         }
-        ensure!(
-            active_directory(path, &dir),
-            "Motion settings directory changed"
-        );
-        return read(&target)?
-            .map(|(settings, _)| settings)
-            .context("Motion settings changed during recovery");
     }
-    Ok(read(&target)?
-        .map(|(settings, _)| settings)
-        .unwrap_or_default())
+    // A restore need not respect this directory's lock. Check after the
+    // final read, even when a missing file would select the default mask.
+    let loaded = read_file(&target);
+    current()?;
+    let settings = loaded?.map(|(settings, _)| settings);
+    if recovering {
+        settings.context("Motion settings changed during recovery")
+    } else {
+        Ok(settings.unwrap_or_default())
+    }
 }
 
 fn same_file(path: &Path, file: &File) -> bool {
@@ -899,6 +913,35 @@ mod tests {
         drop(lock);
         assert!(same_file(&pending, &File::open(path)?));
         Ok((original, checked, previous, pending))
+    }
+
+    #[test]
+    fn moved_settings_are_retried_after_ordinary_and_recovery_reads() -> Result<()> {
+        for recovering in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let active = dir.path().join("active");
+            let restore = dir.path().join("restore");
+            let path = active.join("gate.toml");
+            let restored = Settings {
+                sensitivity: 72,
+                ..Settings::default()
+            };
+            save(&restore.join("gate.toml"), &restored)?;
+            if recovering {
+                interrupt(&path)?;
+            } else {
+                save(&path, &Settings::default())?;
+            }
+            let loaded = load_with(&path, |file| {
+                let read = read(file)?;
+                fs::rename(&active, dir.path().join("old"))?;
+                fs::rename(&restore, &active)?;
+                Ok(read)
+            });
+            assert!(busy(&loaded.unwrap_err()));
+            assert_eq!(load(&path)?, restored);
+        }
+        Ok(())
     }
 
     #[test]
