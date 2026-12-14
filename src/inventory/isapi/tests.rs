@@ -129,6 +129,42 @@ fn partial_readings_and_wrong_channel_replies_stay_off_disk() {
 }
 
 #[test]
+fn out_of_range_motion_preserves_other_details_and_the_last_complete_survey() {
+    use super::super::{finish_save, load_at};
+    let dir = tempfile::tempdir().unwrap();
+    let read = |motion: &str| {
+        let mut replies = [INFO, STREAM, motion, IMAGE].into_iter();
+        let result = survey(202, |_| Ok(replies.next().map(str::to_owned))).unwrap();
+        save_complete(result, dir.path(), "test".into(), finish_save)
+    };
+    let valid = MOTION
+        .replace(">16<", ">256<")
+        .replace(">12<", ">1<")
+        .replace(">0<", ">100<");
+    let complete = read(&valid);
+    assert_eq!(complete.state, SaveState::Saved);
+    for invalid in [
+        MOTION.replace(">12<", ">257<"),
+        MOTION.replace(">12<", ">0<"),
+        MOTION.replace(">16<", ">257<"),
+        MOTION.replace(">16<", ">0<"),
+        MOTION.replace(">0<", ">101<"),
+    ] {
+        let partial = read(&invalid);
+        assert_eq!(partial.state, SaveState::Partial);
+        assert!(partial.survey.motion.is_none());
+        assert_eq!(partial.survey.codec, "h265");
+        assert_eq!((partial.survey.width, partial.survey.height), (1920, 1080));
+        assert_eq!(partial.survey.image, complete.survey.image);
+        assert_eq!(partial.levels, complete.levels);
+        assert_eq!(
+            load_at(dir.path(), "test").unwrap().as_ref(),
+            Some(&complete.survey)
+        );
+    }
+}
+
+#[test]
 fn unconfirmed_replace_reloads_the_active_snapshot_without_claiming_durability() {
     use super::super::{finish_save, load_at};
     let dir = tempfile::tempdir().unwrap();

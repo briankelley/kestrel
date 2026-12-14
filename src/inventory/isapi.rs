@@ -153,12 +153,13 @@ fn grid(input: &str) -> Option<Motion> {
     let sensitivity = root
         .descendants()
         .find_map(|n| value(n, "sensitivityLevel"));
-    Some(Motion {
+    let motion = Motion {
         enabled,
         columns: number(area, "columnGranularity").ok()?,
         rows: number(area, "rowGranularity").ok()?,
         sensitivity: sensitivity.map(str::parse).transpose().ok()?,
-    })
+    };
+    motion.valid().then_some(motion)
 }
 
 fn survey(id: u16, mut get: impl FnMut(&str) -> Result<Option<String>>) -> Result<Reading> {
