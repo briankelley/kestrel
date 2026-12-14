@@ -605,8 +605,8 @@ impl Editor {
         self.surface.queue_draw();
     }
 
-    pub fn draft_mask(&self) -> kestrel_wall::changes::CompiledMask {
-        kestrel_wall::changes::CompiledMask::new(&self.draft.borrow().preview())
+    pub fn draft_mask(&self) -> Rc<kestrel_wall::changes::CompiledMask> {
+        self.test.mask(&self.draft.borrow().preview())
     }
 
     pub fn paint_still(&self, cr: &cairo::Context, image: &gtk::gdk_pixbuf::Pixbuf) {
@@ -946,7 +946,7 @@ impl Editor {
     fn update_summary(&self, settings: &Settings) -> f64 {
         let zones = &settings.zones;
         let included = zones.iter().filter(|z| !z.exclude).count();
-        let coverage = settings.mask().into_iter().filter(|p| *p).count() as f64
+        let coverage = self.test.mask(settings).watched_pixels() as f64
             / (zones::WIDTH * zones::HEIGHT) as f64
             * 100.;
         let desc = if zones.is_empty() {

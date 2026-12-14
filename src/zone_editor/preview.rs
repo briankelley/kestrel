@@ -5,11 +5,12 @@ use crate::widgets::*;
 use gtk::{cairo, prelude::*, Button, Label, ProgressBar};
 use kestrel_wall::{
     activity::Probe,
-    changes::Sample,
+    changes::{CompiledMask, Sample},
     zones::{HEIGHT, WIDTH},
 };
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
@@ -67,7 +68,27 @@ pub(super) enum Layer {
     Trail,
 }
 
+// Keep just the last effective draft. Comparing the settings also
+// catches undo, an in-progress drag, and an edit with unchanged coverage.
+#[derive(Default)]
+struct DraftMask(RefCell<Option<(Settings, Rc<CompiledMask>)>>);
+
+impl DraftMask {
+    fn get(&self, settings: &Settings) -> Rc<CompiledMask> {
+        let mut entry = self.0.borrow_mut();
+        if let Some((key, mask)) = entry.as_ref() {
+            if key == settings {
+                return mask.clone();
+            }
+        }
+        let mask = Rc::new(CompiledMask::new(settings));
+        *entry = Some((settings.clone(), mask.clone()));
+        mask
+    }
+}
+
 pub(super) struct Preview {
+    draft: DraftMask,
     pub panel: gtk::Box,
     state: Label,
     bar: ProgressBar,
@@ -125,6 +146,7 @@ impl Preview {
             "Test the current draft using recent movement. Only saved settings affect recordings.",
         ));
         Self {
+            draft: DraftMask::default(),
             panel,
             state,
             bar,
@@ -264,17 +286,22 @@ impl Preview {
         )
     }
 
+    pub fn mask(&self, settings: &Settings) -> Rc<CompiledMask> {
+        self.draft.get(settings)
+    }
+
     pub fn score(&self, settings: &Settings, ready: bool) {
         if !self.panel.is_visible() {
             return;
         }
         let observation = self.last.borrow();
         let recorded = self.frame.borrow();
+        let mask = self.mask(settings);
         let score = recorded
             .as_ref()
             .or_else(|| observation.as_ref().and_then(Reading::fresh))
             .filter(|_| ready)
-            .map(|sample| sample.score(settings));
+            .map(|sample| mask.score(sample));
         let (status, ratio, hit) = match &score {
             None if self.next_trigger.is_some() => ("Baseline", 0., false),
             None if observation.is_none() => ("Waiting…", 0., false),
@@ -306,7 +333,7 @@ impl Preview {
         }
         let trail = self.trail.borrow();
         if let Some(next) = &self.next_trigger {
-            let counts = trail.summary(settings);
+            let counts = trail.summary_for(&mask);
             let available = counts.is_some_and(|(_, draft, _)| draft > 0);
             next.set_sensitive(available);
             let baseline = if self.practice { "Default" } else { "Saved" };
@@ -315,7 +342,7 @@ impl Preview {
                 None => "Too few frames to test motion.".into(),
             });
         } else if self.layer.get() == Layer::Trail {
-            let counts = trail.summary(settings);
+            let counts = trail.summary_for(&mask);
             self.hold.set_sensitive(counts.is_some());
             let caption = if let Some((saved, draft, total)) = counts {
                 let held = if trail.held() { "held " } else { "" };
@@ -348,7 +375,7 @@ impl Preview {
         if layer == Layer::Live && sample.is_none() {
             return;
         }
-        let mask = settings.mask();
+        let mask = self.mask(settings);
         let w = frame.w / WIDTH as f64;
         let h = frame.h / HEIGHT as f64;
         let _ = cr.save();
@@ -367,7 +394,7 @@ impl Preview {
             if strength == 0 {
                 0
             } else {
-                strength + 3 * u8::from(mask[y * WIDTH + x])
+                strength + 3 * u8::from(mask.watches(x, y))
             }
         };
         for y in 0..HEIGHT {
@@ -400,6 +427,32 @@ impl Preview {
 mod tests {
     use super::*;
     use kestrel_wall::changes::BYTES;
+
+    #[test]
+    fn one_compiled_mask_per_effective_draft_including_live_drags() {
+        use crate::zone_editor::Draft;
+        let mut draft = Draft::default();
+        let cache = DraftMask::default();
+        let frame = Frame::fit((640, 360), 16. / 9.).unwrap();
+        let original = cache.get(&draft.preview());
+        assert_eq!(original.watched_pixels(), WIDTH * HEIGHT);
+        draft.press(frame, (0., 0.), 1);
+        draft.drag_to(frame, (0.5, 0.5), false);
+        let moved = cache.get(&draft.preview());
+        assert_eq!(moved.watched_pixels(), WIDTH * HEIGHT / 4);
+        assert!(moved.watches(0, 0) && !moved.watches(WIDTH / 2, 0));
+        assert!(!moved.watches(usize::MAX, usize::MAX));
+        assert!(!Rc::ptr_eq(&moved, &original));
+        for _ in 0..4 {
+            assert!(Rc::ptr_eq(&cache.get(&draft.preview()), &moved));
+        }
+        draft.drag_to(frame, (0.5, 0.5), true);
+        assert!(Rc::ptr_eq(&cache.get(&draft.preview()), &moved));
+        draft.settings.sensitivity += 1;
+        let changed = cache.get(&draft.preview());
+        assert!(!Rc::ptr_eq(&changed, &moved));
+        assert_eq!(changed.watched_pixels(), moved.watched_pixels());
+    }
 
     #[test]
     fn delayed_numbered_checks_still_reach_the_trail_in_order() {
