@@ -43,10 +43,11 @@ fn status(s: &Snapshot) -> (String, bool) {
     use kestrel_wall::activity::Pause;
     let (mut title, warning) = if s.paused == Some(Pause::Buffer) {
         ("Capture paused · free motion buffer space".to_owned(), true)
+    } else if s.paused == Some(Pause::Archive) {
+        let reason = storage_warning(s.storage).unwrap_or("check recording storage");
+        (format!("Capture paused · {reason}"), true)
     } else if let Some(message) = storage_warning(s.storage) {
         (message.to_owned(), true)
-    } else if s.paused == Some(Pause::Archive) {
-        ("Capture paused · check recording storage".to_owned(), true)
     } else if missing > 0 {
         (format!("Recorder · {missing} need attention"), true)
     } else {
@@ -235,6 +236,16 @@ mod tests {
         assert!(status(&snapshot).0.contains("motion buffer"));
         snapshot.paused = Some(kestrel_wall::activity::Pause::Archive);
         assert!(status(&snapshot).0.contains("check recording storage"));
+        snapshot.storage = Some(Storage {
+            used_bytes: 40,
+            budget_bytes: 40,
+            available_bytes: RECORDING_RESERVE_BYTES,
+            stale: false,
+        });
+        let paused = status(&snapshot).0;
+        assert!(paused.contains("Capture paused") && paused.contains("budget reached"));
+        snapshot.paused = None;
+        assert!(!status(&snapshot).0.contains("Capture paused"));
         assert_eq!(age(65), "1m ago");
     }
 }

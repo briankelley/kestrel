@@ -25,6 +25,53 @@ fn parse(section: Section, xml: &str, caps: &str) -> Result<Page> {
 }
 
 #[test]
+fn confirmation_checks_the_size_of_the_final_patched_body() {
+    let mut body = IMAGE.to_owned();
+    body.push_str(&" ".repeat(transport::MAX_XML - body.len()));
+    let page = parse(Section::Image, &body, CAP).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "45".into();
+    assert_eq!(page.review(&draft), Ok(None));
+    assert_eq!(page.edit(&draft).unwrap().len(), transport::MAX_XML);
+    draft.values[0] = "100".into();
+    assert!(page.review(&draft).unwrap_err().contains("too large"));
+    assert!(page.edit(&draft).is_err());
+}
+
+#[test]
+fn equivalent_readback_keeps_only_advertised_choices_editable() {
+    let motion = GRID.replace("false", "1");
+    let page = parse(Section::Motion, &motion, GRID_CAP).unwrap();
+    let mut draft = page.draft();
+    assert_eq!(draft.values, ["true", "40"]);
+    draft.values[0] = "0".into();
+    assert_eq!(page.edit(&draft), Err(INVALID));
+    draft.values[0] = "false".into();
+    assert_eq!(page.edit(&draft).unwrap(), GRID);
+
+    let video = VIDEO.replace("H.264", "H265");
+    let page = parse(Section::Video, &video, VIDEO_CAP).unwrap();
+    let mut draft = page.draft();
+    assert_eq!(draft.values, ["H.265", "2000"]);
+    draft.values[1] = "1000".into();
+    assert_eq!(page.edit(&draft).unwrap(), video.replace("2000", "1000"));
+    draft.values[0] = "H264".into();
+    assert_eq!(page.edit(&draft), Err(INVALID));
+    draft.values[0] = "H.264".into();
+    assert_eq!(page.edit(&draft).unwrap(), VIDEO.replace("2000", "1000"));
+    let caps = VIDEO_CAP.replace("H.265", "H.265,H265");
+    assert_eq!(
+        parse(Section::Video, &video, &caps).unwrap().draft().values[0],
+        "H265"
+    );
+    let caps = VIDEO_CAP.replace(",H.265", "");
+    assert_eq!(
+        parse(Section::Video, &video, &caps).unwrap().draft().values,
+        ["2000"]
+    );
+}
+
+#[test]
 fn image_patches_only_the_authorized_scalar_and_preserves_unknown_xml() {
     let page = parse(Section::Image, IMAGE, CAP).unwrap();
     assert_eq!(page.fields().len(), 1);
@@ -325,6 +372,9 @@ enum Behavior {
     WrongPage,
     IgnoredReadOnly,
     ReloadVideo(&'static str, Offer),
+    LostVideoReply(Offer),
+    ReloadImage,
+    ReloadMotion,
 }
 
 const PROFILE: &str = r#"
@@ -462,13 +512,21 @@ fn fixture<T>(
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     target.origin = format!("http://{}/", listener.local_addr().unwrap());
     let (section, endpoint, original, caps, from, to) = match behavior {
-        Behavior::Video(..) | Behavior::ReloadVideo(..) => (
+        Behavior::Video(..) | Behavior::ReloadVideo(..) | Behavior::LostVideoReply(_) => (
             Section::Video,
             "Streaming/channels/101",
             VIDEO,
             VIDEO_CAP,
             "H.264",
             "H.265",
+        ),
+        Behavior::ReloadMotion => (
+            Section::Motion,
+            "System/Video/inputs/channels/1/motionDetection",
+            GRID,
+            GRID_CAP,
+            "false",
+            "1",
         ),
         _ => (
             Section::Image,
@@ -479,11 +537,18 @@ fn fixture<T>(
             " 45 ",
         ),
     };
+    // Keep the listener open through apply. If a capability refusal is
+    // ignored, even a failed follow-up request will queue a connection.
+    let guard = matches!(behavior, Behavior::BeforeWrite(_)).then(|| listener.try_clone().unwrap());
     let (send, done) = mpsc::channel();
     thread::spawn(move || {
         let exchange = |request: &str, reply: &str| {
             let challenge="HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"fixture\", nonce=\"nonce\", algorithm=SHA-256, qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
             assert!(respond(&listener, request, challenge).is_empty());
+            if matches!(behavior, Behavior::LostVideoReply(_)) && request.starts_with("PUT ") {
+                // Read the whole PUT, then close without an HTTP reply.
+                return respond(&listener, request, "");
+            }
             let conditional = matches!(behavior, Behavior::Conditional);
             let status = if conditional && request.starts_with("PUT ") {
                 "412 Precondition Failed"
@@ -529,6 +594,11 @@ fn fixture<T>(
             send.send(()).unwrap();
             return;
         }
+        if matches!(behavior, Behavior::ReloadImage | Behavior::ReloadMotion) {
+            read("a", &original.replace(from, to), Offer::Unavailable);
+            send.send(()).unwrap();
+            return;
+        }
         read("a", original, Offer::Normal);
         let updated = original.replace(from, to);
         match behavior {
@@ -566,6 +636,11 @@ fn fixture<T>(
                         }
                         Behavior::IgnoredReadOnly => read("a", original, Offer::Unavailable),
                         Behavior::Accept => read("a", &updated, Offer::Normal),
+                        Behavior::LostVideoReply(offer) => {
+                            let reported =
+                                updated.replace("H.265", "H265").replace(">30<", ">5000<");
+                            read("a", &reported, offer);
+                        }
                         Behavior::Video(interval, offer) => {
                             let reported = updated
                                 .replace("H.265", "H265")
@@ -581,6 +656,14 @@ fn fixture<T>(
     });
     let result = run(&target, section, to);
     done.recv_timeout(Duration::from_secs(5)).unwrap();
+    if let Some(guard) = guard {
+        guard.set_nonblocking(true).unwrap();
+        assert_eq!(
+            guard.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "A request followed the failed capabilities GET"
+        );
+    }
     result
 }
 
@@ -630,7 +713,10 @@ fn capabilities_outage_cannot_skip_verification_or_lower_pre_write_guards() {
         assert!(readback.verified());
         assert!(page.fields().is_empty() && page.draft().grid.is_none());
         assert!(page.edit(&page.draft()).is_err());
-        assert!(simulate(Behavior::BeforeWrite(offer)).is_err());
+        assert_eq!(
+            simulate(Behavior::BeforeWrite(offer)).err(),
+            Some(UNSUPPORTED)
+        );
     }
     for behavior in [
         Behavior::WrongDevice,
@@ -652,6 +738,57 @@ fn unsafe_effective_timing_survives_a_failed_capability_refresh() {
 }
 
 #[test]
+fn image_and_motion_reload_survive_a_capability_outage() {
+    for behavior in [Behavior::ReloadImage, Behavior::ReloadMotion] {
+        let page = fixture(behavior, |target, section, _| target.read(section)).unwrap();
+        let readings = page
+            .readings()
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect::<Vec<_>>();
+        if page.section == Section::Image {
+            assert_eq!(readings, [("Brightness", "45"), ("Contrast", "70")]);
+        } else {
+            assert_eq!(
+                readings,
+                [
+                    ("Motion detection", "On"),
+                    ("Sensitivity", "40"),
+                    ("Motion grid", "10 × 2   ·   3 cells watched"),
+                ]
+            );
+        }
+        assert!(page.fields().is_empty() && page.draft().grid.is_none());
+        assert!(page.edit(&page.draft()).is_err());
+    }
+}
+
+#[test]
+fn video_reload_warns_about_unsafe_timing_after_the_put_reply_is_lost() {
+    for offer in [Offer::Normal, Offer::Unavailable] {
+        let page = fixture(Behavior::LostVideoReply(offer), |target, section, to| {
+            let page = target.read(section)?;
+            let mut draft = page.draft();
+            draft.values[0] = to.into();
+            assert_eq!(target.apply(&page, &draft).err(), Some(UNCONFIRMED));
+            target.read(section)
+        })
+        .unwrap();
+        assert_eq!(page.codec(), Some("h265"));
+        assert!(page.timing_warning().unwrap().contains("unsafe timing"));
+        assert!(page
+            .readings()
+            .contains(&("Keyframe interval", "5000".into())));
+        if matches!(offer, Offer::Normal) {
+            assert_eq!(page.draft().values, ["H.265", "2000"]);
+        } else {
+            assert!(page.readings().contains(&("Frame rate", "20 fps".into())));
+            assert!(page.fields().is_empty());
+        }
+    }
+}
+
+#[test]
 fn video_reload_reports_the_codec_even_when_the_page_is_read_only() {
     for offer in [Offer::Missing, Offer::Unavailable, Offer::Invalid] {
         for (reported, expected) in [("H.264", "h264"), ("H265", "h265")] {
@@ -661,6 +798,7 @@ fn video_reload_reports_the_codec_even_when_the_page_is_read_only() {
             )
             .unwrap();
             assert_eq!(page.codec(), Some(expected));
+            assert_eq!(page.timing_warning(), None);
             assert_eq!(page.editable().err(), Some(UNSUPPORTED));
         }
     }

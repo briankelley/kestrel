@@ -29,6 +29,7 @@ pub struct Copies {
     config: PathBuf,
     job: RefCell<Option<Job>>,
     saved: RefCell<Option<Bundle>>,
+    verifying: std::cell::Cell<bool>,
 }
 
 fn description(count: usize, bytes: u64) -> String {
@@ -142,6 +143,7 @@ impl Copies {
             config,
             job: RefCell::new(None),
             saved: RefCell::new(None),
+            verifying: std::cell::Cell::new(false),
         });
         let weak = Rc::downgrade(&copies);
         copies.action.connect_clicked(move |_| {
@@ -162,24 +164,31 @@ impl Copies {
             let Some(bundle) = copies.saved.borrow().clone() else {
                 return;
             };
-            if !copies.open.is_sensitive() {
+            if !copies.open.is_sensitive() || copies.verifying.replace(true) {
                 return;
             }
             copies.open.set_sensitive(false);
             let weak = weak.clone();
             let time = gtk::current_event_time();
             glib::MainContext::ref_thread_default().spawn_local(async move {
-                let ok = bundle.verify_location().await;
+                let ok = bundle.verify_location(|| {
+                    if let Some(copies) = weak.upgrade() {
+                        if copies.saved.borrow().as_ref() == Some(&bundle) {
+                            copies.message.set_text("The folder check is taking longer than expected. Check the destination.");
+                        }
+                    }
+                }).await;
                 let Some(copies) = weak.upgrade() else {
                     return;
                 };
+                copies.verifying.set(false);
+                copies.open.set_sensitive(true);
                 if copies.saved.borrow().as_ref() != Some(&bundle) {
                     return;
                 }
                 let Some(parent) = copies.parent.upgrade() else {
                     return;
                 };
-                copies.open.set_sensitive(true);
                 if !ok {
                     copies
                         .message
@@ -297,7 +306,7 @@ impl Copies {
         self.message.set_text(message);
         self.message.set_tooltip_text(Some(message));
         self.progress.hide();
-        self.open.set_sensitive(true);
+        self.open.set_sensitive(!self.verifying.get());
         self.open.set_visible(self.saved.borrow().is_some());
         self.action.set_sensitive(true);
         self.action.set_label("Dismiss");

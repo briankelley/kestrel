@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use axum::{body::Bytes, http::HeaderValue};
 use gst::prelude::*;
-use kestrel_wall::{model::Config, stream};
+use kestrel_wall::{activity, model::Config, stream};
 use std::{
     fs::File,
     os::fd::AsRawFd,
@@ -114,15 +114,65 @@ impl Slot {
     }
 }
 
+// Recorder status is scoped to the resolved profile, ordered cameras and
+// login. Live workers share one bounded IPC read without touching a slot
+// lock, a Tokio worker, or the cache used by browser activity requests.
+struct Recorder {
+    address: Option<activity::Address>,
+    latest: Mutex<Option<super::CachedStatus>>,
+}
+
+impl Recorder {
+    fn allows(&self, camera: usize, opening: bool) -> bool {
+        let requested = Instant::now();
+        let Ok(mut latest) = self.latest.lock() else {
+            return false;
+        };
+        // New connections, including decoder fallback, require a report
+        // received after their request. A concurrent read can serve all.
+        if latest.as_ref().is_none_or(|entry| {
+            entry.read_at.elapsed() >= Duration::from_millis(500)
+                || (opening && entry.read_at <= requested)
+        }) {
+            let snapshot = self.address.as_ref().and_then(|a| a.snapshot().ok());
+            *latest = Some(super::CachedStatus {
+                read_at: Instant::now(),
+                snapshot,
+            });
+        }
+        latest
+            .as_ref()
+            .and_then(|entry| entry.snapshot.as_ref())
+            .and_then(|report| report.cameras.get(camera))
+            .is_some_and(|status| {
+                matches!(
+                    status.state,
+                    activity::State::Watching | activity::State::Recording
+                )
+            })
+    }
+}
+
 pub struct Previews {
     config: Arc<Config>,
     // None means live. Some always means offline, even if a file is missing.
     samples: Option<Vec<Option<Arc<File>>>>,
     slots: Vec<Arc<Mutex<Slot>>>,
+    recorder: Option<Arc<Recorder>>,
 }
 
 impl Previews {
-    pub fn new(config: Arc<Config>, samples: Option<Vec<Option<File>>>) -> Self {
+    pub fn new(
+        config: Arc<Config>,
+        samples: Option<Vec<Option<File>>>,
+        activity: Option<activity::Address>,
+    ) -> Self {
+        let recorder = (samples.is_none() && config.store.is_some()).then(|| {
+            Arc::new(Recorder {
+                address: activity,
+                latest: Mutex::default(),
+            })
+        });
         let slots = config
             .camera
             .iter()
@@ -141,6 +191,7 @@ impl Previews {
             config,
             samples,
             slots,
+            recorder,
         }
     }
 
@@ -202,6 +253,7 @@ impl Previews {
             })
             .transpose()?;
         let cfg = self.config.clone();
+        let recorder = self.recorder.clone();
         // Hold the slot lock through spawn so concurrent requests cannot start
         // another worker. All media operations, including shutdown, run off it.
         thread::Builder::new()
@@ -211,7 +263,14 @@ impl Previews {
                 let hardware = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
                     && gst::ElementFactory::find("cudadownload").is_some();
                 let state = try_decoders(hardware, &shared, |hw| {
-                    run(&cfg, camera, sample.as_deref(), &shared, hw)
+                    run(
+                        &cfg,
+                        camera,
+                        sample.as_deref(),
+                        &shared,
+                        hw,
+                        recorder.as_deref(),
+                    )
                 })
                 .unwrap_or_else(|_| State::Retry(Instant::now() + RETRY));
                 if let Some(slot) = shared.upgrade() {
@@ -370,6 +429,7 @@ fn run(
     sample: Option<&File>,
     shared: &Weak<Mutex<Slot>>,
     hardware: bool,
+    recorder: Option<&Recorder>,
 ) -> Result<State> {
     let cam = &cfg.camera[camera];
     let codec = match cam.codec.as_str() {
@@ -451,6 +511,11 @@ fn run(
         });
     }
     let bus = pipe.0.bus().context("Missing preview bus")?;
+    // Setting Playing is what first opens RTSP. Returning Ok also prevents
+    // GPU fallback from opening another session when capture needs its slot.
+    if recorder.is_some_and(|r| !r.allows(camera, true)) {
+        return Ok(State::Retry(Instant::now() + RETRY));
+    }
     if !wanted(shared) {
         return Ok(State::Idle);
     }
@@ -488,6 +553,10 @@ fn run(
         } else {
             ensure!(playing.is_ok(), "Preview could not start");
         }
+        // Yield even with continuous browser demand or no first keyframe.
+        if recorder.is_some_and(|r| !r.allows(camera, false)) {
+            return Ok(State::Retry(Instant::now() + RETRY));
+        }
         let Some(slot) = shared.upgrade() else {
             return Ok(State::Idle);
         };
@@ -522,10 +591,121 @@ mod tests {
     use super::*;
     use std::{fs, path::Path};
 
+    fn report(first: activity::State) -> activity::Snapshot {
+        let status = |state| activity::CameraStatus {
+            state,
+            last_motion: None,
+            invalid_zones: false,
+        };
+        // Use only fields from the recorder's web status channel.
+        serde_json::from_value(serde_json::json!({
+            "pending": 0,
+            "cameras": [status(first), status(activity::State::Recording)],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn recorder_priority_is_per_camera_and_rechecked_before_fallback() -> Result<()> {
+        use activity::State::*;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        assert!(Previews::new(Arc::new(cfg.clone()), None, None)
+            .recorder
+            .is_none());
+        cfg.store = Some(dir.path().join("store"));
+        let cfg = Arc::new(cfg);
+        assert!(Previews::new(cfg.clone(), Some(vec![]), None)
+            .recorder
+            .is_none());
+        let previews = Previews::new(cfg, None, None);
+        let recorder = previews.recorder.as_ref().unwrap();
+        let set = |state| {
+            *recorder.latest.lock().unwrap() = Some(super::super::CachedStatus {
+                read_at: Instant::now(),
+                snapshot: Some(report(state)),
+            });
+        };
+        for state in [Connecting, Stalled, Denied, Retry] {
+            set(state);
+            assert!(!recorder.allows(0, false));
+            assert!(recorder.allows(1, false));
+            assert!(!recorder.allows(2, false));
+        }
+        set(Watching);
+        assert!(recorder.allows(0, false));
+        // A recent report is enough for the existing stream only. Even
+        // immediate fallback needs a fresh confirmation from the recorder.
+        let result = try_decoders(true, &Arc::downgrade(&previews.slots[0]), |hardware| {
+            ensure!(!hardware, "hardware unavailable");
+            assert!(!recorder.allows(0, true));
+            Ok(State::Retry(Instant::now() + RETRY))
+        })?;
+        assert!(matches!(result, State::Retry(_)));
+        assert!(!recorder.allows(1, false));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_releases_its_rtsp_connection_on_recorder_retry() -> Result<()> {
+        use std::{io::Read, net::TcpListener};
+        gst::init()?;
+        let socket = TcpListener::bind(("127.0.0.1", 0))?;
+        socket.set_nonblocking(true)?;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.camera[0].url = format!("rtsp://{}/fixture", socket.local_addr()?);
+        cfg.store = Some(dir.path().join("store"));
+        let address = activity::Address::from_resolved(&dir.path().join("profile"), &cfg)?;
+        let previews = Previews::new(Arc::new(cfg), None, Some(address.clone()));
+        let shared = Arc::downgrade(&previews.slots[0]);
+        let recorder = previews.recorder.clone().unwrap();
+        // Even the first poll must not open a camera before the recorder.
+        assert!(matches!(
+            run(&previews.config, 0, None, &shared, false, Some(&recorder))?,
+            State::Retry(_)
+        ));
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let server = address.listen()?;
+        let cfg = previews.config.clone();
+        let worker = thread::spawn(move || run(&cfg, 0, None, &shared, false, Some(&recorder)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = None;
+        while !worker.is_finished() {
+            ensure!(
+                Instant::now() < deadline,
+                "Preview held the camera during recorder retry"
+            );
+            previews.slots[0].lock().unwrap().requested = Instant::now();
+            if client.is_none() {
+                client = socket.accept().ok().map(|(client, _)| client);
+            }
+            // Stop reporting a healthy camera during RTSP negotiation,
+            // before the browser has seen a single keyframe.
+            server.publish(&report(if client.is_some() {
+                activity::State::Retry
+            } else {
+                activity::State::Watching
+            }))?;
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(worker.join().unwrap()?, State::Retry(_)));
+        let mut client = client.context("No healthy preview connection")?;
+        client.set_nonblocking(false)?;
+        client.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let mut request = vec![];
+        client.read_to_end(&mut request)?;
+        assert!(request.starts_with(b"OPTIONS "));
+        Ok(())
+    }
+
     #[test]
     fn only_hardware_failures_retry_once_in_software() -> Result<()> {
         let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
-        let previews = Previews::new(cfg, Some(vec![]));
+        let previews = Previews::new(cfg, Some(vec![]), None);
         let shared = Arc::downgrade(&previews.slots[0]);
         let mut attempts = Vec::new();
         let result = try_decoders(true, &shared, |hw| {
@@ -561,7 +741,7 @@ mod tests {
     fn a_late_hardware_failure_cannot_reconnect_without_preview_demand() -> Result<()> {
         for gone in [false, true] {
             let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
-            let mut previews = Some(Previews::new(cfg, Some(vec![])));
+            let mut previews = Some(Previews::new(cfg, Some(vec![]), None));
             let shared = Arc::downgrade(&previews.as_ref().unwrap().slots[0]);
             let result = try_decoders(true, &shared, |hardware| {
                 assert!(hardware, "software fallback after the last poll");
@@ -658,7 +838,7 @@ mod tests {
     async fn offline_samples_never_fall_back_to_a_camera() -> Result<()> {
         let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
         for samples in [vec![], vec![None]] {
-            let previews = Previews::new(cfg.clone(), Some(samples));
+            let previews = Previews::new(cfg.clone(), Some(samples), None);
             assert!(previews.jpeg(0, Size::Tile, None).await.is_err());
             assert!(previews.jpeg(usize::MAX, Size::Full, None).await.is_err());
             assert!(matches!(
@@ -672,7 +852,7 @@ mod tests {
     #[tokio::test]
     async fn share_current_frame_but_suppress_stale_and_refused_inputs() -> Result<()> {
         let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
-        let previews = Previews::new(cfg, Some(vec![]));
+        let previews = Previews::new(cfg, Some(vec![]), None);
         let slot = &previews.slots[0];
         let frame = {
             let mut slot = slot.lock().unwrap();
@@ -699,7 +879,7 @@ mod tests {
     #[test]
     fn one_frame_budget_covers_both_sizes_and_idle_does_not_bank_work() -> Result<()> {
         let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
-        let previews = Previews::new(cfg, Some(vec![]));
+        let previews = Previews::new(cfg, Some(vec![]), None);
         let mut slot = previews.slots[0].lock().unwrap();
         let now = Instant::now();
         assert!(!slot.admit(now));
@@ -721,7 +901,7 @@ mod tests {
     #[tokio::test]
     async fn simultaneous_polls_share_one_update_per_requested_size() -> Result<()> {
         let cfg = Arc::new(Config::load(Path::new("cameras.example.toml"))?);
-        let previews = Previews::new(cfg, Some(vec![]));
+        let previews = Previews::new(cfg, Some(vec![]), None);
         let slot = &previews.slots[0];
         slot.lock().unwrap().state = State::Running;
         let deliver = async {
@@ -849,6 +1029,7 @@ mod tests {
         let previews = Previews::new(
             Arc::new(cfg),
             Some(vec![Some(File::open(&sample)?), Some(File::open(&sample)?)]),
+            None,
         );
         fs::rename(&sample, dir.path().join("original.mp4"))?;
         fs::write(&sample, b"replacement")?;

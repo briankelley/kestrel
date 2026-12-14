@@ -880,9 +880,9 @@ mod tests {
         let occupied = Desk::listen(&cfg)?;
         let mut control = Control::new(&db, &cfg);
         assert!(control.desk.is_none());
-        drop(occupied);
         control.tick(&db, &store, &cfg);
         assert!(control.desk.is_none());
+        drop(occupied);
         control.retry_at = Instant::now();
         control.tick(&db, &store, &cfg);
         assert!(control.desk.is_some());

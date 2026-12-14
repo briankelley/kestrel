@@ -197,7 +197,25 @@ impl Stage {
         Ok(mp4::duration(&self.file)?)
     }
 
+    #[cfg(test)]
     fn journal(&self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<()> {
+        ensure!(
+            self.claim(db, store, start, end, true)?,
+            "Continuous journal conflict"
+        );
+        Ok(())
+    }
+
+    // A private receipt may retire an existing claim but can never create
+    // one. Preserve conflicting rows for inspection and surface write errors.
+    fn claim(
+        &self,
+        db: &Connection,
+        store: &Store,
+        start: f64,
+        end: f64,
+        create: bool,
+    ) -> Result<bool> {
         // A power loss after this commit must leave a durable, fully closed
         // .part, or a durable renamed target. Keep the inspected file open.
         self.file.sync_all()?;
@@ -211,6 +229,7 @@ impl Stage {
             "Continuous fragment changed while reading its header"
         );
         match journal(&tx)? {
+            Journal::Absent if !create => return Ok(false),
             Journal::Absent => tx.execute_batch(SCHEMA)?,
             Journal::Present => (),
             Journal::Unrecognized => {
@@ -243,7 +262,17 @@ impl Stage {
         // An interruption after commit but before receipt retirement can
         // leave the exact same pending claim in both places.
         if intact()? {
-            return Ok(());
+            return Ok(true);
+        }
+        if !create
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)
+                 OR EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+                [&self.path],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
         }
         let inserted = tx.execute(
             "INSERT INTO main.kestrel_continuous_pending
@@ -259,7 +288,7 @@ impl Stage {
             "Continuous journal insert suppressed, changed or path occupied"
         );
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -451,15 +480,23 @@ fn finish(
     Ok(true)
 }
 
+#[cfg(test)]
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<()> {
+    recover_for(db, store, true)
+}
+
+pub(super) fn recover_for(db: &Connection, store: &Store, continuous: bool) -> Result<()> {
+    if matches!(journal(db)?, Journal::Unrecognized) {
+        ensure!(
+            !continuous,
+            "Incompatible continuous journal. Preserving the existing catalog"
+        );
+        eprintln!("Unrecognized continuous journal. Skipping continuous recovery and preserving existing files.");
+        return Ok(());
+    }
     handoff::recover(db, store)?;
-    match journal(db)? {
-        Journal::Absent => return Ok(()),
-        Journal::Present => (),
-        Journal::Unrecognized => {
-            eprintln!("Unrecognized continuous journal. Skipping continuous recovery and preserving existing files.");
-            return Ok(());
-        }
+    if matches!(journal(db)?, Journal::Absent) {
+        return Ok(());
     }
     let paths = db
         .prepare("SELECT path FROM main.kestrel_continuous_pending")?
@@ -1241,6 +1278,7 @@ mod tests {
             "CREATE TABLE kestrel_continuous_pending(path);
              INSERT INTO kestrel_continuous_pending VALUES('legacy')",
         )?;
+        assert!(events::prepare(&db, &cfg, &store, 100).is_err());
         cfg.motion_only = true;
         events::prepare(&db, &cfg, &store, 100)?;
         assert!(claim(&db, &store, 0).is_err());

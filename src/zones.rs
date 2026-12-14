@@ -479,6 +479,10 @@ pub fn load_profile(path: &Path) -> Result<Profile> {
     let Some(dir) = directory(path, false)? else {
         return Ok(Profile::default());
     };
+    // A recorder reload keeps the last accepted mask on errors and retries.
+    // Do not block its other cameras behind a potentially slow disk sync.
+    dir.try_lock_shared().context("Motion settings busy")?;
+    let dir = crate::LockedDirectory(dir);
     Ok(read(&pinned(&dir, path)?)?
         .map(|(settings, _)| settings)
         .unwrap_or_default())
@@ -498,7 +502,15 @@ fn exchange(
     original: &Profile,
     checked: &File,
 ) -> Result<bool> {
-    exchange_with_cleanup(tmp, target, original, checked, |path| fs::remove_file(path))
+    exchange_with_cleanup(
+        tmp,
+        target,
+        original,
+        checked,
+        |path| fs::remove_file(path),
+        || Ok(()),
+        || Ok(()),
+    )
 }
 
 fn exchange_with_cleanup(
@@ -507,6 +519,8 @@ fn exchange_with_cleanup(
     original: &Profile,
     checked: &File,
     cleanup: impl FnOnce(&Path) -> io::Result<()>,
+    before_validation: impl FnOnce() -> io::Result<()>,
+    mut before_rollback: impl FnMut() -> io::Result<()>,
 ) -> Result<bool> {
     let swap = |other: &Path| {
         renameat2(
@@ -517,29 +531,70 @@ fn exchange_with_cleanup(
             RenameFlags::RENAME_EXCHANGE,
         )
     };
+    // Even older readers that do not lock refuse files with multiple
+    // links. Keep this second link until the displaced file is accepted.
+    // An interrupted exchange leaves the .pending and .previous pair for
+    // recovery, never an apparently valid but unconfirmed mask.
+    let pending = tmp.path().with_extension("pending");
+    fs::hard_link(tmp.path(), &pending)?;
+    // Persist the guard before the draft can occupy the configured path.
+    if let Err(error) = File::open(target.parent().unwrap()).and_then(|dir| dir.sync_all()) {
+        fs::remove_file(&pending)?;
+        return Err(error.into());
+    }
     match swap(tmp.path()) {
         Ok(()) => (),
-        Err(nix::errno::Errno::ENOENT) => return Ok(false),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            fs::remove_file(&pending)?;
+            return if e == nix::errno::Errno::ENOENT {
+                Ok(false)
+            } else {
+                Err(e.into())
+            };
+        }
     }
     // Never let TempFile's destructor delete a file installed by a restore.
     tmp.disable_cleanup(true);
-    let expected = same_file(tmp.path(), checked)
-        && matches!(read(tmp.path()), Ok(Some((s, _))) if s == *original);
-    if expected {
+    before_validation()?;
+    let expected = matches!(read(tmp.path()), Ok(Some((s, file)))
+        if s == *original && same_file(tmp.path(), checked) && same_file(tmp.path(), &file));
+    if expected && same_file(target, tmp.as_file()) && same_file(&pending, tmp.as_file()) {
+        fs::remove_file(&pending)?;
         // The replacement is already visible. A displaced private file
         // left behind must not skip directory sync or break the next save.
-        if cleanup(tmp.path()).is_err() {
+        if !same_file(tmp.path(), checked) || cleanup(tmp.path()).is_err() {
             eprintln!("Could not remove the previous private motion settings file");
         }
-    } else if same_file(target, tmp.as_file()) {
-        swap(tmp.path())?;
-        // If a second restore intervened, preserve both unexpected files.
-        if same_file(tmp.path(), tmp.as_file()) {
-            fs::remove_file(tmp.path())?;
-        }
+        return Ok(true);
     }
-    Ok(expected)
+    // An old reader may already hold a descriptor to the rejected draft.
+    // Invalidate it before dropping either of its links.
+    tmp.as_file().set_len(0)?;
+    let mut installed = tmp.as_file().try_clone()?;
+    while same_file(target, &installed) {
+        // Pin even an unreadable file or symlink without following it.
+        let restoring = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_PATH | OFlag::O_NOFOLLOW).bits())
+            .open(tmp.path())?;
+        before_rollback()?;
+        swap(tmp.path())?;
+        if same_file(tmp.path(), &installed) {
+            if same_file(tmp.path(), tmp.as_file()) {
+                fs::remove_file(tmp.path())?;
+            }
+            break;
+        }
+        // An unlocked restore won the interval between check and exchange.
+        // Its newer file is now at the private name. Put it back only while
+        // the target still holds the older file we just installed. Never
+        // unlink a displaced restore, even if another one races this repair.
+        installed = restoring;
+    }
+    if same_file(&pending, tmp.as_file()) {
+        fs::remove_file(&pending)?;
+    }
+    Ok(false)
 }
 
 /// Single-rule clients must not mistake a schedule for an all-day rule.
@@ -624,7 +679,11 @@ fn save_with_sync(
     }
     let dir = crate::LockedDirectory(dir);
     let target = pinned(&dir, path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+    let key = Sha256::digest(target.file_name().unwrap().as_encoded_bytes());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".kestrel-{key:x}-"))
+        .suffix(".previous")
+        .tempfile_in(target.parent().unwrap())?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
     // Replace only a recognized Kestrel sidecar. Refuse any other file, including
@@ -653,11 +712,23 @@ fn save_with_sync(
             dir.sync_all()?;
             return Ok(SaveOutcome::Conflict);
         }
-    } else if let Err(e) = tmp.persist_noclobber(&target) {
-        if e.error.kind() == io::ErrorKind::AlreadyExists {
-            return Ok(SaveOutcome::Conflict);
+    } else {
+        // Never fall back to a link/unlink pair. Failure of the unlink
+        // would leave a sidecar that every reader must reject.
+        match renameat2(
+            AT_FDCWD,
+            tmp.path(),
+            AT_FDCWD,
+            &target,
+            RenameFlags::RENAME_NOREPLACE,
+        ) {
+            Ok(()) => tmp.disable_cleanup(true),
+            Err(nix::errno::Errno::EEXIST) => return Ok(SaveOutcome::Conflict),
+            Err(e) => {
+                return Err(e)
+                    .context("Cannot create motion settings without replacing an existing file")
+            }
         }
-        return Err(e.into());
     }
     // Sync both the rename and the sidecar directory entry, even on a
     // retry after the directory was created but the parent flush failed.
@@ -666,7 +737,7 @@ fn save_with_sync(
         .and_then(|parent| sync_directory(&parent));
     // A restore can move the pinned directory without touching its lock.
     // Do not claim that a publication in the old directory is visible.
-    if !still_active() || !same_file(&target, &published) {
+    if !still_active() || !same_file(&target, &published) || published.metadata()?.nlink() != 1 {
         return Ok(SaveOutcome::Conflict);
     }
     Ok(if synced.is_ok() {
@@ -1199,7 +1270,9 @@ mod tests {
             &target,
             &original.clone().into(),
             &checked,
-            |_| { Err(io::ErrorKind::PermissionDenied.into()) }
+            |_| { Err(io::ErrorKind::PermissionDenied.into()) },
+            || Ok(()),
+            || Ok(())
         )?);
         assert_eq!(load(&target)?, changed);
         assert_eq!(load(&previous)?, original);
@@ -1207,6 +1280,81 @@ mod tests {
             save_checked(&target, &changed, &original)?,
             SaveOutcome::Saved
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_exchange_leaves_the_previous_mask_recoverable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let original = Settings {
+            sensitivity: 81,
+            ..Settings::default()
+        };
+        save(&path, &original)?;
+        let (_, checked) = read(&path)?.unwrap();
+        let replacement = dir.path().join("replacement.toml");
+        save(&replacement, &Settings::default())?;
+        let tmp = tempfile::Builder::new()
+            .suffix(".previous")
+            .tempfile_in(dir.path())?;
+        fs::copy(&replacement, tmp.path())?;
+        let previous = tmp.path().to_owned();
+        let pending = previous.with_extension("pending");
+        let lock = File::open(dir.path())?;
+        lock.lock()?;
+        let result = exchange_with_cleanup(
+            tmp,
+            &path,
+            &original.clone().into(),
+            &checked,
+            |path| fs::remove_file(path),
+            || {
+                assert_eq!(path.metadata()?.nlink(), 2);
+                assert!(read(&path).is_err());
+                Err(io::Error::other("interruption before validation"))
+            },
+            || Ok(()),
+        );
+        assert!(result.is_err());
+        drop(lock);
+        assert!(load(&path).is_err());
+        assert_eq!(load(&previous)?, original);
+        assert!(same_file(&pending, &File::open(&path)?));
+        fs::rename(&previous, &path)?;
+        assert_eq!(load(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_retains_the_newest_restore_during_the_exchange() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        save(&path, &Settings::default())?;
+        let (original, checked) = read(&path)?.unwrap();
+        let restored = dir.path().join("restored");
+        fs::write(&restored, b"first restore")?;
+        fs::rename(&restored, &path)?;
+        let tmp = tempfile::NamedTempFile::new_in(dir.path())?;
+        let previous = tmp.path().to_owned();
+        let mut changes = [b"second restore".as_slice(), b"third restore"].into_iter();
+        assert!(!exchange_with_cleanup(
+            tmp,
+            &path,
+            &original,
+            &checked,
+            |path| fs::remove_file(path),
+            || Ok(()),
+            || {
+                if let Some(data) = changes.next() {
+                    fs::write(&restored, data)?;
+                    fs::rename(&restored, &path)?;
+                }
+                Ok(())
+            }
+        )?);
+        assert_eq!(fs::read(&path)?, b"third restore");
+        assert_eq!(fs::read(&previous)?, b"second restore");
         Ok(())
     }
 
@@ -1272,6 +1420,51 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_writer_hides_an_unaccepted_draft() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("gate.toml");
+        let original = Settings::default();
+        let changed = Settings {
+            sensitivity: 90,
+            ..original.clone()
+        };
+        save(&path, &original)?;
+        let draft = tmp.path().join("draft.toml");
+        save(&draft, &changed)?;
+        let lock = File::open(tmp.path())?;
+        lock.lock()?;
+        fs::rename(&draft, &path)?;
+        assert!(load(&path).is_err());
+        drop(lock);
+        assert_eq!(load(&path)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_sidecar_must_still_have_one_link_at_confirmation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("gate.toml");
+        let other = tmp.path().join("other");
+        let settings = Settings::default();
+        let outcome = save_with_sync(
+            &path,
+            &settings.clone().into(),
+            &settings.clone().into(),
+            |_| {
+                if !other.exists() {
+                    fs::hard_link(&path, &other)?;
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(outcome, SaveOutcome::Conflict);
+        assert!(load(&path).is_err());
+        fs::remove_file(&other)?;
+        assert_eq!(load(&path)?, settings);
+        Ok(())
+    }
+
+    #[test]
     fn competing_drafts_cannot_overwrite_one_another() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = settings_path(&tmp.path().join("config.toml"), "gate");
@@ -1305,6 +1498,33 @@ mod tests {
         fs::remove_file(&path)?;
         assert_eq!(save_checked(&path, winner, &base)?, SaveOutcome::Conflict);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_directory_descriptor_does_not_keep_the_save_locked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = settings_path(&tmp.path().join("config.toml"), "gate");
+        let base = Settings::default();
+        let changed = Settings {
+            sensitivity: 90,
+            ..base.clone()
+        };
+        let mut inherited = None;
+        let outcome = save_with_sync(
+            &path,
+            &base.clone().into(),
+            &changed.clone().into(),
+            |dir| {
+                if inherited.is_none() {
+                    inherited = Some(dir.try_clone()?);
+                }
+                dir.sync_all()
+            },
+        )?;
+        assert_eq!(outcome, SaveOutcome::Saved);
+        assert!(inherited.is_some());
+        assert_eq!(load(&path)?, changed);
         Ok(())
     }
 

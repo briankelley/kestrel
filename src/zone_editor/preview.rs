@@ -1,11 +1,11 @@
 //! Re-score the recorder's latest two comparisons against a draft. Only
-//! change bits travel over the local socket, never video or raw luma.
+//! change bits, sequence and time travel over the local socket.
 use super::{trail::Trail, Frame, Settings};
 use crate::widgets::*;
 use gtk::{cairo, prelude::*, Button, Label, ProgressBar};
 use kestrel_wall::{
     activity::Probe,
-    changes::{CompiledMask, Decision, Sample, Suppressed},
+    changes::{CompiledMask, Decision, Sample, Suppressed, Tracker},
     zones::{HEIGHT, WIDTH},
 };
 use std::{
@@ -18,10 +18,24 @@ use std::{
 struct Reading {
     at: Instant,
     id: Option<u64>,
+    running: Option<Duration>,
     sample: Option<Sample>,
 }
 
 impl Reading {
+    fn read(probe: &Probe, at: Instant) -> Self {
+        let (id, running, sample) = match probe.read_timed() {
+            Ok((id, running, sample)) => (id, running, Some(sample)),
+            Err(_) => (None, None, None),
+        };
+        Self {
+            at,
+            id,
+            running,
+            sample,
+        }
+    }
+
     fn fresh(&self) -> Option<&Sample> {
         self.sample
             .as_ref()
@@ -37,7 +51,7 @@ impl Reading {
         // Only Latest has the shorter freshness requirement.
         let mut newest = None;
         for reading in incoming {
-            trail.update_live(reading.at, reading.id, reading.sample);
+            trail.update_timed(reading.at, reading.id, reading.running, reading.sample);
             newest = Some(reading);
         }
         let changed = Self::update(last, newest);
@@ -176,16 +190,13 @@ impl Preview {
             .name("zone-preview".into())
             .spawn(move || loop {
                 let at = Instant::now();
-                let (id, sample) = match probe.read_numbered() {
-                    Ok((id, sample)) => (id, Some(sample)),
-                    Err(_) => (None, None),
-                };
-                let delay = if sample.is_some() {
+                let reading = Reading::read(&probe, at);
+                let delay = if reading.sample.is_some() {
                     Duration::from_millis(300)
                 } else {
                     Duration::from_secs(1)
                 };
-                if send.send(Reading { at, id, sample }).is_err() {
+                if send.send(reading).is_err() {
                     break;
                 }
                 std::thread::sleep(delay.saturating_sub(at.elapsed()));
@@ -305,12 +316,22 @@ impl Preview {
         let trail = self.trail.borrow();
         let mask = self.mask(settings);
         let index = self.next_trigger.as_ref().map(|_| self.frame_index.get());
-        let score =
-            if ready && (trail.held() || observation.as_ref().and_then(Reading::fresh).is_some()) {
-                trail.decision(&mask, index)
-            } else {
-                None
-            };
+        let score = if !ready {
+            None
+        } else if trail.held() {
+            trail.decision(&mask, index)
+        } else {
+            observation.as_ref().and_then(|reading| {
+                let sample = reading.fresh()?;
+                if reading.id.is_none() && !trail.legacy_polls() {
+                    // A temporary legacy fallback has no place in the
+                    // numbered trail. Score only this pair for Latest.
+                    Some(Tracker::default().observe(&mask, sample, Duration::ZERO))
+                } else {
+                    trail.decision(&mask, index)
+                }
+            })
+        };
         let (status, ratio, hit) = match &score {
             None if self.next_trigger.is_some() => ("Baseline", 0., false),
             None if observation.is_none() => ("Waiting…", 0., false),
@@ -462,6 +483,44 @@ mod tests {
     }
 
     #[test]
+    fn preview_polls_receive_stream_time_from_the_private_probe() -> anyhow::Result<()> {
+        use kestrel_wall::activity::Address;
+        use std::thread;
+        let cfg = toml::from_str(
+            r#"camera = [
+            { id = "a", name = "Test", codec = "h264", url = "rtsps://127.0.0.1/local" }
+        ]"#,
+        )?;
+        let path = tempfile::NamedTempFile::new()?;
+        let probe = Address::new(path.path(), &cfg)?.probe(0)?;
+        let server = probe.listen_timed()?;
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 650;
+        let mut trail = Trail::new(&settings);
+        let mut last = None;
+        let now = Instant::now();
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        for n in 0..3 {
+            let client = probe.clone();
+            let poll = now + Duration::from_millis(n * 300);
+            let running = Duration::from_millis(n * 333);
+            let reader = thread::spawn(move || Reading::read(&client, poll));
+            while !reader.is_finished() {
+                server.publish_timed(|| Some(((1 << 63) + n, running, sample)))?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            let reading = reader.join().unwrap();
+            assert_eq!(reading.running, Some(running));
+            Reading::poll(&mut last, &mut trail, [reading]);
+        }
+        assert_eq!(trail.summary(&settings), Some((1, 1, 3)));
+        Ok(())
+    }
+
+    #[test]
     fn delayed_numbered_checks_still_reach_the_trail_in_order() {
         let now = Instant::now();
         let sample = Sample {
@@ -471,6 +530,7 @@ mod tests {
         let reading = |id, age| Reading {
             at: now - Duration::from_secs(age),
             id: Some(id),
+            running: None,
             sample: Some(sample),
         };
         let settings = Settings::default();
@@ -503,6 +563,7 @@ mod tests {
             Some(Reading {
                 at,
                 id: Some(1),
+                running: None,
                 sample: Some(sample),
             })
         };

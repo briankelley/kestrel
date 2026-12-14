@@ -128,6 +128,16 @@ pub fn settled(setting: Setting, outcome: Outcome) {
     SAVES.with_borrow_mut(|state| state.record(setting, outcome));
 }
 
+// A definitive rejection can arrive after the operation timed out.
+// Acknowledge only this camera, and only while its message is visible.
+pub fn saw_rejection(camera: u32) {
+    SAVES.with_borrow_mut(|state| {
+        if !state.closing {
+            state.unseen.remove(&Setting::Detection(camera));
+        }
+    });
+}
+
 pub fn saving() -> bool {
     SAVES.with_borrow(|state| state.pending != 0)
 }

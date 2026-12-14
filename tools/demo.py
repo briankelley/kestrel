@@ -392,11 +392,21 @@ def run(args, root, recorder_env=None):
     app = subprocess.Popen([target / program, launch], env=recorder_env)
     viewer = None
 
+    stopping = None
+
     def stop():
+        nonlocal stopping
+        stopping = time.monotonic() + 15
         app.terminate()
         return False
 
     def watch():
+        if stopping is not None and time.monotonic() >= stopping and app.poll() is None:
+            # Do not wait for the outer CI timeout when a recorder ignores
+            # shutdown. The failed exit status also prevents verification.
+            app.kill()
+            loop.quit()
+            return False
         if app.poll() is not None:
             loop.quit()
             return False
@@ -422,7 +432,12 @@ def run(args, root, recorder_env=None):
         for process in (app, viewer):
             if process is not None and process.poll() is None:
                 process.terminate()
-                process.wait(timeout=15)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                    raise
     if args.test_recorder and app.returncode == 0:
         verify(root / "store", args.test_motion, args.test_zones)
         if args.test_schedule:

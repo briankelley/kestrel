@@ -27,6 +27,12 @@ fn start_failure(error: &anyhow::Error) -> (&'static str, Duration) {
     }
 }
 
+// At 1×, arrows still navigate cameras. At a magnified edge the
+// operator is still panning even when the viewport cannot move.
+fn handles_zoom_key(change: zoom::Adjustment, current: Zoom) -> bool {
+    !matches!(change, zoom::Adjustment::Pan(..)) || current.scale() > 1.
+}
+
 struct Tile {
     shell: gtk::EventBox,
     selection: BoxUi,
@@ -387,6 +393,7 @@ impl Wall {
                 ),
                 feed.aspect()?,
             )
+            .filter(|&change| handles_zoom_key(change, feed.current_zoom()))
         });
         let Some(change) = change else { return false };
         self.zoom(i, change);
@@ -661,6 +668,56 @@ impl Wall {
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn shifted_arrows_navigate_at_full_size_and_stay_on_magnified_edges() {
+        use gtk::gdk::keys::constants as k;
+        let mut zoom = Zoom::default();
+        let size = (720, 480);
+        let aspect = 1.5;
+        let key = |k| zoom::focused_key(k, true, size, aspect).unwrap();
+        assert!(handles_zoom_key(key(k::plus), zoom));
+        let pan = key(k::Right);
+        assert!(!handles_zoom_key(pan, zoom));
+        zoom.scroll(4., (1., 0.5));
+        assert!(!zoom.adjust(pan, size, aspect));
+        assert!(handles_zoom_key(pan, zoom));
+        assert!(handles_zoom_key(key(k::Left), zoom));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn leaving_arrange_returns_focus_to_the_visible_button() -> anyhow::Result<()> {
+        gtk::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Rc::new(Config::parse(include_str!("../cameras.example.toml"))?);
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let top = row(0);
+        let screen = Rc::new(Screen {
+            window: window.clone(),
+            top: top.clone(),
+            bottom: row(0),
+            button: gtk::Button::new(),
+            mode: Cell::new(ScreenMode::Window),
+        });
+        let wall = Wall::new(cfg, vec![None, None], screen, temp.path().join("test.toml"));
+        top.add(&wall.arrange.button);
+        let root = col(0);
+        root.add(&top);
+        root.add(&wall.view);
+        window.add(&root);
+        window.show_all();
+        wall.select(None);
+        for apply in [false, true] {
+            wall.begin_arrange();
+            let tile = wall.tiles.borrow()[0].shell.clone();
+            assert!(tile.is_focus());
+            wall.finish_arrange(apply);
+            assert!(!tile.is_focus());
+            assert!(wall.arrange.button.is_visible() && wall.arrange.button.is_focus());
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_busy_sample_decoder_does_not_trigger_plugin_backoff() {

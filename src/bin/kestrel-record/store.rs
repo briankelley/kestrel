@@ -56,6 +56,13 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
         if legacy {
             tx.execute_batch("DROP INDEX main.camera_time")?;
         }
+        // The per-camera expiry accelerator is optional too. Both index
+        // builds run only after replay, under the same space and rollback guard.
+        if tx.table_exists(Some("main"), "motion_clips")? {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS main.motion_camera_expiry ON motion_clips(camera,state,end_time)",
+            )?;
+        }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS main.camera_time
              ON recordings(camera,start_time,end_time,path DESC)",
@@ -78,7 +85,7 @@ impl Store {
         let path = cfg.store.as_deref().context("Set store before recording")?;
         ensure!(path.is_absolute(), "Use an absolute store path");
         // Never create the requested directory on an unmounted disk's parent.
-        if cfg.store_uuid.is_none() && !check_only {
+        if cfg.store_uuid.is_none() && cfg.store_identity.is_none() && !check_only {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)

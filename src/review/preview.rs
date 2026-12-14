@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, SyncSender, TrySendError},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -39,31 +39,58 @@ pub(super) struct Scan {
 struct Request {
     event: Event,
     reply: oneshot::Sender<Thumbnail>,
+    first: Arc<OnceLock<Thumbnail>>,
     slot: OwnedSemaphorePermit,
     deadline: Instant,
+}
+
+struct Delivery {
+    reply: Receiver<Thumbnail>,
+    first: Arc<OnceLock<Thumbnail>>,
+    deadline: Instant,
+}
+
+impl Delivery {
+    fn poll(&mut self, now: Instant) -> Result<Thumbnail, TryRecvError> {
+        match self.reply.try_recv() {
+            Ok(image) => Ok(image),
+            Err(TryRecvError::Empty) if now < self.deadline => Err(TryRecvError::Empty),
+            // The optional motion seek or decoder teardown may still be
+            // blocked. Use pixels already copied out of the first sample.
+            Err(_) => self.first.get().cloned().ok_or(TryRecvError::Closed),
+        }
+    }
 }
 
 impl Request {
     // The previous worker can still be in a file read after Leave or Refresh.
     // Its permit remains held until teardown, even after the UI deadline.
     // A second permit lets subsequent visible rows make progress.
-    fn reserve(event: &Event, gate: &Arc<Semaphore>) -> Option<(Self, Receiver<Thumbnail>)> {
+    fn reserve(event: &Event, gate: &Arc<Semaphore>) -> Option<(Self, Delivery)> {
         let slot = gate.clone().try_acquire_owned().ok()?;
         let (reply, result) = oneshot::channel();
+        let first = Arc::new(OnceLock::new());
+        let deadline = Instant::now() + Duration::from_secs(2);
         Some((
             Self {
                 event: event.clone(),
                 reply,
                 slot,
-                deadline: Instant::now() + Duration::from_secs(2),
+                first: first.clone(),
+                deadline,
             },
-            result,
+            Delivery {
+                reply: result,
+                first,
+                deadline,
+            },
         ))
     }
 }
 
 // Only immutable pixel storage crosses threads. Imported images can have
 // transparency, arbitrary aspect ratios and padding at the end of each row.
+#[derive(Clone)]
 struct Thumbnail {
     pixels: glib::Bytes,
     alpha: bool,
@@ -192,7 +219,9 @@ impl Scan {
                 // A switch to continuous recording can leave an empty motion
                 // index. Prefer existing imported events on first entry only.
                 if !footage
-                    && !cfg.any_motion()
+                    && !camera
+                        .and_then(|i| cfg.camera.get(i))
+                        .map_or_else(|| cfg.any_motion(), |cam| cfg.is_motion(&cam.id))
                     && selected.is_none()
                     && use_native
                     && imported
@@ -256,7 +285,10 @@ impl Scan {
                                                 &job.event,
                                                 active,
                                                 |(file, burst)| {
-                                                    decode(&file, cam, burst, active, deadline)
+                                                    decode_to_row(
+                                                        &file, cam, burst, active, deadline,
+                                                        &job.first,
+                                                    )
                                                 },
                                             )
                                         },
@@ -288,12 +320,13 @@ impl Scan {
 
 // Use the verified open descriptor throughout. Only a marked row seeks.
 // A single software decoder avoids competing for the wall's NVDEC sessions.
-fn decode(
+fn decode_to_row(
     file: &File,
     cam: &Camera,
     burst: Option<[u32; 2]>,
     active: impl Fn() -> bool,
     deadline: Instant,
+    first_frame: &OnceLock<Thumbnail>,
 ) -> Option<Thumbnail> {
     let working = || active() && Instant::now() < deadline;
     if !working() {
@@ -354,28 +387,25 @@ fn decode(
     };
     let rgb = (|| {
         pipeline.set_state(gst::State::Paused).ok()?;
-        let first = preroll()?;
+        let first = pixels(&preroll()?)?;
+        let _ = first_frame.set(first.clone());
         let motion = burst.and_then(|times| motion_sample(&pipeline, times, seek));
-        poster_pixels(first, motion, deadline, active())
+        if !active() {
+            return None;
+        }
+        Some(
+            motion
+                .as_ref()
+                .filter(|_| working())
+                .and_then(pixels)
+                .unwrap_or(first),
+        )
     })();
     let _ = pipeline.set_state(gst::State::Null);
     rgb
 }
 
-// The deadline limits decoder work. Only cancellation discards pixels
-// already acquired while the optional motion seek still had time to run.
-fn poster_pixels(
-    first: gst::Sample,
-    motion: Option<gst::Sample>,
-    deadline: Instant,
-    waiting: bool,
-) -> Option<Thumbnail> {
-    if !waiting {
-        return None;
-    }
-    let sample = motion
-        .filter(|_| Instant::now() < deadline)
-        .unwrap_or(first);
+fn pixels(sample: &gst::Sample) -> Option<Thumbnail> {
     let data = sample.buffer()?.map_readable().ok()?;
     (data.len() == (HEIGHT * STRIDE) as usize).then(|| Thumbnail {
         pixels: glib::Bytes::from_owned(data.to_vec()),
@@ -432,7 +462,7 @@ struct Slot {
 pub(super) struct Previews {
     requests: Option<SyncSender<Request>>,
     waiting: Vec<Slot>,
-    pending: Option<(Slot, Receiver<Thumbnail>, Instant)>,
+    pending: Option<(Slot, Delivery)>,
     cache: VecDeque<(usize, Pixbuf)>,
 }
 
@@ -488,8 +518,8 @@ impl Previews {
                 (bounds.y() as f64) < bottom && (bounds.y() + bounds.height()) as f64 > top
             })
         };
-        if let Some((slot, mut reply, deadline)) = self.pending.take() {
-            match reply.try_recv() {
+        if let Some((slot, mut delivery)) = self.pending.take() {
+            match delivery.poll(Instant::now()) {
                 Ok(thumbnail) => {
                     let buf = thumbnail.pixbuf();
                     slot.image.set_from_pixbuf(Some(&buf));
@@ -498,11 +528,8 @@ impl Previews {
                     }
                     self.cache.push_back((slot.key, buf));
                 }
-                // Even a blocked kernel read or Gst teardown cannot defer
-                // this decision. Drop the interest and advance to the next row.
-                Err(TryRecvError::Empty) if Instant::now() >= deadline => {}
                 Err(TryRecvError::Empty) if visible(&slot) => {
-                    self.pending = Some((slot, reply, deadline));
+                    self.pending = Some((slot, delivery));
                     return true;
                 }
                 // Dropping the receiver cancels an off-screen seek. Keep
@@ -519,9 +546,8 @@ impl Previews {
             // The regular health tick retries. Do not fast-poll a slow disk.
             return false;
         };
-        let deadline = request.deadline;
         match queue.try_send(request) {
-            Ok(()) => self.pending = Some((self.waiting.remove(index), result, deadline)),
+            Ok(()) => self.pending = Some((self.waiting.remove(index), result)),
             Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
                 self.waiting.clear();
@@ -538,9 +564,12 @@ mod tests {
     use anyhow::{ensure, Result};
     use std::{fs, path::Path};
 
-    fn receive(reply: Receiver<Thumbnail>) -> Result<Thumbnail, oneshot::error::RecvError> {
+    fn receive(delivery: Delivery) -> Result<Thumbnail, oneshot::error::RecvError> {
         glib::MainContext::new()
-            .block_on(glib::future_with_timeout(Duration::from_secs(5), reply))
+            .block_on(glib::future_with_timeout(
+                Duration::from_secs(5),
+                delivery.reply,
+            ))
             .expect("Thumbnail timeout")
     }
 
@@ -715,6 +744,11 @@ mod tests {
         assert!(scan(&cfg, None)?.use_native);
         assert!(!scan(&cfg, Some(false))?.use_native);
         db.execute_batch("UPDATE motion_events SET camera='garage'")?;
+        let mut policy = cfg.recording_default();
+        policy.mode = kestrel_wall::model::RecordingMode::Motion;
+        cfg.recording.insert("garage".to_owned(), policy);
+        assert!(scan(&cfg, None)?.use_native);
+        assert!(wait_for_scan(&cfg, false, None, Some(1))?.use_native);
         let scoped = wait_for_scan(&cfg, false, None, Some(0))?;
         assert!(!scoped.use_native);
         assert_eq!(scoped.archive.unwrap().events[0].label, "person");
@@ -778,25 +812,59 @@ mod tests {
         Ok(())
     }
 
+    fn decode(
+        file: &File,
+        cam: &Camera,
+        burst: Option<[u32; 2]>,
+        active: impl Fn() -> bool,
+        deadline: Instant,
+    ) -> Option<Thumbnail> {
+        decode_to_row(file, cam, burst, active, deadline, &OnceLock::new())
+    }
+
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(2)
     }
 
     #[test]
-    fn an_expired_seek_keeps_the_first_frame_unless_canceled() -> Result<()> {
+    fn a_stalled_poster_delivers_the_first_frame_at_the_row_deadline() -> Result<()> {
         gst::init()?;
-        let sample = |value: u8| {
-            let frame = gst::Buffer::from_slice(vec![value; (HEIGHT * STRIDE) as usize]);
-            gst::Sample::builder().buffer(&frame).build()
-        };
-        let expired = Instant::now();
-        let poster = |motion, limit, waiting| {
-            poster_pixels(sample(1), motion, limit, waiting).map(|image| image.pixels[0])
-        };
-        assert_eq!(poster(None, expired, true), Some(1));
-        assert_eq!(poster(Some(sample(2)), expired, true), Some(1));
-        assert_eq!(poster(Some(sample(2)), deadline(), true), Some(2));
-        assert_eq!(poster(None, expired, false), None);
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let cam = &cfg.camera[0];
+        let path = temp.path().join("poster.mp4");
+        fixture(&path, &cam.codec, false, WHITE)?;
+        rusqlite::Connection::open(temp.path().join("index.db"))?.execute_batch(
+            "CREATE TABLE motion_events(camera,start_time,end_time);
+             INSERT INTO motion_events VALUES('gate',0,1);",
+        )?;
+        let event = Archive::motion(&cfg)?.events.remove(0);
+        let gate = Arc::new(Semaphore::new(1));
+        let (job, mut row) = Request::reserve(&event, &gate).unwrap();
+        let before = row.deadline - Duration::from_millis(1);
+        let decoded = decode_to_row(
+            &File::open(path)?,
+            cam,
+            Some([80, 120]),
+            || true,
+            job.deadline,
+            &job.first,
+        );
+        assert!(decoded.is_some());
+        // Keep the sender and decoder slot occupied, as if teardown stalled.
+        assert!(matches!(row.poll(before), Err(TryRecvError::Empty)));
+        let image = row.poll(row.deadline)?;
+        assert!(image.pixels[(HEIGHT / 2 * STRIDE + STRIDE / 2) as usize] > 220);
+        drop(row);
+        assert!(job.reply.is_closed());
+        assert!(Request::reserve(&event, &gate).is_none());
+        drop(job);
+        let (_, mut empty) = Request::reserve(&event, &gate).unwrap();
+        assert!(matches!(
+            empty.poll(empty.deadline),
+            Err(TryRecvError::Closed)
+        ));
         Ok(())
     }
 

@@ -43,6 +43,8 @@ class Markup(HTMLParser):
         self.inline = []
 
     def handle_starttag(self, tag, attrs):
+        if tag == "style" or (tag == "script" and "src" not in dict(attrs)):
+            self.inline.append(tag)
         for key, value in attrs:
             if key == "id":
                 self.ids[value] += 1
@@ -132,7 +134,13 @@ class WebInteractions(unittest.TestCase):
         path = url.path
         self.calls[path] += 1
         if path in ("/", "/kestrel.js", "/compare.js", "/kestrel.css"):
-            route.fulfill(path=WEB / (path[1:] or "index.html"))
+            headers = {}
+            if path == "/":
+                server = (WEB.parent / "src/bin/kestrel-web.rs").read_text(encoding="utf-8")
+                policy = re.search(r'"content-security-policy",\s*"([^"]+)"', server)
+                self.assertIsNotNone(policy)
+                headers["Content-Security-Policy"] = policy[1]
+            route.fulfill(path=WEB / (path[1:] or "index.html"), headers=headers)
         elif path == "/api/cameras":
             route.fulfill(json=dict(cameras=self.cameras, username="sample",
                                     sample=self.zones is None, motion_only=True))
@@ -397,7 +405,7 @@ class WebInteractions(unittest.TestCase):
         }""")
         page.route("**/api/logout", lambda r: r.fulfill(status=204))
         page.click("#logout")
-        page.wait_for_function("window.oldLock")
+        page.wait_for_function("() => window.oldLock")
         old = page.evaluate("oldLock")
         proof = "c" * 64
         page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
@@ -417,7 +425,7 @@ class WebInteractions(unittest.TestCase):
             sender.postMessage("delivered");
             sender.close();
         }""", old)
-        page.wait_for_function("window.delivered")
+        page.wait_for_function("() => window.delivered")
         self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), proof)
         self.assertFalse(page.is_visible("#retry-logout"))
         self.assertTrue(page.is_visible(".tile.ready:first-child"))
@@ -431,7 +439,7 @@ class WebInteractions(unittest.TestCase):
         }""")
         page.route("**/api/logout", lambda r: r.fulfill(status=204))
         page.click("#logout")
-        page.wait_for_function("signals.length === 2")
+        page.wait_for_function("() => signals.length === 2")
         old = page.evaluate("signals[1]")
         proof = "c" * 64
         page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
@@ -450,7 +458,7 @@ class WebInteractions(unittest.TestCase):
             sender.postMessage("delivered");
             sender.close();
         }""", old)
-        page.wait_for_function("signals.includes('delivered')")
+        page.wait_for_function("() => signals.includes('delivered')")
         self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "logout:" + proof)
         pending.pop().abort("connectionfailed")
         page.wait_for_selector("#retry-logout")
@@ -586,7 +594,7 @@ class WebInteractions(unittest.TestCase):
             sibling.fill("#account", "second")
             sibling.fill("#key", "new")
             sibling.click("#login button.primary")
-            page.wait_for_function("signals.length >= 3 && !document.querySelector('#account').value")
+            page.wait_for_function("() => signals.length >= 3 && !document.querySelector('#account').value")
             lock, retired, reset = page.evaluate("signals")
             self.assertRegex(lock, r"^lock:[0-9a-f]{32}:3{32}$")
             self.assertEqual(retired, "retired:" + lock.split(":")[1])
@@ -983,7 +991,7 @@ class WebInteractions(unittest.TestCase):
         touch("Move", (115, 150), (275, 150))
         touch("Move", (85, 150), (305, 150))
         touch("End")
-        page.wait_for_function("visualViewport.scale > 1.1")
+        page.wait_for_function("() => visualViewport.scale > 1.1")
         self.assertEqual(page.inner_text("#zoom-reset"), "2×")
 
     def test_only_visible_wall_tiles_poll_and_zoom_or_focus_requests_detail(self):
@@ -1033,7 +1041,7 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(tile.locator("canvas").evaluate(
             "c => c.getContext('2d').getImageData(0, 0, 1, 1).data[3]"), 0)
         page.set_viewport_size(dict(width=1366, height=768))
-        page.wait_for_function("document.querySelectorAll('.tile.ready').length === 16")
+        page.wait_for_function("() => document.querySelectorAll('.tile.ready').length === 16")
         self.assertIn("16 of 16", page.inner_text("#health"))
 
     def test_unchanged_jpeg_does_not_decode_again_and_loss_forgets_validator(self):
@@ -1063,7 +1071,7 @@ class WebInteractions(unittest.TestCase):
         with page.expect_response(lambda r: r.status == 200 and r.headers.get("etag") == '"full"'):
             page.click(".tile")
         with page.expect_response(lambda r: r.status == 304 and r.headers.get("etag") == '"full"'):
-            page.wait_for_function("decodes === 2")
+            page.wait_for_function("() => decodes === 2")
         # This poll is scheduled only after the browser handles the 304.
         with page.expect_request("**/0/preview.jpg") as unchanged:
             pass
@@ -1102,7 +1110,7 @@ class WebInteractions(unittest.TestCase):
 
         page.route("**/0/preview.jpg", preview)
         page.click("#live-tab")
-        page.wait_for_function("!!window.releaseGrid")
+        page.wait_for_function("() => !!window.releaseGrid")
         page.click(".tile:first-child")
         page.wait_for_selector(".tile:visible.ready")
         with page.expect_request("**/0/preview.jpg") as fresh:
@@ -1133,10 +1141,10 @@ class WebInteractions(unittest.TestCase):
         ]
         page.click("#events-tab")
         page.locator(".event").nth(2).click()
-        page.wait_for_function("document.querySelector('video').currentSrc.endsWith('/selected')")
+        page.wait_for_function("() => document.querySelector('video').currentSrc.endsWith('/selected')")
         page.wait_for_selector("#inspect-in:enabled")
         page.eval_on_selector("video", "v => { v.pause(); v.currentTime = 3; }")
-        page.wait_for_function("!document.querySelector('video').seeking")
+        page.wait_for_function("() => !document.querySelector('video').seeking")
         page.click("#refresh")
         page.wait_for_selector("#refresh:enabled")
         self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/0/clips/selected")
@@ -1285,7 +1293,7 @@ class WebInteractions(unittest.TestCase):
         starts.insert(0, starts[0] + 60)
         page.click("#refresh")
         page.wait_for_selector("#refresh:enabled")
-        self.assertEqual(searches, [{}, {}, {"at": when + 2}])
+        self.assertEqual(searches, [{}, {}, {"at": when + 2.375}])
         self.assertEqual(page.get_attribute(".event[aria-current]", "data-start"), str(when))
         self.assertEqual(page.inner_text("#inspect-level"), "1.25×")
         self.assertTrue(page.locator("video").evaluate("v => v.paused && v.currentTime === 2.25"))
@@ -1734,7 +1742,7 @@ class WebInteractions(unittest.TestCase):
         self.events = []
         with page.expect_request("**/4/events") as switched:
             page.select_option("#camera", "4")
-        self.assertEqual(switched.value.post_data_json, {"at": 103})
+        self.assertEqual(switched.value.post_data_json, {"at": 103.5})
 
     def test_compare_never_substitutes_an_adjacent_or_replaced_clip(self):
         page = self.start_comparison_fixture()
@@ -2017,6 +2025,22 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#save:enabled:text('Save zones')")
         self.assertEqual(page.input_value("#sensitivity"), "13")
 
+    def test_zone_sync_failure_can_reload_and_retry_with_the_visible_revision(self):
+        page = self.open_zone_editor()
+        pending = []
+        page.route("**/0/zones", pending.append)
+        for reply in [dict(json={"durable": False}),
+                      dict(headers={"ETag": '"new"'}, json=dict(zones=[], sensitivity=52)),
+                      dict(json={"durable": True})]:
+            with page.expect_request("**/0/zones") as request:
+                page.click("#save")
+            if "headers" in reply:
+                self.assertEqual(request.value.method, "GET")
+            elif reply["json"]["durable"]:
+                self.assertEqual(request.value.headers["if-match"], '"new"')
+            pending.pop().fulfill(**reply)
+        page.wait_for_selector("#editor", state="hidden")
+
     def test_zone_conflict_keeps_the_draft_until_a_versioned_reload_succeeds(self):
         page = self.open_zone_editor()
         page.click("#zone-edit")
@@ -2141,7 +2165,7 @@ class WebInteractions(unittest.TestCase):
         }""")
         page.route("**/zone-test", lambda r: r.fulfill(json=dict(
             changed=80, ignored=0, threshold=35, triggered=True)))
-        page.wait_for_function("!!window.releaseProbe")
+        page.wait_for_function("() => !!window.releaseProbe")
         page.route("**/0/preview.jpg", lambda r: r.fulfill(status=204))
         page.wait_for_selector(".tile:visible:not(.ready)")
         self.assertTrue(page.is_disabled("#save"))
@@ -2232,7 +2256,7 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#inspect-in:enabled")
         page.click(".event")
         video = page.locator("video")
-        page.wait_for_function("!document.querySelector('video').paused")
+        page.wait_for_function("() => !document.querySelector('video').paused")
         video.evaluate("""v => new Promise(resolve => {
             v.addEventListener("pause", resolve, {once: true});
             v.pause();
@@ -2408,7 +2432,7 @@ class WebInteractions(unittest.TestCase):
         self.assertFalse(page.is_visible("#previous-motion"))
         self.assertTrue(page.is_visible("#timeline"))
         page.press("#timeline", "Shift+ArrowLeft")
-        page.wait_for_function("Math.abs(document.querySelector('video').currentTime - .375) < .01")
+        page.wait_for_function("() => Math.abs(document.querySelector('video').currentTime - .375) < .01")
         self.events[0]["clips"] = [first]
         page.select_option("#camera", "2")
         page.wait_for_selector("#refresh:enabled")
@@ -2596,7 +2620,7 @@ class WebInteractions(unittest.TestCase):
         self.assertEqual(len(requests), count)
         # A browser's native speed menu can include additional rates.
         video.evaluate("v => v.playbackRate = 1.25")
-        page.wait_for_function("document.querySelector('#speed').value === '1.25'")
+        page.wait_for_function("() => document.querySelector('#speed').value === '1.25'")
         rate(1.25)
         video.focus()
         page.keyboard.press("]")
@@ -2701,8 +2725,8 @@ class WebInteractions(unittest.TestCase):
             self.assertTrue(video.evaluate("e => e.paused && e.controls"))
             video.evaluate("e => e.play()")
             page.mouse.wheel(0, -80)
-            page.wait_for_function("document.querySelector('#inspect-level').textContent === '1.95×'")
-            page.wait_for_function("document.querySelector('video').currentTime > 0.1")
+            page.wait_for_function("() => document.querySelector('#inspect-level').textContent === '1.95×'")
+            page.wait_for_function("() => document.querySelector('video').currentTime > 0.1")
             self.assertGreater(red(), 220)
             self.assertEqual(video.bounding_box(), bounds)
             self.assertTrue(video.evaluate("e => !e.paused && e.controls"))

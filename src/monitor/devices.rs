@@ -261,13 +261,134 @@ fn remember(entry: &mut Option<Survey>, reading: &isapi::Reading) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Survey,
+    Controls,
+}
+fn login_prompt(camera: &crate::model::Camera, operation: Operation) -> Option<String> {
+    if !isapi::supported(camera) {
+        return None;
+    }
+    // Use the same validated, credential-free origin as the survey worker.
+    let origin = isapi::portal(camera)?;
+    let origin = if operation == Operation::Controls {
+        origin.replacen("http://", "https://", 1)
+    } else {
+        origin
+    };
+    let (port, trust) = if origin.starts_with("https://") {
+        (443, "")
+    } else {
+        (80, " HTTP is unencrypted. Use a trusted network.")
+    };
+    Some(format!(
+        "Use the stream login at {}:{port}? Only continue if this web service belongs to the same camera.{trust}",
+        origin.trim_end_matches('/')
+    ))
+}
+
+pub(super) fn controls_prompt(camera: &crate::model::Camera) -> Option<String> {
+    login_prompt(camera, Operation::Controls)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Permission {
+    Required,
+    Asking(usize),
+    Granted(usize),
+}
+
+// The camera list, stream URLs and login are immutable for this panel. A
+// grant covers just the selected entry and expires when its card is hidden.
+fn confirm_login(
+    operation: Operation,
+    footer: &Stack,
+    read: &Button,
+    cameras: &[crate::model::Camera],
+    selected: impl Fn() -> Option<usize> + 'static,
+    start: impl Fn(&Button, usize) + 'static,
+) {
+    let prompts = cameras
+        .iter()
+        .map(|camera| login_prompt(camera, operation))
+        .collect::<Vec<_>>();
+    let question = row(10);
+    let message = text(&question, "status-field");
+    message.set_max_width_chars(46);
+    let cancel = Button::with_label("Cancel");
+    let (name, title) = match operation {
+        Operation::Survey => ("confirm", "Use login and refresh"),
+        Operation::Controls => ("confirm-controls", "Use login for controls"),
+    };
+    let allow = Button::with_label(title);
+    class(&cancel, "outline");
+    class(&allow, "primary");
+    for choice in [&cancel, &allow] {
+        choice.set_valign(gtk::Align::Center);
+        question.add(choice);
+    }
+    footer.add_named(&question, name);
+    let permission = Rc::new(Cell::new(Permission::Required));
+    let reset = permission.clone();
+    footer.connect_unmap(move |footer| {
+        reset.set(Permission::Required);
+        footer.set_visible_child_name("actions");
+    });
+    let selected = Rc::new(selected);
+    let start = Rc::new(start);
+    for (button, accept) in [(&cancel, false), (&allow, true)] {
+        let permission = permission.clone();
+        let footer = footer.downgrade();
+        let read = read.downgrade();
+        let selected = selected.clone();
+        let start = start.clone();
+        button.connect_clicked(move |button| {
+            let (Some(footer), Some(read)) = (footer.upgrade(), read.upgrade()) else {
+                return;
+            };
+            if !button.is_mapped() {
+                return;
+            }
+            let Permission::Asking(i) = permission.replace(Permission::Required) else {
+                return;
+            };
+            footer.set_visible_child_name("actions");
+            read.grab_focus();
+            if accept && selected() == Some(i) && read.is_mapped() && read.is_sensitive() {
+                permission.set(Permission::Granted(i));
+                start(&read, i);
+            }
+        });
+    }
+    let footer = footer.downgrade();
+    read.connect_clicked(move |button| {
+        let (Some(footer), Some(i)) = (footer.upgrade(), selected()) else {
+            return;
+        };
+        let Some(Some(prompt)) = prompts.get(i) else {
+            return;
+        };
+        if !button.is_mapped() || !button.is_sensitive() {
+            return;
+        }
+        if permission.get() == Permission::Granted(i) {
+            start(button, i);
+            return;
+        }
+        permission.set(Permission::Asking(i));
+        message.set_text(prompt);
+        footer.set_visible_child_name(name);
+        cancel.grab_focus();
+    });
+}
+
 fn connect_actions(
     path: &Path,
     cfg: &Config,
     card: &Rc<Card>,
     saved: &Saved,
-    read: &Button,
-    open: &Button,
+    (read, open, footer): (&Button, &Button, &Stack),
     pending: Rc<Cell<Refresh>>,
 ) {
     let cameras = Rc::new(cfg.camera.clone());
@@ -300,13 +421,7 @@ fn connect_actions(
     let (user, password) = (cfg.username.clone(), cfg.password.clone());
     let display = card.clone();
     let saved = saved.clone();
-    read.connect_clicked(move |button| {
-        let Some(i) = display.selected.get() else {
-            return;
-        };
-        if display.reading.get().is_some() || !isapi::supported(&cameras[i]) {
-            return;
-        }
+    let start = move |button: &Button, i: usize| {
         display.reading.set(Some(i));
         button.set_sensitive(false);
         display.message("Reading details from this camera…", false);
@@ -376,7 +491,16 @@ fn connect_actions(
                 Err(message) => view.message(message, true),
             }
         });
-    });
+    };
+    let card = card.clone();
+    confirm_login(
+        Operation::Survey,
+        footer,
+        read,
+        &cfg.camera,
+        move || card.selected.get().filter(|_| card.reading.get().is_none()),
+        start,
+    );
 }
 
 /// Only the video format can be checked against the active stream.
@@ -455,8 +579,12 @@ pub(super) fn attach(
     if let Some(accessible) = page_error.accessible() {
         accessible.set_role(gtk::atk::Role::Alert);
     }
-    detail.add(&actions);
-    detail.add(&messages);
+    let command_group = col(2);
+    command_group.add(&actions);
+    command_group.add(&messages);
+    let footer = Stack::new();
+    footer.add_named(&command_group, "actions");
+    detail.add(&footer);
     stack.add_named(&detail, "device");
     let display = Rc::new(Card {
         name,
@@ -479,20 +607,27 @@ pub(super) fn attach(
         let card = display.clone();
         let panel = panel.downgrade();
         let path = path.to_owned();
-        let cfg = cfg.clone();
-        controls.connect_clicked(move |_| {
-            let (Some(panel), Some(i)) = (panel.upgrade(), card.selected.get()) else {
-                return;
-            };
-            let Some(parent) = panel
-                .toplevel()
-                .and_then(|w| w.downcast::<gtk::Window>().ok())
-            else {
-                return;
-            };
-            panel.popdown();
-            super::camera_controls::show(&parent, &path, &cfg, i);
-        });
+        let config = cfg.clone();
+        confirm_login(
+            Operation::Controls,
+            &footer,
+            &controls,
+            &cfg.camera,
+            move || card.selected.get(),
+            move |_, i| {
+                let Some(panel) = panel.upgrade() else {
+                    return;
+                };
+                let Some(parent) = panel
+                    .toplevel()
+                    .and_then(|w| w.downcast::<gtk::Window>().ok())
+                else {
+                    return;
+                };
+                panel.popdown();
+                super::camera_controls::show_confirmed(&parent, &path, &config, i);
+            },
+        );
     }
     let card = display.clone();
     detail.connect_unmap(move |_| {
@@ -500,7 +635,14 @@ pub(super) fn attach(
     });
     let surveys = Rc::new(RefCell::new(Vec::<Option<Survey>>::new()));
     let pending = Rc::new(Cell::new(Refresh::Idle));
-    connect_actions(path, cfg, &display, &surveys, &read, &open, pending.clone());
+    connect_actions(
+        path,
+        cfg,
+        &display,
+        &surveys,
+        (&read, &open, &footer),
+        pending.clone(),
+    );
     for (i, link) in buttons.iter().enumerate() {
         let target = stack.downgrade();
         let display = display.clone();
@@ -594,6 +736,115 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cameras() -> Vec<crate::model::Camera> {
+        let mut cameras = Config::parse(include_str!("../../cameras.example.toml"))
+            .unwrap()
+            .camera;
+        cameras[0].url = "rtsp://192.168.1.2:8554/Streaming/Channels/101?token=hidden".into();
+        cameras[1].url = "rtsps://192.168.1.2:322/Streaming/Channels/102".into();
+        cameras
+    }
+
+    #[test]
+    fn consent_shows_only_the_validated_web_service() {
+        let cameras = cameras();
+        for (i, endpoint) in [(0, "http://192.168.1.2:80"), (1, "https://192.168.1.2:443")] {
+            let text = login_prompt(&cameras[i], Operation::Survey).unwrap();
+            let controls = controls_prompt(&cameras[i]).unwrap();
+            assert!(controls.contains("https://192.168.1.2:443"));
+            assert!(
+                !controls.contains("hidden")
+                    && !controls.contains("8554")
+                    && !controls.contains("Channels")
+            );
+            assert!(text.contains(endpoint));
+            assert!(
+                !text.contains("hidden") && !text.contains("8554") && !text.contains("Channels")
+            );
+            assert_eq!(text.contains("unencrypted"), i == 0);
+        }
+        let mut unsupported = cameras[0].clone();
+        unsupported.url = "rtsp://192.168.1.2/stream".into();
+        assert!(login_prompt(&unsupported, Operation::Survey).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn survey_waits_for_device_specific_consent() {
+        use std::net::{TcpListener, TcpStream};
+        gtk::init().unwrap();
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let footer = Stack::new();
+        let read = Button::with_label("Refresh details");
+        footer.add_named(&read, "actions");
+        window.add(&footer);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let selected = Rc::new(Cell::new(Some(0)));
+        let device = selected.clone();
+        // Substitute loopback for the worker. No connection may reach this
+        // socket on cancel, stale selection, or a hidden confirmation.
+        confirm_login(
+            Operation::Survey,
+            &footer,
+            &read,
+            &cameras(),
+            move || device.get(),
+            move |_, _| {
+                let _ = TcpStream::connect(address).unwrap();
+            },
+        );
+        window.show_all();
+        let page = footer
+            .child_by_name("confirm")
+            .unwrap()
+            .downcast::<gtk::Box>()
+            .unwrap();
+        let buttons = page
+            .children()
+            .into_iter()
+            .filter_map(|w| w.downcast::<Button>().ok())
+            .collect::<Vec<_>>();
+        let (cancel, allow) = (&buttons[0], &buttons[1]);
+        let quiet = || {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            )
+        };
+
+        read.emit_clicked();
+        assert!(cancel.is_mapped() && cancel.is_focus());
+        quiet();
+        cancel.emit_clicked();
+        allow.emit_clicked();
+        quiet();
+        read.emit_clicked();
+        selected.set(Some(1));
+        allow.emit_clicked();
+        quiet();
+        read.emit_clicked();
+        quiet();
+        allow.emit_clicked();
+        listener.accept().unwrap();
+        read.emit_clicked();
+        listener.accept().unwrap();
+        selected.set(Some(0));
+        read.emit_clicked();
+        quiet();
+        allow.emit_clicked();
+        listener.accept().unwrap();
+        footer.hide();
+        footer.show();
+        read.emit_clicked();
+        quiet();
+        footer.hide();
+        allow.emit_clicked();
+        quiet();
+        window.close();
+    }
 
     #[test]
     fn rapid_reopens_coalesce_without_losing_the_last_refresh() {

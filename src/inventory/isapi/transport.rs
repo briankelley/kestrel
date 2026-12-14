@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) const FAILED: &str = "Camera did not respond. Check its connection and web service.";
-const MAX_XML: usize = 64 * 1024;
+pub(super) const MAX_XML: usize = 64 * 1024;
 const MAX_TAG: usize = 256;
 pub(super) const STALE: &str = "The camera rejected a stale revision. Reload before editing.";
 

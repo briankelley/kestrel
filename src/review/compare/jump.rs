@@ -42,7 +42,7 @@ fn local_times(
     if times.is_empty() {
         return Err("This time was skipped when the clock changed.");
     }
-    times.retain(|t| (0..253_402_300_800).contains(t));
+    times.retain(|&t| DateTime::from_unix_utc(t).is_ok());
     if times.is_empty() {
         return Err("Choose a date in the recording range.");
     }
@@ -648,6 +648,7 @@ mod tests {
     #[test]
     fn calendar_months_start_at_zero_and_seconds_are_optional_but_strict() {
         let utc = TimeZone::utc();
+        assert_eq!(local_times((1969, 11, 31), "23:00", &utc), Ok(vec![-3600]));
         assert_eq!(local_times((1970, 0, 1), "00:00", &utc), Ok(vec![0]));
         assert_eq!(local_times((1970, 0, 1), "23:59:59", &utc), Ok(vec![86399]));
         assert!(local_times((2024, 1, 29), "19:00", &utc).is_ok());
@@ -731,6 +732,20 @@ mod tests {
             panic!("A partial second is still inside the bookmark");
         };
         assert_eq!((point.at, point.offset), (108.5, 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn jump_opens_an_imported_recording_before_the_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = fixture(dir.path())?;
+        rusqlite::Connection::open(dir.path().join("index.db"))?
+            .execute_batch("INSERT INTO recordings VALUES ('gate','outer.mp4',-3601,-3599)")?;
+        let db = Archive::imported_reader(&cfg)?;
+        let Answer::Open(point, _) = find(&db, &cfg.camera[0], 0, -3600, None, &|| true)? else {
+            panic!("Pre-epoch clip should open");
+        };
+        assert_eq!((point.at, point.offset), (-3600., 1.));
         Ok(())
     }
 

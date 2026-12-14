@@ -276,6 +276,7 @@ struct Capture {
     drain_until: Option<Instant>,
     eos: bool,
     denied: bool,
+    detector_stalled: bool,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -477,6 +478,7 @@ impl Capture {
             drain_until: None,
             eos: false,
             denied: false,
+            detector_stalled: false,
         };
         stream::play(&stream.pipeline)?;
         Ok(stream)
@@ -513,6 +515,14 @@ impl Capture {
         }
         self.drain();
     }
+    fn defer_closes(&mut self) -> Option<continuous::handoff::Deferred> {
+        let closes = self.handoffs.take()?;
+        Some(continuous::handoff::Deferred::new(
+            closes,
+            self.waiting.take().map(|w| w.closed),
+        ))
+    }
+
     fn submit(&mut self, output: &Output, cam: &Camera, waiting: WaitingClose) -> Result<()> {
         match output.close(&cam.id, waiting.closed)? {
             Admission::Queued(reply) => self.finalizing.push(PendingClose {
@@ -678,7 +688,17 @@ impl Capture {
                 // A partially written MP4 must never enter the publication
                 // queue. Give already selected complete clips a final drain.
                 m.flush(output.motion()?, cam, true)?;
-                return State::cutoff_status(m.awaiting_writer(), self.drain_until);
+                let waiting = m.awaiting_writer();
+                if m.reserve_refused() {
+                    output.buffer_refused();
+                    // Only already closed, selected clips may drain. Drop
+                    // all open fragments with the exhausted pipeline.
+                    if !waiting {
+                        return Ok(State::Closed);
+                    }
+                    self.drain();
+                }
+                return State::cutoff_status(waiting, self.drain_until);
             }
             m.flush(
                 output.motion()?,
@@ -686,6 +706,7 @@ impl Capture {
                 self.eos || self.activity.empty_drain(),
             )?;
             if self.drain_until.is_none() && !m.healthy(self.origin) {
+                self.detector_stalled = true;
                 eprintln!("{}: no motion analysis frames, reconnecting", cam.id);
                 self.drain();
             }
@@ -723,25 +744,45 @@ struct Source {
     zone_path: PathBuf,
     feed: Option<Capture>,
     session: Option<Arc<Session>>,
+    deferred: Option<continuous::handoff::Deferred>,
     retry: Instant,
     mux_retry: Duration,
     denied: bool,
     rules: motion::Rules,
+    detector_stalled: bool,
     last_motion: Option<u64>,
 }
 
 impl Source {
+    fn reap(&mut self, output: &Output) -> Result<bool> {
+        let done = Session::reap(&mut self.session)?;
+        if let Some(deferred) = &mut self.deferred {
+            // A late mux callback can still add a receipt until teardown
+            // finishes. Retry refused admissions even while teardown waits.
+            if !deferred.flush(output, &self.cam.id)? || !done {
+                return Ok(false);
+            }
+            self.deferred = None;
+        }
+        Ok(done)
+    }
+
+    fn drained(&self) -> bool {
+        self.session.is_none() && self.deferred.is_none()
+    }
+
     fn status(&mut self) -> CameraStatus {
         let state = match &self.feed {
             _ if self.denied => CameraState::Denied,
-            None if self.session.is_some() && Instant::now() >= self.retry => CameraState::Stalled,
+            _ if self.detector_stalled => CameraState::Stalled,
+            None if !self.drained() && Instant::now() >= self.retry => CameraState::Stalled,
             None => CameraState::Retry,
             Some(f) if f.drain_until.is_some() => CameraState::Retry,
             Some(f) => {
                 let last = f.activity.last();
                 let age = f.origin.elapsed().saturating_sub(last);
                 if let Some(m) = &f.motion {
-                    m.status(age)
+                    m.status(age, f.origin.elapsed())
                 } else if age > Duration::from_secs(5) {
                     CameraState::Stalled
                 } else if last.is_zero() {
@@ -805,10 +846,12 @@ fn main() -> Result<()> {
             zone_path: zones::camera_path_resolved(&path, c),
             feed: None,
             session: None,
+            deferred: None,
             retry: Instant::now(),
             mux_retry: RETRY,
             denied: false,
             rules: motion::Rules::default(),
+            detector_stalled: false,
             last_motion: None,
         })
         .collect::<Vec<_>>();
@@ -827,7 +870,7 @@ fn main() -> Result<()> {
                 }
                 address
                     .as_ref()
-                    .and_then(|a| a.probe(i).and_then(|p| p.listen()).ok())
+                    .and_then(|a| a.probe(i).and_then(|p| p.listen_timed()).ok())
             })
             .collect::<Vec<_>>()
     } else {
@@ -867,10 +910,11 @@ fn main() -> Result<()> {
         let minute = LazyCell::new(hours::local_week_minute);
         for s in &mut sources {
             if s.feed.is_none() {
-                match Session::reap(&mut s.session) {
+                match s.reap(&output) {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(error) => {
+                        s.deferred = None; // Any unsent receipts remain durable.
                         reason.get_or_insert_with(|| {
                             error.context(format!("{}: teardown failed", s.cam.id))
                         });
@@ -883,6 +927,7 @@ fn main() -> Result<()> {
                 continue;
             }
             let connecting = !paused
+                && !output.paused()
                 && s.feed.is_none()
                 && !stop.load(Ordering::Relaxed)
                 && Instant::now() >= s.retry;
@@ -909,6 +954,8 @@ fn main() -> Result<()> {
             }
             let Some(f) = &mut s.feed else { continue };
             let poll = f.poll(&output, &s.cam);
+            // Keep the reason through drain and retry, up to the next capture.
+            s.detector_stalled = f.detector_stalled;
             if let Some(m) = &f.motion {
                 s.last_motion = m.last_motion().or(s.last_motion);
             }
@@ -945,6 +992,9 @@ fn main() -> Result<()> {
                     )
                 });
             }
+            if matches!(state, State::TimedOut { .. }) {
+                s.deferred = f.defer_closes();
+            }
             match state {
                 State::Running => {}
                 State::Closed | State::TimedOut { .. } if f.denied => {
@@ -972,12 +1022,12 @@ fn main() -> Result<()> {
         }
         for (s, probe) in sources.iter().zip(&probes) {
             if let Some(probe) = probe {
-                let _ = probe.publish_numbered(|| {
+                let _ = probe.publish_timed(|| {
                     let feed = s.feed.as_ref()?;
                     if feed.drain_until.is_some() {
                         return None;
                     }
-                    feed.motion.as_ref()?.numbered_sample()
+                    feed.motion.as_ref()?.timed_sample()
                 });
             }
         }
@@ -997,12 +1047,12 @@ fn main() -> Result<()> {
             stop.store(true, Ordering::Relaxed);
             exit.get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
         }
-        if exit.is_some() && sources.iter().all(|s| s.session.is_none()) {
+        if exit.is_some() && sources.iter().all(Source::drained) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if sources.iter().any(|s| s.session.is_some()) {
+    if sources.iter().any(|s| !s.drained()) {
         reason.get_or_insert_with(|| {
             anyhow::anyhow!("Some streams did not finish within eight seconds.")
         });
@@ -1722,6 +1772,15 @@ mod tests {
 
     #[test]
     fn refused_mux_close_survives_drain_timeout_and_recovers_once() -> Result<()> {
+        refused_mux_close(true)
+    }
+
+    #[test]
+    fn refused_mux_close_rejoins_the_writer_after_capture_is_dropped() -> Result<()> {
+        refused_mux_close(false)
+    }
+
+    fn refused_mux_close(restart: bool) -> Result<()> {
         gst::init()?;
         let temp = tempfile::tempdir()?;
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
@@ -1746,13 +1805,22 @@ mod tests {
             capture.poll(&output, cam)?,
             State::TimedOut { unfinished: true }
         );
+        let mut deferred = capture.defer_closes().unwrap();
         drop(capture);
+        assert!(!deferred.flush(&output, &cam.id)?);
         drop(slots);
+        if !restart {
+            while !deferred.flush(&output, &cam.id)? {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(deferred);
         output.finish()?;
         assert_eq!(
             db.query_one("SELECT COUNT(*) FROM recordings", [], |r| r
                 .get::<_, usize>(0))?,
-            0
+            usize::from(!restart)
         );
         drop(db);
         let db = lease.store.open_index()?;

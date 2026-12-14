@@ -701,7 +701,13 @@ impl Dialog {
         self.open.set_sensitive(false);
         let weak = Rc::downgrade(self);
         glib::MainContext::ref_thread_default().spawn_local(async move {
-            let valid = path.verify_location().await;
+            let valid = path.verify_location(|| {
+                if let Some(ui) = weak.upgrade() {
+                    if ui.saved.borrow().as_ref() == Some(&path) {
+                        ui.message("The folder check is taking longer than expected. Check the destination.", true);
+                    }
+                }
+            }).await;
             let Some(dialog) = weak.upgrade() else { return };
             if dialog.saved.borrow().as_ref() != Some(&path) || dialog.window.upgrade().is_none() {
                 return;

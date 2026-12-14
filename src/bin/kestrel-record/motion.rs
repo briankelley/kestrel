@@ -101,6 +101,7 @@ struct Detector {
     comparison_id: u64,
     interval: Option<Duration>,
     cadence: Option<Duration>,
+    variable: bool,
     hits: VecDeque<Duration>,
     before: Duration,
     after: Duration,
@@ -122,6 +123,7 @@ impl Default for Detector {
             comparison_id: 0,
             interval: None,
             cadence: None,
+            variable: false,
             hits: VecDeque::new(),
             before: Duration::from_secs(u64::from(DEFAULT_PRE)),
             after: Duration::from_secs(u64::from(DEFAULT_POST)),
@@ -171,6 +173,7 @@ impl Detector {
         self.comparison_id = 0;
         self.tracker.reset();
         self.cadence = None;
+        self.variable = false;
     }
 
     fn set_rate(&mut self, caps: &gst::CapsRef) {
@@ -194,8 +197,13 @@ impl Detector {
     }
 
     fn period(&self) -> Duration {
-        // Drop-only caps set a ceiling. Until a second sample establishes
-        // cadence, allow a camera at the supported floor plus RTSP jitter.
+        // Drop-only caps set a ceiling. Until a slow cadence settles,
+        // allow a camera at the supported floor plus RTSP jitter.
+        let learning_slow =
+            self.comparisons == 0 && self.cadence.is_some_and(|gap| gap > Duration::from_secs(3));
+        if self.variable || learning_slow {
+            return MAX_INTERVAL;
+        }
         self.interval
             .unwrap_or_default()
             .max(self.cadence.unwrap_or(MAX_INTERVAL))
@@ -302,7 +310,9 @@ impl Detector {
         }
         // A drop-only sampler advertises a ceiling. A healthy feed can
         // run more slowly. An isolated long gap starts a new baseline,
-        // but repeated matching intervals establish a slower cadence.
+        // but repeatedly slow samples need not be evenly spaced. A feed
+        // varying during warmup could otherwise fail to produce even one
+        // comparison. A pause after an established steady rate still resets.
         if let Some(last) = self.analyzed_through {
             let gap = time.saturating_sub(last);
             let tolerance = Duration::from_secs(1);
@@ -313,10 +323,21 @@ impl Detector {
             let steady = self
                 .cadence
                 .is_some_and(|previous| gap.abs_diff(previous) <= tolerance);
-            if time < last || (gap > period + tolerance && !steady) {
+            let slow = gap > period + tolerance;
+            let variable = slow
+                && self
+                    .cadence
+                    .is_some_and(|previous| previous > period + tolerance)
+                && (self.variable || (!steady && self.comparisons < 2));
+            if time < last || gap > MAX_INTERVAL + tolerance {
                 self.reset_comparisons();
+            } else {
+                if slow && !steady && !variable {
+                    self.reset_comparisons();
+                }
+                self.variable = variable;
+                self.cadence = Some(gap.min(MAX_INTERVAL));
             }
-            self.cadence = (gap <= MAX_INTERVAL + tolerance).then_some(gap.min(MAX_INTERVAL));
         }
         self.last_frame = Some(Instant::now());
         self.analyzed_through = Some(time);
@@ -512,15 +533,18 @@ impl Motion {
 
     #[cfg(test)]
     fn sample(&self) -> Option<Sample> {
-        self.numbered_sample().map(|(_, sample)| sample)
+        self.timed_sample().map(|(_, _, sample)| sample)
     }
 
-    pub fn numbered_sample(&self) -> Option<(u64, Sample)> {
+    pub fn timed_sample(&self) -> Option<(u64, Duration, Sample)> {
         let d = self.detector.lock().ok()?;
         // Expire the editor's view only. Slow cameras must still trigger
         // on consecutive changes even when frames arrive seconds apart.
-        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME)
-            .then_some((d.comparison_id, d.changes))
+        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some((
+            d.comparison_id,
+            d.analyzed_through?,
+            d.changes,
+        ))
     }
 
     fn take_closed(&self, path: &Path) -> Result<(File, PathBuf)> {
@@ -588,6 +612,10 @@ impl Motion {
         self.buffers.accept(message)
     }
 
+    pub fn reserve_refused(&self) -> bool {
+        self.buffers.reserve_refused()
+    }
+
     pub fn cut_off(&self) -> bool {
         self.buffers.cut_off()
     }
@@ -652,13 +680,17 @@ impl Motion {
         self.detector.lock().ok()?.last_motion
     }
 
-    pub fn status(&self, input_age: Duration) -> kestrel_wall::activity::State {
+    pub fn status(
+        &self,
+        input_age: Duration,
+        capture_age: Duration,
+    ) -> kestrel_wall::activity::State {
         use kestrel_wall::activity::State;
         let Ok(d) = self.detector.lock() else {
             return State::Stalled;
         };
         if d.last_frame.is_none() {
-            return if input_age >= d.deadline() {
+            return if capture_age >= d.deadline() {
                 State::Stalled
             } else {
                 State::Connecting
@@ -1240,9 +1272,9 @@ mod tests {
         refresh(12 * 60);
         observe(2., 0);
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
-        let sample = motion.numbered_sample().unwrap();
+        let sample = motion.timed_sample().unwrap();
         refresh(12 * 60);
-        assert_eq!(motion.numbered_sample(), Some(sample));
+        assert_eq!(motion.timed_sample(), Some(sample));
 
         // Move the start time across the current minute while running.
         let mut moved = edited.clone();
@@ -1270,6 +1302,34 @@ mod tests {
     }
 
     #[test]
+    fn timed_comparisons_match_the_running_time_of_a_sustained_hit() {
+        let m = synthetic();
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 650;
+        m.configure(&settings, false);
+        let mut previous = None;
+        for i in 0..=4 {
+            let at = Duration::from_millis(i * 333);
+            let frame = if i % 2 == 0 { 0 } else { 255 };
+            m.detector.lock().unwrap().observe(&[frame; PIXELS], at);
+            if i < 2 {
+                assert!(m.timed_sample().is_none());
+                continue;
+            }
+            let (id, running, _) = m.timed_sample().unwrap();
+            assert_eq!(running, at);
+            if let Some(last) = previous {
+                assert!(kestrel_wall::activity::consecutive(last, id));
+            }
+            previous = Some(id);
+        }
+        assert_eq!(
+            m.detector.lock().unwrap().hits,
+            [Duration::from_millis(1332)]
+        );
+    }
+
+    #[test]
     fn same_picture_only_advances_the_number_on_a_new_comparison() {
         let sample = |m: &Motion, start: usize| {
             for frame in start..3 {
@@ -1278,12 +1338,13 @@ mod tests {
                     .unwrap()
                     .observe(&[0; PIXELS], secs(frame as f64));
             }
-            m.numbered_sample().unwrap()
+            m.timed_sample().unwrap()
         };
         let first = synthetic();
-        let (id, mask) = sample(&first, 0);
-        assert_eq!(first.numbered_sample(), Some((id, mask)));
-        let (next, unchanged) = sample(&first, 2);
+        let (id, at, mask) = sample(&first, 0);
+        assert_eq!(at, secs(2.));
+        assert_eq!(first.timed_sample(), Some((id, at, mask)));
+        let (next, _, unchanged) = sample(&first, 2);
         assert_eq!(mask, unchanged);
         assert_ne!(id, next);
         assert_ne!(next, sample(&synthetic(), 0).0);
@@ -1302,18 +1363,18 @@ mod tests {
             detector.set_rate(&caps);
             detector.last_frame = Some(Instant::now() - secs(seconds));
         };
-        assert_eq!(motion.status(secs(25.)), State::Connecting);
-        assert_eq!(motion.status(secs(40.)), State::Stalled);
+        assert_eq!(motion.status(Duration::ZERO, secs(25.)), State::Connecting);
+        assert_eq!(motion.status(Duration::ZERO, secs(40.)), State::Stalled);
         assert!(motion.healthy(Instant::now() - secs(35.)));
         assert!(!motion.healthy(Instant::now() - secs(40.)));
         set("1/30", 30.1);
-        assert_eq!(motion.status(secs(30.1)), State::Watching);
+        assert_eq!(motion.status(secs(30.1), secs(40.)), State::Watching);
         assert!(motion.healthy(Instant::now()));
         set("1/30", 40.);
-        assert_eq!(motion.status(secs(0.1)), State::Stalled);
+        assert_eq!(motion.status(secs(0.1), secs(40.)), State::Stalled);
         assert!(!motion.healthy(Instant::now()));
         set("3/1", 31.);
-        assert_eq!(motion.status(secs(31.)), State::Watching);
+        assert_eq!(motion.status(secs(31.), secs(40.)), State::Watching);
         assert!(motion.healthy(Instant::now()));
         set("3/1", 39.);
         assert!(!motion.healthy(Instant::now()));
@@ -1322,6 +1383,29 @@ mod tests {
         assert!(!motion.healthy(Instant::now()));
         set("1/999", 40.);
         assert!(!motion.healthy(Instant::now()));
+    }
+
+    #[test]
+    fn varying_slow_frames_keep_comparisons_until_a_real_stall() {
+        let mut d = Detector {
+            interval: Some(secs(1. / 3.)),
+            ..Default::default()
+        };
+        for (at, value) in [
+            (0., 0),
+            (4., 255),
+            (10., 0),
+            (14., 255),
+            (20., 0),
+            (45., 255),
+        ] {
+            d.observe(&[value; PIXELS], secs(at));
+            assert!(d.deadline() > MAX_INTERVAL);
+        }
+        assert_eq!(d.hits, [secs(14.), secs(20.), secs(45.)]);
+        d.observe(&[0; PIXELS], secs(83.));
+        assert_eq!(d.comparisons, 0);
+        assert_eq!(d.hits.back(), Some(&secs(45.)));
     }
 
     #[test]
@@ -1575,8 +1659,26 @@ mod tests {
             capture.motion = Some(motion);
             Ok(capture)
         };
+        // Fresh encoded input can hide a detector that never delivered a picture.
+        let mut stalled = feed(&cfg.camera[0], "stalled")?;
+        stalled.motion = Some(synthetic());
+        stalled.origin = Instant::now() - secs(40.);
+        assert!(stalled.activity.admit(stalled.origin.elapsed()));
+        stalled.poll(&output, &cfg.camera[0])?;
+        assert!(stalled.detector_stalled && stalled.drain_until.is_some());
+        drop(stalled);
         let mut bad = feed(&cfg.camera[0], "earlier")?;
         let mut peer = feed(&cfg.camera[1], "peer")?;
+        // An incomplete local fragment cannot end the shared writer. Even
+        // with no queued clip, reserve pressure must stay recoverable.
+        let mut exhausted = feed(&cfg.camera[0], "exhausted")?;
+        let motion = synthetic();
+        motion.buffers.simulate_reserve_refusal();
+        exhausted.motion = Some(motion);
+        assert_eq!(exhausted.poll(&output, &cfg.camera[0])?, State::Closed);
+        assert_eq!(output.pause(), Some(kestrel_wall::activity::Pause::Buffer));
+        assert!(!output.failed() && !stop.load(Ordering::Relaxed));
+        drop(exhausted);
         let bus = bad.pipeline.bus().unwrap();
         for (name, start, end) in [
             ("backwards", Some(10_000_000_000u64), Some(9_000_000_000u64)),
