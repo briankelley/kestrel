@@ -1093,6 +1093,11 @@ impl Editor {
     }
 
     fn refresh_picture(&self, d: &Draft) {
+        if d.confirmation.is_some() {
+            // Keep Check save visible while updating only the image.
+            self.surface.queue_draw();
+            return;
+        }
         let coverage = self.update_summary(&d.settings);
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
