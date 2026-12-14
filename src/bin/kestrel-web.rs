@@ -284,15 +284,65 @@ const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(2);
 static SIGN_INS: Semaphore = Semaphore::const_new(4);
 static SESSION_CHECKS: Semaphore = Semaphore::const_new(16);
 
+struct WorkerDeadline {
+    at: Instant,
+    #[cfg(test)]
+    expire_on: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl From<Instant> for WorkerDeadline {
+    fn from(at: Instant) -> Self {
+        Self {
+            at,
+            #[cfg(test)]
+            expire_on: None,
+        }
+    }
+}
+
+impl WorkerDeadline {
+    // Start the worker first. Tests can then trigger the real Tokio timeout
+    // while it holds its permit at a specific, observable step.
+    async fn wait<F: std::future::Future>(
+        self,
+        worker: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let at = self.at;
+        #[cfg(test)]
+        let at = if let Some(entered) = self.expire_on {
+            tokio::time::timeout_at(at.into(), entered)
+                .await
+                .expect("Worker never reached the blocked step")
+                .expect("Worker exited before the blocked step");
+            Instant::now()
+        } else {
+            at
+        };
+        tokio::time::timeout_at(at.into(), worker).await
+    }
+
+    #[cfg(test)]
+    fn after_step() -> (tokio::sync::oneshot::Sender<()>, Self) {
+        let (signal, entered) = tokio::sync::oneshot::channel();
+        let deadline = Self {
+            at: Instant::now() + Duration::from_secs(30),
+            expire_on: Some(entered),
+        };
+        (signal, deadline)
+    }
+}
+
 async fn account_before<T: Send + 'static>(
     slots: &'static Semaphore,
-    deadline: Instant,
+    until: impl Into<WorkerDeadline>,
     check: impl FnOnce() -> WebResult<T> + Send + 'static,
 ) -> WebResult<T> {
+    let timer = until.into();
+    let deadline = timer.at;
     let permit = slots
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let result = open_before(deadline, move || {
+    let result = open_before(timer, move || {
         let _permit = permit;
         if Instant::now() >= deadline {
             return Err(StatusCode::GATEWAY_TIMEOUT);
@@ -471,9 +521,11 @@ static ZONE_WORKERS: Semaphore = Semaphore::const_new(4);
 // request loses its wait, never the capacity held by a stalled worker.
 async fn zone_before<T: Send + 'static>(
     slots: &'static Semaphore,
-    deadline: Instant,
+    until: impl Into<WorkerDeadline>,
     work: impl FnOnce(&dyn Fn() -> bool) -> WebResult<T> + Send + 'static,
 ) -> WebResult<T> {
+    let timer = until.into();
+    let deadline = timer.at;
     let permit = slots
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
@@ -489,7 +541,8 @@ async fn zone_before<T: Send + 'static>(
             }
         })
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let result = tokio::time::timeout_at(deadline.into(), wait)
+    let result = timer
+        .wait(wait)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -906,10 +959,12 @@ async fn clip(
 // after the bus timed out. End the HTTP wait independently. A detached worker
 // retains its reader permits, but source I/O never owns the converter.
 async fn open_before<T: Send + 'static>(
-    deadline: Instant,
+    deadline: impl Into<WorkerDeadline>,
     open: impl FnOnce() -> WebResult<T> + Send + 'static,
 ) -> WebResult<T> {
-    tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(open))
+    deadline
+        .into()
+        .wait(tokio::task::spawn_blocking(open))
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -1164,17 +1219,15 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let worker = zone.clone();
         // Save the same values, then block confirmation past the HTTP deadline.
-        let result = zone_before(
-            &POOL,
-            Instant::now() + Duration::from_millis(500),
-            move |active| {
-                worker.save(&headers, &input, active, |path, original, draft| {
-                    let saved = zones::save_checked(path, original, draft)?;
-                    wait.recv_timeout(Duration::from_secs(5))?;
-                    Ok(saved)
-                })
-            },
-        )
+        let (published, deadline) = WorkerDeadline::after_step();
+        let result = zone_before(&POOL, deadline, move |active| {
+            worker.save(&headers, &input, active, |path, original, draft| {
+                let saved = zones::save_checked(path, original, draft)?;
+                published.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5))?;
+                Ok(saved)
+            })
+        })
         .await;
         assert_reload(result).await?;
         assert_eq!(zone.read().unwrap_err(), StatusCode::CONFLICT);

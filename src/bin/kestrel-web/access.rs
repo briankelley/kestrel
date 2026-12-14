@@ -569,10 +569,9 @@ camera = [
         // Stall Location::check after successfully checking the account.
         static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let (release, wait) = mpsc::sync_channel(1);
-        let (started, ready) = tokio::sync::oneshot::channel();
         let work = access.clone();
         let valid = credentials("reader", &reader);
-        let deadline = Instant::now() + Duration::from_millis(400);
+        let (started, deadline) = super::super::WorkerDeadline::after_step();
         let result = super::super::account_before(&POOL, deadline, move || {
             let checked = work.check_login(valid)?;
             started.send(()).unwrap();
@@ -581,7 +580,7 @@ camera = [
         })
         .await;
         assert!(matches!(result, Err(StatusCode::GATEWAY_TIMEOUT)));
-        ready.await?;
+        let expired = Instant::now();
         assert_eq!(POOL.available_permits(), 0);
         let until = Instant::now() + Duration::from_secs(2);
         assert_eq!(
@@ -592,7 +591,7 @@ camera = [
         let _permit = tokio::time::timeout_at(until.into(), POOL.acquire()).await??;
         let late = access.check_login(credentials("reader", &reader)).unwrap();
         assert_eq!(
-            access.admit_login(late, deadline),
+            access.admit_login(late, expired),
             Err(StatusCode::GATEWAY_TIMEOUT)
         );
         assert!(access.user(&first).is_ok());
@@ -609,9 +608,10 @@ camera = [
         let proof = headers.clone();
         static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let (release, wait) = mpsc::sync_channel(1);
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let (started, deadline) = super::super::WorkerDeadline::after_step();
         let result = super::super::account_before(&POOL, deadline, move || {
             let grant = work.user(&proof)?;
+            started.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(grant)
         })
