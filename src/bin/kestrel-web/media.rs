@@ -26,6 +26,7 @@ pub(super) use quota::{Lease, Quota};
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
+const SEARCH_EVENTS: usize = 1024;
 // More than enough for every possible burst in a 30-second recording.
 // Even a pathological page adds less than 400 KiB of integer pairs.
 const MAX_INTERVALS: usize = 32;
@@ -217,10 +218,14 @@ impl Page {
         anyhow::ensure!(active(), "Search canceled");
         let cam = cfg.camera.get(camera).context("Missing camera")?;
         let at = page.moment();
-        let mut archive = Archive::camera_event_page(cfg, !sample, camera, MAX_EVENTS + 1, page)?;
-        // One metadata row of lookahead, never an extra clip or file open.
-        let mut more = archive.events.len() > MAX_EVENTS;
-        archive.events.truncate(MAX_EVENTS);
+        let budget = if at.is_some() {
+            SEARCH_EVENTS
+        } else {
+            MAX_EVENTS
+        };
+        let mut archive = Archive::camera_event_page(cfg, !sample, camera, budget + 1, page)?;
+        let mut more = archive.events.len() > budget;
+        archive.events.truncate(budget);
         // Rank on the index, then verify in priority order so a dense
         // hour does not require opening every file to build one page.
         let selected = if sample {
@@ -228,6 +233,11 @@ impl Page {
         } else {
             archive.marked_page_clips(cam, camera, at, MAX_CLIPS, active)?
         };
+        anyhow::ensure!(
+            at.is_none() || !more || !selected.is_empty(),
+            "Too many unavailable recordings in this search"
+        );
+        let limited = more || selected.len() == MAX_CLIPS || archive.events.len() > MAX_EVENTS;
         // Untimed pages fill in request order. Don't skip an event that
         // wasn't examined because the preceding ones hit the clip limit.
         if at.is_none() && selected.len() == MAX_CLIPS {
@@ -264,12 +274,17 @@ impl Page {
                 ));
             }
         }
+        // A proximity ranking can omit a playable middle event. When
+        // bounded, scan both directions from the same selected event so
+        // every omitted start remains reachable, even across overlaps.
+        let pivot = events.first().map(|e| e.0);
         // Jump ranks by proximity and Newer scans forwards. Both still
         // display newest first, including ties within one second.
         events.sort_by(|(a, _), (b, _)| {
             b.exact_start
                 .total_cmp(&a.exact_start)
                 .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| b.row.cmp(&a.row))
         });
         // Advance over unavailable recordings, even across a whole page.
         let first = archive.events.first().map(EventKey::from);
@@ -280,6 +295,10 @@ impl Page {
             EventPage::Newer(_) => (first, last),
             // A Jump into a gap can explicitly browse either side. Never
             // start playback outside the requested half-hour automatically.
+            EventPage::Near(at) if limited => (
+                Some(pivot.map_or_else(|| EventKey::from(*at), EventKey::from)),
+                Some(pivot.map_or_else(|| EventKey::from(*at), EventKey::from)),
+            ),
             EventPage::Near(at) => (
                 Some(
                     events
@@ -371,7 +390,7 @@ impl Catalog {
         at: f64,
         permit: Lease,
     ) -> Result<Value, StatusCode> {
-        let anchor = Moment::new(at.floor() as i64).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let anchor = Moment::precise(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let found = Self::read_before(deadline, move |active| {
             let _permit = permit;
@@ -380,12 +399,18 @@ impl Catalog {
                 // Imports can have recordings without events. Only compare
                 // clips the ordinary timed event page could have returned.
                 let at_time = Some(anchor);
-                Archive::camera_events_near(&cfg, false, camera, MAX_EVENTS, at_time)?
+                let mut archive =
+                    Archive::camera_events_near(&cfg, false, camera, SEARCH_EVENTS + 1, at_time)?;
+                let more = archive.events.len() > SEARCH_EVENTS;
+                archive.events.truncate(SEARCH_EVENTS);
+                let best = archive
                     .page_clips(cam, camera, at_time, MAX_CLIPS, active)?
                     .into_iter()
                     .map(|(_, clip)| clip)
                     .filter(|clip| clip.start <= at && at < clip.end)
-                    .max_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)))
+                    .max_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+                anyhow::ensure!(!more || best.is_some(), "Too many comparison candidates");
+                best
             } else {
                 Archive::stream_reader(&cfg, camera)?.clip_at(cam, at, active)?
             };
@@ -912,6 +937,99 @@ mod tests {
             .unwrap()
             .iter()
             .all(|e| e["clips"][0].get("motion").is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imported_pages_reach_ties_and_search_past_missing_candidates() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(root.to_owned());
+        cfg.archive_db = Some(root.join("index.db"));
+        let db = rusqlite::Connection::open(root.join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path TEXT PRIMARY KEY,start_time REAL,end_time REAL);
+             CREATE TABLE event(id,camera,label,start_time REAL,end_time REAL);
+             INSERT INTO recordings VALUES ('gate','only.mp4',110.4,110.6);
+             INSERT INTO event VALUES(NULL,'gate','one',110.4,110.6);
+             INSERT INTO event VALUES(NULL,'gate','two',110.4,110.6);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<49)
+             INSERT INTO event SELECT 'missing','gate','none',200+i,201+i FROM n;",
+        )?;
+        std::fs::write(root.join("only.mp4"), b"sample")?;
+        let catalog = Catalog::default();
+        let first = catalog.list(&cfg, 0, true, None)?;
+        assert_eq!(first["events"].as_array().unwrap().len(), 1);
+        let key = serde_json::from_value(first["older"].clone())?;
+        let other = Page::build(&cfg, 0, true, &EventPage::Older(key), &|| true)?;
+        assert_eq!(other.events.len(), 1);
+        let back = Page::build(
+            &cfg,
+            0,
+            true,
+            &EventPage::Newer(other.newer.unwrap()),
+            &|| true,
+        )?;
+        assert_eq!(back.events.len(), 1);
+        db.execute(
+            "INSERT INTO event VALUES('missing','gate','none',250,251)",
+            [],
+        )?;
+        let timed = catalog.list(&cfg, 0, true, Moment::new(240))?;
+        assert_eq!(timed["events"].as_array().unwrap().len(), 2);
+        db.execute(
+            "UPDATE event SET start_time=110,end_time=110.1 WHERE id='missing'",
+            [],
+        )?;
+        let lease = solo().acquire("reader").unwrap();
+        let row = catalog
+            .comparison(Arc::new(cfg), 0, true, 110.5, lease)
+            .await
+            .unwrap();
+        assert_eq!(row["start"], 110.4);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_from_a_full_jump_reaches_intermediate_detections() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(root.to_owned());
+        cfg.archive_db = Some(root.join("index.db"));
+        let db = rusqlite::Connection::open(root.join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path TEXT PRIMARY KEY,start_time REAL,end_time REAL);
+             CREATE TABLE event(id,camera,label,start_time REAL,end_time REAL);
+             INSERT INTO event VALUES('old','gate','first',50,300);
+             INSERT INTO event VALUES('middle','gate','gap',100,101);
+             INSERT INTO event VALUES('new','gate','last',150,300);
+             INSERT INTO recordings VALUES ('gate','mid.mp4',100,101);",
+        )?;
+        std::fs::write(root.join("mid.mp4"), b"middle")?;
+        for i in 0..MAX_CLIPS / 2 {
+            let path = format!("{i}.mp4");
+            std::fs::write(root.join(&path), b"clip")?;
+            db.execute("INSERT INTO recordings VALUES('gate',?1,200,201)", [path])?;
+        }
+        let page = Page::build(
+            &cfg,
+            0,
+            true,
+            &EventPage::Near(Moment::new(200).unwrap()),
+            &|| true,
+        )?;
+        assert_eq!(page.events.len(), 2);
+        let mut reached = false;
+        for cursor in [
+            EventPage::Older(page.older.unwrap()),
+            EventPage::Newer(page.newer.unwrap()),
+        ] {
+            let next = Page::build(&cfg, 0, true, &cursor, &|| true)?;
+            reached |= next.events.iter().any(|e| e.row["id"] == "middle");
+        }
+        assert!(reached);
         Ok(())
     }
 
