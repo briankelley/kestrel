@@ -8,7 +8,7 @@ use crate::{
 };
 use gtk::{gdk, prelude::*, Button, Label, ResponseType, Window};
 use kestrel_wall::inventory::isapi::controls::{
-    Draft, Field, Limits, Page, Readback, Section, Target,
+    Draft, Field, Limits, Page, Readback, Section, Target, BUSY,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -33,6 +33,66 @@ fn action(icon: &str, text: &str, tip: &str) -> Button {
     let result = button(icon, text, tip);
     result.set_can_focus(true);
     result
+}
+
+// Keep values in the device's units until a widget renders them, and
+// reconstruct whole advertised steps from the lower endpoint on input.
+fn add_range(
+    line: &gtk::Box,
+    name: &str,
+    (min, max, step): (u32, u32, u32),
+    current: u32,
+    fps: bool,
+    changed: impl Fn(u32) + 'static,
+) {
+    let ticks = (max - min) / step;
+    let raw = move |index: f64| min + (index.round() as u32).min(ticks) * step;
+    if max > 600 {
+        let unit = if fps { 100. } else { 1. };
+        let lo = f64::from(min) / unit;
+        let by = f64::from(step) / unit;
+        let spin = gtk::SpinButton::with_range(lo, f64::from(max) / unit, by);
+        spin.set_numeric(true);
+        spin.set_snap_to_ticks(true);
+        spin.set_digits(if fps { 2 } else { 0 });
+        spin.set_value(f64::from(current) / unit);
+        if let Some(a) = spin.accessible() {
+            a.set_name(name);
+        }
+        spin.connect_value_changed(move |spin| changed(raw((spin.value() - lo) / by)));
+        line.pack_start(&spin, true, true, 0);
+        if fps {
+            line.add(&label("fps", "dim"));
+        }
+    } else {
+        // Index the advertised steps so dragging never creates intermediate
+        // values that the camera rejects.
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., f64::from(ticks), 1.);
+        scale.set_digits(0);
+        scale.set_draw_value(false);
+        scale.set_round_digits(0);
+        scale.set_value(f64::from((current - min) / step));
+        scale.set_size_request(95, 32);
+        if let Some(a) = scale.accessible() {
+            a.set_name(name);
+        }
+        let render = move |n: u32| {
+            if fps {
+                format!("{} fps", f64::from(n) / 100.)
+            } else {
+                n.to_string()
+            }
+        };
+        let count = label(&render(current), "footstrong");
+        count.set_width_chars(if fps { 8 } else { 3 });
+        line.pack_start(&scale, true, true, 0);
+        line.add(&count);
+        scale.connect_value_changed(move |scale| {
+            let n = raw(scale.value());
+            count.set_text(&render(n));
+            changed(n);
+        });
+    }
 }
 
 struct Edits {
@@ -169,7 +229,7 @@ impl Panel {
                 match result.unwrap_or(Err("Camera settings are busy. Try again shortly.")) {
                     Ok(page) => {
                         panel.start_preview(&page);
-                        panel.display(page);
+                        panel.display(page, None);
                     }
                     Err(message) => {
                         if panel.feed.borrow().is_none() {
@@ -295,7 +355,7 @@ impl Panel {
         }
     }
 
-    fn display(self: &Rc<Self>, page: Page) {
+    fn display(self: &Rc<Self>, page: Page, confirmed: Option<&Edits>) {
         for child in self.form.children() {
             self.form.remove(&child);
         }
@@ -305,7 +365,31 @@ impl Panel {
             self.add_field(i, field);
         }
         if page.fields().is_empty() && self.mask.grid.borrow().is_none() {
-            self.form.add(&copy("The camera no longer reports editable controls on this page. Reload to check again.", "dim"));
+            // Each edited value has passed readback. Show those values
+            // without recreating the previous page's editing permissions.
+            if let Some(edit) = confirmed {
+                for (field, value) in edit.page.fields().iter().zip(&edit.values) {
+                    if !field.codec() && field.current() != value {
+                        self.form.add(&copy(
+                            &format!("{}  ·  {}", field.label, field.display(value)),
+                            "zone-copy",
+                        ));
+                    }
+                }
+            }
+            if let Some(codec) = page.codec() {
+                let encoding = match codec {
+                    "h264" => "H.264",
+                    "h265" => "H.265",
+                    _ => "Unsupported",
+                };
+                self.form
+                    .add(&copy(&format!("Encoding  ·  {encoding}"), "zone-copy"));
+            }
+            self.form.add(&copy(
+                "Read only. Editable controls are unavailable. Reload to check again.",
+                "signal",
+            ));
         } else if self.section.get() == Section::Motion {
             if self.mask.grid.borrow().is_some() {
                 self.form
@@ -369,53 +453,21 @@ impl Panel {
                 line.pack_start(&combo, true, true, 0);
             }
             Limits::Range { min, max, step } => {
-                let (lo, hi, by) = (f64::from(*min), f64::from(*max), f64::from(*step));
-                let Ok(current) = field.current().parse::<f64>() else {
+                let Ok(current) = field.current().parse::<u32>() else {
                     return;
                 };
-                if hi > 600. {
-                    let spin = gtk::SpinButton::with_range(lo, hi, by);
-                    spin.set_numeric(true);
-                    spin.set_snap_to_ticks(true);
-                    spin.set_value(current);
-                    if let Some(a) = spin.accessible() {
-                        a.set_name(field.label);
-                    }
-                    spin.connect_value_changed(move |spin| {
-                        if let Some(p) = weak.upgrade() {
-                            p.set(i, spin.value_as_int().to_string());
+                add_range(
+                    &line,
+                    field.label,
+                    (*min, *max, *step),
+                    current,
+                    field.frame_rate(),
+                    move |n| {
+                        if let Some(panel) = weak.upgrade() {
+                            panel.set(i, n.to_string());
                         }
-                    });
-                    line.pack_start(&spin, true, true, 0);
-                } else {
-                    // Index the advertised steps. GTK pointer drags otherwise
-                    // produce arbitrary values between supported positions.
-                    let scale = gtk::Scale::with_range(
-                        gtk::Orientation::Horizontal,
-                        0.,
-                        ((hi - lo) / by).floor(),
-                        1.,
-                    );
-                    scale.set_digits(0);
-                    scale.set_draw_value(false);
-                    scale.set_round_digits(0);
-                    scale.set_value((current - lo) / by);
-                    scale.set_size_request(95, 32);
-                    if let Some(a) = scale.accessible() {
-                        a.set_name(field.label);
-                    }
-                    let count = label(field.current(), "footstrong");
-                    count.set_width_chars(3);
-                    line.pack_start(&scale, true, true, 0);
-                    line.add(&count);
-                    scale.connect_value_changed(move |scale| {
-                        let n = (lo + scale.value().round() * by) as u32;
-                        count.set_text(&n.to_string());
-                        if let Some(p) = weak.upgrade() {
-                            p.set(i, n.to_string());
-                        }
-                    });
-                }
+                    },
+                );
             }
         }
         self.form.add(&line);
@@ -558,6 +610,10 @@ impl Panel {
         if self.busy.get() || self.draft().as_ref() != Some(&draft) {
             return;
         }
+        if desktop_io::saving() || desktop_io::closing() {
+            self.message(BUSY, true);
+            return;
+        }
         let Some(edit) = self.edit.take() else { return };
         let target = self.target.borrow().clone();
         self.saving.set(true);
@@ -569,11 +625,18 @@ impl Panel {
                 self.config.camera[self.index].id.clone(),
                 self.section.get(),
             ),
-            move || Ok(target.and_then(|t| t.apply(&edit.page, &draft))),
+            move || {
+                let answer = target.and_then(|t| t.apply(&edit.page, &draft));
+                Ok((answer, edit))
+            },
             move |result| {
-                let answer = result.unwrap_or(Err(
-                    "Could not confirm the save. Reload the camera settings.",
-                ));
+                let (answer, prior) = match result {
+                    Ok((answer, edit)) => (answer, Some(edit)),
+                    Err(_) => (
+                        Err("Could not confirm the save. Reload the camera settings."),
+                        None,
+                    ),
+                };
                 let Some(panel) = weak.upgrade() else {
                     return if matches!(answer, Ok((_, readback)) if readback.verified()) {
                         Outcome::Saved
@@ -589,7 +652,7 @@ impl Panel {
                             panel.stop_preview();
                             panel.start_preview(&page);
                         }
-                        panel.display(page);
+                        panel.display(page, prior.as_ref());
                         let legacy = panel
                             .target
                             .borrow()
@@ -617,6 +680,15 @@ impl Panel {
                         } else {
                             Outcome::Saved
                         }
+                    }
+                    Err(BUSY) => {
+                        // We never read or wrote the device. The visible form,
+                        // grid and preview are still valid. Retry goes through
+                        // confirmation and every identity/freshness check.
+                        panel.edit.replace(prior);
+                        panel.changed();
+                        panel.message(BUSY, true);
+                        Outcome::WarningShown
                     }
                     Err(message) => {
                         // A failed readback may still follow a successful write.
@@ -786,7 +858,7 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
     panel.reset.connect_clicked(move |_| {
         if let Some(p) = weak.upgrade() {
             if let Some(edit) = p.edit.take() {
-                p.display(edit.page);
+                p.display(edit.page, None);
             }
         }
     });
@@ -864,6 +936,59 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
 #[cfg(test)]
 mod tests {
     use super::Encoding;
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn fps_widgets_show_fps_and_commit_only_advertised_hundredths() -> anyhow::Result<()> {
+        use gtk::prelude::*;
+        use std::{cell::Cell, rc::Rc};
+        gtk::init()?;
+        let range = |limits, current, fps| {
+            let line = super::row(10);
+            let value = Rc::new(Cell::new(current));
+            let draft = value.clone();
+            super::add_range(&line, "Test", limits, current, fps, move |v| draft.set(v));
+            let window = gtk::Window::new(gtk::WindowType::Toplevel);
+            window.add(&line);
+            window.show_all();
+            (window, line.children(), value)
+        };
+        for (limits, current, text, typed, written) in [
+            ((500, 2000, 100), 1000, "10.00", "12.35", 1200),
+            ((537, 2037, 25), 1012, "10.12", "11.14", 1112),
+        ] {
+            let (_window, widgets, draft) = range(limits, current, true);
+            let spin = widgets[0].downcast_ref::<gtk::SpinButton>().unwrap();
+            assert_eq!(spin.text().as_str(), text);
+            assert_eq!(
+                widgets[1].downcast_ref::<gtk::Label>().unwrap().text(),
+                "fps"
+            );
+            spin.set_text(typed);
+            spin.update();
+            assert_eq!(draft.get(), written);
+        }
+        let (_window, widgets, draft) = range((100, 600, 25), 275, true);
+        let value = widgets[1].downcast_ref::<gtk::Label>().unwrap();
+        assert_eq!(value.text(), "2.75 fps");
+        widgets[0]
+            .downcast_ref::<gtk::Scale>()
+            .unwrap()
+            .set_value(9.);
+        assert_eq!(value.text(), "3.25 fps");
+        assert_eq!(draft.get(), 325);
+        let (_window, widgets, draft) = range((0, 100, 5), 30, false);
+        widgets[0]
+            .downcast_ref::<gtk::Scale>()
+            .unwrap()
+            .set_value(9.);
+        assert_eq!(
+            widgets[1].downcast_ref::<gtk::Label>().unwrap().text(),
+            "45"
+        );
+        assert_eq!(draft.get(), 45);
+        Ok(())
+    }
 
     #[test]
     fn reload_and_other_pages_preserve_the_restart_notice_until_the_codec_matches() {
