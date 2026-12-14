@@ -67,8 +67,9 @@ impl Presentation {
 fn staged(stage: &Stage, index: usize) -> Result<File> {
     let (name, dev, ino) = stage.created.get(index).ok_or(WRITE)?;
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
-    let file =
-        File::from(openat(&stage.dir, name.as_str(), flags, Mode::empty()).map_err(|_| WRITE)?);
+    let file = File::from(
+        openat(stage.dir.as_ref(), name.as_str(), flags, Mode::empty()).map_err(|_| WRITE)?,
+    );
     let meta = file.metadata().map_err(|_| WRITE)?;
     if !meta.is_file() || (meta.dev(), meta.ino()) != (*dev, *ino) {
         return Err(WRITE);
@@ -152,12 +153,21 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
     }
     while stage.created.len() > index {
         let (name, dev, ino) = stage.created.last().ok_or(WRITE)?;
-        let stat =
-            fstatat(&stage.dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| WRITE)?;
+        let stat = fstatat(
+            stage.dir.as_ref(),
+            name.as_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|_| WRITE)?;
         if (stat.st_dev, stat.st_ino) != (*dev, *ino) {
             return Err(WRITE);
         }
-        unlinkat(&stage.dir, name.as_str(), UnlinkatFlags::NoRemoveDir).map_err(|_| WRITE)?;
+        unlinkat(
+            stage.dir.as_ref(),
+            name.as_str(),
+            UnlinkatFlags::NoRemoveDir,
+        )
+        .map_err(|_| WRITE)?;
         stage.created.pop();
     }
     Ok(Presentation::unavailable(reason))

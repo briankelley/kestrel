@@ -265,6 +265,20 @@ fn imported_event_uses_exact_subsecond_overlap_at_search_edge() -> anyhow::Resul
 }
 
 #[test]
+fn near_includes_only_the_lower_point_and_excludes_a_range_ending_there() -> anyhow::Result<()> {
+    let (_temp, cfg) = fixture();
+    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+        "DELETE FROM event; INSERT INTO event VALUES
+         ('point','gate','person',100,100),('past','gate','person',75,100),
+         ('future','gate','person',3700,3700);",
+    )?;
+    let page = Archive::camera_events_near(&cfg, false, 0, 50, Moment::new(1900))?;
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].id.as_deref(), Some("point"));
+    Ok(())
+}
+
+#[test]
 fn page_includes_start_but_excludes_end_at_an_instantaneous_detection() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
     Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
@@ -514,5 +528,32 @@ fn compare_at_the_exact_cut_rejects_gaps_and_skips_missing_overlaps() -> anyhow:
     let stream = Archive::stream_reader(&cfg, 0)?;
     assert!(stream.clip_at(camera, 302.1, || true)?.is_none());
     assert!(stream.clip_at(&cfg.camera[1], 320., || true).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_inline_ordinals_cross_ties_with_different_end_times() -> anyhow::Result<()> {
+    use kestrel_wall::model::{EventKey, EventPage};
+    let (_temp, cfg) = fixture();
+    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+        "DELETE FROM event;
+         INSERT INTO event VALUES
+            ('x','gate','same',10,20),('x','gate','same',10,30),
+            ('other','gate','same',11,40);",
+    )?;
+    let inline = |row| EventKey {
+        start: 10.,
+        id: Some("x".into()),
+        row,
+        details: None,
+    };
+    let list = |page| Archive::camera_event_page(&cfg, false, 0, 50, &page);
+    let older = list(EventPage::Older(inline(Some(2))))?;
+    assert_eq!(older.events.len(), 1);
+    assert_eq!(older.events[0].exact_end, 20.);
+    let newer = list(EventPage::Newer(inline(None)))?;
+    assert_eq!(newer.events.len(), 2);
+    assert!(newer.events.iter().any(|e| e.exact_end == 30.));
+    assert!(!newer.events.iter().any(|e| e.exact_end == 20.));
     Ok(())
 }

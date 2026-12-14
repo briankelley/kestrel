@@ -78,8 +78,7 @@ impl Location {
     fn direct(&self, cfg: &Config) -> Result<()> {
         let path = cfg.store.as_deref().context("Set store before recording")?;
         ensure!(
-            path.as_os_str() == self.root.as_os_str()
-                && path.canonicalize()?.as_os_str() == self.root.as_os_str(),
+            path == self.root && path.canonicalize()? == self.root,
             "Use a direct store path without symlinks"
         );
         self.check_directory()?;
@@ -331,7 +330,13 @@ mod tests {
         let folder = Location::inspect(&cfg)?;
         let link = dir.path().join("alias");
         symlink(&path, &link)?;
-        for indirect in [link, path.join("."), parent.join("../direct/store")] {
+        for direct in [path.join("."), path.join("")] {
+            let changed = profile(&direct)?;
+            Location::for_recorder(&changed)?;
+            Location::inspect(&changed)?;
+            folder.direct(&changed)?;
+        }
+        for indirect in [link, parent.join("../direct/store")] {
             let changed = profile(&indirect)?;
             assert!(Location::inspect(&changed).is_err());
             assert!(folder.recheck(&changed).is_err());

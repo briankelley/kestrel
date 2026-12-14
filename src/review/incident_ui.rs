@@ -1,6 +1,9 @@
 //! Select a local time range and cameras before handing an immutable
 //! snapshot to the incident worker. All archive and media work stays there.
-use super::incident::{Job, Status};
+use super::{
+    export::Bundle,
+    incident::{Job, Status},
+};
 use crate::widgets::{class, col, label, row, spacer};
 use glib::{DateTime, TimeType, TimeZone};
 use gtk::{
@@ -231,7 +234,7 @@ struct Dialog {
     open: Button,
     job: RefCell<Option<Job>>,
     cancelling: Cell<bool>,
-    saved: RefCell<Option<PathBuf>>,
+    saved: RefCell<Option<Bundle>>,
 }
 
 pub(crate) fn show(
@@ -616,7 +619,31 @@ impl Dialog {
         let Some(path) = self.saved.borrow().clone() else {
             return;
         };
-        let uri = gio::File::for_path(&path).uri();
+        if !self.open.is_sensitive() {
+            return;
+        }
+        self.open.set_sensitive(false);
+        let weak = Rc::downgrade(self);
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let valid = path.verify_location().await;
+            let Some(dialog) = weak.upgrade() else { return };
+            if dialog.saved.borrow().as_ref() != Some(&path) || dialog.window.upgrade().is_none() {
+                return;
+            }
+            dialog.open.set_sensitive(true);
+            if !valid {
+                dialog.message(
+                    "Could not verify the saved incident folder. Check the destination.",
+                    true,
+                );
+                return;
+            }
+            dialog.launch(&path);
+        });
+    }
+
+    fn launch(self: &Rc<Self>, path: &Bundle) {
+        let uri = gio::File::for_path(&**path).uri();
         let weak = Rc::downgrade(self);
         gio::AppInfo::launch_default_for_uri_async(
             &uri,
@@ -645,7 +672,7 @@ struct Outcome {
     message: String,
     warning: bool,
     retry: bool,
-    folder: Option<PathBuf>,
+    folder: Option<Bundle>,
 }
 
 fn outcome(status: Status) -> Option<Outcome> {
@@ -754,7 +781,7 @@ mod tests {
 
     #[test]
     fn reveal_only_verified_folders_and_do_not_retry_uncertain_publications() {
-        let path = PathBuf::from("/sample/incident");
+        let path = Bundle::fixture(PathBuf::from("/sample/incident"));
         let complete = outcome(Status::Complete(path.clone())).unwrap();
         assert!(!complete.warning && !complete.retry);
         assert_eq!(complete.folder, Some(path.clone()));
@@ -764,7 +791,7 @@ mod tests {
             Status::SavedUnlocated { synced: true },
             Status::SavedUnlocated { synced: false },
             Status::CleanupFailed(None),
-            Status::CleanupFailed(Some(path)),
+            Status::CleanupFailed(Some(path.to_path_buf())),
         ] {
             let warning = outcome(status).unwrap();
             assert!(warning.warning && !warning.retry && warning.folder.is_none());

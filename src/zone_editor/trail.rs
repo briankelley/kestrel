@@ -7,6 +7,7 @@ use kestrel_wall::{
 use std::{
     cell::{Cell, Ref, RefCell},
     collections::VecDeque,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -23,7 +24,7 @@ struct Check {
 pub(super) struct Trail {
     saved: CompiledMask,
     original_count: Cell<Option<usize>>,
-    scored: RefCell<Option<(Settings, Vec<Decision>)>>,
+    scored: RefCell<Option<(Rc<CompiledMask>, Vec<Decision>)>>,
     recent: VecDeque<Check>,
     counts: Vec<u8>,
     held: bool,
@@ -217,23 +218,23 @@ impl Trail {
 
     // Scrubbing and jumping between frames must not rescore the clip or
     // change the elapsed time of a motion streak.
-    fn scores(&self, settings: &Settings) -> Ref<'_, [Decision]> {
+    fn scores(&self, mask: &Rc<CompiledMask>) -> Ref<'_, [Decision]> {
         if self
             .scored
             .borrow()
             .as_ref()
-            .is_none_or(|(s, _)| s != settings)
+            .is_none_or(|(previous, _)| !Rc::ptr_eq(previous, mask))
         {
-            let decisions = self.evaluate(&CompiledMask::new(settings));
-            self.scored.replace(Some((settings.clone(), decisions)));
+            let decisions = self.evaluate(mask);
+            self.scored.replace(Some((mask.clone(), decisions)));
         }
         Ref::map(self.scored.borrow(), |scores| {
             scores.as_ref().unwrap().1.as_slice()
         })
     }
 
-    pub fn decision(&self, settings: &Settings, index: Option<usize>) -> Option<Decision> {
-        let scores = self.scores(settings);
+    pub fn decision(&self, mask: &Rc<CompiledMask>, index: Option<usize>) -> Option<Decision> {
+        let scores = self.scores(mask);
         match index {
             None => scores.last().copied(),
             Some(i) => self
@@ -244,8 +245,8 @@ impl Trail {
         }
     }
 
-    pub fn next_hit(&self, settings: &Settings, index: usize) -> Option<usize> {
-        let scores = self.scores(settings);
+    pub fn next_hit(&self, mask: &Rc<CompiledMask>, index: usize) -> Option<usize> {
+        let scores = self.scores(mask);
         let mut hits = self
             .recent
             .iter()
@@ -254,7 +255,12 @@ impl Trail {
         hits.clone().find(|i| *i > index).or_else(|| hits.next())
     }
 
+    #[cfg(test)]
     pub fn summary(&self, settings: &Settings) -> Option<(usize, usize, usize)> {
+        self.summary_for(&Rc::new(CompiledMask::new(settings)))
+    }
+
+    pub fn summary_for(&self, draft: &Rc<CompiledMask>) -> Option<(usize, usize, usize)> {
         if self.recent.is_empty() {
             return None;
         }
@@ -268,7 +274,7 @@ impl Trail {
             count
         });
         let after = self
-            .scores(settings)
+            .scores(draft)
             .iter()
             .filter(|d| d.score.triggered)
             .count();
@@ -294,6 +300,7 @@ mod tests {
     fn skipped_quiet_comparisons_cannot_join_two_matching_bursts() {
         let mut settings = Settings::default();
         settings.filters.minimum_ms = 1000;
+        let mask = Rc::new(CompiledMask::new(&settings));
         let mut trail = Trail::new(&settings);
         let now = Instant::now();
         let first = 1_u64 << 63;
@@ -303,16 +310,16 @@ mod tests {
             Some(first + 3),
             Some(sample()),
         );
-        assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+        assert!(!trail.decision(&mask, None).unwrap().score.triggered);
         trail.update_live(
             now + Duration::from_secs(4),
             Some(first + 4),
             Some(sample()),
         );
-        assert!(trail.decision(&settings, None).unwrap().score.triggered);
+        assert!(trail.decision(&mask, None).unwrap().score.triggered);
         for id in [Some(first + (1 << 24)), Some(4), Some(5), None, None] {
             trail.update_live(now + Duration::from_secs(6), id, Some(sample()));
-            assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+            assert!(!trail.decision(&mask, None).unwrap().score.triggered);
         }
     }
 
@@ -320,6 +327,7 @@ mod tests {
     fn live_test_distinguishes_a_steady_slow_feed_from_an_interruption() {
         let mut settings = Settings::default();
         settings.filters.minimum_ms = 1000;
+        let mask = Rc::new(CompiledMask::new(&settings));
         let now = Instant::now();
         for seconds in [2, 4] {
             let mut trail = Trail::new(&settings);
@@ -330,13 +338,13 @@ mod tests {
                     Some(sample()),
                 );
             }
-            assert!(trail.decision(&settings, None).unwrap().score.triggered);
+            assert!(trail.decision(&mask, None).unwrap().score.triggered);
             trail.update_live(
                 now + Duration::from_secs(2 * seconds + 9),
                 Some((1 << 63) + 3),
                 Some(sample()),
             );
-            assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+            assert!(!trail.decision(&mask, None).unwrap().score.triggered);
             let mut broken = sample();
             broken.previous = Sample::default().current;
             trail.update_live(
@@ -344,7 +352,7 @@ mod tests {
                 Some((1 << 63) + 4),
                 Some(broken),
             );
-            assert!(!trail.decision(&settings, None).unwrap().score.triggered);
+            assert!(!trail.decision(&mask, None).unwrap().score.triggered);
         }
     }
 
@@ -369,15 +377,17 @@ mod tests {
                 .into_iter()
                 .map(|(ms, s)| (Duration::from_millis(ms), s)),
         );
-        assert_eq!(trail.summary(&draft), Some((5, 2, 5)));
-        assert!(trail.decision(&draft, Some(3)).unwrap().score.triggered);
-        assert!(!trail.decision(&draft, Some(2)).unwrap().score.triggered);
-        assert!(trail.decision(&draft, Some(4)).is_none());
-        assert!(!trail.decision(&draft, Some(5)).unwrap().score.triggered);
-        assert_eq!(trail.next_hit(&draft, 3), Some(6));
-        assert_eq!(trail.next_hit(&draft, 6), Some(3));
+        let mask = Rc::new(CompiledMask::new(&draft));
+        assert_eq!(trail.summary_for(&mask), Some((5, 2, 5)));
+        assert!(trail.decision(&mask, Some(3)).unwrap().score.triggered);
+        assert!(!trail.decision(&mask, Some(2)).unwrap().score.triggered);
+        assert!(trail.decision(&mask, Some(4)).is_none());
+        assert!(!trail.decision(&mask, Some(5)).unwrap().score.triggered);
+        assert_eq!(trail.next_hit(&mask, 3), Some(6));
+        assert_eq!(trail.next_hit(&mask, 6), Some(3));
         draft.filters.minimum_ms = 501;
-        assert_eq!(trail.next_hit(&draft, 0), None);
+        let mask = Rc::new(CompiledMask::new(&draft));
+        assert_eq!(trail.next_hit(&mask, 0), None);
         assert_eq!(trail.summary(&draft), Some((5, 0, 5)));
     }
 

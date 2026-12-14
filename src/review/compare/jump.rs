@@ -441,8 +441,10 @@ impl Search {
         self.go.set_sensitive(false);
         self.note.set_text("Checking recordings…");
         let weak = Rc::downgrade(self);
-        self.reader.request_active(
+        self.reader.request_private(
             index,
+            &review.cfg,
+            std::time::Duration::from_secs(10),
             move |db, active| match bookmark {
                 Some(window) => find_bookmark(db, &cam, camera, window, active),
                 None => find(db, &cam, camera, at as f64, chosen, active),

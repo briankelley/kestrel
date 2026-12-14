@@ -68,7 +68,8 @@ const SECTIONS: [Section; 6] = [
         "Arrange tiles",
         &[
             ("Start on the grid", "M"),
-            ("Swap two cameras", "Click each"),
+            ("Move between tiles", "← / →"),
+            ("Swap two cameras", "Click each or Space"),
             ("Undo a swap", "Ctrl + Z"),
             ("Keep or discard", "Enter / Esc"),
         ],

@@ -148,6 +148,7 @@ fn write_pending(
     mut write: impl FnMut(&ViewSettings) -> Result<()>,
 ) -> bool {
     let mut retry = None;
+    let mut waiting = None;
     loop {
         let closing = if retry.is_some() {
             matches!(
@@ -160,6 +161,9 @@ fn write_pending(
         // A newer edit supersedes a failed snapshot. Never hold the lock
         // while touching the filesystem or waiting for another viewer.
         let Pending { view, flush } = std::mem::take(&mut *latest.lock().unwrap());
+        // A retryable error leaves the current close request pending. A
+        // new request can replace one the operator already cancelled.
+        waiting = flush.or(waiting);
         let next = view.or(retry.take());
         if let Some(view) = next {
             let result = write(&view);
@@ -168,13 +172,17 @@ fn write_pending(
                 // Conflicts and invalid data require reopening the profile.
                 // A retry must use the same Store, retaining its prior value.
                 if closing || !(err.is::<std::io::Error>() || err.is::<tempfile::PersistError>()) {
+                    if let Some(reply) = waiting {
+                        let _ = reply.send(false);
+                    }
                     return false;
                 }
                 retry = Some(view);
+                continue;
             }
         }
-        if let Some(reply) = flush {
-            let _ = reply.send(retry.is_none());
+        if let Some(reply) = waiting.take() {
+            let _ = reply.send(true);
         }
         if closing {
             return true;
@@ -369,9 +377,10 @@ mod tests {
             let (mut store, _) = Store::open(path.clone())?;
             let mut newer = settings();
             newer.labels = replace;
+            let (reply, finished) = mpsc::channel();
             let latest = Mutex::new(Pending {
                 view: Some(settings()),
-                flush: None,
+                flush: Some(reply),
             });
             let failed = AtomicBool::new(false);
             let (changes, pending) = mpsc::sync_channel(1);
@@ -389,11 +398,16 @@ mod tests {
                     }
                     return Err(std::io::Error::other("temporary failure").into());
                 }
+                assert!(matches!(
+                    finished.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
                 assert!(failed.load(Ordering::Relaxed));
                 store.write(view)
             });
             assert_eq!(attempts, 2);
             assert_eq!(success, !conflict);
+            assert_eq!(finished.recv()?, !conflict);
             assert_eq!(failed.load(Ordering::Relaxed), conflict);
             if conflict {
                 assert_eq!(std::fs::read_to_string(path)?, "external");

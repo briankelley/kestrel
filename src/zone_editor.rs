@@ -116,6 +116,7 @@ pub(crate) struct Draft {
     exclude: bool,
     invalid_file: bool,
     outcome: Option<SaveOutcome>,
+    sync_pending: bool,
 }
 
 impl Draft {
@@ -146,6 +147,11 @@ impl Draft {
 
     fn published(&mut self, outcome: SaveOutcome) {
         self.outcome = Some(outcome);
+        // A retry may stop at the directory lock before syncing anything.
+        // Only confirmed durability clears a previous publication warning.
+        if outcome != SaveOutcome::Conflict {
+            self.sync_pending = outcome == SaveOutcome::VisibleNotSynced;
+        }
         if outcome == SaveOutcome::VisibleNotSynced {
             // The rename already succeeded. A retry must compare against the
             // newly visible settings and still detect another writer.
@@ -157,8 +163,7 @@ impl Draft {
     }
 
     fn needs_image(&self) -> bool {
-        self.outcome != Some(SaveOutcome::VisibleNotSynced)
-            || self.profile().ok().as_ref() != Some(&self.original)
+        !self.sync_pending || self.profile().ok().as_ref() != Some(&self.original)
     }
 }
 
@@ -207,10 +212,12 @@ pub struct Editor {
     sample: bool,
 }
 
-fn save_feedback(warning: &str, outcome: Option<SaveOutcome>) -> String {
+fn save_feedback(warning: &str, outcome: Option<SaveOutcome>, sync_pending: bool) -> String {
     let notice = match outcome {
         Some(SaveOutcome::VisibleNotSynced) =>
             "Changes are visible, but disk sync failed. A crash could lose them. Save again to retry.",
+        Some(SaveOutcome::Conflict) if sync_pending =>
+            "Disk sync is still unconfirmed. Retry Save after the other writer finishes, or reopen Motion zones to reload.",
         Some(SaveOutcome::Conflict) =>
             "Another save is in progress or the settings changed. Retry or reopen Motion zones to reload.",
         _ => return warning.to_owned(),
@@ -790,6 +797,8 @@ impl Editor {
                         editor.draft.borrow_mut().published(outcome);
                         if outcome == SaveOutcome::VisibleNotSynced {
                             editor.test.published(editor.draft.borrow().baseline());
+                        }
+                        if editor.draft.borrow().sync_pending {
                             editor.cancel.set_label("Close");
                             editor
                                 .cancel
@@ -799,9 +808,12 @@ impl Editor {
                     }
                     Err(_) => {
                         editor.refresh();
-                        editor
-                            .feedback
-                            .set_text("Could not save zones. Check the settings directory.");
+                        let d = editor.draft.borrow();
+                        editor.feedback.set_text(&save_feedback(
+                            "Could not save zones. Check the settings directory.",
+                            d.outcome,
+                            d.sync_pending,
+                        ));
                         editor.feedback.show();
                     }
                 }
@@ -990,7 +1002,8 @@ impl Editor {
         } else {
             ""
         };
-        self.feedback.set_text(&save_feedback(warning, d.outcome));
+        self.feedback
+            .set_text(&save_feedback(warning, d.outcome, d.sync_pending));
         self.feedback.set_visible(!self.feedback.text().is_empty());
         self.save
             .set_sensitive(!self.sample && d.drag.is_none() && warning.is_empty());
@@ -1001,7 +1014,7 @@ impl Editor {
     fn update_summary(&self, settings: &Settings) -> f64 {
         let zones = &settings.zones;
         let included = zones.iter().filter(|z| !z.exclude).count();
-        let mask = kestrel_wall::changes::CompiledMask::new(settings);
+        let mask = self.test.mask(settings);
         let watched = mask.watched_pixels();
         let selected = self
             .draft
@@ -1120,10 +1133,10 @@ mod tests {
     #[test]
     fn losing_video_cannot_hide_an_uncertain_save() {
         let waiting = "Waiting for the camera image…";
-        let notice = save_feedback(waiting, Some(SaveOutcome::VisibleNotSynced));
+        let notice = save_feedback(waiting, Some(SaveOutcome::VisibleNotSynced), true);
         assert!(notice.contains("disk sync failed") && notice.contains(waiting));
-        assert!(save_feedback(waiting, Some(SaveOutcome::Conflict)).contains("reload"));
-        assert_eq!(save_feedback(waiting, None), waiting);
+        assert!(save_feedback(waiting, Some(SaveOutcome::Conflict), false).contains("reload"));
+        assert_eq!(save_feedback(waiting, None, false), waiting);
     }
 
     #[test]
@@ -1190,6 +1203,14 @@ mod tests {
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         draft.published(SaveOutcome::VisibleNotSynced);
         assert!(!draft.needs_image());
+        let lock = std::fs::File::open(path.parent().unwrap())?;
+        lock.lock()?;
+        let conflict = draft.snapshot()?.save()?;
+        assert_eq!(conflict, SaveOutcome::Conflict);
+        draft.published(conflict);
+        assert!(save_feedback("", draft.outcome, draft.sync_pending).contains("Disk sync"));
+        assert!(!draft.needs_image());
+        drop(lock);
         draft.settings.sensitivity -= 1;
         assert!(draft.needs_image());
         draft.settings.sensitivity += 1;

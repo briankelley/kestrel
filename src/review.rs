@@ -299,6 +299,7 @@ pub struct Review {
     time: Label,
     scale: Scale,
     timeline: timeline::Timeline,
+    event_bar: timeline::EventBar,
     count: Label,
     refresh: Button,
     scanning: RefCell<Option<glib::JoinHandle<()>>>,
@@ -482,6 +483,8 @@ impl Review {
         let scrubber = row(8);
         scrubber.pack_start(&timeline.widget, true, true, 0);
         scrubber.add(&timeline.motion);
+        let event_bar = timeline::EventBar::new();
+        bar.add(&event_bar.widget);
         bar.add(&scrubber);
         bar.add(&line);
         let compact = Cell::new(false);
@@ -527,13 +530,14 @@ impl Review {
             time,
             scale,
             timeline,
+            event_bar,
             count,
             refresh,
             scanning: RefCell::new(None),
             deferred_decoder: Cell::new(false),
             retry: RefCell::default(),
             scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
-            preview_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            preview_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             grid_filters: RefCell::new(None),
             context: Cell::new(None),
             bookmarks: RefCell::default(),
@@ -568,6 +572,7 @@ impl Review {
         });
         r.update_days(None);
         r.compare.connect(&r);
+        r.event_bar.connect(r.weak.clone());
         r.timeline
             .motion
             .connect_clicked(glib::clone!(@weak r => move |_| r.jump_motion(false)));
@@ -595,11 +600,7 @@ impl Review {
                     }
                 }
             },
-            move |change| {
-                if let Some(review) = adjust.upgrade() {
-                    review.zoom(change);
-                }
-            },
+            move |change| adjust.upgrade().is_some_and(|review| review.zoom(change)),
         );
         let weak = Rc::downgrade(&r);
         r.reset.connect_clicked(move |_| {
@@ -1201,6 +1202,7 @@ impl Review {
         self.reader.cancel();
         self.clip_list.set(ClipList::Unavailable);
         self.timeline.clear();
+        self.event_bar.clear();
         self.scale.set_sensitive(false);
         self.save.set_sensitive(false);
         self.play.set_sensitive(false);
@@ -1231,15 +1233,24 @@ impl Review {
             self.name.set_text("Opening recording…");
         }
         let event = a.events[n].clone();
-        let matching_time = a.overview.seek.get(n).copied().flatten();
+        let mut matching_time = a.overview.seek.get(n).copied().flatten();
+        if refresh && self.native_motion() {
+            let p = self.player.borrow();
+            if let Some(clip) = p.clips.get(p.active) {
+                let offset = compare::playhead_offset(&p, self.scale.value()).unwrap_or(0.);
+                matching_time = Some((clip.start + offset).floor() as i64);
+            }
+        }
         let mut cam = self.cfg.camera[event.camera].clone();
         cam.url.clear();
         let footage = self.footage;
         let native = self.source.active_id().as_deref() == Some("native");
         let weak = self.weak.clone();
-        self.reader.request(
+        self.reader.request_private(
             a,
-            move |archive| {
+            &self.cfg,
+            std::time::Duration::from_secs(10),
+            move |archive, _| {
                 Selection::read(
                     archive,
                     &cam,
@@ -1317,7 +1328,15 @@ impl Review {
         }
     }
     fn describe(&self, event: &Event, clips: &[Clip]) {
-        self.save.set_tooltip_text(Some(SAVE_RESULT));
+        if self.native_motion() && event.exact_end - event.exact_start > Archive::WINDOW_SECONDS {
+            self.event_bar.show(event, clips[0].start);
+            self.save.set_tooltip_text(Some(
+                "Save the clips loaded on the lower timeline  (Ctrl+S)",
+            ));
+        } else {
+            self.event_bar.clear();
+            self.save.set_tooltip_text(Some(SAVE_RESULT));
+        }
         self.name.set_text(&format!(
             "{}    /    {}    /    {}",
             self.cfg.camera[event.camera].name,
@@ -1359,9 +1378,18 @@ impl Review {
         } else {
             position - clips[i].start
         };
+        if same.is_some() && p.feed.is_some() {
+            let origin = current.start - p.clips[0].start;
+            let marker = self
+                .frames
+                .settled_marker(origin + offset, p.paused)
+                .and_then(|mark| self.timeline.retained_marker(i, mark - origin));
+            self.frames.restore(self.frames.cursor(), marker);
+        }
         p.active = i;
         let elapsed = ((clips[i].start - clips[0].start) + offset).max(0.);
         self.scale.set_value(elapsed);
+        self.event_bar.position(position);
         self.time.set_text(&format!(
             "{}  /  {}",
             stamp(elapsed),
@@ -1413,11 +1441,15 @@ impl Review {
             p.clips[i].clone()
         };
         let weak = self.weak.clone();
-        self.reader.request_then(
+        self.reader.request_private(
             a,
-            None,
-            move |archive, active| archive.open_clip_active(&clip, active),
-            |file, _| PlaybackFile::inspect(file),
+            &self.cfg,
+            std::time::Duration::from_secs(10),
+            move |archive, active| {
+                archive
+                    .open_clip_active(&clip, active)
+                    .and_then(PlaybackFile::inspect)
+            },
             move |file| {
                 if let Some(review) = weak.upgrade() {
                     let offset = review.player.borrow().seek.unwrap_or(offset);
@@ -1518,15 +1550,17 @@ impl Review {
             self.reset.set_label(&format!("{scale:.1}×"));
         }
     }
-    fn zoom(&self, change: zoom::Adjustment) {
+    fn zoom(&self, change: zoom::Adjustment) -> bool {
         let mut p = self.player.borrow_mut();
         if p.finished {
-            return;
+            return false;
         }
         let refresh = p.paused && p.seek.is_none();
-        let Some(feed) = p.feed.as_mut() else { return };
+        let Some(feed) = p.feed.as_mut() else {
+            return false;
+        };
         let Some(scale) = feed.zoom(change) else {
-            return;
+            return false;
         };
         let zoom = feed.current_zoom();
         // GL transforms need a new preroll. Software zoom redraws the current frame.
@@ -1541,6 +1575,7 @@ impl Review {
         if matches!(change, zoom::Adjustment::Scroll(..)) {
             self.show_zoom(scale);
         }
+        true
     }
     fn rate(&self) -> f64 {
         SPEEDS[self.speed.active().unwrap_or(NORMAL) as usize]
@@ -1581,7 +1616,12 @@ impl Review {
         if p.finished {
             p.paused = false;
             drop(p);
-            self.show_clip(0, 0.);
+            if let Some(event) = self.event_bar.current() {
+                let start = event.exact_start;
+                self.shift_window(event, start, false, false);
+            } else {
+                self.show_clip(0, 0.);
+            }
             return;
         }
         p.paused = !p.paused;
@@ -1597,11 +1637,73 @@ impl Review {
     }
     pub fn jump(&self, delta: f64) {
         self.timeline.cancel_seek();
+        let target = self.scale.value() + delta;
+        if let Some(event) = self.event_bar.current() {
+            if target < 0. || target >= self.timeline.duration() {
+                let start = self.player.borrow().clips[0].start;
+                let when = (start + target).clamp(event.exact_start, event.exact_end);
+                self.shift_window(event, when, delta < 0., false);
+                return;
+            }
+        }
         self.scrub(
-            (self.scale.value() + delta).clamp(0., self.scale.adjustment().upper()),
+            target.clamp(0., self.scale.adjustment().upper()),
             delta < 0.,
         );
     }
+    // The lower timeline always describes exactly the clips that can be
+    // copied. Reopen against the same store and catalog for each window.
+    fn shift_window(&self, event: Event, at: f64, backwards: bool, advancing: bool) {
+        if self.comparing()
+            || self.scanning.borrow().is_some()
+            || self.clip_list.get() != ClipList::Ready
+        {
+            return;
+        }
+        let db = self.archive.borrow();
+        let Some(index) = db.as_ref() else { return };
+        self.clip_list.set(ClipList::Opening);
+        self.timeline.cancel_seek();
+        self.scale.set_sensitive(false);
+        self.event_bar.scale.set_sensitive(false);
+        self.play.set_sensitive(false);
+        self.save.set_sensitive(false);
+        self.clear_feed();
+        self.name.set_text("Opening event window…");
+        let mut cam = self.cfg.camera[event.camera].clone();
+        cam.url.clear();
+        let weak = self.weak.clone();
+        self.reader.request_private(
+            index,
+            &self.cfg,
+            std::time::Duration::from_secs(10),
+            move |archive, _| Selection::window(archive, &cam, event, at, backwards, advancing),
+            move |result| {
+                let Some(review) = weak.upgrade() else { return };
+                let Some(Selection {
+                    event,
+                    clips,
+                    index,
+                    offset,
+                    file,
+                }) = result
+                else {
+                    review.blank("Event window unavailable. Refresh and try again.");
+                    return;
+                };
+                review.describe(&event, &clips);
+                let at = clips[index].start + offset;
+                review.scale.set_value(at - clips[0].start);
+                review.event_bar.position(at);
+                review.scale.set_sensitive(true);
+                review.play.set_sensitive(true);
+                review.clip_list.set(ClipList::Ready);
+                review.player.borrow_mut().clips = Arc::new(clips);
+                review.start_clip(index, offset, file);
+            },
+        );
+    }
+
     fn scrub(&self, value: f64, backwards: bool) {
         let p = self.player.borrow();
         if p.clips.is_empty() {
@@ -1621,6 +1723,7 @@ impl Review {
         let mut p = self.player.borrow_mut();
         let Some(clip) = p.clips.get(i) else { return };
         self.scale.set_value(clip.start - p.clips[0].start + offset);
+        self.event_bar.position(clip.start + offset);
         if i == p.active && !p.finished {
             if p.seek.is_some() || p.feed.as_ref().is_some_and(Feed::waiting) {
                 p.queue_seek(Some(offset), frame);
@@ -1709,6 +1812,14 @@ impl Review {
                 if let Some((index, offset)) = p.next_clip(self.compare.alternate(p.camera)) {
                     drop(p);
                     self.show_clip(index, offset);
+                } else if let Some(event) = self
+                    .event_bar
+                    .current()
+                    .filter(|event| p.clips[p.active].end < event.exact_end)
+                {
+                    let at = p.clips[p.active].end;
+                    drop(p);
+                    self.shift_window(event, at, false, true);
                 } else {
                     p.finished = true;
                     self.play.set_image(Some(&icon("play", 17)));
@@ -1722,6 +1833,7 @@ impl Review {
                 };
                 let t = p.clips[p.active].start - first + position;
                 self.scale.set_value(t);
+                self.event_bar.position(first + t);
                 self.time
                     .set_text(&self.frames.label(t, self.timeline.duration()));
             }
@@ -1881,6 +1993,85 @@ mod tests {
         assert_eq!(retained_clip(&retained, &old[1], 10.), None);
         std::fs::write(temp.path().join("b.mp4"), b"replacement")?;
         assert_eq!(retained_clip(&list()?, &old[1], 5.), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display and exclusive playback slots"]
+    fn long_event_bar_seeks_across_windows_and_refresh_keeps_the_playhead() -> anyhow::Result<()> {
+        use std::time::Duration;
+        gtk::init()?;
+        let ctx = glib::MainContext::default();
+        let wait = |ready: &dyn Fn() -> bool| {
+            ctx.block_on(async {
+                glib::future_with_timeout(Duration::from_secs(3), async {
+                    while !ready() {
+                        glib::timeout_future(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+            })
+        };
+        // Occupy every slot so no decoder can start on these fixture bytes.
+        let slots = Rc::new(RefCell::new(Vec::new()));
+        for _ in 0..4 {
+            let held = slots.clone();
+            assert!(playback_slot(move |p| held.borrow_mut().push(p.unwrap())).is_none());
+        }
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+           WITH RECURSIVE segment(t) AS (VALUES(0) UNION ALL SELECT t+10 FROM segment WHERE t<7190)
+           INSERT INTO recordings SELECT 'gate','a.mp4',t,t+10 FROM segment;
+           CREATE TABLE motion_events(camera,start_time,end_time);
+           INSERT INTO motion_events VALUES('gate',0,7200);",
+        )?;
+        std::fs::write(temp.path().join("a.mp4"), b"fixture")?;
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&window, temp.path().join("test.toml"));
+        let review = Review::new(Rc::new(cfg), None, false, copies);
+        window.set_default_size(1152, 720);
+        window.add(&review.view);
+        window.show_all();
+        review.enter(None, false, None);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
+        assert!(review.event_bar.widget.is_visible());
+        assert_eq!(review.event_bar.scale.adjustment().upper(), 7200.);
+        assert_eq!(review.timeline.duration(), 600.);
+        review.toggle();
+        let seek = |when: f64| {
+            review
+                .event_bar
+                .scale
+                .emit_by_name::<bool>("change-value", &[&gtk::ScrollType::Jump, &when]);
+        };
+        seek(800.);
+        seek(3690.);
+        wait(&|| {
+            let p = review.player.borrow();
+            p.clips
+                .get(p.active)
+                .is_some_and(|clip| clip.start == 3690.)
+        })?;
+        assert!(review.player.borrow().paused);
+        review.refresh();
+        wait(&|| review.scanning.borrow().is_none() && review.clip_list.get() == ClipList::Ready)?;
+        assert_eq!(review.event_bar.scale.value(), 3690.);
+        assert_eq!(review.player.borrow().clips.len(), 60);
+        let end = review.player.borrow().clips.last().unwrap().end;
+        review.shift_window(review.event_bar.current().unwrap(), end, false, true);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
+        assert_eq!(review.event_bar.scale.value(), end);
+        assert!(review.player.borrow().paused);
+        review.scrub(2., false);
+        review.jump(-10.);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
+        assert_eq!(review.event_bar.scale.value(), end - 308.);
+        review.leave();
+        assert!(review.event_bar.current().is_none());
         Ok(())
     }
 

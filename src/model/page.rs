@@ -93,7 +93,10 @@ impl EventPage {
                 };
                 let radius = Moment::RADIUS;
                 (
-                    format!("AND start_time < :at + {radius} AND {end} > :at - {radius}"),
+                    format!(
+                        "AND start_time < :at + {radius} AND ({end} > :at - {radius}
+                         OR (start_time = {end} AND start_time = :at - {radius}))"
+                    ),
                     format!("MAX(0,start_time - :at,:at - {end}) ASC,"),
                     "DESC",
                 )
@@ -113,7 +116,7 @@ impl EventPage {
                     )
                 } else if imported {
                     format!(
-                        "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,position) {op}
+                        "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,legacy_position) {op}
                              (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
                     )
                 } else {
@@ -188,7 +191,7 @@ impl Archive {
         } else {
             String::new()
         };
-        let mut query = self.db.prepare_cached(&format!(
+        let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera=?1 AND r.start_time<=?2 AND r.end_time>?2 {filter}
                AND typeof(r.start_time) IN ('integer','real')

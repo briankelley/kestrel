@@ -104,7 +104,7 @@ pub struct Feed {
     sink: gst::Element,
     transform: Option<gst::Element>,
     gl_reset: Option<GlReset>,
-    drawn: Rc<Cell<bool>>,
+    picture: Option<Arc<std::sync::Mutex<Picture>>>,
     zoom: Rc<Cell<ZoomState>>,
     square_pixels: bool,
     // filesrc can open or reopen its location after the initial state change.
@@ -229,6 +229,10 @@ impl ZoomState {
 
 fn dimensions(sink: &gst::Element, square_pixels: bool) -> Option<(i32, i32, f64)> {
     let caps = sink.static_pad("sink")?.current_caps()?;
+    caps_dimensions(&caps, square_pixels)
+}
+
+fn caps_dimensions(caps: &gst::CapsRef, square_pixels: bool) -> Option<(i32, i32, f64)> {
     let video = caps.structure(0)?;
     let w = video.get::<i32>("width").ok()?;
     let h = video.get::<i32>("height").ok()?;
@@ -244,6 +248,75 @@ fn dimensions(sink: &gst::Element, square_pixels: bool) -> Option<(i32, i32, f64
         }
     }
     Some((w, h, aspect))
+}
+
+// Caps changes are serialized ahead of the corresponding buffers. Never
+// use a new ratio for input until a buffer reached the final sink and GTK
+// subsequently drew it. This keeps no extra decoded frame per camera.
+#[derive(Default)]
+struct Picture {
+    aspect: Option<f64>,
+    before: Option<u64>,
+    painted: bool,
+}
+
+fn rendered(sink: &gst::Element) -> u64 {
+    sink.property::<gst::Structure>("stats")
+        .get::<u64>("rendered")
+        .unwrap_or(0)
+}
+
+impl Picture {
+    fn track(sink: &gst::Element, square_pixels: bool) -> Option<Arc<std::sync::Mutex<Self>>> {
+        let picture = Arc::new(std::sync::Mutex::new(Self::default()));
+        let incoming = picture.clone();
+        let pad = sink.static_pad("sink")?;
+        let weak = sink.downgrade();
+        let events = gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH;
+        pad.add_probe(events, move |_, info| {
+            let event = info.event().map(|e| e.view());
+            if let Some(gst::EventView::Caps(event)) = event {
+                let aspect = caps_dimensions(event.caps(), square_pixels).map(|v| v.2);
+                let before = weak.upgrade().map(|sink| rendered(&sink));
+                if let Ok(mut state) = incoming.lock() {
+                    if state.aspect != aspect {
+                        state.aspect = aspect;
+                        state.before = before;
+                        state.painted = false;
+                    }
+                }
+            } else if matches!(event, Some(gst::EventView::FlushStop(_))) {
+                // A sample can loop with new caps but no frame yet.
+                if let Ok(mut state) = incoming.lock() {
+                    if state.before.is_some() {
+                        state.before = Some(0);
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        })?;
+        Some(picture)
+    }
+
+    fn delivered(&mut self, frames: u64, reset: bool) -> bool {
+        let changed = self.before.is_some_and(|before| frames > before);
+        if changed {
+            self.before = None;
+        }
+        if changed || reset {
+            self.painted = false;
+        }
+        changed || reset
+    }
+
+    fn draw(&mut self) -> Option<f64> {
+        self.painted = self.before.is_none();
+        self.visible()
+    }
+
+    fn visible(&self) -> Option<f64> {
+        self.aspect.filter(|_| self.painted)
+    }
 }
 
 // Clip to the same fitted picture as gtksink. Zooming must leave its black
@@ -544,15 +617,9 @@ impl Feed {
             },
             editing: false,
         }));
-        let drawn = Rc::new(Cell::new(true));
         let widget = if hw {
             if let Some(filter) = &transform {
                 zoom.get().apply_gl(filter);
-                let painted = drawn.clone();
-                widget.connect_draw(move |_, _| {
-                    painted.set(true);
-                    glib::Propagation::Proceed
-                });
             }
             widget
         } else {
@@ -561,7 +628,7 @@ impl Feed {
         Ok(Self {
             transform,
             gl_reset: None,
-            drawn,
+            picture: None,
             zoom,
             square_pixels: cam.force_square_pixels,
             clip: None,
@@ -605,11 +672,32 @@ impl Feed {
         })
     }
 
+    pub fn watch_picture(&mut self, invalidate: impl Fn() + 'static) {
+        let Some(picture) = Picture::track(&self.sink, self.square_pixels) else {
+            return;
+        };
+        self.picture = Some(picture.clone());
+        let zoom = self.zoom.clone();
+        let previous = Cell::new(None);
+        self.sink
+            .property::<gtk::Widget>("widget")
+            .connect_draw(move |_, _| {
+                let current = picture.lock().ok().and_then(|mut p| p.draw());
+                // A new picture may be drawn between two wall ticks. Stop any
+                // drag using the old rectangle before the next pointer event.
+                let old = previous.replace(current);
+                if zoom.get().editing && old.is_some() && old != current {
+                    invalidate();
+                }
+                glib::Propagation::Proceed
+            });
+    }
+
     pub fn editing_aspect(&self) -> Option<f64> {
-        if self.state != Health::Running || self.gl_reset.is_some() || !self.drawn.get() {
+        if self.state != Health::Running || self.gl_reset.is_some() {
             return None;
         }
-        self.aspect()
+        self.picture.as_ref()?.lock().ok()?.visible()
     }
 
     fn set_zoom(&mut self, state: ZoomState) {
@@ -659,6 +747,11 @@ impl Feed {
         Some(state.zoom.scale())
     }
     pub fn start(&mut self) {
+        // Standalone live previews also need painted coordinates, even
+        // when there is no wall editor to notify of a geometry change.
+        if self.live && self.picture.is_none() {
+            self.watch_picture(|| {});
+        }
         self.last = Instant::now();
         if kestrel_wall::stream::play(&self.pipeline).is_err() {
             self.state = Health::Failed;
@@ -735,6 +828,9 @@ impl Feed {
     fn terminal(&mut self, msg: &gst::MessageRef) -> bool {
         match msg.view() {
             gst::MessageView::Eos(_) => {
+                // A looping sample immediately flushes the sink's rendered
+                // counter. Account for the final buffer before that seek.
+                self.check_delivery();
                 self.state = Health::Ended;
                 return true;
             }
@@ -757,6 +853,23 @@ impl Feed {
         false
     }
 
+    fn check_delivery(&mut self) -> u64 {
+        let frames = rendered(&self.sink);
+        let reset = self.gl_reset.as_ref().is_some_and(|r| r.delivered(frames));
+        if reset {
+            self.gl_reset = None;
+        }
+        if self
+            .picture
+            .as_ref()
+            .and_then(|p| p.lock().ok())
+            .is_some_and(|mut p| p.delivered(frames, reset))
+        {
+            self.widget.queue_draw();
+        }
+        frames
+    }
+
     pub fn check(&mut self) -> Health {
         self.check_message(None)
     }
@@ -775,22 +888,7 @@ impl Feed {
                 }
             }
         }
-        let frames = self
-            .sink
-            .property::<gst::Structure>("stats")
-            .get::<u64>("rendered")
-            .unwrap_or(0);
-        if self
-            .gl_reset
-            .as_ref()
-            .is_some_and(|reset| reset.delivered(frames))
-        {
-            self.gl_reset = None;
-            // A rendered buffer may still be queued for GTK. Require a draw
-            // after delivery before exposing full-frame editing coordinates.
-            self.drawn.set(false);
-            self.widget.queue_draw();
-        }
+        let frames = self.check_delivery();
         // A paused file can preroll without increasing the rendered-frame count.
         // Once the transition completes, review can apply a queued seek while paused.
         let prerolled = !self.live
@@ -1061,6 +1159,121 @@ mod tests {
         })();
         pipeline.set_state(gst::State::Null)?;
         result
+    }
+
+    #[test]
+    fn renegotiation_waits_for_sink_delivery_and_a_new_paint() -> Result<()> {
+        use std::sync::{mpsc, Mutex};
+        gst::init()?;
+        let pipeline = gst::parse_launch(
+            "videotestsrc is-live=true ! capsfilter name=size caps=video/x-raw,width=320,height=240 ! fakesink name=sink sync=false",
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let sink = pipeline.by_name("sink").unwrap();
+        let size = pipeline.by_name("size").unwrap();
+        let picture = Picture::track(&sink, false).unwrap();
+        // Stop the first 16:9 buffer after CAPS and before render.
+        let (entered, blocked) = mpsc::sync_channel(1);
+        let (release, ready) = mpsc::sync_channel(1);
+        let wait = Mutex::new(ready);
+        sink.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+                if pad
+                    .current_caps()
+                    .and_then(|c| caps_dimensions(&c, false))
+                    .is_some_and(|d| d.1 == 180)
+                {
+                    let _ = entered.send(());
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(4));
+                    return gst::PadProbeReturn::Remove;
+                }
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
+        let delivery = || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let frames = rendered(&sink);
+                if picture.lock().unwrap().delivered(frames, false) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::bail!("Missing synthetic frame")
+        };
+        let result = (|| -> Result<()> {
+            pipeline.set_state(gst::State::Playing)?;
+            delivery()?;
+            assert_eq!(picture.lock().unwrap().draw(), Some(4. / 3.));
+            size.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 320)
+                    .field("height", 180)
+                    .build(),
+            );
+            blocked.recv_timeout(Duration::from_secs(3))?;
+            assert_eq!(dimensions(&sink, false).unwrap().2, 16. / 9.);
+            assert_eq!(picture.lock().unwrap().visible(), None);
+            assert_eq!(picture.lock().unwrap().draw(), None);
+            release.send(())?;
+            delivery()?;
+            let mut state = picture.lock().unwrap();
+            assert_eq!(state.visible(), None);
+            assert_eq!(state.draw(), Some(16. / 9.));
+            assert!(state.delivered(0, true));
+            assert_eq!(state.visible(), None);
+            assert_eq!(state.draw(), Some(16. / 9.));
+            Ok(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display and software sample plugins"]
+    fn looping_sample_accounts_for_reset_on_final_buffer_before_seeking() -> Result<()> {
+        gtk::init()?;
+        gst::init()?;
+        let cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        let mut cam = cfg.camera[0].clone();
+        cam.codec = "h264".to_owned();
+        let file = tempfile::tempfile()?;
+        let create = gst::parse_launch(&format!(
+            "videotestsrc num-buffers=3 ! video/x-raw,width=160,height=120,format=I420 ! x264enc threads=1 tune=zerolatency ! h264parse ! mp4mux ! filesink location=/proc/self/fd/{}",
+            file.as_raw_fd()
+        ))?;
+        let eos = |pipeline: &gst::Element| -> Result<gst::Message> {
+            pipeline
+                .bus()
+                .unwrap()
+                .timed_pop_filtered(gst::ClockTime::from_seconds(4), &[gst::MessageType::Eos])
+                .context("Missing sample EOS")
+        };
+        create.set_state(gst::State::Playing)?;
+        let done = eos(&create);
+        create.set_state(gst::State::Null)?;
+        done?;
+        let mut feed = Feed::sample(&cfg, &cam, file, Zoom::default())?;
+        feed.watch_picture(|| {});
+        feed.start();
+        let end = eos(feed.pipeline.upcast_ref())?;
+        let frames = rendered(&feed.sink);
+        assert!(frames > 0);
+        // Isolate the delivery check from the GL implementation. Its
+        // transform probe observed the counter just before the last frame.
+        feed.gl_reset = Some(GlReset {
+            probe: None,
+            before: Arc::new(AtomicU64::new(frames - 1)),
+            armed: Arc::new(std::sync::Mutex::new(true)),
+        });
+        assert_eq!(feed.check_message(Some(&end)), Health::Ended);
+        assert!(feed.gl_reset.is_none());
+        assert!(feed.seek(0.));
+        assert!(feed.editing_aspect().is_none());
+        feed.picture.as_ref().unwrap().lock().unwrap().draw();
+        assert_eq!(feed.editing_aspect(), Some(4. / 3.));
+        Ok(())
     }
 
     #[test]

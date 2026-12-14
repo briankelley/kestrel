@@ -115,7 +115,8 @@ fn main() -> anyhow::Result<()> {
     let interactive = default_live || options.setup;
     let (launch, path, cfg) = if interactive {
         desktop()?;
-        let Some(start) = setup::start(&launch_path, options.setup, default_live)? else {
+        let edit_path = options.setup.then_some(options.path.as_path());
+        let Some(start) = setup::start(&launch_path, edit_path, default_live)? else {
             return Ok(());
         };
         start
@@ -757,6 +758,15 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    #[ignore = "Run under a private test display with xvfb-run -a cargo test --bin kestrel desktop_save_recovery -- --ignored"]
+    fn desktop_save_recovery() {
+        // GTK requires both cases to use the same initialization thread.
+        gtk::init().unwrap();
+        settings::check_login_retry();
+        setup::check_stalled_exit();
+    }
 
     #[test]
     fn launch_recognizes_the_missing_default_and_equivalent_existing_paths() -> anyhow::Result<()> {

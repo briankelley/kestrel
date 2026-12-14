@@ -39,8 +39,8 @@ pub(crate) enum Status {
     Scanning,
     Copying { copied: u64, total: u64 },
     Compiling { done: usize, total: usize },
-    Complete(PathBuf),
-    SavedUnsynced(PathBuf),
+    Complete(super::Bundle),
+    SavedUnsynced(super::Bundle),
     SavedUnlocated { synced: bool },
     CleanupFailed(Option<PathBuf>),
     Cancelled,
@@ -412,7 +412,14 @@ impl Spec {
             reserve.minimum,
         )?;
         control.check()?;
-        let mut stage = Stage::new(parent)?;
+        let mut stage = match Stage::new(parent) {
+            Ok(stage) => stage,
+            Err(super::Status::CleanupFailed(location)) => {
+                return Ok(Status::CleanupFailed(location))
+            }
+            Err(super::Status::Failed(reason)) => return Err(reason),
+            Err(_) => return Err(WRITE),
+        };
         #[cfg(test)]
         {
             stage.fail_create = self.fail_create;

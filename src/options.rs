@@ -21,7 +21,7 @@ impl Program {
         let options = self.parse(std::env::args_os().skip(1))?;
         if options.is_none() {
             println!("{}", match self {
-                Self::Viewer => "Usage: kestrel [CONFIG] [--sample | --setup | --import-device ID FILE]\n\n  --setup                    Set up cameras or edit an existing camera list\n  --sample                   Loop archived clips without opening camera connections\n  --import-device ID FILE    Save an offline device survey from private JSON and exit",
+                Self::Viewer => "Usage: kestrel [CONFIG] [--sample | --setup | --import-device ID FILE]\n\n  --setup                    Set up cameras or edit an existing camera list\n  --sample                   Loop archived clips without opening camera connections\n  --import-device ID FILE    Save an offline device survey from private JSON and exit\n  --import-device=ID FILE    Use this form for IDs starting with --",
                 Self::Recorder => "Usage: kestrel-record [--check-store] [CONFIG]\n\n  --check-store    Verify an existing store without writing or opening cameras\n  Set store in CONFIG before recording. Ctrl+C finalizes active segments.\n  KESTREL_LIMIT_GIB sets the recording budget (default 30).",
             });
             println!("\nDefault config: ~/.config/kestrel/cameras.toml");
@@ -40,18 +40,26 @@ impl Program {
                 Some("--help" | "-h") => return Ok(None),
                 Some("--sample") if self == Self::Viewer => samples = true,
                 Some("--setup") if self == Self::Viewer => setup = true,
-                Some("--import-device") if self == Self::Viewer => {
+                Some(flag)
+                    if self == Self::Viewer
+                        && (flag == "--import-device" || flag.starts_with("--import-device=")) =>
+                {
                     let usage = "Use --import-device ID FILE once. See --help.";
                     ensure!(import_device.is_none(), usage);
-                    let Some(id) = args.next().and_then(|arg| arg.into_string().ok()) else {
-                        bail!(usage)
+                    let id = if let Some(id) = flag.strip_prefix("--import-device=") {
+                        id.to_owned()
+                    } else {
+                        let Some(id) = args.next().and_then(|arg| arg.into_string().ok()) else {
+                            bail!(usage)
+                        };
+                        ensure!(!id.starts_with("--") && id != "-h", usage);
+                        id
                     };
                     let Some(file) = args.next() else {
                         bail!(usage)
                     };
                     ensure!(
                         !id.is_empty()
-                            && !id.starts_with("--")
                             && !file.is_empty()
                             && !file.as_encoded_bytes().starts_with(b"-"),
                         usage
@@ -102,6 +110,12 @@ mod tests {
             "--sample --import-device gate survey",
             "--import-device gate survey --sample",
             "--import-device gate survey --import-device gate other",
+            "--import-device= survey",
+            "--import-device=--gate",
+            "--import-device=--gate --sample",
+            "--import-device=--gate survey --setup",
+            "--import-device=--gate survey --import-device gate other",
+            "--import-device -h survey",
         ] {
             assert!(parse(Program::Viewer, invalid).is_err());
         }
@@ -110,6 +124,10 @@ mod tests {
         let opts = parse(Program::Viewer, line).unwrap().unwrap();
         assert_eq!(opts.import_device, Some(("gate".into(), "survey".into())));
         assert_eq!(opts.path, PathBuf::from("config"));
+        let line = "--import-device=--gate survey";
+        assert!(parse(Program::Recorder, line).is_err());
+        let opts = parse(Program::Viewer, line).unwrap().unwrap();
+        assert_eq!(opts.import_device, Some(("--gate".into(), "survey".into())));
     }
     #[test]
     fn setup_is_viewer_only_and_never_mixed_with_another_action() {

@@ -183,7 +183,7 @@ pub(super) fn attach(
                 _ if choice.still => {
                     "One JPEG of the whole picture at the playhead, without zoom or controls"
                 }
-                0 => "All original clips on this timeline",
+                0 => "All loaded clips on the playback timeline",
                 1 => "Whole clips overlapping the 30 seconds before and after the playhead",
                 _ => "Whole clips overlapping the two minutes before and after the playhead",
             }));
