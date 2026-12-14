@@ -19,6 +19,8 @@ pub const HEIGHT: usize = 90;
 const FORMAT: &str = "kestrel-motion-zones-v1";
 const SCHEDULED_FORMAT: &str = "kestrel-motion-zones-v2";
 const MAX_BYTES: u64 = 64 * 1024;
+// Two complete legacy rules plus the extra TOML prefix on each night zone.
+const MAX_PAIR_BYTES: u64 = 2 * MAX_BYTES + 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +184,14 @@ impl Profile {
             .map_or(&self.day, |n| &n.settings)
     }
 
+    fn byte_limit(&self) -> u64 {
+        if self.night.is_some() {
+            MAX_PAIR_BYTES
+        } else {
+            MAX_BYTES
+        }
+    }
+
     fn format(&self) -> &'static str {
         if self.night.is_some() {
             SCHEDULED_FORMAT
@@ -261,9 +271,9 @@ fn read(path: &Path) -> Result<Option<Profile>> {
         "Use a regular motion settings file owned by this user"
     );
     let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    file.take(MAX_PAIR_BYTES + 1).read_to_string(&mut text)?;
     ensure!(
-        text.len() as u64 <= MAX_BYTES,
+        text.len() as u64 <= MAX_PAIR_BYTES,
         "Motion settings file is too large"
     );
     // Never include an excerpt of unknown file contents in diagnostics.
@@ -276,6 +286,10 @@ fn read(path: &Path) -> Result<Option<Profile>> {
     ensure!(
         doc.format == profile.format(),
         "Unknown motion settings format"
+    );
+    ensure!(
+        text.len() as u64 <= profile.byte_limit(),
+        "Motion settings file is too large"
     );
     profile.validate()?;
     Ok(Some(profile))
@@ -333,7 +347,7 @@ fn save_with_sync(
         night: settings.night.clone(),
     })?;
     ensure!(
-        text.len() as u64 <= MAX_BYTES,
+        text.len() as u64 <= settings.byte_limit(),
         "Motion settings file is too large"
     );
     let dir = directory(path, true)?.context("Missing motion settings directory")?;
@@ -464,6 +478,35 @@ mod tests {
             SaveOutcome::Saved
         );
         assert_eq!(fs::read_to_string(&path)?, single);
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_single_rule_can_be_duplicated_for_night() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let day = Settings {
+            zones: vec![strip(0., 0.5, false); 530],
+            ..Settings::default()
+        };
+        save(&path, &day)?;
+        let base = load_profile(&path)?;
+        let mut both = base.clone();
+        both.night = Some(Night {
+            start: 1200,
+            end: 360,
+            settings: day.clone(),
+        });
+        assert_eq!(
+            save_profile_checked(&path, &base, &both)?,
+            SaveOutcome::Saved
+        );
+        assert!(path.metadata()?.len() > MAX_BYTES);
+        assert_eq!(load_profile(&path)?, both);
+        let mut too_large = both.clone();
+        too_large.day.zones = vec![strip(0., 0.5, false); 3000];
+        assert!(save_profile_checked(&path, &both, &too_large).is_err());
+        assert_eq!(load_profile(&path)?, both);
         Ok(())
     }
 

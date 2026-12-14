@@ -774,7 +774,10 @@ impl Editor {
             self.watch.upcast_ref(),
             self.ignore.upcast_ref(),
             self.edit.upcast_ref(),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.period.focus_controls())
+        {
             let weak = Rc::downgrade(self);
             let on_picture = widget == picture;
             let down = held.clone();

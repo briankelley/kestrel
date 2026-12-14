@@ -187,6 +187,14 @@ impl Controls {
         }
     }
 
+    pub(super) fn focus_controls(&self) -> [&gtk::Widget; 3] {
+        [
+            self.enabled.upcast_ref(),
+            self.day.upcast_ref(),
+            self.night.upcast_ref(),
+        ]
+    }
+
     pub(super) fn restore(&self, d: &Draft) {
         self.restoring.set(true);
         self.enabled.set_active(d.period.enabled);
