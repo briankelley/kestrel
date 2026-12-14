@@ -143,7 +143,7 @@ impl Arrange {
         let done = button("check", "Done", "Keep the new order  (Enter)");
         class(&done, "primary");
         for action in [&undo, &reset, &cancel, &done] {
-            action.set_can_focus(false);
+            action.set_can_focus(true);
             bar.add(action);
         }
         bar.show_all();
@@ -198,6 +198,42 @@ impl Wall {
         self.arrange.button.hide();
         self.layout_button.hide();
         self.redraw_order();
+        let tiles = self.tiles.borrow();
+        for tile in &*tiles {
+            tile.shell.set_can_focus(true);
+        }
+        tiles[self.arrange.order.borrow().slots[0]]
+            .shell
+            .grab_focus();
+    }
+
+    pub fn arrange_key(&self, key: gtk::gdk::keys::Key) -> bool {
+        use gtk::gdk::keys::constants as k;
+        let focused = self
+            .tiles
+            .borrow()
+            .iter()
+            .position(|tile| tile.shell.has_focus());
+        match key {
+            k::Left | k::Right => {
+                let direction = if key == k::Left { -1 } else { 1 };
+                let next = self.arrange.order.borrow().neighbor(focused, direction);
+                self.tiles.borrow()[next].shell.grab_focus();
+            }
+            k::space if focused.is_some() => self.pick_tile(focused.unwrap()),
+            k::Return | k::KP_Enter => {
+                let bar = &self.arrange;
+                for button in [&bar.undo, &bar.reset, &bar.cancel, &bar.done] {
+                    if button.has_focus() {
+                        button.emit_clicked();
+                        return true;
+                    }
+                }
+                return false;
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub fn pick_tile(&self, index: usize) {
@@ -221,6 +257,9 @@ impl Wall {
         }
         self.arrange.order.borrow_mut().finish(apply);
         self.arrange.bar.hide();
+        for tile in &*self.tiles.borrow() {
+            tile.shell.set_can_focus(false);
+        }
         self.select(None);
         self.redraw_order();
     }

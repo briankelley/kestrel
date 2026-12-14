@@ -236,6 +236,7 @@ impl Address {
         for camera in &config.camera {
             field(camera.id.as_bytes());
             field(camera.url.as_bytes());
+            field(camera.codec.as_bytes());
         }
         let key = format!("{:x}", hash.finalize());
         Ok(Self {
@@ -623,6 +624,12 @@ camera = [
         assert_ne!(initial, address(&cfg)?.addr);
         cfg.camera[0].name.push_str(" renamed");
         assert_eq!(initial, Address::new(&alias, &cfg)?.addr);
+        let probe = Address::new(&alias, &cfg)?.probe(0)?.numbered;
+        cfg.camera[0].codec = "h265".into();
+        let changed = Address::new(&alias, &cfg)?;
+        assert_ne!(initial, changed.addr);
+        assert_ne!(probe, changed.probe(0)?.numbered);
+        cfg.camera[0].codec = "h264".into();
         cfg.camera.reverse();
         assert_ne!(initial, Address::new(&alias, &cfg)?.addr);
         cfg.camera.reverse();

@@ -4,7 +4,8 @@
 use anyhow::{Context, Result};
 use gtk::{prelude::*, Dialog, Window};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashSet,
     rc::Rc,
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
@@ -43,15 +44,23 @@ pub fn read<T: Send + 'static>(
     })
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Hash, Eq, PartialEq, Debug)]
+pub enum Setting {
+    Profile,
+    Recording,
+    Login,
+    Zones(std::path::PathBuf),
+}
+
+#[derive(Default)]
 struct Saves {
     pending: usize,
-    unseen: bool,
+    unseen: HashSet<Setting>,
     closing: bool,
 }
 
 thread_local! {
-    static SAVES: Cell<Saves> = Cell::default();
+    static SAVES: RefCell<Saves> = RefCell::default();
 }
 
 pub enum Outcome {
@@ -61,13 +70,17 @@ pub enum Outcome {
 }
 
 impl Saves {
-    fn complete(&mut self, result: Outcome) {
+    fn complete(&mut self, setting: Setting, result: Outcome) {
         self.pending -= 1;
-        self.unseen |= match result {
-            Outcome::Saved => false,
-            Outcome::WarningShown => self.closing,
-            Outcome::WarningUnseen => true,
-        };
+        match result {
+            Outcome::Saved => {
+                self.unseen.remove(&setting);
+            }
+            Outcome::WarningShown if !self.closing => {}
+            _ => {
+                self.unseen.insert(setting);
+            }
+        }
     }
 }
 
@@ -75,11 +88,20 @@ pub fn save<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
     done: impl FnOnce(Result<T>) -> Outcome + 'static,
 ) {
+    save_for(Setting::Profile, work, done);
+}
+
+pub fn save_for<T: Send + 'static>(
+    setting: Setting,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+    done: impl FnOnce(Result<T>) -> Outcome + 'static,
+) {
     // Register before dispatch so Ctrl+Q in the very next event sees it.
-    let mut state = SAVES.get();
-    let busy = state.pending != 0 || state.closing;
-    state.pending += 1;
-    SAVES.set(state);
+    let busy = SAVES.with_borrow_mut(|state| {
+        let busy = state.pending != 0 || state.closing;
+        state.pending += 1;
+        busy
+    });
     glib::MainContext::ref_thread_default().spawn_local(async move {
         let result = if busy {
             Err(anyhow::anyhow!(
@@ -89,32 +111,27 @@ pub fn save<T: Send + 'static>(
             run(&WRITES, work).await
         };
         let outcome = done(result);
-        let mut state = SAVES.get();
-        state.complete(outcome);
-        SAVES.set(state);
+        SAVES.with_borrow_mut(|state| state.complete(setting, outcome));
     });
 }
 
 pub fn saving() -> bool {
-    SAVES.get().pending != 0
+    SAVES.with_borrow(|state| state.pending != 0)
 }
 
 pub fn unconfirmed() -> bool {
-    SAVES.get().unseen
+    SAVES.with_borrow(|state| !state.unseen.is_empty())
 }
 
 pub fn closing() -> bool {
-    SAVES.get().closing
+    SAVES.with_borrow(|state| state.closing)
 }
 
 // Keep the wall visible and its heartbeat running. A blocked preference
-// lock is safe to abandon only on an explicit request. The viewer must
-// first receive the result of every confirmed setup or motion change.
+// lock or confirmed save is abandoned only on an explicit request.
 pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl Fn() + 'static) {
-    let mut state = SAVES.get();
-    state.closing = true;
-    SAVES.set(state);
-    if preferences.is_none() && state.pending == 0 && !state.unseen {
+    SAVES.with_borrow_mut(|state| state.closing = true);
+    if preferences.is_none() && !saving() && !unconfirmed() {
         return quit();
     }
 
@@ -131,20 +148,49 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
     body.set_spacing(14);
     let status = crate::widgets::label("Saving settings…", "zone-copy");
     body.add(&status);
+    let actions = crate::widgets::row(10);
+    let back = gtk::Button::with_label("Return to wall");
+    actions.add(&back);
+    crate::widgets::spacer(&actions);
     let exit = gtk::Button::with_label("Exit without saving");
     exit.set_halign(gtk::Align::End);
     crate::widgets::class(&exit, "outline");
-    body.add(&exit);
+    actions.add(&exit);
+    body.add(&actions);
     body.show_all();
     exit.hide();
     let requested = Rc::new(Cell::new(false));
     let chosen = requested.clone();
     exit.connect_clicked(move |_| chosen.set(true));
-    dialog.connect_delete_event(|_, _| glib::Propagation::Stop);
+    let cancelled = Rc::new(Cell::new(false));
+    let cancel = cancelled.clone();
+    back.connect_clicked(move |_| cancel.set(true));
+    let cancel = cancelled.clone();
+    dialog.connect_delete_event(move |_, _| {
+        cancel.set(true);
+        glib::Propagation::Proceed
+    });
+    let cancel = cancelled.clone();
+    dialog.connect_key_press_event(move |_, event| {
+        if event.keyval() == gtk::gdk::keys::constants::Escape {
+            cancel.set(true);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    let parent = parent.clone();
     parent.set_sensitive(false);
     let started = Instant::now();
     let mut saved = preferences.is_none().then_some(true);
     glib::timeout_add_local(Duration::from_millis(40), move || {
+        if cancelled.get() {
+            SAVES.with_borrow_mut(|state| state.closing = false);
+            dialog.hide();
+            dialog.close();
+            parent.set_sensitive(true);
+            parent.present();
+            return glib::ControlFlow::Break;
+        }
         if saved.is_none() {
             saved = preferences
                 .as_ref()
@@ -154,15 +200,21 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
                     Err(TryRecvError::Empty) => None,
                 });
         }
-        let state = SAVES.get();
-        if state.pending == 0 {
-            if requested.get() || (saved == Some(true) && !state.unseen) {
-                dialog.hide();
-                dialog.close();
-                quit();
-                return glib::ControlFlow::Break;
+        let unseen = unconfirmed();
+        if requested.get() || (!saving() && saved == Some(true) && !unseen) {
+            dialog.hide();
+            dialog.close();
+            quit();
+            return glib::ControlFlow::Break;
+        }
+        if saving() {
+            if started.elapsed() >= Duration::from_secs(5) {
+                status.set_text("Still saving settings. Exiting now may lose your changes.");
+                exit.set_label("Exit anyway");
+                exit.show();
             }
-            status.set_text(match (saved, state.unseen) {
+        } else {
+            status.set_text(match (saved, unseen) {
                 (None, false) => "Saving the wall layout and alert preferences…",
                 (None, true) => {
                     "A settings change was not confirmed. Still saving wall preferences…"
@@ -179,6 +231,7 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
         }
         if !dialog.is_visible() && started.elapsed() >= Duration::from_millis(250) {
             dialog.present();
+            back.grab_focus();
         }
         glib::ControlFlow::Continue
     });
@@ -207,7 +260,7 @@ mod tests {
                     Outcome::WarningUnseen
                 },
             );
-            assert_eq!(SAVES.get().pending, 1);
+            assert!(saving());
             context.iteration(false);
             let (reply, second) = tokio::sync::oneshot::channel();
             save(
@@ -220,16 +273,31 @@ mod tests {
             assert!(context.block_on(second)?.is_err());
             assert!(saving());
             assert!(!unconfirmed());
-            let mut state = SAVES.get();
-            state.closing = true;
-            SAVES.set(state);
+            SAVES.with_borrow_mut(|state| state.closing = true);
             release.send(())?;
             context.block_on(finished)?;
-            assert_eq!(SAVES.get().pending, 0);
-            assert!(SAVES.get().unseen);
+            assert!(!saving());
+            assert!(unconfirmed());
             SAVES.set(Saves::default());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn a_confirmed_retry_clears_only_the_corresponding_warning() {
+        let mut state = Saves {
+            pending: 5,
+            ..Saves::default()
+        };
+        let gate = || Setting::Zones("gate.toml".into());
+        state.complete(gate(), Outcome::WarningUnseen);
+        state.complete(Setting::Login, Outcome::WarningUnseen);
+        state.complete(Setting::Zones("other.toml".into()), Outcome::Saved);
+        assert_eq!(state.unseen.len(), 2);
+        state.complete(gate(), Outcome::Saved);
+        assert_eq!(state.unseen, HashSet::from([Setting::Login]));
+        state.complete(Setting::Login, Outcome::Saved);
+        assert!(state.unseen.is_empty());
     }
 
     #[test]

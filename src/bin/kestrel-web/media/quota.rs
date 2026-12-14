@@ -17,6 +17,7 @@ pub(crate) struct Quota {
 pub(crate) struct Lease {
     _shared: OwnedSemaphorePermit,
     _account: OwnedSemaphorePermit,
+    pub(crate) terminal: Option<crate::access::TerminalGrant>,
 }
 
 impl Default for Quota {
@@ -67,6 +68,7 @@ impl Quota {
             .try_acquire_many_owned((spare + 1) as u32)
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
         Ok(Lease {
+            terminal: None,
             _account: held.split(1).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
             _shared: self
                 .shared

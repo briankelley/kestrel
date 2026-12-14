@@ -281,27 +281,35 @@ impl App {
     }
 }
 
-fn trusted_request(app: &App, req: &Request) -> bool {
+fn trusted_request(port: u16, req: &Request) -> bool {
     let h = req.headers();
     let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port) {
+    // HTTP clients can omit :80 in either authority. Keep the hostname
+    // identical even when the Origin and Host use different spellings.
+    let host = host
+        .strip_suffix(&format!(":{port}"))
+        .or_else(|| (port == 80).then_some(host));
+    let Some(host @ ("127.0.0.1" | "localhost")) = host else {
         return false;
-    }
+    };
     if let Some(value) = h.get("sec-fetch-site") {
         if value != "same-origin" && value != "none" {
             return false;
         }
     }
     match h.get(header::ORIGIN) {
-        Some(origin) => origin == format!("http://{host}").as_str(),
+        Some(origin) => {
+            origin == format!("http://{host}:{port}").as_str()
+                || (port == 80 && origin == format!("http://{host}").as_str())
+        }
         None => req.method() == Method::GET || req.method() == Method::HEAD,
     }
 }
 
 async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
-    let mut res = if trusted_request(&app, &req) {
+    let mut res = if trusted_request(app.port, &req) {
         next.run(req).await
     } else {
         StatusCode::FORBIDDEN.into_response()
@@ -330,6 +338,7 @@ async fn authenticate(
         )
     });
     let headers = app.origin.session(req.headers(), clip)?;
+    let terminal = app.access.terminal_grant();
     let (profile, catalog) = tokio::task::spawn_blocking(move || {
         let (profile, catalog) = app.access.user(&headers)?;
         app.location.check()?;
@@ -339,7 +348,28 @@ async fn authenticate(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     req.extensions_mut().insert(profile);
     req.extensions_mut().insert(catalog);
-    Ok(next.run(req).await)
+    let response = next.run(req).await;
+    match terminal {
+        Some(grant) => terminal_response(grant, response),
+        None => Ok(response),
+    }
+}
+
+fn terminal_response(grant: access::TerminalGrant, response: Response) -> WebResult<Response> {
+    use futures_util::StreamExt;
+    // A preview can wait on the next frame, and a response body may not
+    // be polled until long after the handler returns. Check at both points.
+    if !grant.current() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(response.map(|body| {
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            if !grant.current() {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            chunk.map_err(io::Error::other)
+        }))
+    }))
 }
 
 async fn login(
@@ -358,9 +388,11 @@ async fn login(
 
 async fn logout(State(app): State<Shared>, headers: HeaderMap) -> WebResult<Response> {
     let headers = app.origin.session(&headers, false)?;
-    app.access.logout(&headers);
-    let expired = app.origin.cookie(access::DELETE_COOKIE)?;
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, expired)]).into_response())
+    app.access.logout(&headers)?;
+    // A delayed Set-Cookie deletion could erase a newer login in another
+    // tab. The retired cookie cannot open clips or APIs, and expires on
+    // its own or is overwritten by the next login on this port.
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn cameras(
@@ -567,15 +599,23 @@ async fn events(
     Extension(user): Extension<access::Profile>,
     Path(id): Path<String>,
 ) -> WebResult<Json<Value>> {
-    list_events(app, catalog, user, id, EventPage::Latest).await
+    list_events(app, catalog, user, id, None).await
 }
 
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Search {
-    At { at: i64 },
+    At { at: i64, target: Option<String> },
     Older { older: EventKey },
     Newer { newer: EventKey },
+    OlderSaved { older: Reference },
+    NewerSaved { newer: Reference },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    cursor: String,
 }
 
 async fn find_events(
@@ -585,24 +625,7 @@ async fn find_events(
     Path(id): Path<String>,
     Json(search): Json<Search>,
 ) -> WebResult<Json<Value>> {
-    let page = match search {
-        Search::At { at } => {
-            EventPage::Near(Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?)
-        }
-        Search::Older { older } => EventPage::Older(older),
-        Search::Newer { newer } => EventPage::Newer(newer),
-    };
-    if let Some(key) = page.boundary() {
-        if !(0.0..253_402_300_800.0).contains(&key.start)
-            || key
-                .id
-                .as_ref()
-                .is_some_and(|id| !app.sample || id.len() > 4096)
-        {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
-        }
-    }
-    list_events(app, catalog, user, id, page).await
+    list_events(app, catalog, user, id, Some(search)).await
 }
 
 async fn list_events(
@@ -610,15 +633,70 @@ async fn list_events(
     catalog: Arc<media::Catalog>,
     user: access::Profile,
     id: String,
-    page: EventPage,
+    search: Option<Search>,
 ) -> WebResult<Json<Value>> {
     let index = app.authorize(&user, &id, Permission::Events)?;
+    enum Query {
+        Direct(EventPage),
+        Saved(Arc<media::SavedKey>, fn(EventKey) -> EventPage),
+    }
+    let mut target = None;
+    let query = match search {
+        None => Query::Direct(EventPage::Latest),
+        Some(Search::At {
+            at,
+            target: expected,
+        }) => {
+            if expected
+                .as_ref()
+                .is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            target = expected;
+            Query::Direct(EventPage::Near(
+                Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+            ))
+        }
+        Some(Search::Older { older }) => Query::Direct(EventPage::Older(older)),
+        Some(Search::Newer { newer }) => Query::Direct(EventPage::Newer(newer)),
+        Some(Search::OlderSaved { older }) => {
+            Query::Saved(catalog.cursor(index, &older.cursor)?, EventPage::Older)
+        }
+        Some(Search::NewerSaved { newer }) => {
+            Query::Saved(catalog.cursor(index, &newer.cursor)?, EventPage::Newer)
+        }
+    };
+    if let Query::Direct(page) = &query {
+        if let Some(key) = page.boundary() {
+            if !(0.0..253_402_300_800.0).contains(&key.start)
+                || key.row.is_some_and(|row| !app.sample || row < 2)
+                || key
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| !app.sample || id.len() > media::INLINE_ID)
+            {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+    }
     let permit = app.access.reader(&user)?;
     catalog
-        .list_before(Instant::now() + Duration::from_secs(10), move |active| {
-            let _permit = permit;
-            media::Page::build(&app.config, index, app.sample, &page, active)
-        })
+        .list_before(
+            Instant::now() + Duration::from_secs(10),
+            move |active| {
+                let _permit = permit;
+                let (page, refresh) = match query {
+                    Query::Direct(page) => (page, None),
+                    Query::Saved(key, direction) => (direction(key.read()?), Some(key)),
+                };
+                let mut result = media::Page::build(&app.config, index, app.sample, &page, active)?;
+                // Refresh resubmits the query for the displayed page.
+                result.cursors.extend(refresh);
+                Ok(result)
+            },
+            target,
+        )
         .await
         .map(Json)
 }
@@ -658,14 +736,16 @@ async fn clip(
     let permit = app.access.reader(&user)?;
     let download = app.access.download(&user)?;
     let deadline = Instant::now() + compat::TIMEOUT;
-    open_before(deadline, move || {
+    let (watch, waiting) = tokio::sync::oneshot::channel::<()>();
+    let result = open_before(deadline, move || {
         let _permit = permit;
+        let active = || !watch.is_closed() && Instant::now() < deadline;
         let (source, filename) = catalog
-            .file(&app.config, index, app.sample, &handle)
+            .file_active(&app.config, index, app.sample, &handle, active)
             .map_err(|_| StatusCode::NOT_FOUND)?;
         let file = if route.as_str().ends_with("/compatible") {
             app.conversions
-                .compatible(&app.config.camera[index], &handle, source, deadline)
+                .compatible(&app.config.camera[index], source, deadline, active)
                 .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?
                 .ok_or(StatusCode::TOO_MANY_REQUESTS)?
         } else {
@@ -675,12 +755,14 @@ async fn clip(
         // Response-body reads are driven separately by the browser.
         media::stream(file, &filename, &headers, download)
     })
-    .await
+    .await;
+    drop(waiting);
+    result
 }
 
 // Synchronous disk reads or GStreamer teardown may wait indefinitely even
 // after the bus timed out. End the HTTP wait independently. A detached worker
-// still owns its permits and converter lock until the underlying I/O returns.
+// retains its reader permits, but source I/O never owns the converter.
 async fn open_before<T: Send + 'static>(
     deadline: Instant,
     open: impl FnOnce() -> WebResult<T> + Send + 'static,
@@ -765,6 +847,26 @@ fn stop_on_input() -> Result<tokio::sync::oneshot::Receiver<()>> {
     Ok(stopped)
 }
 
+// Inherited by accepted Linux sockets. This also expires a zero-window
+// connection when HTTP stops polling the body and its disk-read timer.
+fn bound_writes(listener: &tokio::net::TcpListener) -> Result<()> {
+    nix::sys::socket::setsockopt(listener, nix::sys::socket::sockopt::TcpUserTimeout, &20_000)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_connections_expire_stalled_writes() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    bound_writes(&listener)?;
+    let _client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+    let (conn, _) = listener.accept().await?;
+    assert_eq!(
+        nix::sys::socket::getsockopt(&conn, nix::sys::socket::sockopt::TcpUserTimeout)?,
+        20_000
+    );
+    Ok(())
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let Some(args) = Args::parse(std::env::args().skip(1))? else {
@@ -841,13 +943,14 @@ async fn main() -> Result<()> {
                 println!("PORT_BUSY");
             }
         })?;
+    bound_writes(&listener)?;
     let port = listener.local_addr()?.port();
     let mut zone_epoch = [0; 16];
     getrandom::fill(&mut zone_epoch).map_err(|_| anyhow::anyhow!("Cannot initialize zone tags"))?;
     let app = Arc::new(App {
         previews: preview::Previews::new(cfg.clone(), samples),
         activity: (!args.sample)
-            .then(|| activity::Address::new(&path, &cfg))
+            .then(|| activity::Address::from_resolved(&path, &cfg))
             .transpose()?,
         status_cache: Arc::default(),
         probe_slots: Arc::new(Semaphore::new(4)),
@@ -908,6 +1011,9 @@ async fn main() -> Result<()> {
             }
             // The process owns no recorder and has no durable account to remove.
             // Stop serving even if a browser keeps an old download open.
+            if let Some(app) = terminal.upgrade() {
+                app.access.stop_terminal();
+            }
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 std::process::exit(0);
@@ -969,6 +1075,30 @@ mod tests {
         std::fs::rename(backup, &path)?;
         assert_eq!(location.check(), Err(StatusCode::UNAUTHORIZED));
         Ok(())
+    }
+
+    #[test]
+    fn browser_loopback_authorities_only_omit_the_default_http_port() {
+        let accepts = |port, host: &str, origin: &str| {
+            let req = Request::post("/api/login")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            trusted_request(port, &req)
+        };
+        for host in ["localhost", "127.0.0.1"] {
+            for header in [host.to_owned(), format!("{host}:80")] {
+                assert!(accepts(80, &header, &format!("http://{host}")));
+                assert!(accepts(80, &header, &format!("http://{host}:80")));
+                assert!(!accepts(8976, &header, &format!("http://{host}")));
+            }
+        }
+        assert!(!accepts(80, "localhost", "http://127.0.0.1"));
+        assert!(!accepts(80, "localhost:81", "http://localhost:81"));
+        assert!(!accepts(80, "example.invalid", "http://example.invalid"));
+        assert!(!accepts(8976, "localhost:8976", "http://localhost"));
+        assert!(accepts(8976, "localhost:8976", "http://localhost:8976"));
     }
 
     #[test]

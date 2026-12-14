@@ -316,6 +316,15 @@ impl Monitor {
             line.add(&status);
             let last = field("—", 12);
             let alert = CheckButton::new();
+            if let Some(alerts) = &alerts {
+                let index = rows.len();
+                let weak = std::rc::Rc::downgrade(alerts);
+                alert.connect_toggled(move |_| {
+                    if let Some(alerts) = weak.upgrade() {
+                        alerts.alert_changed(index);
+                    }
+                });
+            }
             if cfg.motion_only {
                 line.add(&last);
                 alert.set_tooltip_text(Some(&format!("Highlight motion on {}", cam.name)));
@@ -422,6 +431,9 @@ impl Monitor {
         self.streams.connect_view(&self.panel, open);
     }
     pub fn show(&self, cameras: bool) {
+        if cameras || !self.recording {
+            self.streams.view.set_visible_child_name("streams");
+        }
         self.stack
             .set_visible_child_name(if cameras || !self.recording {
                 "streams"
