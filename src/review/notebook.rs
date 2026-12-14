@@ -110,7 +110,7 @@ impl Notebook {
                             let name = mark
                                 .camera
                                 .map(|n| cfg_name(&ui.cfg, n))
-                                .unwrap_or(&mark.camera_id);
+                                .unwrap_or_else(|| mark.camera_id.clone());
                             let title = format!(
                                 "{}  ·  {}  ·  {}",
                                 mark.title,
@@ -322,8 +322,8 @@ impl Notebook {
     }
 }
 
-fn cfg_name(cfg: &Config, i: usize) -> &str {
-    &cfg.camera[i].name
+fn cfg_name(cfg: &Config, i: usize) -> String {
+    camera_title(cfg, &cfg.camera[i])
 }
 
 impl Review {

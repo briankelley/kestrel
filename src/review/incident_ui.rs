@@ -289,8 +289,9 @@ pub(crate) fn show(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let check = CheckButton::with_label(&c.name);
-            check.set_tooltip_text(Some(&c.name));
+            let name = crate::widgets::camera_title(&cfg, c);
+            let check = CheckButton::with_label(&name);
+            check.set_tooltip_text(Some(&name));
             check.set_active(camera == i);
             check.set_hexpand(true);
             if let Some(caption) = check.child().and_then(|w| w.downcast::<Label>().ok()) {
