@@ -1,6 +1,7 @@
 //! Read-only recorder status and per-camera change masks for testing zones.
 //! Linux abstract sockets go away with the listener.
-//! Each client waits for one fresh packet. The recorder never reads a request.
+//! Each client waits for a fresh update. The recorder never reads a request.
+//! The desktop can read a second, optional packet of hit clocks.
 use crate::{
     changes::{Sample, BYTES},
     model::Config,
@@ -170,9 +171,13 @@ fn packet_until<'a>(client: &OwnedFd, data: &'a mut [u8], deadline: Instant) -> 
 
 /// No allocation or payload work until the first verified reader. A missing
 /// sample closes all pending readers for this tick without sending a packet.
-fn send_updates(listener: &OwnedFd, encode: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<()> {
+fn send_updates(
+    listener: &OwnedFd,
+    encode: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
     let mut encode = Some(encode);
     let mut packet = Vec::new();
+    let mut clocks = Vec::new();
     for _ in 0..READERS_PER_TICK {
         let client = match accept4(listener, FLAGS) {
             Ok(client) => client,
@@ -184,17 +189,25 @@ fn send_updates(listener: &OwnedFd, encode: impl FnOnce(&mut Vec<u8>) -> Result<
             continue;
         }
         if let Some(encode) = encode.take() {
-            encode(&mut packet)?;
-            ensure!(packet.len() <= MAX_PACKET, "Recorder packet too large");
+            encode(&mut packet, &mut clocks)?;
+            ensure!(
+                packet.len().max(clocks.len()) <= MAX_PACKET,
+                "Recorder packet too large"
+            );
         }
-        if !packet.is_empty() {
+        for bytes in [&packet, &clocks] {
             // SOCK_SEQPACKET sends atomically. Disconnected or slow clients
             // miss this update without affecting capture or other readers.
-            let _ = send(
-                client.as_raw_fd(),
-                &packet,
-                MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT,
-            );
+            if bytes.is_empty()
+                || send(
+                    client.as_raw_fd(),
+                    bytes,
+                    MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT,
+                )
+                .is_err()
+            {
+                break;
+            }
         }
     }
     Ok(())
@@ -214,15 +227,25 @@ impl Login {
         listener: &OwnedFd,
         encode: impl FnOnce(&mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        send_updates(listener, |packet| {
-            encode(packet)?;
-            if let Some(id) = self.0.filter(|_| !packet.is_empty()) {
-                let mut salt = [0u8; 16];
-                getrandom::fill(&mut salt)
-                    .map_err(|_| anyhow::anyhow!("Recorder nonce unavailable"))?;
-                let proof = Sha256::new().chain_update(salt).chain_update(id).finalize();
-                packet.extend_from_slice(&salt);
-                packet.extend_from_slice(&proof);
+        self.send_frames(listener, |packet, _| encode(packet))
+    }
+
+    fn send_frames(
+        &self,
+        listener: &OwnedFd,
+        encode: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        send_updates(listener, |packet, clocks| {
+            encode(packet, clocks)?;
+            for packet in [packet, clocks] {
+                if let Some(id) = self.0.filter(|_| !packet.is_empty()) {
+                    let mut salt = [0u8; 16];
+                    getrandom::fill(&mut salt)
+                        .map_err(|_| anyhow::anyhow!("Recorder nonce unavailable"))?;
+                    let proof = Sha256::new().chain_update(salt).chain_update(id).finalize();
+                    packet.extend_from_slice(&salt);
+                    packet.extend_from_slice(&proof);
+                }
             }
             Ok(())
         })
@@ -350,19 +373,54 @@ impl Address {
     /// The optional extended listener can be occupied by a silent or
     /// incompatible peer. Reserve time for v1 within a single read budget.
     pub fn desktop_snapshot(&self) -> Result<Snapshot> {
+        self.desktop_observation().map(|(snapshot, _)| snapshot)
+    }
+
+    /// Same snapshot, with the recorder's monotonic microseconds for each
+    /// last hit when available. Old recorders close after the first packet.
+    pub fn desktop_observation(&self) -> Result<(Snapshot, Vec<u64>)> {
         let start = Instant::now();
         connected(&self.desktop)
-            .and_then(|client| self.receive_until(client, start + PREFERRED_BUDGET))
-            .or_else(|_| self.receive_until(connected(&self.addr)?, start + READ_BUDGET))
+            .and_then(|client| self.receive_observation(client, start + PREFERRED_BUDGET))
+            .or_else(|_| {
+                Ok((
+                    self.receive_until(&connected(&self.addr)?, start + READ_BUDGET)?,
+                    Vec::new(),
+                ))
+            })
+    }
+
+    fn receive_observation(
+        &self,
+        client: OwnedFd,
+        deadline: Instant,
+    ) -> Result<(Snapshot, Vec<u64>)> {
+        let snapshot = self.receive_until(&client, deadline)?;
+        let mut data = [0u8; MAX_PACKET + 1];
+        let clocks = packet_until(&client, &mut data, deadline)
+            .and_then(|packet| self.login.payload(packet))
+            .ok()
+            .filter(|bytes| bytes.len() == self.cameras * 8)
+            .map(|bytes| {
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_le_bytes)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((snapshot, clocks))
     }
 
     fn receive(&self, client: OwnedFd) -> Result<Snapshot> {
-        self.receive_until(client, Instant::now() + READ_BUDGET)
+        self.receive_until(&client, Instant::now() + READ_BUDGET)
     }
 
-    fn receive_until(&self, client: OwnedFd, deadline: Instant) -> Result<Snapshot> {
+    fn receive_until(&self, client: &OwnedFd, deadline: Instant) -> Result<Snapshot> {
         let mut data = [0u8; MAX_PACKET + 1];
-        let packet = packet_until(&client, &mut data, deadline)?;
+        let packet = packet_until(client, &mut data, deadline)?;
         let snapshot: Snapshot = serde_json::from_slice(self.login.payload(packet)?)
             .map_err(|_| anyhow::anyhow!("Invalid recorder status"))?;
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
@@ -373,6 +431,16 @@ impl Address {
 impl Server {
     /// Called from the capture loop. Encode only on demand for each channel.
     pub fn publish(&self, snapshot: &Snapshot) -> Result<()> {
+        self.publish_observation(snapshot, std::iter::empty())
+    }
+
+    /// Only desktop readers get optional hit clocks, after the original
+    /// complete snapshot. Older clients can still read exactly one packet.
+    pub fn publish_observation(
+        &self,
+        snapshot: &Snapshot,
+        ticks: impl Iterator<Item = u64>,
+    ) -> Result<()> {
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
         self.login.send(&self.listener, |packet| {
             // Explicit v1 allowlist for old clients and the web companion.
@@ -391,8 +459,15 @@ impl Server {
             Ok(())
         })?;
         if let Some(desktop) = &self.desktop {
-            self.login.send(desktop, |packet| {
+            self.login.send_frames(desktop, |packet, clocks| {
                 serde_json::to_writer(packet, snapshot)?;
+                for tick in ticks.take(self.cameras + 1) {
+                    clocks.extend_from_slice(&tick.to_le_bytes());
+                }
+                ensure!(
+                    clocks.is_empty() || clocks.len() == 8 * self.cameras,
+                    "Wrong clock count"
+                );
                 Ok(())
             })?;
         }
@@ -630,7 +705,7 @@ camera = [
             let reader = thread::spawn(move || probe.read_numbered());
             while !reader.is_finished() {
                 if let Some(payload) = payload {
-                    send_updates(&occupied, |packet| {
+                    send_updates(&occupied, |packet, _| {
                         packet.extend_from_slice(payload);
                         Ok(())
                     })?;
@@ -822,6 +897,43 @@ camera = [
     }
 
     #[test]
+    fn desktop_hit_clocks_are_optional_and_never_change_legacy_packets() -> Result<()> {
+        let mut cfg = config()?;
+        cfg.camera.resize(36, cfg.camera[0].clone());
+        let mut addr = address(&cfg)?;
+        addr.login = Login(Some([7; 32]));
+        let server = addr.listen()?;
+        let full = snapshot(36);
+        let web = connected(&addr.addr)?;
+        let old = connected(&addr.desktop)?;
+        let new = connected(&addr.desktop)?;
+        server.publish_observation(&full, 1..=36)?;
+        assert_eq!(addr.receive(old)?, full);
+        assert_eq!(
+            addr.receive_until(&web, Instant::now() + READ_BUDGET)?,
+            full
+        );
+        assert!(receive_packet(&web, &mut [0; MAX_PACKET + 1]).is_err());
+        let read = |fd| addr.receive_observation(fd, Instant::now() + PREFERRED_BUDGET);
+        assert_eq!(read(new)?, (full.clone(), (1..=36).collect()));
+        let client = connected(&addr.desktop)?;
+        server.publish(&full)?;
+        assert_eq!(read(client)?, (full.clone(), vec![]));
+        // A partial extension cannot shift a stamp to another camera or
+        // discard an otherwise valid status report.
+        let short = connected(&addr.desktop)?;
+        server
+            .login
+            .send_frames(server.desktop.as_ref().unwrap(), |packet, clocks| {
+                serde_json::to_writer(packet, &full)?;
+                clocks.extend_from_slice(&99_u64.to_le_bytes());
+                Ok(())
+            })?;
+        assert_eq!(read(short)?, (full, vec![]));
+        Ok(())
+    }
+
+    #[test]
     fn desktop_uses_the_basic_listener_if_another_peer_occupies_v2() -> Result<()> {
         for silent in [false, true] {
             let addr = address(&config()?)?;
@@ -833,7 +945,7 @@ camera = [
             let reader = thread::spawn(move || client.desktop_snapshot());
             while !reader.is_finished() {
                 if !silent {
-                    send_updates(&other, |packet| {
+                    send_updates(&other, |packet, _| {
                         packet.extend_from_slice(b"invalid");
                         Ok(())
                     })?;

@@ -802,7 +802,7 @@ struct Source {
     detector_stalled: bool,
     settings: Settings,
     invalid_settings: bool,
-    last_motion: Option<u64>,
+    last_motion: Option<(u64, u64)>,
 }
 
 impl Source {
@@ -868,7 +868,7 @@ impl Source {
         };
         CameraStatus {
             state,
-            last_motion: self.last_motion,
+            last_motion: self.last_motion.map(|(wall, _)| wall),
             invalid_zones: self.invalid_settings,
         }
     }
@@ -1112,11 +1112,17 @@ fn main() -> Result<()> {
         }
         if let Some(server) = &status {
             let cameras = sources.iter_mut().map(Source::status).collect();
-            let _ = server.publish(&Snapshot {
-                cameras,
-                pending: output.pending(),
-                storage: output.storage(),
-            });
+            let ticks = sources
+                .iter()
+                .map(|s| s.last_motion.map_or(0, |(_, tick)| tick));
+            let _ = server.publish_observation(
+                &Snapshot {
+                    cameras,
+                    pending: output.pending(),
+                    storage: output.storage(),
+                },
+                ticks,
+            );
         }
         if sources.iter().all(|s| s.denied) {
             reason.get_or_insert_with(|| {
