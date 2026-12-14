@@ -785,9 +785,8 @@ impl Catalog {
             let clip = if sample {
                 // Imports can have recordings without events. Only compare
                 // clips the ordinary timed event page could have returned.
-                let at_time = Some(anchor);
                 let mut archive =
-                    Archive::camera_events_near(&cfg, false, camera, SEARCH_EVENTS + 1, at_time)?;
+                    Archive::imported_comparison_events(&cfg, camera, SEARCH_EVENTS + 1, anchor)?;
                 let more = archive.events.len() > SEARCH_EVENTS;
                 archive.events.truncate(SEARCH_EVENTS);
                 let best = archive.imported_comparison(cam, camera, anchor, active)?;
