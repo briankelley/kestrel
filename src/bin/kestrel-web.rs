@@ -706,7 +706,7 @@ async fn clip(
                 .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?
                 .ok_or(StatusCode::TOO_MANY_REQUESTS)?
         } else {
-            source
+            source.into_file()
         };
         // Include file length and range preparation in the same deadline.
         // Response-body reads are driven separately by the browser.

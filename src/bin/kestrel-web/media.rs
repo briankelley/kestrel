@@ -8,12 +8,13 @@ use axum::{
 };
 use kestrel_wall::model::{
     stream_identity, Archive, Camera, Clip, Config, Event, EventKey, EventPage, Moment,
+    PlaybackFile,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
@@ -177,9 +178,8 @@ impl Conversions {
         }
     }
 
-    fn key(cam: &Camera, source: &File) -> Result<String> {
-        let m = source.metadata()?;
-        Ok(format!(
+    fn key(cam: &Camera, m: &Metadata) -> String {
+        format!(
             "{}-{}-{}-{}-{}-{}-{}-{}-{}-{}-{}",
             cam.id,
             stream_identity(cam),
@@ -192,28 +192,26 @@ impl Conversions {
             m.mtime_nsec(),
             m.ctime(),
             m.ctime_nsec()
-        ))
+        )
     }
 
     pub fn compatible(
         &self,
         cam: &Camera,
-        source: File,
+        source: PlaybackFile,
         deadline: Instant,
         active: impl Fn() -> bool,
     ) -> Result<Option<File>> {
         // The caller has already verified this session's private handle.
         // Share only an identical source and conversion profile. Never give
         // the decoder a handle that can block on the archive's filesystem.
-        let key = Self::key(cam, &source)?;
+        let (file, verified) = source.checked_parts()?;
+        let key = Self::key(cam, verified);
         if let Some(hit) = self.lookup(&key)? {
             return Ok(Some(hit));
         }
-        let input = super::compat::snapshot(&source, active)?;
-        anyhow::ensure!(
-            Self::key(cam, &source)? == key,
-            "Recording changed during conversion"
-        );
+        let input = super::compat::snapshot(file, active)?;
+        source.checked_parts()?;
         self.cached_or_convert(key, || super::compat::convert(&input, cam, deadline))
     }
 
@@ -638,7 +636,8 @@ impl Catalog {
 
     #[cfg(test)]
     fn file(&self, cfg: &Config, camera: usize, sample: bool, id: &str) -> Result<(File, String)> {
-        self.file_active(cfg, camera, sample, id, || true)
+        let (source, name) = self.file_active(cfg, camera, sample, id, || true)?;
+        Ok((source.into_file(), name))
     }
 
     pub fn file_active(
@@ -648,7 +647,7 @@ impl Catalog {
         sample: bool,
         id: &str,
         active: impl Fn() -> bool,
-    ) -> Result<(File, String)> {
+    ) -> Result<(PlaybackFile, String)> {
         let clip = self
             .handles
             .lock()
@@ -660,7 +659,7 @@ impl Catalog {
         } else {
             Archive::stream_reader(cfg, camera)?
         };
-        let file = archive.open_clip_cached(&clip, &self.checksums, active)?;
+        let file = archive.open_clip_versioned(&clip, &self.checksums, active)?;
         let millis = (clip.start * 1000.).round() as i64;
         let when =
             glib::DateTime::from_unix_utc(millis.div_euclid(1000))?.format("%Y%m%dT%H%M%S")?;
@@ -972,19 +971,26 @@ mod tests {
     #[test]
     fn converter_uses_a_verified_source_snapshot_without_holding_the_slot_during_reads(
     ) -> Result<()> {
-        let mut cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
-        let cam = &mut cfg.camera[0];
-        let source = tempfile::tempfile()?;
+        let (root, mut cfg) = playback_fixture()?;
+        let source = File::options()
+            .read(true)
+            .write(true)
+            .open(root.path().join("fixture.mp4"))?;
         source.set_len(131072)?;
-        let key = Conversions::key(cam, &source)?;
-        assert_eq!(key, Conversions::key(cam, &source.try_clone()?)?);
+        let catalog = Catalog::default();
+        let list = catalog.list(&cfg, 0, true, None)?;
+        let id = list["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let (verified, _) = catalog.file_active(&cfg, 0, true, id, || true)?;
+        let cam = &mut cfg.camera[0];
+        let key = Conversions::key(cam, &source.metadata()?);
+        assert_eq!(key, Conversions::key(cam, verified.checked_parts()?.1));
         cam.force_square_pixels = !cam.force_square_pixels;
-        assert_ne!(key, Conversions::key(cam, &source)?);
+        assert_ne!(key, Conversions::key(cam, &source.metadata()?));
         let conversions = Conversions::default();
         let calls = std::cell::Cell::new(0);
         let canceled = conversions.compatible(
             cam,
-            source.try_clone()?,
+            verified,
             Instant::now() + Duration::from_secs(5),
             || {
                 assert!(conversions.converter.try_lock().is_ok());
@@ -1424,6 +1430,84 @@ mod tests {
              CREATE VIEW event AS SELECT 'e' AS id,'test' AS label,* FROM recordings;",
         )?;
         Ok((temp, cfg))
+    }
+
+    #[test]
+    fn conversions_only_share_the_file_version_verified_by_each_session() -> Result<()> {
+        let (root, mut cfg) = playback_fixture()?;
+        cfg.store = cfg.recordings.clone();
+        let cam = &cfg.camera[0];
+        let path = root.path().join("fixture.mp4");
+        let writer = File::options().read(true).write(true).open(&path)?;
+        writer.set_len(3 * 65536)?;
+        let info = writer.metadata()?;
+        let stamp = kestrel_wall::seal::create(&writer, &info)?;
+        let db = rusqlite::Connection::open(root.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera TEXT,start_time REAL,end_time REAL,
+                 bytes INTEGER,inode INTEGER,modified TEXT,state INTEGER);
+             CREATE TABLE motion_origins(path TEXT PRIMARY KEY,source TEXT NOT NULL);",
+        )?;
+        db.execute(
+            "INSERT INTO motion_clips SELECT path,camera,start_time,end_time,?1,?2,?3,1 FROM recordings",
+            (info.len(), info.ino(), stamp),
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,?1 FROM recordings",
+            [stream_identity(cam)],
+        )?;
+        let open = || -> Result<PlaybackFile> {
+            let catalog = Catalog::default();
+            let list = catalog.list(&cfg, 0, false, None)?;
+            let id = list["events"][0]["clips"][0]["id"].as_str().unwrap();
+            Ok(catalog.file_active(&cfg, 0, false, id, || true)?.0)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let conversions = Conversions::default();
+        let cache = || -> Result<()> {
+            let key = Conversions::key(cam, &writer.metadata()?);
+            conversions
+                .cached_or_convert(key, || Ok(tempfile::tempfile()?))?
+                .unwrap();
+            Ok(())
+        };
+        cache()?;
+        for _ in 0..2 {
+            assert!(conversions
+                .compatible(cam, open()?, deadline, || panic!("cache hit staged bytes"))?
+                .is_some());
+        }
+
+        let before = open()?;
+        let fresh_request = open()?;
+        let during = open()?;
+        let cold = Conversions::default();
+        // If staging accepts the edit, a busy converter would return Ok(None).
+        // Don't let a decoder error on this synthetic input mask a failed check.
+        let _busy = cold.converter.lock().unwrap();
+        let blocks = std::cell::Cell::new(0);
+        let staged = cold.compatible(cam, during, deadline, || {
+            blocks.set(blocks.get() + 1);
+            if blocks.get() == 2 {
+                writer.write_all_at(b"changed", 65536).unwrap();
+                writer.set_modified(info.modified().unwrap()).unwrap();
+            }
+            true
+        });
+        assert!(staged.is_err() && blocks.get() >= 2);
+        assert!(cold.compatible.lock().unwrap().is_empty());
+        assert!(open().is_err());
+        assert!(cold
+            .compatible(cam, fresh_request, deadline, || panic!("staged an edit"))
+            .is_err());
+
+        // A newer version can already have its own cached rendition. The
+        // older verified descriptor must not silently switch to that version.
+        cache()?;
+        assert!(conversions
+            .compatible(cam, before, deadline, || true)
+            .is_err());
+        Ok(())
     }
 
     #[tokio::test]
