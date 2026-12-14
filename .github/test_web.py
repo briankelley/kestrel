@@ -493,6 +493,60 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#account:enabled")
         self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
 
+    def test_delayed_login_reset_covers_then_rechecks_the_current_proof(self):
+        page = self.page
+        for fallback in [False, True]:
+            if fallback:
+                page.context.add_init_script("window.BroadcastChannel = undefined")
+                page.reload()
+            page.wait_for_selector(".tile.ready")
+            proof = page.evaluate("sessionStorage.getItem('kestrel-tab-proof')")
+            wait = []
+            page.route("**/api/cameras", wait.append)
+            reset = """() => {
+                if (window.BroadcastChannel) {
+                    const sender = new BroadcastChannel('kestrel-session');
+                    sender.postMessage('reset');
+                    sender.close();
+                } else dispatchEvent(new StorageEvent('storage', {key:'kestrel-session', newValue:'reset'}));
+            }"""
+            with page.expect_request("**/api/cameras", timeout=2500) as refreshed:
+                page.evaluate(reset)
+            page.wait_for_selector("#access-status")
+            self.assertEqual(refreshed.value.headers["x-kestrel-session"], proof)
+            wait.pop().fallback()
+            page.wait_for_selector("#access-status", state="hidden")
+            self.assertTrue(page.is_visible("#app"))
+            self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), proof)
+            with page.expect_request("**/api/cameras"):
+                page.evaluate(reset)
+            page.wait_for_selector("#access-status")
+            wait.pop().fulfill(status=401)
+            page.wait_for_selector("#credentials")
+            self.assertFalse(page.is_visible("#app"))
+            self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+            page.unroute("**/api/cameras")
+
+    def test_delayed_login_reset_replaces_a_pending_initial_check(self):
+        page = self.page
+        page.wait_for_selector(".tile.ready")
+        pending = []
+        page.route("**/api/cameras", pending.append)
+        with page.expect_request("**/api/cameras"):
+            page.reload()
+        with page.expect_request("**/api/cameras"):
+            page.evaluate("new BroadcastChannel('kestrel-session').postMessage('reset')")
+        self.assertFalse(page.is_visible("#app"))
+        pending[1].fulfill(status=401)
+        page.wait_for_selector("#credentials")
+        # A late success for the previous cookie must not reopen the wall.
+        with page.expect_event("requestfinished", predicate=lambda req: req.url.endswith("/api/cameras")):
+            pending[0].fallback()
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        self.assertFalse(page.is_visible("#app"))
+        self.assertEqual(page.locator(".tile").count(), 0)
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+
     def test_stale_login_reset_cannot_cancel_a_pending_sign_out(self):
         page = self.page
         pending = []
@@ -629,6 +683,8 @@ class WebInteractions(unittest.TestCase):
             # A late successful login can change the cookie even after the
             # page has been cleared. Neither tab should retain another wall.
             sibling.wait_for_selector(".tile.ready")
+            # Emulate the server refusing the old proof after cookie replacement.
+            sibling.route("**/api/cameras", lambda r: r.fulfill(status=401), times=1)
             delayed[0].fulfill(status=204, headers={"X-Kestrel-Session": "d" * 64})
             sibling.wait_for_selector("#credentials")
             self.assertEqual(sibling.locator(".tile").count(), 0)
@@ -1553,6 +1609,13 @@ class WebInteractions(unittest.TestCase):
         page.on("request", record)
         page.click("#events-tab")
         page.click("#jump")
+        page.fill("#jump-date", "9999-12-31")
+        page.fill("#jump-time", "18:30:00")
+        self.assertIn("Device time", page.inner_text("#jump-zone"))
+        page.fill("#jump-time", "23:30:00")
+        page.click("#jump-go")
+        self.assertTrue(page.is_visible("#jump-dialog"))
+        self.assertIn("UTC", page.inner_text("#jump-zone"))
         page.fill("#jump-date", "2026-03-08")
         page.fill("#jump-time", "02:30:05")
         page.click("#jump-go")
@@ -2014,6 +2077,7 @@ class WebInteractions(unittest.TestCase):
         page.route("**/2/events", pending.append)
         with page.expect_request("**/2/events"):
             page.click("#compare-open")
+        page.route("**/api/cameras", lambda r: r.fulfill(status=401), times=1)
         page.evaluate("new BroadcastChannel('kestrel-session').postMessage('reset')")
         page.wait_for_selector("#credentials")
         pending.pop().fulfill(json={"events": self.events})

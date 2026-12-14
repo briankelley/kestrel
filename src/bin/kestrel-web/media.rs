@@ -502,27 +502,16 @@ impl Page {
         archive.events.truncate(budget);
         // Rank on the index, then verify in priority order so a dense
         // hour does not require opening every file to build one page.
-        let (mut previous, mut next) = (None, None);
-        let selected = if let Some(target) = target {
-            archive.follow_page_clips(
-                cam,
-                camera,
-                at.context("Missing comparison time")?,
-                MAX_CLIPS,
-                target,
-                active,
-            )?
-        } else if at.is_none() {
-            let timeline = archive.timeline_clips(cam, camera, page, MAX_CLIPS, active)?;
-            previous = timeline.previous;
-            next = timeline.next;
-            more |= next.is_some();
-            timeline.clips
-        } else if sample {
-            archive.page_clips(cam, camera, at, MAX_CLIPS, active)?
+        let timeline = if let Some(when) = at {
+            archive.jump_clips(cam, camera, when, MAX_CLIPS, target, active)?
         } else {
-            archive.marked_page_clips(cam, camera, at, MAX_CLIPS, active)?
+            anyhow::ensure!(target.is_none(), "Missing comparison time");
+            archive.timeline_clips(cam, camera, page, MAX_CLIPS, active)?
         };
+        let selected = timeline.clips;
+        let previous = timeline.previous;
+        let mut next = timeline.next;
+        more |= next.is_some();
         anyhow::ensure!(
             target.is_some() || at.is_none() || !more || !selected.is_empty(),
             "Too many unavailable recordings in this search"
@@ -574,22 +563,17 @@ impl Page {
         let pivot = events.first().map(|e| e.0);
         // Jump ranks by proximity and Newer scans forwards. Both still
         // display newest first, including ties within one second.
-        events.sort_by(|(a, _), (b, _)| {
-            b.exact_start
-                .total_cmp(&a.exact_start)
-                .then_with(|| b.id.cmp(&a.id))
-                .then_with(|| b.exact_end.total_cmp(&a.exact_end))
-                .then_with(|| b.label.cmp(&a.label))
-                .then_with(|| b.row.cmp(&a.row))
-        });
+        events.sort_by(|(a, _), (b, _)| a.browse_order(b));
         // Advance over unavailable recordings, even across a whole page.
         let mut first = archive.events.first().map(EventKey::from);
         let mut last = archive.events.last().filter(|_| more).map(EventKey::from);
         if let Some(first) = &mut first {
             first.clip = previous;
         }
-        if let Some(last) = &mut last {
-            last.clip = next;
+        if at.is_none() {
+            if let Some(last) = &mut last {
+                last.clip = next.take();
+            }
         }
         let (older, newer) = match page {
             EventPage::Latest => (last, None),
@@ -597,10 +581,14 @@ impl Page {
             EventPage::Newer(_) => (first, last),
             // A Jump into a gap can explicitly browse either side. Never
             // start playback outside the requested half-hour automatically.
-            EventPage::Near(at) if limited => (
-                Some(pivot.map_or_else(|| EventKey::from(*at), EventKey::from)),
-                Some(pivot.map_or_else(|| EventKey::from(*at), EventKey::from)),
-            ),
+            EventPage::Near(at) if limited => {
+                let boundary = || pivot.map_or_else(|| EventKey::from(*at), EventKey::from);
+                let mut older = boundary();
+                // Re-enter a split pivot from its newest edge. Newer
+                // remains strict so callers can skip it in either case.
+                older.clip = next;
+                (Some(older), Some(boundary()))
+            }
             EventPage::Near(at) => (
                 Some(
                     events
@@ -802,12 +790,7 @@ impl Catalog {
                     Archive::camera_events_near(&cfg, false, camera, SEARCH_EVENTS + 1, at_time)?;
                 let more = archive.events.len() > SEARCH_EVENTS;
                 archive.events.truncate(SEARCH_EVENTS);
-                let best = archive
-                    .page_clips(cam, camera, at_time, MAX_CLIPS, active)?
-                    .into_iter()
-                    .map(|(_, clip)| clip)
-                    .filter(|clip| clip.start <= at && at < clip.end)
-                    .max_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+                let best = archive.imported_comparison(cam, camera, anchor, active)?;
                 anyhow::ensure!(!more || best.is_some(), "Too many comparison candidates");
                 best
             } else {

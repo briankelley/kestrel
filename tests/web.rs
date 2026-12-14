@@ -1909,6 +1909,17 @@ fn timed_lookup_reaches_the_interior_of_a_long_motion_event() -> Result<()> {
     let clips = rows[0]["clips"].as_array().unwrap();
     assert_eq!(clips.len(), 512);
     assert!(clips.iter().any(|c| c["start"] == 7500.));
+    // A split native Jump can re-enter its own event from the newest
+    // end, even when the ranked window is far from its browsable tail.
+    let browse = server
+        .request(
+            "POST /api/cameras/a/events",
+            &cookie,
+            Some(&json!({"older":result["older"]})),
+            &[],
+        )?
+        .json()?;
+    assert_eq!(browse["events"][0], latest["events"][0]);
     server
         .request(
             "POST /api/cameras/a/events",
