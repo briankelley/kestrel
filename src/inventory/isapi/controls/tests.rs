@@ -96,6 +96,16 @@ fn video_validates_channel_and_paired_resolution() {
     let video="<StreamingChannel><id>101</id><Video><videoInputChannelID>1</videoInputChannelID><videoCodecType>H.264</videoCodecType><videoResolutionWidth>1280</videoResolutionWidth><videoResolutionHeight>720</videoResolutionHeight></Video></StreamingChannel>";
     let caps = r#"<StreamingChannel><Video><videoResolutionWidth opt="1280,1920"/><videoResolutionHeight opt="720,1080"/><videoCodecType opt="H.264,H.265,MJPEG"/></Video></StreamingChannel>"#;
     let page = parse(Section::Video, video, caps).unwrap();
+    assert_eq!(page.codec(), Some("h264"));
+    let fixed = parse(
+        Section::Video,
+        &video.replace("H.264", "H265"),
+        &caps.replace("videoCodecType", "other"),
+    )
+    .unwrap();
+    assert_eq!(fixed.codec(), Some("h265"));
+    let other = parse(Section::Video, &video.replace("H.264", "MJPEG"), caps).unwrap();
+    assert_eq!(other.codec(), Some("unsupported"));
     let mut draft = page.draft();
     assert_eq!(draft.values, ["1280x720", "H.264"]);
     draft.values[0] = "1920x720".into();
@@ -137,7 +147,36 @@ fn motion_grid_starts_at_upper_left_and_preserves_padding_at_right() {
             .replace("807F4000", "803F4080")
     );
     let after = parse(Section::Motion, &changed, GRID_CAP).unwrap();
-    assert_eq!(page.readback(&draft, &after), Ok(Readback::Verified));
+    assert_eq!(
+        page.readback(&draft, &after)
+            .map(|confirmation| confirmation.status),
+        Ok(Readback::Verified)
+    );
+    let normalized = parse(
+        Section::Motion,
+        &changed.replace("803F4080", "80004080"),
+        GRID_CAP,
+    )
+    .unwrap();
+    assert_eq!(
+        page.readback(&draft, &normalized)
+            .map(|confirmation| confirmation.status),
+        Ok(Readback::Verified)
+    );
+    let wrong = parse(
+        Section::Motion,
+        &changed.replace("803F4080", "800040C0"),
+        GRID_CAP,
+    )
+    .unwrap();
+    assert_eq!(page.readback(&draft, &wrong), Err(UNCONFIRMED));
+    let resized = parse(
+        Section::Motion,
+        &changed.replace(">10</columnGranularity>", ">11</columnGranularity>"),
+        GRID_CAP,
+    )
+    .unwrap();
+    assert_eq!(page.readback(&draft, &resized), Err(UNCONFIRMED));
     assert_eq!(page.readback(&draft, &page), Err(UNCONFIRMED));
     for bad in ["80", "807F40EF00", "GG7F4000", "807F40é"] {
         let partial = parse(Section::Motion, &GRID.replace("807F4000", bad), GRID_CAP).unwrap();
@@ -152,17 +191,36 @@ fn sensitivity_readback_cannot_silently_erase_the_grid() {
     let mut draft = page.draft();
     draft.values[1] = "60".into();
     let edited = page.edit(&draft).unwrap();
+    let padded = parse(
+        Section::Motion,
+        &edited.replace("807F4000", "80404000"),
+        GRID_CAP,
+    )
+    .unwrap();
+    assert!(page.readback(&draft, &padded).unwrap().verified());
     let reset = parse(
         Section::Motion,
         &edited.replace("807F4000", "00000000"),
         GRID_CAP,
     )
     .unwrap();
-    assert_eq!(page.readback(&draft, &reset), Ok(Readback::GridChanged));
+    assert_eq!(
+        page.readback(&draft, &reset)
+            .map(|confirmation| confirmation.status),
+        Ok(Readback::GridChanged)
+    );
     let missing = parse(Section::Motion, &edited.replace("807F4000", ""), GRID_CAP).unwrap();
-    assert_eq!(page.readback(&draft, &missing), Ok(Readback::GridChanged));
+    assert_eq!(
+        page.readback(&draft, &missing)
+            .map(|confirmation| confirmation.status),
+        Ok(Readback::GridChanged)
+    );
     let adjusted = parse(Section::Motion, &edited.replace("false", "true"), GRID_CAP).unwrap();
-    assert_eq!(page.readback(&draft, &adjusted), Ok(Readback::Adjusted));
+    assert_eq!(
+        page.readback(&draft, &adjusted)
+            .map(|confirmation| confirmation.status),
+        Ok(Readback::Adjusted)
+    );
     draft.grid.as_mut().unwrap().set(8, 1, true);
     assert_eq!(page.readback(&draft, &reset), Err(UNCONFIRMED));
 }
@@ -241,6 +299,7 @@ fn accepting_plain_rtsp_does_not_grant_plain_settings_access() {
     assert!(target.origin.starts_with("https://"));
     assert!(!target.legacy_http());
     assert!(!target.offer_legacy_http(CONFIG));
+    assert!(!target.offer_legacy_http(UNSUPPORTED));
     assert!(target.offer_legacy_http(transport::FAILED));
     target.enable_legacy_http().unwrap();
     assert!(target.legacy_http());
@@ -337,7 +396,7 @@ fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
 
 // Exercise the actual Digest exchange, including curl's initial empty PUT,
 // in a synthetic private profile. Production origins cannot target loopback.
-fn simulate(behavior: Behavior) -> Result<(Page, Readback)> {
+fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demo.toml");
     let profile = plain_profile();
@@ -429,7 +488,7 @@ fn simulate(behavior: Behavior) -> Result<(Page, Readback)> {
 fn digest_put_requires_unchanged_origin_and_verified_readback() {
     let (page, result) = simulate(Behavior::Accept).unwrap();
     assert_eq!(page.draft().values, ["45"]);
-    assert_eq!(result, Readback::Verified);
+    assert!(result.verified());
     for failure in [
         Behavior::Replace,
         Behavior::Edited,
@@ -537,4 +596,36 @@ fn unsafe_revision_values_stop_before_contact() {
             Err(INVALID)
         );
     }
+}
+
+#[test]
+fn timing_changes_by_firmware_are_checked_even_after_a_codec_only_edit() {
+    let source="<StreamingChannel><id>101</id><Video><videoInputChannelID>1</videoInputChannelID><videoCodecType>H.264</videoCodecType><maxFrameRate>1000</maxFrameRate><GovLength>31</GovLength></Video></StreamingChannel>";
+    let caps = r#"<StreamingChannel><Video><videoCodecType opt="H.264,H.265"/><maxFrameRate opt="1000,2000"/></Video></StreamingChannel>"#;
+    let page = parse(Section::Video, source, caps).unwrap();
+    let mut codec = page.draft();
+    codec.values[0] = "H.265".into();
+    let edited = page.edit(&codec).unwrap();
+    let after = |xml: &str| parse(Section::Video, xml, caps).unwrap();
+    assert!(page
+        .readback(&codec, &after(&edited.replace(">31<", ">300<")))
+        .is_err());
+    let long = page
+        .readback(&codec, &after(&edited.replace(">31<", ">151<")))
+        .unwrap();
+    assert!(!long.verified());
+    assert!(long.timing_warning.unwrap().contains("10 seconds"));
+    let mut fps = page.draft();
+    fps.values[1] = "2000".into();
+    let edited = page.edit(&fps).unwrap();
+    assert!(page.readback(&fps, &after(&edited)).unwrap().verified());
+    let missing = page
+        .readback(
+            &fps,
+            &after(&edited.replace("<GovLength>31</GovLength>", "")),
+        )
+        .unwrap();
+    assert_eq!(missing.status, Readback::Verified);
+    assert!(!missing.verified());
+    assert!(missing.timing_warning.unwrap().contains("omitted"));
 }

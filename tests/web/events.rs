@@ -95,6 +95,50 @@ fn pages_survive_new_publications_and_retention_on_one_stream() -> Result<()> {
 }
 
 #[test]
+fn imported_pagination_before_the_epoch_preserves_exact_row_identity() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "UPDATE recordings SET start_time=-100,end_time=10 WHERE camera='a';
+         DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<51)
+         INSERT INTO event SELECT 'a','motion','same-imported-id',-i-0.25,-i+0.25 FROM n;
+         INSERT INTO event VALUES ('a','motion','same-imported-id',-50.25,-49.75);",
+    )?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let query = |data: Value| server.request(POST, &cookie, Some(&data), &[]);
+    query(json!({"at":-1}))?.expect(422);
+    // Existing browser tabs can send a legacy inline boundary.
+    let previous = query(json!({"older":{"start":-50.25,"id":"same-imported-id","row":2}}))?
+        .expect(200)
+        .json()?;
+    let first = server.get(PATH, &cookie)?.json()?;
+    let second = query(json!({"older":first["older"]}))?.json()?;
+    assert_eq!(second["events"], previous["events"]);
+    assert_eq!(second["events"].as_array().unwrap().len(), 2);
+    assert_eq!(second["events"][0]["start"], -50);
+    assert_eq!(second["events"][1]["start"], -51);
+    assert!(!first.to_string().contains("same-imported-id"));
+    let mut ids = std::collections::HashSet::new();
+    for page in [&first, &second] {
+        for event in page["events"].as_array().unwrap() {
+            let id = event["id"].as_str().context("Missing event identity")?;
+            assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(ids.insert(id));
+        }
+    }
+    assert_eq!(ids.len(), 52);
+    let back = query(json!({"newer":second["newer"]}))?.json()?;
+    assert_eq!(back["events"], first["events"]);
+    let other = server.get(PATH, &server.login("reader", &key)?)?.json()?;
+    assert_ne!(other["events"][0]["id"], first["events"][0]["id"]);
+    Ok(())
+}
+
+#[test]
 fn tied_imported_events_and_a_page_of_missing_clips_do_not_strand_the_reader() -> Result<()> {
     let f = Fixture::new()?;
     let db = Connection::open(f.store.join("index.db"))?;
@@ -111,15 +155,25 @@ fn tied_imported_events_and_a_page_of_missing_clips_do_not_strand_the_reader() -
     let cookie = server.login("reader", &key)?;
     let query = |data: Value| server.request(POST, &cookie, Some(&data), &[])?.json();
     let first = server.get(PATH, &cookie)?.json()?;
-    assert_eq!(first["older"], json!({"start":101.125, "id":"051"}));
+    assert_eq!(first["older"]["cursor"].as_str().unwrap().len(), 64);
     let second = query(json!({"older":first["older"]}))?;
-    assert_eq!(second["newer"]["id"], "050");
-    assert_eq!(second["older"]["id"], "001");
-    assert_eq!(query(json!({"newer":second["newer"]}))?, first);
+    assert_eq!(second["events"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        query(json!({"newer":second["newer"]}))?["events"],
+        first["events"]
+    );
     let last = query(json!({"older":second["older"]}))?;
     assert_eq!(last["events"].as_array().unwrap().len(), 1);
-    assert!(last["events"][0]["id"].is_null());
-    assert_eq!(query(json!({"newer":last["newer"]}))?, second);
+    assert_eq!(last["events"][0]["id"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        query(json!({"newer":last["newer"]}))?["events"],
+        second["events"]
+    );
+    // Querying the exact legacy tie remains equivalent to the saved key.
+    assert_eq!(
+        query(json!({"older":{"start":101.125,"id":"051"}}))?["events"],
+        second["events"]
+    );
 
     db.execute(
         "UPDATE event SET start_time=500,end_time=510 WHERE id>='051'",
@@ -127,7 +181,10 @@ fn tied_imported_events_and_a_page_of_missing_clips_do_not_strand_the_reader() -
     )?;
     let missing = server.get(PATH, &cookie)?.json()?;
     assert_eq!(missing["events"], json!([]));
-    assert_eq!(query(json!({"older":missing["older"]}))?, second);
+    assert_eq!(
+        query(json!({"older":missing["older"]}))?["events"],
+        second["events"]
+    );
     Ok(())
 }
 
@@ -155,11 +212,19 @@ fn clip_budget_does_not_hide_the_next_unexamined_event() -> Result<()> {
             .sum::<usize>(),
         512
     );
-    assert_eq!(first["older"]["id"], "08");
+    assert_eq!(first["older"]["cursor"].as_str().unwrap().len(), 64);
     let second = server
         .request(POST, &cookie, Some(&json!({"older":first["older"]})), &[])?
         .json()?;
-    assert_eq!(second["events"][0]["id"], "07");
+    let legacy = server
+        .request(
+            POST,
+            &cookie,
+            Some(&json!({"older":{"start":100,"id":"08"}})),
+            &[],
+        )?
+        .json()?;
+    assert_eq!(second["events"], legacy["events"]);
     assert_eq!(second["events"].as_array().unwrap().len(), 7);
     assert!(second["older"].is_null());
     Ok(())

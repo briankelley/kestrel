@@ -318,6 +318,42 @@ fn dense_pages_stop_after_the_nearest_verified_candidates() -> anyhow::Result<()
 }
 
 #[test]
+fn timed_pages_keep_clips_for_selected_events_after_the_fiftieth() -> anyhow::Result<()> {
+    let (_temp, cfg) = fixture();
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DELETE FROM event; DELETE FROM recordings;
+         WITH RECURSIVE times(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM times WHERE n<51)
+         INSERT INTO event SELECT printf('%04d',n),'gate','person',10,30 FROM times;
+         INSERT INTO recordings VALUES ('gate','first.mp4',10,11),('gate','second.mp4',11,12);",
+    )?;
+    let at = Moment::new(10);
+    let page = Archive::camera_events_near(&cfg, false, 0, 1024, at)?;
+    let cam = &cfg.camera[0];
+    let clips = page.page_clips(cam, 0, at, 512, || true)?;
+    assert_eq!(clips.len(), 100);
+    for (i, pair) in clips.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!((pair[0].0, pair[1].0), (i, i));
+        assert_eq!((pair[0].1.start, pair[1].1.start), (10., 11.));
+    }
+    // A full event selection remains useful if the remaining work budget
+    // runs out scanning rows for events already excluded from this page.
+    db.execute_batch(
+        "WITH RECURSIVE times(n) AS (VALUES(52) UNION ALL SELECT n+1 FROM times WHERE n<1024)
+         INSERT INTO event SELECT printf('%04d',n),'gate','person',10,30 FROM times;",
+    )?;
+    let page = Archive::camera_events_near(&cfg, false, 0, 1024, at)?;
+    let visits = std::cell::Cell::new(0);
+    let clips = page.page_clips(cam, 0, at, 512, || {
+        visits.set(visits.get() + 1);
+        true
+    })?;
+    assert_eq!(clips.len(), 50);
+    assert!(visits.get() <= 1026);
+    Ok(())
+}
+
+#[test]
 fn missing_candidates_cannot_publish_a_false_page_boundary_or_gap() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
     let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
@@ -355,8 +391,12 @@ fn missing_candidates_cannot_publish_a_false_page_boundary_or_gap() -> anyhow::R
         [kestrel_wall::model::stream_identity(cam)],
     )?;
     let stream = Archive::stream_reader(&cfg, 0)?;
-    let result = stream.clip_at(cam, 1800., || true);
-    assert!(matches!(result, Err(error) if error.to_string().contains("Too many unavailable")));
+    for result in [
+        stream.clip_at(cam, 1800., || true),
+        stream.verified_clip_at(cam, 1800., || true),
+    ] {
+        assert!(matches!(result, Err(error) if error.to_string().contains("Too many unavailable")));
+    }
     let desktop = Archive::imported_reader(&cfg)?;
     assert!(desktop.clip_at(cam, 1800., || true)?.is_some());
     Ok(())

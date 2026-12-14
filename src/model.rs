@@ -248,6 +248,27 @@ pub struct Clip {
     indexed: Option<(bool, String, String)>,
 }
 
+/// Keep the version verified at open with its descriptor. A later read of
+/// the descriptor's metadata alone could describe an unverified edit.
+pub struct PlaybackFile {
+    file: File,
+    identity: Metadata,
+}
+
+impl PlaybackFile {
+    pub fn checked_parts(&self) -> Result<(&File, &Metadata)> {
+        ensure!(
+            seal::unchanged(&self.identity, &self.file.metadata()?),
+            "Recording changed after verification"
+        );
+        Ok((&self.file, &self.identity))
+    }
+
+    pub fn into_file(self) -> File {
+        self.file
+    }
+}
+
 impl Clip {
     /// Times of detector hits known at publication, in the recording clock.
     pub fn motion_times(&self) -> impl Iterator<Item = f64> + '_ {
@@ -1014,6 +1035,17 @@ impl Archive {
         cache: &PlaybackCache,
         active: impl Fn() -> bool,
     ) -> Result<File> {
+        self.open_clip_versioned(clip, cache, active)
+            .map(PlaybackFile::into_file)
+    }
+
+    /// Carry the exact verified version through staging for conversion.
+    pub fn open_clip_versioned(
+        &self,
+        clip: &Clip,
+        cache: &PlaybackCache,
+        active: impl Fn() -> bool,
+    ) -> Result<PlaybackFile> {
         let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
         ensure!(running(), "Playback canceled");
         let (file, now) = self.open_candidate(clip)?;
@@ -1028,7 +1060,10 @@ impl Archive {
             seal::unchanged(&now, &file.metadata()?),
             "Recording changed while opening"
         );
-        Ok(file)
+        Ok(PlaybackFile {
+            file,
+            identity: now,
+        })
     }
 
     // A disputed path is not a legacy continuous recording, even after

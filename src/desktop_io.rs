@@ -47,6 +47,7 @@ pub fn read<T: Send + 'static>(
 #[derive(Hash, Eq, PartialEq, Debug)]
 pub enum Setting {
     Profile,
+    Camera(String, kestrel_wall::inventory::isapi::controls::Section),
     Recording,
     Detection(u32),
     Login,
@@ -336,6 +337,25 @@ mod tests {
         assert_eq!(state.unseen, HashSet::from([Setting::Login]));
         state.complete(Setting::Login, Outcome::Saved);
         assert!(state.unseen.is_empty());
+    }
+
+    #[test]
+    fn camera_and_profile_warnings_are_independent_even_across_pages() {
+        use kestrel_wall::inventory::isapi::controls::Section::{Image, Video};
+        let mut state = Saves {
+            pending: 6,
+            ..Saves::default()
+        };
+        let page = || Setting::Camera("gate".into(), Image);
+        state.complete(page(), Outcome::WarningUnseen);
+        state.complete(Setting::Profile, Outcome::Saved);
+        state.complete(Setting::Camera("garage".into(), Image), Outcome::Saved);
+        state.complete(Setting::Camera("gate".into(), Video), Outcome::Saved);
+        assert_eq!(state.unseen, HashSet::from([page()]));
+        state.complete(Setting::Profile, Outcome::WarningUnseen);
+        state.complete(page(), Outcome::Saved);
+        assert_eq!(state.unseen, HashSet::from([Setting::Profile]));
+        assert_eq!(state.pending, 0);
     }
 
     #[test]
