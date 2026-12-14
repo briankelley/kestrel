@@ -1348,12 +1348,19 @@ impl Archive {
             motion: true,
             max_rows: Some(Self::WINDOW_ROWS),
         };
-        self.visit_clips(cam, scan, active, |clip| {
+        let truncated = self.visit_clips(cam, scan, active, |clip| {
             if clip.start >= start && clip.end <= end {
                 clips.push(clip);
             }
         })?;
         ensure!(active(), "Archive scan canceled");
+        // A seek normally snaps to the last clip across a gap. With a
+        // truncated scan, unseen rows may cover the requested instant.
+        // Never present the end of the inspected prefix as that position.
+        ensure!(
+            !truncated || at <= start || clips.iter().any(|clip| clip.end > at),
+            "Too many overlapping recordings to locate this time"
+        );
         Ok(clips)
     }
 

@@ -370,7 +370,14 @@ mod tests {
             "WITH RECURSIVE extra(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM extra WHERE t<513)
            INSERT INTO recordings SELECT 'gate','first.mp4',0,10 FROM extra;",
         )?;
-        assert!(archive.motion_window(cam, &event, 0.).is_err());
+        // A full window retains its playable prefix. It must not change
+        // the event bounds or turn an exhausted row budget into cancellation.
+        let crowded = Selection::read(&archive, cam, event.clone(), false, true, false, None)?;
+        assert_eq!(crowded.clips.len(), 512);
+        assert!(crowded.file.is_some());
+        assert_eq!(crowded.clips[crowded.index].start, 0.);
+        assert_eq!(crowded.event.exact_end, 604800.);
+        assert!(Selection::window(&archive, cam, event.clone(), 150., false, false).is_err());
         db.execute("DELETE FROM recordings", [])?;
         let read = |refresh| {
             Selection::read(
