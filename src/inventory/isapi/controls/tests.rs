@@ -384,6 +384,7 @@ enum Offer {
 enum Behavior {
     Accept,
     ReplaceLate,
+    Canceled,
     Conditional,
     ConditionalReplaced,
     ReplayVideo,
@@ -637,7 +638,8 @@ fn fixture<T>(
     };
     // Keep the listener open through apply. If a capability refusal is
     // ignored, even a failed follow-up request will queue a connection.
-    let guard = matches!(behavior, Behavior::BeforeWrite(_)).then(|| listener.try_clone().unwrap());
+    let guard = matches!(behavior, Behavior::BeforeWrite(_) | Behavior::Canceled)
+        .then(|| listener.try_clone().unwrap());
     let (send, done) = mpsc::channel();
     thread::spawn(move || {
         let replay = std::cell::Cell::<Option<(String, String)>>::default();
@@ -764,6 +766,10 @@ fn fixture<T>(
                     "GET /ISAPI/System/deviceInfo ",
                     "<DeviceInfo><serialNumber>a</serialNumber></DeviceInfo>",
                 );
+                if matches!(behavior, Behavior::Canceled) {
+                    send.send(()).unwrap();
+                    return;
+                }
                 let code = if matches!(behavior, Behavior::Reject) {
                     4
                 } else {
@@ -813,7 +819,7 @@ fn fixture<T>(
         assert_eq!(
             guard.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
-            "A request followed the failed capabilities GET"
+            "A request followed a failed precondition"
         );
     }
     result
@@ -826,6 +832,22 @@ fn simulate(behavior: Behavior) -> Result<(Page, Confirmation)> {
         draft.values[0] = to.trim().into();
         target.apply(&page, &draft)
     })
+}
+
+#[test]
+fn cancel_after_final_identity_check_prevents_the_put() {
+    let mut checked = false;
+    let result = fixture(Behavior::Canceled, |target, section, to| {
+        let page = target.read(section)?;
+        let mut draft = page.draft();
+        draft.values[0] = to.trim().into();
+        target.apply_if(&page, &draft, || {
+            checked = true;
+            false
+        })
+    });
+    assert!(checked);
+    assert_eq!(result.err(), Some("Save canceled before sending changes."));
 }
 
 #[test]

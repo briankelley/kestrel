@@ -247,6 +247,17 @@ impl Target {
     /// a single administrator. No ISAPI serial precondition is available
     /// and firmware can ignore HTTP revision checks.
     pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Confirmation)> {
+        self.apply_if(page, draft, || true)
+    }
+
+    /// Check that the operator still permits the write after the potentially
+    /// slow device checks. Once authorized, finish readback even on shutdown.
+    pub fn apply_if(
+        &self,
+        page: &Page,
+        draft: &Draft,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<(Page, Confirmation)> {
         let body = page.edit(draft)?;
         let _reservation = self.reserve()?;
         let latest = self.reported(page.section)?.editable()?;
@@ -262,6 +273,9 @@ impl Target {
         let url = format!("{}ISAPI/{}", self.origin, page.section.path(self.id));
         if self.fingerprint()? != page.fingerprint {
             return Err(CHANGED);
+        }
+        if !allowed() {
+            return Err("Save canceled before sending changes.");
         }
         let uncertain = match transport::put(
             &url,
