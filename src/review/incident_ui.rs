@@ -217,7 +217,34 @@ fn button(name: &str, style: &str) -> Button {
     b
 }
 
-struct Dialog {
+// The archive and bookmark windows may close while the disk is stalled.
+// Only one incident worker can hold the shared copy permit at a time.
+thread_local! {
+    static ACTIVE: RefCell<Option<Rc<Dialog>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn shutdown() {
+    let Some(ui) = ACTIVE.take() else { return };
+    let Some(job) = ui.job.take() else { return };
+    if let Some(dialog) = ui.window.upgrade() {
+        dialog.hide();
+    }
+    job.cancel();
+    let job = Rc::new(job);
+    if job.running() {
+        let pending = job.clone();
+        super::Copies::wait_for_cleanup(move || pending.running());
+    }
+    use super::export::Status as Copy;
+    super::copies::warn_on_exit(match job.status() {
+        Status::CleanupFailed(path) => Copy::CleanupFailed(path),
+        Status::SavedUnsynced(path) => Copy::SavedUnsynced(path),
+        Status::SavedUnlocated { synced } => Copy::SavedUnlocated { synced },
+        _ => return,
+    });
+}
+
+pub(crate) struct Dialog {
     window: glib::WeakRef<Window>,
     config: Arc<Config>,
     path: PathBuf,
@@ -231,6 +258,7 @@ struct Dialog {
     progress: ProgressBar,
     choose: Button,
     close: Button,
+    hide: Button,
     open: Button,
     job: RefCell<Option<Job>>,
     cancelling: Cell<bool>,
@@ -245,7 +273,15 @@ pub(crate) fn show(
     camera: usize,
     start: f64,
     end: f64,
-) {
+) -> Rc<Dialog> {
+    if let Some(ui) = ACTIVE.with_borrow(Clone::clone) {
+        if let Some(dialog) = ui.window.upgrade() {
+            dialog.set_transient_for(Some(parent));
+            dialog.set_modal(true);
+            dialog.present();
+        }
+        return ui;
+    }
     let dialog = Window::new(gtk::WindowType::Toplevel);
     dialog.set_title("Kestrel · Export incident");
     dialog.set_transient_for(Some(parent));
@@ -341,9 +377,11 @@ pub(crate) fn show(
     body.add(&status);
     let actions = row(8);
     let close = button("Close", "outline");
+    let hide = button("Hide and finish in background", "outline");
     let open = button("Open folder", "primary");
     let choose = button("Choose folder…", "primary");
     actions.add(&close);
+    actions.add(&hide);
     spacer(&actions);
     actions.add(&open);
     actions.add(&choose);
@@ -362,6 +400,7 @@ pub(crate) fn show(
         progress,
         choose,
         close,
+        hide,
         open,
         job: RefCell::new(None),
         cancelling: Cell::new(false),
@@ -399,12 +438,16 @@ pub(crate) fn show(
     body.show_all();
     ui.progress.hide();
     ui.open.hide();
+    ui.hide.hide();
     ui.refresh();
+    let owner = ui.clone();
     dialog.connect_destroy(move |_| {
-        // The transient window owns the state, never the reverse.
-        ui.job.take();
+        if let Some(job) = owner.job.borrow().as_ref() {
+            job.cancel();
+        }
     });
     dialog.present();
+    ui
 }
 
 impl Dialog {
@@ -427,7 +470,13 @@ impl Dialog {
         self.choose
             .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.destination()));
         self.close
-            .connect_clicked(glib::clone!(@weak dialog => move |_| dialog.close()));
+            .connect_clicked(glib::clone!(@weak self as ui, @weak dialog => move |_| {
+                if !ui.cancel() {
+                    dialog.close();
+                }
+            }));
+        self.hide
+            .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.background()));
         self.open
             .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.reveal()));
         dialog.connect_key_press_event(|dialog, event| {
@@ -438,22 +487,36 @@ impl Dialog {
                 glib::Propagation::Proceed
             }
         });
-        // Keep the result visible if cancellation races publication, or
-        // if removing the worker's private partial copy failed.
         dialog.connect_delete_event(
             glib::clone!(@weak self as ui => @default-return glib::Propagation::Proceed, move |_, _| {
-                let job = ui.job.borrow();
-                if let Some(job) = job.as_ref() {
-                    job.cancel();
-                    ui.cancelling.set(true);
-                    ui.close.set_sensitive(false);
-                    ui.message("Cancelling export…", false);
+                if ui.job.borrow().is_some() {
+                    ui.background();
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
                 }
             }),
         );
+    }
+
+    fn background(&self) {
+        if let Some(dialog) = self.window.upgrade() {
+            dialog.set_destroy_with_parent(false);
+            dialog.set_modal(false);
+            dialog.hide();
+        }
+    }
+
+    fn cancel(&self) -> bool {
+        let job = self.job.borrow();
+        let Some(job) = job.as_ref() else {
+            return false;
+        };
+        job.cancel();
+        self.cancelling.set(true);
+        self.close.set_sensitive(false);
+        self.message("Cancelling export…", false);
+        true
     }
 
     fn range(&self) -> Result<Range<f64>, &'static str> {
@@ -545,15 +608,18 @@ impl Dialog {
 
     fn begin(self: &Rc<Self>, selected: Vec<usize>, span: Range<f64>, path: PathBuf) {
         match Job::start(&self.config, &self.path, self.native, selected, span, path) {
-            Err(reason) => {
-                self.message(reason, true);
-                return;
-            }
-            Ok(job) => self.job.replace(Some(job)),
-        };
+            Err(reason) => self.message(reason, true),
+            Ok(job) => self.track(job),
+        }
+    }
+
+    fn track(self: &Rc<Self>, job: Job) {
+        self.job.replace(Some(job));
+        ACTIVE.set(Some(self.clone()));
         self.cancelling.set(false);
         self.form.set_sensitive(false);
         self.choose.hide();
+        self.hide.show();
         self.progress.set_fraction(0.);
         self.progress.show();
         self.close.set_label("Cancel export");
@@ -601,7 +667,9 @@ impl Dialog {
                     return true;
                 };
                 self.job.take();
+                ACTIVE.take();
                 self.progress.hide();
+                self.hide.hide();
                 self.close.set_sensitive(true);
                 self.close.set_label("Close");
                 self.message(&result.message, result.warning);
@@ -609,6 +677,14 @@ impl Dialog {
                 self.choose.set_visible(result.retry);
                 self.open.set_visible(result.folder.is_some());
                 self.saved.replace(result.folder);
+                // Restore a hidden result without making it modal again.
+                // In particular a late publication warning must be visible.
+                if let Some(dialog) = self.window.upgrade() {
+                    if !dialog.is_visible() {
+                        dialog.set_urgency_hint(result.warning);
+                        dialog.show();
+                    }
+                }
                 return false;
             }
         }
@@ -802,6 +878,70 @@ mod tests {
         assert_eq!(fraction(5, 10), 0.5);
         assert_eq!(fraction(10, 0), 0.);
         assert_eq!(fraction(20, 10), 1.);
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_hidden_incident_preserves_the_job_and_shows_a_late_warning() {
+        gtk::init().unwrap();
+        let cfg = Arc::new(Config::parse(include_str!("../../cameras.example.toml")).unwrap());
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        parent.show();
+        let ui = show(&parent, cfg.clone(), PathBuf::new(), false, 0, 100., 120.);
+        let dialog = ui.window.upgrade().unwrap();
+        let (job, release) = Job::delayed(Status::CleanupFailed(None)).unwrap();
+        ui.track(job);
+        ui.hide.emit_clicked();
+        assert!(!dialog.is_visible() && !dialog.is_modal());
+        assert!(!ui.cancelling.get());
+        assert!(Job::delayed(Status::Cancelled).is_err());
+        let recalled = show(&parent, cfg, PathBuf::new(), false, 0, 100., 120.);
+        assert!(Rc::ptr_eq(&ui, &recalled));
+        assert!(dialog.is_visible() && dialog.is_modal());
+        ui.close.emit_clicked();
+        assert!(ui.cancelling.get());
+        assert!(ui.hide.is_sensitive());
+        ui.hide.emit_clicked();
+        parent.close();
+        assert!(ui.job.borrow().as_ref().is_some_and(Job::running));
+        release.send(()).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while ui.job.borrow().is_some() {
+            assert!(std::time::Instant::now() < end);
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dialog.is_visible() && !dialog.is_modal());
+        assert!(ui.status.text().contains("hidden partial folder"));
+        assert!(ACTIVE.with_borrow(Option::is_none));
+        assert!(!ui.hide.is_visible());
+        assert!(ui.close.is_sensitive());
+        dialog.close();
+
+        // Quitting the viewer must still wait for disk cleanup after Hide.
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        let hidden = show(
+            &parent,
+            ui.config.clone(),
+            PathBuf::new(),
+            false,
+            0,
+            100.,
+            120.,
+        );
+        let (job, release) = Job::delayed(Status::Cancelled).unwrap();
+        hidden.track(job);
+        hidden.hide.emit_clicked();
+        let responded = Rc::new(Cell::new(false));
+        let finished = responded.clone();
+        glib::timeout_add_local_once(Duration::from_millis(40), move || {
+            finished.set(true);
+            release.send(()).unwrap();
+        });
+        shutdown();
+        assert!(responded.get());
+        assert!(hidden.job.borrow().is_none());
+        assert!(ACTIVE.with_borrow(Option::is_none));
     }
 
     #[test]

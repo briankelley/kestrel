@@ -750,6 +750,7 @@ fn main() -> anyhow::Result<()> {
     review.leave();
     library.leave();
     wall.stop();
+    review::incident_ui::shutdown();
     copies.shutdown();
     Ok(())
 }

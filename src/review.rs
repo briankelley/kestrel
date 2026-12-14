@@ -18,7 +18,7 @@ mod compare;
 mod copies;
 mod export;
 mod frames;
-mod incident_ui;
+pub(crate) mod incident_ui;
 mod notebook;
 mod preview;
 mod reader;
