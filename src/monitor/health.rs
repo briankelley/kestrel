@@ -65,9 +65,9 @@ struct Log {
 
 impl Log {
     fn new(cameras: usize) -> Self {
-        // The last two slots are for the recorder and recording disk.
+        // Track delayed checks separately from confirmed disk faults.
         Self {
-            active: vec![None; cameras + 2],
+            active: vec![None; cameras + 3],
             cleared: VecDeque::new(),
         }
     }
@@ -97,19 +97,37 @@ impl Log {
     }
 
     fn observe(&mut self, snapshot: Option<&Snapshot>, now: u64, clock: Instant) {
-        let recorder = self.active.len() - 2;
+        let recorder = self.active.len() - 3;
         self.update(
             recorder,
             snapshot.is_none().then_some(Problem::Unavailable),
             now,
             clock,
         );
-        let Some(report) = snapshot else { return };
+        let Some(report) = snapshot else {
+            // An outage is not evidence that a camera kept connecting.
+            // Leave already confirmed incidents open until a healthy report.
+            for issue in &mut self.active[..recorder] {
+                if issue.is_some_and(|i| !i.visible && i.reason == Problem::Connecting) {
+                    *issue = None;
+                }
+            }
+            return;
+        };
         for (i, camera) in report.cameras.iter().enumerate().take(recorder) {
             self.update(i, Problem::camera(camera), now, clock);
         }
         // An older recorder may not send disk statistics at all.
         if let Some(disk) = report.storage {
+            self.update(
+                recorder + 2,
+                disk.stale.then_some(Problem::Report("Check delayed")),
+                now,
+                clock,
+            );
+            if disk.stale {
+                return;
+            }
             self.update(
                 recorder + 1,
                 disk_warning(disk).map(Problem::Report),
@@ -205,7 +223,7 @@ impl Health {
             });
         }
         let mut names: Vec<_> = cfg.camera.iter().map(|c| c.name.clone()).collect();
-        names.extend(["Recorder".into(), "Storage".into()]);
+        names.extend(["Recorder".into(), "Storage".into(), "Storage".into()]);
         let history = Rc::new(Self {
             view,
             title,
@@ -335,6 +353,20 @@ mod tests {
     }
 
     #[test]
+    fn recorder_outage_resets_only_unconfirmed_connection_grace() {
+        let mut log = Log::new(1);
+        let start = Instant::now();
+        let connecting = report(State::Connecting);
+        for (sec, report) in [(0, Some(&connecting)), (1, None), (11, Some(&connecting))] {
+            log.observe(report, sec, start + Duration::from_secs(sec));
+        }
+        assert!(!log.active[0].unwrap().visible);
+        log.observe(Some(&connecting), 16, start + Duration::from_secs(16));
+        log.observe(None, 17, start + Duration::from_secs(17));
+        assert!(log.active[0].unwrap().visible);
+    }
+
+    #[test]
     fn both_storage_warnings_survive_recovery() {
         let mut log = Log::new(1);
         let mut health = report(State::Watching);
@@ -346,6 +378,14 @@ mod tests {
         });
         let start = Instant::now();
         log.observe(Some(&health), 0, start);
+        health.storage.as_mut().unwrap().stale = true;
+        log.observe(Some(&health), 1, start + Duration::from_secs(1));
+        assert_eq!(
+            log.active[2].unwrap().reason.label(),
+            "Budget reached and disk space low"
+        );
+        assert_eq!(log.active[3].unwrap().reason.label(), "Check delayed");
+        health.storage.as_mut().unwrap().stale = false;
         health.storage.as_mut().unwrap().used_bytes = 0;
         health.storage.as_mut().unwrap().available_bytes = u64::MAX;
         log.observe(Some(&health), 1, start + Duration::from_secs(1));
