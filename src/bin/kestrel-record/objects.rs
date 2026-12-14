@@ -3,7 +3,7 @@
 //! the original sealed clip and the same camera's current classifier policy.
 use super::{events::Publication, seal, Config, Store};
 use anyhow::{ensure, Context, Result};
-use kestrel_wall::model::{stream_identity, Classifier};
+use kestrel_wall::model::{stream_identity, Camera, Classifier};
 use nix::sys::memfd::{memfd_create, MFdFlags};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
@@ -576,6 +576,20 @@ fn exchange<W>(
     result
 }
 
+// Keep the worker warm while the writer is consuming results. A full
+// channel can stall indefinitely, so release the GPU before waiting for
+// space. Preserve both the pending reply and its place in the queue.
+fn deliver<T>(worker: &mut Option<Worker>, results: &SyncSender<T>, value: T) -> bool {
+    match results.try_send(value) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(pending)) => {
+            *worker = None;
+            results.send(pending).is_ok()
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
 type Reply = (Job, Option<[u8; 3]>);
 struct Queue {
     tx: SyncSender<Job>,
@@ -609,7 +623,7 @@ impl Queue {
                             // The receiver checks publication and permission again
                             // under the same transaction as the status update.
                             job.problem = Some("Cannot read recording");
-                            if results.send((job, None)).is_err() {
+                            if !deliver(&mut worker, &results, (job, None)) {
                                 break;
                             }
                             continue;
@@ -637,7 +651,7 @@ impl Queue {
                     } else {
                         None
                     };
-                    if results.send((job, scores)).is_err() {
+                    if !deliver(&mut worker, &results, (job, scores)) {
                         break;
                     }
                 }
@@ -663,31 +677,61 @@ impl Objects {
         s
     }
 
+    #[cfg(test)]
+    pub(super) fn threshold(&self, camera: &str) -> Option<u8> {
+        self.enabled.get(camera).map(|policy| policy.threshold)
+    }
+
     pub fn available(&self) -> bool {
         Service::local().is_ok_and(|s| s.installed())
     }
 
-    pub fn reload(&mut self, db: &Connection, cfg: &Config) {
-        // Revoke policy tokens, not the worker. Disconnecting while a
-        // frame is in flight would let a quick re-enable start a second
-        // GPU session. The worker releases its model on idle timeout.
-        let mut previous = std::mem::take(&mut self.enabled);
-        if !Classifier::supports_samples(db) {
+    pub(super) fn committed(&mut self, cam: &Camera, threshold: Option<u8>) {
+        // Revoke only a changed policy token, never the worker. Queued jobs
+        // on other cameras or an unchanged setting remain valid.
+        let Some(threshold) = threshold else {
+            self.enabled.remove(&cam.id);
+            return;
+        };
+        let source = stream_identity(cam);
+        if self
+            .enabled
+            .get(&cam.id)
+            .is_some_and(|p| p.threshold == threshold && p.source == source)
+        {
             return;
         }
+        self.enabled
+            .insert(cam.id.clone(), Arc::new(Policy { source, threshold }));
+    }
+
+    fn reload(&mut self, db: &Connection, cfg: &Config) {
+        if !Classifier::supports_samples(db) {
+            if !self.enabled.is_empty() {
+                eprintln!("Object labels paused. Motion sample support could not be verified.");
+            }
+            self.enabled.clear();
+            return;
+        }
+        self.enabled.retain(|id, policy| {
+            cfg.is_motion(id)
+                && cfg
+                    .camera
+                    .iter()
+                    .any(|cam| cam.id == *id && stream_identity(cam) == policy.source)
+        });
         for cam in cfg.camera.iter().filter(|cam| cfg.is_motion(&cam.id)) {
-            let source = stream_identity(cam);
-            if let Ok(threshold) = db.query_row(
-                "SELECT threshold FROM main.kestrel_classifiers
+            match db
+                .query_row(
+                    "SELECT threshold FROM main.kestrel_classifiers
                  WHERE camera=?1 AND source=?2 AND threshold BETWEEN 10 AND 99",
-                (&cam.id, &source),
-                |r| r.get::<_, u8>(0),
-            ) {
-                let policy = previous
-                    .remove(&cam.id)
-                    .filter(|p| p.threshold == threshold && p.source == source)
-                    .unwrap_or_else(|| Arc::new(Policy { source, threshold }));
-                self.enabled.insert(cam.id.clone(), policy);
+                    (&cam.id, stream_identity(cam)),
+                    |r| r.get::<_, u8>(0),
+                )
+                .optional()
+            {
+                Ok(threshold) => self.committed(cam, threshold),
+                Err(_) => eprintln!("Cannot load an object label setting. Recording continues."),
             }
         }
     }
@@ -834,6 +878,11 @@ mod tests {
         };
         let first = queued("a")?;
         let second = queued("b")?;
+        // A failed policy query is not an instruction to turn off a stream.
+        db.execute_batch("ALTER TABLE kestrel_classifiers RENAME TO temporarily_unavailable;")?;
+        objects.reload(&db, &cfg);
+        assert!(first.active() && second.active());
+        db.execute_batch("ALTER TABLE temporarily_unavailable RENAME TO kestrel_classifiers;")?;
         db.execute("DELETE FROM kestrel_classifiers WHERE camera='a'", [])?;
         objects.reload(&db, &cfg);
         assert!(!first.active() && second.active());
@@ -1238,6 +1287,30 @@ mod tests {
             frame(&File::open(path)?, 0, &Shutdown::default())?.len(),
             FRAME
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stalled_result_queue_releases_the_worker_without_losing_a_reply() -> Result<()> {
+        let shutdown = Shutdown::default();
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .env_clear()
+            .args(["-I", "-c", "import os;os.write(1,b'KOB1');os.read(0,1)"]);
+        let mut worker = Some(Worker::start(command, &shutdown)?);
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(deliver(&mut worker, &tx, 1));
+        assert!(worker.is_some());
+        let sender = thread::spawn(move || deliver(&mut worker, &tx, 2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shutdown.children().processes.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let unloaded = shutdown.children().processes.is_empty();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, 1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, 2);
+        assert!(sender.join().unwrap());
+        assert!(unloaded, "the stalled writer pinned the idle worker");
         Ok(())
     }
 

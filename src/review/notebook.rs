@@ -62,7 +62,7 @@ struct Notebook {
 const WAITING: &str = "Waiting for the recorder to finish the bookmark change…";
 const UPDATE: &str = "Update the recorder to add or edit bookmarks.";
 const UNCONFIRMED: &str =
-    "Read only. The recorder hasn’t confirmed earlier changes. Reopen Bookmarks once it responds.";
+    "Read only. Reopen Bookmarks when the recorder responds. Check that both versions match.";
 
 // The request belongs to the viewer. Closing a dialog drops its widgets,
 // but a new dialog must wait for the same writer before reading the list.
@@ -155,8 +155,9 @@ impl Notebook {
         self.protect
             .set_label(if protected { "Release…" } else { "Protect" });
         let editable = self.listed.get().is_some();
+        let releasable = selection.as_ref().is_some_and(|b| b.activation.is_some());
         self.protect
-            .set_sensitive(editable && (protected || indexed));
+            .set_sensitive(editable && if protected { releasable } else { indexed });
         self.remove
             .set_sensitive(editable && selection.is_some() && !protected);
         let text = match selection {
@@ -167,7 +168,9 @@ impl Notebook {
                 } else {
                     ""
                 };
-                let state = if b.protected {
+                let state = if b.protected && !releasable {
+                    "Protected · Update the recorder to release".to_owned()
+                } else if b.protected {
                     format!(
                         "Protected · {} pin{}",
                         b.pinned,
@@ -281,12 +284,8 @@ impl Notebook {
                 "Bookmark saved. Its clips are protected from automatic cleanup.",
             ),
             Action::Bookmark { .. } => (None, "Bookmark saved. Normal retention still applies."),
-            Action::Protect {
-                id, protect: true, ..
-            } => (Some(id), "Protection is on."),
-            Action::Protect {
-                id, protect: false, ..
-            } => (Some(id), "Protection released for this bookmark."),
+            Action::Protect { id, .. } => (Some(id), "Protection is on."),
+            Action::Release { id, .. } => (Some(id), "Protection released for this bookmark."),
             Action::Remove { .. } => (None, "Bookmark removed. Footage was left in place."),
             _ => return,
         };
@@ -368,14 +367,18 @@ impl Notebook {
                 },
             )
         } else {
+            let Some(activation) = mark.activation.filter(|_| mark.protected) else {
+                self.refresh(Some(mark.id), UPDATE);
+                return;
+            };
             (
                 "Release protection?",
                 "Overdue clips may be deleted immediately by automatic cleanup.",
                 "Release protection",
-                Action::Protect {
+                Action::Release {
                     id: mark.id,
                     generation,
-                    protect: false,
+                    activation,
                 },
             )
         };
@@ -679,7 +682,6 @@ impl Review {
                             ui.change(Action::Protect {
                                 id: b.id,
                                 generation,
-                                protect: true,
                             });
                         } else {
                             ui.refresh(None, "Update the recorder to edit existing bookmarks.");
@@ -730,6 +732,7 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
          INSERT INTO recordings VALUES('gate',1,2,'clip');
          CREATE TABLE kestrel_protected(path,bookmark_id);
          CREATE TABLE kestrel_bookmarks(id,camera,title,start_time,end_time,protected);
+         CREATE TABLE kestrel_hold_tokens(bookmark_id INTEGER PRIMARY KEY,activation BLOB);
          CREATE TABLE kestrel_notebook(id,generation);
          INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
     )?;
@@ -794,7 +797,8 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
         );
         db.execute_batch(
             "INSERT INTO kestrel_bookmarks VALUES(1,'gate','Gate',1,2,1);
-                          INSERT INTO kestrel_protected VALUES('clip',1);",
+                          INSERT INTO kestrel_protected VALUES('clip',1);
+                          INSERT INTO kestrel_hold_tokens VALUES(1,zeroblob(16));",
         )
         .unwrap();
         Reply::Saved
@@ -807,6 +811,39 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
     assert!(ui.detail.text().contains("1 pin"));
     assert!(!desktop_io::unconfirmed());
     desk.next_edit(|_| panic!("Duplicate edit"));
+    // A second viewer renews protection while the prompt is open. Send
+    // the displayed activation once, then wait for fresh confirmation.
+    let displayed = ui.current().unwrap();
+    ui.confirm(&displayed, false);
+    let prompt = Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::MessageDialog>().ok())
+        .find(|d| d.transient_for().as_ref() == Some(&dialog))
+        .unwrap();
+    db.execute("UPDATE kestrel_hold_tokens SET activation=?1", [[1_u8; 16]])?;
+    prompt.response(gtk::ResponseType::Accept);
+    let mut releases = 0;
+    spin(&mut || {
+        desk.next_edit(|request| {
+            assert_eq!(
+                request,
+                Action::Release {
+                    id: displayed.id,
+                    generation: displayed.generation.unwrap(),
+                    activation: displayed.activation.unwrap(),
+                }
+            );
+            releases += 1;
+            Reply::HoldChanged
+        });
+        ui.body.is_sensitive()
+    });
+    assert_eq!(releases, 1);
+    assert_eq!(ui.current().unwrap().activation, Some([1; 16]));
+    assert!(ui.protect.is_sensitive());
+    assert!(ui.status.text().contains(Reply::HoldChanged.message()));
+    desk.next_edit(|_| panic!("No automatic release of a newer hold"));
+
     // A timed-out edit has a pending warning until the recorder replies.
     // The visible terminal rejection should clear only that warning.
     ui.add.emit_clicked();

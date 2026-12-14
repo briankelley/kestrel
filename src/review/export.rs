@@ -3,7 +3,7 @@
 #[path = "incident.rs"]
 pub(crate) mod incident;
 mod still;
-use crate::model::{Archive, Clip, Config};
+use crate::model::{Archive, BookmarkSource, Clip, Config};
 use kestrel_wall::RECORDING_RESERVE_BYTES;
 use nix::{
     errno::Errno,
@@ -509,7 +509,7 @@ impl Request {
             self.write_clips(control, archive, stage, reserve)?;
         }
         stage.dir.sync_all().map_err(|_| WRITE)?;
-        self.publish(control, archive, stage, folder)
+        self.publish(control, archive, stage, folder, None)
     }
 
     fn write_clips(
@@ -595,6 +595,7 @@ impl Request {
         archive: &Archive,
         stage: &mut Stage,
         folder: &str,
+        bookmark: Option<BookmarkSource>,
     ) -> Result<Status> {
         // Retention can retire an earlier file while we copy a later one.
         // Check every identity and journal row again before making the bundle visible.
@@ -622,12 +623,9 @@ impl Request {
         if !archive.same_archive(&latest) {
             return Err(control.source_error());
         }
-        for clip in &self.clips {
-            control.check()?;
-            latest
-                .recheck_publication(clip)
-                .map_err(|_| control.source_error())?;
-        }
+        latest
+            .recheck_export(&self.clips, || control.check().is_ok())
+            .map_err(|_| control.source_error())?;
         // A rename during the space probe preserves the pinned directory
         // identity but may have moved it into a protected tree.
         let path = std::fs::read_link(format!("/proc/self/fd/{}", stage.parent.as_raw_fd()))
@@ -635,7 +633,20 @@ impl Request {
         if !same(&self.checked_parent(&path)?, &stage.parent) {
             return Err(DESTINATION);
         }
-        stage.publish(folder, control)?;
+        stage.publish(folder, control, || {
+            // A restart can rotate the generation without replacing the
+            // catalog. Check it after the source and destination checks.
+            if let Some(expected) = bookmark {
+                if latest
+                    .bookmark_source()
+                    .map_err(|_| control.source_error())?
+                    != expected
+                {
+                    return Err(crate::review::STALE_BOOKMARK);
+                }
+            }
+            Ok(())
+        })?;
         let synced = stage.parent.sync_all().is_ok();
         // A parent directory can move during the space probe or sync.
         // Follow the descriptor that owns the published contents.
@@ -913,6 +924,15 @@ fn same(left: &File, right: &File) -> bool {
     matches!((left.metadata(), right.metadata()), (Ok(a), Ok(b)) if (a.dev(),a.ino()) == (b.dev(), b.ino()))
 }
 
+// An interrupted readback can authorize cleanup only. Keep the open
+// descriptor and intended digest separate from publication seals.
+struct Interrupted {
+    name: String,
+    file: File,
+    identity: std::fs::Metadata,
+    digest: String,
+}
+
 // Hold both directory descriptors through publication. All generated names
 // have a single component. Never remove a replacement directory recursively.
 struct Stage {
@@ -923,6 +943,7 @@ struct Stage {
     #[cfg(test)]
     fail_create: Option<(&'static str, Errno)>,
     sealed: std::collections::HashMap<String, Option<std::fs::Metadata>>,
+    interrupted: Option<Interrupted>,
     finished: bool,
 }
 
@@ -985,6 +1006,7 @@ impl Stage {
             #[cfg(test)]
             fail_create: None,
             sealed: Default::default(),
+            interrupted: None,
             finished: false,
         })
     }
@@ -1047,34 +1069,67 @@ impl Stage {
         if !info.is_file() || info.nlink() != 1 || info.len() != bytes {
             return Err(WRITE);
         }
-        let hash = kestrel_wall::seal::sha256_while(file, &info, || control.check().is_ok())
-            .map_err(|_| control.check().err().unwrap_or(WRITE))?;
-        if hash != digest {
+        let interrupted = std::cell::Cell::new(false);
+        let hash = kestrel_wall::seal::sha256_while(file, &info, || {
+            let running = control.check().is_ok();
+            interrupted.set(!running);
+            running
+        });
+        if interrupted.get() {
+            self.interrupted = file.try_clone().ok().map(|file| Interrupted {
+                name: name.to_owned(),
+                file,
+                identity: info,
+                digest: digest.to_owned(),
+            });
+            return Err(CANCELLED);
+        }
+        if hash.map_err(|_| WRITE)? != digest {
             return Err(WRITE);
         }
-        // Cancellation during readback leaves the entry disputed. Only
-        // matching bytes authorize either publication or cleanup.
         self.sealed.insert(name.to_owned(), Some(info));
         control.check()
     }
 
-    fn intact(&self, name: &str) -> bool {
+    fn unchanged(&self, name: &str, original: &std::fs::Metadata) -> bool {
         let path = PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd())).join(name);
+        std::fs::symlink_metadata(path).is_ok_and(|info| {
+            info.is_file() && info.nlink() == 1 && kestrel_wall::seal::unchanged(original, &info)
+        })
+    }
+
+    fn intact(&self, name: &str) -> bool {
         self.sealed
             .get(name)
             .and_then(Option::as_ref)
-            .is_some_and(|original| {
-                std::fs::symlink_metadata(path).is_ok_and(|info| {
-                    info.is_file() && kestrel_wall::seal::unchanged(original, &info)
-                })
-            })
+            .is_some_and(|original| self.unchanged(name, original))
+    }
+
+    fn removable(&self, name: &str) -> bool {
+        if !self.sealed.contains_key(name) || self.intact(name) {
+            return true;
+        }
+        // Metadata alone cannot detect an edit made before readback.
+        // Verify only the interrupted file, then recheck its directory entry.
+        self.interrupted.as_ref().is_some_and(|pending| {
+            pending.name == name
+                && self.unchanged(name, &pending.identity)
+                && kestrel_wall::seal::sha256_while(&pending.file, &pending.identity, || true)
+                    .is_ok_and(|digest| digest == pending.digest)
+                && self.unchanged(name, &pending.identity)
+        })
     }
 
     fn in_place(&self) -> bool {
         Self::open(&self.parent, &self.name).is_ok_and(|d| same(&d, &self.dir))
     }
 
-    fn publish(&mut self, folder: &str, control: &Control) -> Result<()> {
+    fn publish(
+        &mut self,
+        folder: &str,
+        control: &Control,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if !self.in_place() {
             return Err(DESTINATION);
         }
@@ -1095,7 +1150,12 @@ impl Stage {
                 return Err(WRITE);
             }
         }
-        if entries.next().is_some() || !self.in_place() {
+        if entries.next().is_some() {
+            return Err(WRITE);
+        }
+        control.check()?;
+        verify()?;
+        if !self.in_place() {
             return Err(WRITE);
         }
         // A slow final space or identity check can outlive a cancellation.
@@ -1138,10 +1198,7 @@ impl Stage {
                 name.as_str(),
                 AtFlags::AT_SYMLINK_NOFOLLOW,
             ) {
-                Ok(stat)
-                    if (stat.st_dev, stat.st_ino) == (*dev, *ino)
-                        && (!self.sealed.contains_key(name) || self.intact(name)) =>
-                {
+                Ok(stat) if (stat.st_dev, stat.st_ino) == (*dev, *ino) && self.removable(name) => {
                     clean &= unlinkat(self.dir.as_ref(), name.as_str(), UnlinkatFlags::NoRemoveDir)
                         .is_ok();
                 }
@@ -1840,6 +1897,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_readback_only_cleans_the_unchanged_staged_payload() {
+        for change in ["none", "edit", "replace"] {
+            let fixture = Fixture::new();
+            let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+            let name = "000001.mp4";
+            let mut file = stage.create(name).unwrap();
+            file.write_all(b"source").unwrap();
+            let digest = format!("{:x}", Sha256::digest(b"source"));
+            let path = fixture.destination.join(&stage.name).join(name);
+            let control = ample();
+            control.cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(
+                stage.seal_media(name, &file, 6, &digest, &control),
+                Err(CANCELLED)
+            );
+            // Even restarting the operation must never turn the cleanup
+            // permission into a publication seal.
+            assert_eq!(stage.publish("bundle", &ample(), || Ok(())), Err(WRITE));
+            if change == "replace" {
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"source").unwrap();
+            } else if change == "edit" {
+                fs::write(&path, b"edited").unwrap();
+            }
+            assert_eq!(stage.cleanup(), change == "none");
+            assert_eq!(path.exists(), change != "none");
+        }
+    }
+
+    #[test]
     fn a_cancelled_checksum_cannot_authorize_deleting_an_edit() {
         let fixture = Fixture::new();
         let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
@@ -1874,7 +1961,7 @@ mod tests {
                 stage.seal_media(name, &file, 6, &digest, &ample()),
                 Err(WRITE)
             );
-            assert_eq!(stage.publish("bundle", &ample()), Err(WRITE));
+            assert_eq!(stage.publish("bundle", &ample(), || Ok(())), Err(WRITE));
             assert!(!stage.cleanup());
             assert_eq!(fs::read(&path).unwrap(), b"edited");
         }
@@ -2018,7 +2105,7 @@ mod tests {
         index.finish(&mut stage, &ample()).unwrap();
         let dir = fixture.destination.join(&stage.name);
         fs::write(dir.join("unexpected"), b"private").unwrap();
-        assert_eq!(stage.publish("bundle", &ample()), Err(WRITE));
+        assert_eq!(stage.publish("bundle", &ample(), || Ok(())), Err(WRITE));
         assert!(!fixture.destination.join("bundle").exists());
         assert!(!stage.cleanup());
         assert!(!dir.join("index.txt").exists());
@@ -2032,7 +2119,7 @@ mod tests {
         let path = fixture.destination.join("late");
         fs::create_dir(&path).unwrap();
         let ino = path.metadata().unwrap().ino();
-        assert_eq!(stage.publish("late", &ample()), Err(EXISTS));
+        assert_eq!(stage.publish("late", &ample(), || Ok(())), Err(EXISTS));
         drop(stage);
         assert_eq!(path.metadata().unwrap().ino(), ino);
         assert_eq!(fs::read_dir(fixture.destination).unwrap().count(), 1);

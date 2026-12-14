@@ -13,6 +13,8 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Action {
+    // Do not create a hold through a recorder without guarded release.
+    #[serde(rename = "BookmarkV2")]
     Bookmark {
         generation: [u8; 16],
         camera: usize,
@@ -24,7 +26,11 @@ pub enum Action {
     Protect {
         id: i64,
         generation: [u8; 16],
-        protect: bool,
+    },
+    Release {
+        id: i64,
+        generation: [u8; 16],
+        activation: [u8; 16],
     },
     Remove {
         id: i64,
@@ -41,6 +47,7 @@ pub enum Answer {
     Saved,
     Missing,
     Changed,
+    HoldChanged,
     Unavailable,
     Invalid,
     Failed,
@@ -53,6 +60,9 @@ impl Answer {
             Self::Missing => "This selection is no longer available. Refresh the list.",
             Self::Changed => {
                 "The recorder or archive changed. Review the updated list before trying again."
+            }
+            Self::HoldChanged => {
+                "Protection changed. Check the refreshed bookmark before confirming release again."
             }
             Self::Unavailable => {
                 "The GPU worker or model is unavailable. Check the local installation."
@@ -164,7 +174,9 @@ pub fn confirm(cfg: &Config, action: &Action) -> Result<Confirmation> {
 
 #[derive(Serialize, Deserialize)]
 enum Query {
-    BookmarkBarrier,
+    // Mixed versions keep review and export, but neither desktop can
+    // infer a safe release capability from the old barrier.
+    BookmarkBarrierV2,
 }
 
 /// A viewer that exited may have lost its pending socket. Wait for the
@@ -172,7 +184,7 @@ enum Query {
 /// This does not imply that the earlier edit succeeded. Read the list next.
 pub fn bookmarks_settled(cfg: &Config) -> bool {
     matches!(
-        request(cfg, &Query::BookmarkBarrier, Duration::from_secs(4)),
+        request(cfg, &Query::BookmarkBarrierV2, Duration::from_secs(4)),
         Ok(Confirmation::Done(Answer::Saved))
     )
 }
@@ -386,7 +398,7 @@ mod tests {
             anyhow::bail!("Previous edit did not wait");
         };
         drop(lost);
-        let Confirmation::Pending(barrier) = request(&cfg, &Query::BookmarkBarrier, wait)? else {
+        let Confirmation::Pending(barrier) = request(&cfg, &Query::BookmarkBarrierV2, wait)? else {
             anyhow::bail!("Barrier completed early");
         };
         let mut edits = 0;
@@ -415,6 +427,27 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Action>(request).is_err());
         }
+    }
+
+    #[test]
+    fn only_guarded_releases_cross_the_bookmark_protocol() -> Result<()> {
+        let generation = [1_u8; 16];
+        for protect in [true, false] {
+            let legacy =
+                serde_json::json!({"Protect":{"id":4,"generation":generation,"protect":protect}});
+            assert!(serde_json::from_value::<Action>(legacy).is_err());
+        }
+        let missing = serde_json::json!({"Release":{"id":4,"generation":generation}});
+        assert!(serde_json::from_value::<Action>(missing).is_err());
+        assert!(serde_json::from_str::<Query>(r#""BookmarkBarrier""#).is_err());
+        let edit = Action::Release {
+            id: 4,
+            generation,
+            activation: [7; 16],
+        };
+        let packet = serde_json::to_vec(&edit)?;
+        assert_eq!(serde_json::from_slice::<Action>(&packet)?, edit);
+        Ok(())
     }
 
     #[test]
