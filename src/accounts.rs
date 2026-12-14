@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     collections::HashSet,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
@@ -16,7 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use subtle::{Choice, ConstantTimeEq};
 use tokio::sync::Semaphore;
@@ -248,10 +248,47 @@ fn open_directory(dir: &Path) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
+/// Create a private sibling of the configuration. Sync its entry even on
+/// retries after a failed first sync, before committing any account change.
+pub fn prepare_sidecar(dir: &Path) -> Result<File> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    let folder = open_directory(dir)?.context("Missing web access directory")?;
+    File::open(pinned(&folder).join(".."))?.sync_all()?;
+    verify_directory(dir, &folder)?;
+    Ok(folder)
+}
+
+// In particular a writer can already have staged a private key. Give it a
+// chance to roll back instead of holding the desktop open indefinitely.
+fn acquire(dir: &Path, file: &File, shared: bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let attempt = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match attempt {
+            Ok(()) => return verify_directory(dir, file),
+            Err(TryLockError::WouldBlock) => (),
+            Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => (),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Web access is busy. Try again later"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn lock_directory(dir: &Path) -> Result<File> {
     let file = open_directory(dir)?.context("Missing web access directory")?;
-    file.lock()?;
-    verify_directory(dir, &file)?;
+    acquire(dir, &file, false)?;
     Ok(file)
 }
 
@@ -262,7 +299,7 @@ fn verify_directory(dir: &Path, file: &File) -> Result<()> {
         current.is_dir()
             && private(&current)
             && (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
-        "Web access directory changed while waiting for the lock"
+        "Web access directory changed"
     );
     Ok(())
 }
@@ -335,11 +372,7 @@ pub fn issue(
     );
     let key = token()?;
     let body = profile_body(cfg, name, KeyDigest::hash(&key).0, rights)?;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(dir)?;
-    let profiles = open_directory(dir)?.context("Missing web access directory")?;
+    let profiles = prepare_sidecar(dir)?;
     let target = pinned(&profiles).join(format!("{name}.toml"));
     let profile = stage_profile(&profiles, &body)?;
 
@@ -356,6 +389,7 @@ pub fn issue(
         // Lock acquisition and the profile scan can both take time. Verify
         // the actual output path again immediately before publication.
         check_key()?;
+        verify_directory(dir, &locked)?;
         profile.persist_noclobber(&target)?;
         drop(locked);
         Ok(outcome(profiles.sync_all()))
@@ -391,6 +425,7 @@ pub fn update_checked(
         read_profiles(&locked)?;
         ensure!(read(&path)?.1 == revision, STALE);
         check_key()?;
+        verify_directory(dir, &locked)?;
         profile.persist(&path)?;
         drop(locked);
         Ok(outcome(profiles.sync_all()))
@@ -602,7 +637,7 @@ pub fn credentials(cfg: &Config, dir: &Path) -> Result<Vec<(Account, KeyDigest)>
     let Some(profiles) = open_directory(dir)? else {
         return Ok(Vec::new());
     };
-    profiles.lock_shared()?;
+    acquire(dir, &profiles, true)?;
     let mut accounts = Vec::new();
     for (profile, revision) in read_profiles(&profiles)? {
         let valid = profile.binding_sha256.as_ref().is_some_and(|binding| {
@@ -622,6 +657,7 @@ pub fn credentials(cfg: &Config, dir: &Path) -> Result<Vec<(Account, KeyDigest)>
             KeyDigest(profile.key_sha256),
         ));
     }
+    verify_directory(dir, &profiles)?;
     Ok(accounts)
 }
 
@@ -639,6 +675,7 @@ pub fn current(dir: &Path, expected: &Account) -> Result<Option<KeyDigest>> {
         };
         let path = pinned(&profiles).join(format!("{}.toml", expected.username));
         let (user, revision) = read(&path)?;
+        verify_directory(dir, &profiles)?;
         Ok((revision == expected.revision).then_some(KeyDigest(user.key_sha256)))
     };
     match check() {
@@ -667,6 +704,7 @@ fn remove(dir: &Path, name: &str, expected: Option<&Account>) -> Result<Change> 
             "Web account changed. Refresh and select it again"
         );
     }
+    verify_directory(dir, &profiles)?;
     fs::remove_file(path)?;
     Ok(outcome(profiles.sync_all()))
 }
@@ -679,6 +717,16 @@ pub fn revoke(dir: &Path, name: &str) -> Result<Change> {
 /// The command line accepts the original concrete config name even if the
 /// file was removed. Pin its parent before checking the final component.
 pub fn revoke_config(config: &Path, name: &str) -> Result<Change> {
+    remove_config(config, name, None)
+}
+
+/// Revoke only the desktop selection from the original concrete location.
+/// An unreadable or missing configuration cannot grant new access.
+pub fn revoke_config_checked(config: &Path, expected: &Account) -> Result<Change> {
+    remove_config(config, &expected.username, Some(expected))
+}
+
+fn remove_config(config: &Path, name: &str, expected: Option<&Account>) -> Result<Change> {
     const CONCRETE: &str =
         "To revoke access, pass the concrete configuration path used at startup, without symlinks or '..'";
     let absolute = std::path::absolute(config)?;
@@ -695,7 +743,7 @@ pub fn revoke_config(config: &Path, name: &str) -> Result<Change> {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    revoke(&resolved_directory(&target), name)
+    remove(&resolved_directory(&target), name, expected)
 }
 
 /// Remove the selected account only if it is unchanged since listing.
@@ -730,6 +778,51 @@ camera = [
             &["a".into(), "b".into(), "a".into()],
         )?;
         Ok((cfg, dir))
+    }
+
+    #[test]
+    fn lock_timeout_rolls_back_new_keys_and_leaves_grants_usable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let reader = list(&cfg, &dir)?.remove(0);
+        let key = root.path().join("replacement");
+        let locked = lock_directory(&dir)?;
+        let rights = ["b".into(), "".into(), "".into()];
+        std::thread::scope(|scope| {
+            let refresh = scope.spawn(|| list(&cfg, &dir));
+            assert!(update_checked(&cfg, &dir, &reader, &key, &rights)
+                .unwrap_err()
+                .to_string()
+                .contains("busy"));
+            assert!(refresh.join().unwrap().is_err());
+        });
+        drop(locked);
+        assert!(!key.exists());
+        assert!(current(&dir, &reader)?.is_some());
+        assert_eq!(dir.read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_directory_is_rejected_after_reader_lock_or_key_check() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let folder = open_directory(&dir)?.unwrap();
+        let key = root.path().join("pending");
+        let retired = root.path().join("retired");
+        let result = install_key(&folder, &key, "test", |check| {
+            let locked = lock_current(&dir, &folder)?;
+            fs::rename(&dir, &retired)?;
+            prepare_sidecar(&dir)?;
+            check()?;
+            verify_directory(&dir, &locked)?;
+            Ok(Change::Durable)
+        });
+        assert!(result.is_err() && !key.exists());
+        assert!(acquire(&dir, &folder, true).is_err());
+        assert!(list(&cfg, &dir)?.is_empty());
+        assert_eq!(list(&cfg, &retired)?.len(), 1);
+        Ok(())
     }
 
     #[test]

@@ -4,12 +4,7 @@ use kestrel_wall::{
     accounts::{self, Account, Change},
     model::Config,
 };
-use nix::unistd::Uid;
-use std::{
-    fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, &'static str>;
 pub(super) enum Action {
@@ -98,44 +93,40 @@ fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<PathBuf> {
             Err(_) => return Err(PRIVATE),
         }
     }
-    match fs::DirBuilder::new().mode(0o700).create(&folder) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(_) => return Err(PRIVATE),
-    }
-    let meta = folder.symlink_metadata().map_err(|_| PRIVATE)?;
-    if !meta.is_dir() || meta.uid() != Uid::effective().as_raw() || meta.mode() & 0o077 != 0 {
-        return Err(PRIVATE);
-    }
+    accounts::prepare_sidecar(&folder).map_err(|_| PRIVATE)?;
     // An earlier, revoked key may still exist. Do not overwrite or open it.
     let mut id = [0; 8];
     getrandom::fill(&mut id).map_err(|_| PRIVATE)?;
     Ok(folder.join(format!("{account}-{:016x}.key", u64::from_le_bytes(id))))
 }
 
-pub(super) fn run(path: &Path, cfg: &Config, action: Action) -> Result<Outcome> {
-    const RELOAD: &str = "Camera configuration changed or unavailable. Reopen the viewer.";
-    let config = path.canonicalize().map_err(|_| RELOAD)?;
-    // The viewer passes its resolved startup path. Reject a replacement
-    // link even when both destinations happen to list the same streams.
-    if config != path {
+const RELOAD: &str = "Camera configuration changed or unavailable. Reopen the viewer.";
+
+fn active_config(path: &Path, cfg: &Config) -> Result<Config> {
+    if path.canonicalize().map_err(|_| RELOAD)? != path {
         return Err(RELOAD);
     }
-    let disk = accounts::load_resolved(&config).map_err(|_| RELOAD)?;
-    let changed = !disk
+    let disk = accounts::load_resolved(path).map_err(|_| RELOAD)?;
+    if !disk
         .camera
         .iter()
         .map(|c| (&c.id, &c.name, &c.url))
-        .eq(cfg.camera.iter().map(|c| (&c.id, &c.name, &c.url)));
-    // Revocation removes only the exact account revision that was shown.
-    // Never establish new grants or repopulate a stale camera grid.
-    if changed && !matches!(action, Action::Revoke(_)) {
+        .eq(cfg.camera.iter().map(|c| (&c.id, &c.name, &c.url)))
+    {
         return Err(RELOAD);
     }
-    let dir = accounts::resolved_directory(&config);
-    let receipt = match action {
-        Action::Refresh => None,
+    Ok(disk)
+}
+
+pub(super) fn run(config: &Path, cfg: &Config, action: Action) -> Result<Outcome> {
+    let dir = accounts::resolved_directory(config);
+    // A missing or edited configuration prevents granting access, but it
+    // should never trap a selected account. Read it only after revocation.
+    let disk = || active_config(config, cfg);
+    let (disk, receipt) = match action {
+        Action::Refresh => (disk()?, None),
         Action::Issue { name, rights } => {
+            let disk = disk()?;
             let users = accounts::list(&disk, &dir).map_err(|_| READ)?;
             if users.iter().any(|u| u.username == name) {
                 return Err("This account name is in use. Choose a different name.");
@@ -144,33 +135,72 @@ pub(super) fn run(path: &Path, cfg: &Config, action: Action) -> Result<Outcome> 
             let change = accounts::issue(&disk, &dir, &name, &output, &rights).map_err(|_| {
                 "Could not create the account. Refresh and check the key folder before retrying."
             })?;
-            Some(Receipt::Created(output, change))
+            (disk, Some(Receipt::Created(output, change)))
         }
         Action::Update { account, rights } => {
+            let disk = disk()?;
             let output = key_path(&config, &disk, &account.username)?;
             let change = accounts::update_checked(&disk, &dir, &account, &output, &rights)
                 .map_err(|_| "Could not save permissions. Refresh and check the account and key folder before retrying.")?;
-            Some(Receipt::Updated(output, change))
+            (disk, Some(Receipt::Updated(output, change)))
         }
         Action::Revoke(expected) => {
-            let change = accounts::revoke_checked(&dir, &expected).map_err(|_| {
+            let change = accounts::revoke_config_checked(config, &expected).map_err(|_| {
                 "Could not verify revocation. The account may have changed. Refresh and check again."
             })?;
-            Some(Receipt::Revoked(change))
+            let receipt = Some(Receipt::Revoked(change));
+            match disk() {
+                Ok(disk) => (disk, receipt),
+                Err(error) => {
+                    return Ok(Outcome {
+                        users: Err(error),
+                        receipt,
+                    })
+                }
+            }
         }
     };
-    if changed {
-        return Ok(Outcome {
-            users: Err(RELOAD),
-            receipt,
-        });
-    }
     Ok(Outcome::reload(&disk, &dir, receipt))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    #[test]
+    fn checked_revoke_survives_missing_or_invalid_config_but_rejects_links_and_stale_accounts() {
+        for missing in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (path, cfg) = example(temp.path());
+            let grant = || Action::Issue {
+                name: "viewer".into(),
+                rights: ["door".into(), String::new(), String::new()],
+            };
+            let first = run(&path, &cfg, grant()).unwrap().users.unwrap().remove(0);
+            run(&path, &cfg, Action::Revoke(first.clone())).unwrap();
+            let reader = run(&path, &cfg, grant()).unwrap().users.unwrap().remove(0);
+            let backup = temp.path().join("other.toml");
+            fs::rename(&path, &backup).unwrap();
+            std::os::unix::fs::symlink(&backup, &path).unwrap();
+            assert!(run(&path, &cfg, Action::Revoke(reader.clone())).is_err());
+            fs::remove_file(&path).unwrap();
+            if !missing {
+                fs::write(&path, "[broken").unwrap();
+            }
+            assert!(run(&path, &cfg, grant()).is_err());
+            assert!(run(&path, &cfg, Action::Revoke(first)).is_err());
+            let result = run(&path, &cfg, Action::Revoke(reader)).unwrap();
+            assert!(matches!(
+                result.receipt,
+                Some(Receipt::Revoked(Change::Durable))
+            ));
+            assert!(result.users.is_err());
+            assert!(accounts::list(&cfg, &accounts::resolved_directory(&path))
+                .unwrap()
+                .is_empty());
+        }
+    }
 
     fn example(temp: &Path) -> (PathBuf, Config) {
         let path = temp.join("example.toml");
