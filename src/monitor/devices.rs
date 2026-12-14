@@ -288,6 +288,10 @@ fn login_prompt(camera: &crate::model::Camera, operation: Operation) -> Option<S
     ))
 }
 
+pub(super) fn controls_prompt(camera: &crate::model::Camera) -> Option<String> {
+    login_prompt(camera, Operation::Controls)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Permission {
     Required,
@@ -621,7 +625,7 @@ pub(super) fn attach(
                     return;
                 };
                 panel.popdown();
-                super::camera_controls::show(&parent, &path, &config, i);
+                super::camera_controls::show_confirmed(&parent, &path, &config, i);
             },
         );
     }
@@ -747,9 +751,13 @@ mod tests {
         let cameras = cameras();
         for (i, endpoint) in [(0, "http://192.168.1.2:80"), (1, "https://192.168.1.2:443")] {
             let text = login_prompt(&cameras[i], Operation::Survey).unwrap();
-            assert!(login_prompt(&cameras[i], Operation::Controls)
-                .unwrap()
-                .contains("https://192.168.1.2:443"));
+            let controls = controls_prompt(&cameras[i]).unwrap();
+            assert!(controls.contains("https://192.168.1.2:443"));
+            assert!(
+                !controls.contains("hidden")
+                    && !controls.contains("8554")
+                    && !controls.contains("Channels")
+            );
             assert!(text.contains(endpoint));
             assert!(
                 !text.contains("hidden") && !text.contains("8554") && !text.contains("Channels")
