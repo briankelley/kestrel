@@ -1,3 +1,4 @@
+use crate::seal::{self, PlaybackCache, PlaybackStamp};
 use anyhow::{ensure, Context, Result};
 use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
 use rusqlite::{Connection, FileControl, OpenFlags, OptionalExtension};
@@ -215,7 +216,7 @@ pub struct Clip {
     pub start: f64,
     pub end: f64,
     identity: Metadata,
-    journal: Option<MotionKey>,
+    journal: Option<(MotionKey, PlaybackStamp)>,
     trigger_ms: Box<[u32]>,
     imported: Option<(String, String)>,
 }
@@ -237,6 +238,10 @@ impl Clip {
         let b = other.metadata();
         self.path == other.path
             && self.start == other.start
+            && self.journal.as_ref().map(|(_, stamp)| stamp)
+                == other.journal.as_ref().map(|(_, stamp)| stamp)
+            && (!matches!(self.journal, Some((_, PlaybackStamp::Sealed(_))))
+                || seal::unchanged(a, b))
             && a.dev() == b.dev()
             && a.ino() == b.ino()
             && a.len() == b.len()
@@ -249,6 +254,12 @@ struct MotionKey {
     path: String,
     camera: String,
     source: Option<String>,
+}
+
+struct Publication {
+    // A row with no valid stamp differs from an absent journal row.
+    stamp: Option<PlaybackStamp>,
+    marks: Box<[u32]>,
 }
 
 #[derive(PartialEq)]
@@ -283,6 +294,8 @@ pub struct Archive {
     identity: ArchiveIdentity,
     motion_listing: bool,
     has_marks: bool,
+    playback_cache: PlaybackCache,
+    canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
     pub events: Vec<Event>,
     pub overview: Overview,
@@ -406,6 +419,8 @@ impl Archive {
         );
         Ok(Self {
             has_marks: native && marks::available(&db),
+            playback_cache: PlaybackCache::default(),
+            canceled: None,
             db,
             root,
             configured_root,
@@ -768,9 +783,18 @@ impl Archive {
 
     // A store can contain both continuous and journaled recordings. A missing
     // row may be continuous. A mismatched or pending row must never be played.
-    fn published(&self, key: &MotionKey, clip: &Clip, file: &Metadata) -> Result<Option<bool>> {
-        self.publication(key, clip, file, false)
-            .map(|result| result.map(|(ok, _)| ok))
+    fn published(
+        &self,
+        key: &MotionKey,
+        clip: &Clip,
+        file: &Metadata,
+        stamp: &PlaybackStamp,
+    ) -> Result<bool> {
+        Ok(self
+            .publication(key, clip, file, false)?
+            .and_then(|row| row.stamp)
+            .as_ref()
+            == Some(stamp))
     }
 
     fn publication(
@@ -779,18 +803,18 @@ impl Archive {
         clip: &Clip,
         file: &Metadata,
         with_marks: bool,
-    ) -> Result<Option<(bool, Box<[u32]>)>> {
+    ) -> Result<Option<Publication>> {
         // Check origin and publication together, including on every reopen.
         // The desktop query must also work before motion_origins exists.
         let origin = if key.source.is_some() {
-            "EXISTS(SELECT 1 FROM motion_origins o WHERE o.path=m.path AND o.source=?8)"
+            "EXISTS(SELECT 1 FROM motion_origins o WHERE o.path=m.path AND o.source=?7)"
         } else {
-            "?8 IS NULL"
+            "?7 IS NULL"
         };
         let offsets = if with_marks && self.has_marks {
             format!(
                 "(SELECT o.kestrel_trigger_ms FROM motion_origins o WHERE o.path=m.path
-                  AND (?8 IS NULL OR o.source=?8) AND length(o.kestrel_trigger_ms)<={})",
+                  AND (?7 IS NULL OR o.source=?7) AND length(o.kestrel_trigger_ms)<={})",
                 MAX_MARKS * 4
             )
         } else {
@@ -798,13 +822,12 @@ impl Archive {
         };
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT state=1 AND camera=?2 AND start_time=?3 AND end_time=?4
-                AND bytes=?5 AND inode=?6 AND modified=?7
+                AND bytes=?5 AND inode=?6
                 AND EXISTS(SELECT 1 FROM recordings r WHERE r.path=m.path AND r.camera=m.camera
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
-                AND {origin}, {offsets}
+                AND {origin}, {offsets}, modified
              FROM motion_clips m WHERE path=?1",
         ))?;
-        let stamp = format!("{}-{}", file.mtime(), file.mtime_nsec());
         Ok(stmt
             .query_row(
                 (
@@ -814,14 +837,21 @@ impl Archive {
                     clip.end,
                     file.len(),
                     file.ino(),
-                    stamp,
                     &key.source,
                 ),
                 |row| {
-                    Ok((
-                        row.get(0)?,
-                        marks::read(row.get_ref(1)?, clip.end - clip.start),
-                    ))
+                    let stamp = if row.get::<_, bool>(0)? {
+                        row.get_ref(2)?
+                            .as_str()
+                            .ok()
+                            .and_then(|text| PlaybackStamp::parse(file, text))
+                    } else {
+                        None
+                    };
+                    Ok(Publication {
+                        stamp,
+                        marks: marks::read(row.get_ref(1)?, clip.end - clip.start),
+                    })
                 },
             )
             .optional()?)
@@ -832,26 +862,27 @@ impl Archive {
     pub fn open_for_replay(&self, clip: &Clip, cam: &Camera) -> Result<(File, bool)> {
         ensure!(self.stream.is_none(), "Desktop archive required");
         let file = self.open_clip(clip)?;
-        if let Some(origin) = &clip.journal {
+        if let Some((origin, stamp)) = &clip.journal {
             if origin.camera == cam.id && self.has_table("motion_origins")? {
                 let key = MotionKey {
                     source: Some(stream_identity(cam)),
                     ..origin.clone()
                 };
-                let matches = self.published(&key, clip, &file.metadata()?)? == Some(true);
+                let matches = self.published(&key, clip, &file.metadata()?, stamp)?;
                 return Ok((file, matches));
             }
         }
         Ok((file, false))
     }
 
-    /// A later mount or file replacement cannot redirect a cached result.
-    pub fn open_clip(&self, clip: &Clip) -> Result<File> {
+    // A day chart can check readability while scanning rows. Keep the
+    // descriptor private until open_clip verifies content and publication.
+    fn open_candidate(&self, clip: &Clip) -> Result<(File, Metadata)> {
         if let Some(stream) = &self.stream {
             ensure!(
                 clip.journal
                     .as_ref()
-                    .is_some_and(|key| key.camera == stream.camera
+                    .is_some_and(|(key, _)| key.camera == stream.camera
                         && key.source.as_ref() == Some(&stream.source)),
                 "Clip does not belong to this stream"
             );
@@ -867,10 +898,31 @@ impl Archive {
                 && now.modified()? == original.modified()?,
             "Recording changed after lookup"
         );
-        if let Some(key) = &clip.journal {
+        Ok((file, now))
+    }
+
+    /// A later mount or file replacement cannot redirect a cached result.
+    pub fn open_clip(&self, clip: &Clip) -> Result<File> {
+        self.open_clip_active(clip, || true)
+    }
+
+    /// Thumbnail and frame lookups can stop between checksum blocks even
+    /// while working outside a desktop query.
+    pub fn open_clip_active(&self, clip: &Clip, active: impl Fn() -> bool) -> Result<File> {
+        let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
+        let (file, now) = self.open_candidate(clip)?;
+        if let Some((key, stamp)) = &clip.journal {
+            ensure!(self.identity.native, "Native archive required");
+            // Only hash the requested file, never every match in an event
+            // or a day. Check publication again after potentially slow I/O.
+            self.playback_cache.verify(&file, &now, stamp, running)?;
             ensure!(
-                self.identity.native && self.published(key, clip, &now)? == Some(true),
+                self.published(key, clip, &now, stamp)?,
                 "Motion clip is no longer published"
+            );
+            ensure!(
+                seal::unchanged(&now, &file.metadata()?),
+                "Motion clip changed while opening"
             );
         }
         if let Some((camera, path)) = &clip.imported {
@@ -1083,8 +1135,11 @@ impl Archive {
                 source: self.stream.as_ref().map(|scope| scope.source.clone()),
             };
             match self.publication(&key, &clip, &clip.identity, with_marks)? {
-                Some((true, marks)) => {
-                    clip.journal = Some(key);
+                Some(Publication {
+                    stamp: Some(stamp),
+                    marks,
+                }) => {
+                    clip.journal = Some((key, stamp));
                     clip.trigger_ms = marks;
                 }
                 None if !motion && self.stream.is_none() => {}

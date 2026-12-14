@@ -114,7 +114,7 @@ def partial_fingerprints(paths):
     return result
 
 
-def verify(store, motion=False, zones=False, preserved=None):
+def verify(store, motion=False, zones=False, preserved=None, checked=None):
     db = sqlite3.connect((store / "index.db").as_uri() + "?mode=ro", uri=True)
     media = db.execute(
         "SELECT camera,path,end_time-start_time,bytes FROM recordings ORDER BY camera,start_time"
@@ -126,6 +126,9 @@ def verify(store, motion=False, zones=False, preserved=None):
         for i in range(2):
             assert first[f"sim{i}"] - first[f"sim{i + 4}"] > 6, "Mask failed to suppress initial motion"
     if motion:
+        if checked is None:
+            checked = fingerprints(store, published(store, final=True))
+        assert len(checked) == len(media), "Missing motion checksums"
         events = db.execute("SELECT camera FROM motion_events").fetchall()
         assert {e[0] for e in events} == triggered, events
         assert {r[0] for r in media} == triggered
@@ -186,7 +189,12 @@ def fingerprints(store, rows):
         path = Path(row[0])
         assert path.resolve().parent == store.resolve() and not path.is_symlink()
         with path.open("rb") as clip:
-            result[row] = hashlib.file_digest(clip, "sha256").digest()
+            info = os.fstat(clip.fileno())
+            seconds, nanos = divmod(info.st_mtime_ns, 1_000_000_000)
+            digest = hashlib.file_digest(clip, "sha256").digest()
+            assert row[4:6] == (info.st_size, info.st_ino), "Motion clip identity changed"
+            assert row[6] == f"{seconds}-{nanos}:sha256:{digest.hex()}", "Motion checksum mismatch"
+            result[row] = digest
     return result
 
 
@@ -250,7 +258,7 @@ def restart(binary, cfg):
         streams.join(timeout=5)
     after = fingerprints(store, published(store, final=True))
     assert before.items() < after.items(), "Committed rows or clip bytes changed across restart"
-    verify(store, motion=True, preserved=preserved)
+    verify(store, motion=True, preserved=preserved, checked=after)
     print(f"Restart preserved {len(before)} committed clips and added {len(after) - len(before)}. SQLite integrity OK.")
     return 0
 

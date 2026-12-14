@@ -272,6 +272,7 @@ impl Review {
             Some(std::time::Duration::from_secs(3)),
             |_, _| Ok(()),
             move |(), active| {
+                let open = |clip: &Clip| open(clip, active);
                 let mut table = match table {
                     Some(t) => t,
                     None => Table::load(&open, &clips[i], active)?,

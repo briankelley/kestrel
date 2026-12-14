@@ -883,6 +883,60 @@ mod tests {
     }
 
     #[test]
+    fn published_motion_is_playable_and_a_same_metadata_edit_is_rejected() -> Result<()> {
+        use kestrel_wall::model::Archive;
+        let (temp, cfg, store, db) = setup()?;
+        let camera = &cfg.camera[0];
+        save(&db, &store, camera, &source(temp.path(), 1)?)?;
+        let desktop = Archive::motion(&cfg)?;
+        let event = &desktop.events[0];
+        let clips = desktop.event_tail(camera, event, 3600)?;
+        assert_eq!(clips.len(), 1);
+        let clip = &clips[0];
+        assert_eq!(clip.motion_times().collect::<Vec<_>>(), [1.5]);
+        assert_eq!(io::read_to_string(desktop.open_clip(clip)?)?, "motion");
+        assert!(desktop.open_for_replay(clip, camera)?.1);
+        assert_eq!(
+            io::read_to_string(desktop.preview(camera, event)?)?,
+            "motion"
+        );
+        let web = Archive::stream_reader(&cfg, 0)?;
+        let scoped = web.clip_at(camera, 1.5, || true)?.unwrap();
+        assert_eq!(io::read_to_string(web.open_clip(&scoped)?)?, "motion");
+        assert!(web.open_clip(clip).is_err());
+        let stamp: String = db.query_one("SELECT modified FROM motion_clips", [], |r| r.get(0))?;
+        let (legacy, _) = stamp.split_once(":sha256:").unwrap();
+        // A downgrade cannot rescue an already pinned clip. Fresh lookups
+        // retain compatibility only for the complete old stamp.
+        db.execute("UPDATE motion_clips SET modified=?1", [legacy])?;
+        assert!(web.open_clip(&scoped).is_err());
+        assert!(desktop.open_clip(clip).is_err());
+        let old = desktop.clip_at(camera, 1.5, || true)?.unwrap();
+        assert_eq!(io::read_to_string(desktop.open_clip(&old)?)?, "motion");
+        db.execute(
+            "UPDATE motion_clips SET modified=?1",
+            [format!("{legacy}:sha256:")],
+        )?;
+        assert!(desktop.clip_at(camera, 1.5, || true)?.is_none());
+        assert!(web.clip_at(camera, 1.5, || true)?.is_none());
+        db.execute("UPDATE motion_clips SET modified=?1", [&stamp])?;
+        assert!(desktop.open_clip(&old).is_err());
+        // Same inode, length and restored mtime, including after a successful
+        // read. Neither a cached clip nor a fresh lookup can serve it.
+        let original = clip.metadata().modified()?;
+        fs::write(&clip.path, "edited")?;
+        fs::File::open(&clip.path)?.set_modified(original)?;
+        assert!(desktop.open_clip(clip).is_err());
+        assert!(desktop.open_for_replay(clip, camera).is_err());
+        assert!(desktop.preview(camera, event).is_err());
+        assert!(web.open_clip(&scoped).is_err());
+        let fresh = Archive::motion_reader(&cfg)?;
+        let candidate = fresh.clip_at(camera, 1.5, || true)?.unwrap();
+        assert!(fresh.open_clip(&candidate).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn long_ids_keep_their_full_motion_binding_without_exceeding_name_max() -> Result<()> {
         let (temp, mut cfg, store, db) = setup()?;
         let camera = &mut cfg.camera[0];
