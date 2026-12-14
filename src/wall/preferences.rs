@@ -102,7 +102,13 @@ impl ViewSettings {
             self.balanced = now.balanced;
         }
         if before.alerts != now.alerts {
-            self.alerts.clone_from(&now.alerts);
+            self.alerts
+                .retain(|key| !before.alerts.contains(key) || now.alerts.contains(key));
+            for key in &now.alerts {
+                if !before.alerts.contains(key) && !self.alerts.contains(key) {
+                    self.alerts.push(key.clone());
+                }
+            }
         }
         if before.alert_hours != now.alert_hours {
             self.alert_hours = now.alert_hours;
@@ -117,9 +123,7 @@ impl ViewSettings {
         if let Some(m) = monitor {
             m.restore(&self.alerts, self.alert_hours);
         }
-        if wall.balanced.get() != self.balanced {
-            wall.toggle_layout();
-        }
+        wall.restore_layout(self.balanced);
         if wall.labels.get() != self.labels {
             wall.toggle_labels();
         }
@@ -219,9 +223,6 @@ impl Preferences {
         glib::MainContext::ref_thread_default().spawn_local(async move {
             let task = gtk::gio::spawn_blocking(move || Store::open(path));
             let opened = glib::future_with_timeout(Duration::from_secs(5), task).await;
-            if crate::desktop_io::closing() {
-                return;
-            }
             let apply = || -> Result<Option<Self>> {
                 let (store, previous) = opened
                     .context("View settings timed out")?
@@ -230,9 +231,6 @@ impl Preferences {
                 let now = ViewSettings::capture(&wall, status.as_deref(), None);
                 if let Some(mut view) = previous.clone() {
                     view.preserve_changes(&before, &now);
-                    if wall.arranging() {
-                        view.order.clone_from(&now.order);
-                    }
                     view.apply(&wall, status.as_deref());
                 }
                 if samples {
@@ -292,19 +290,24 @@ impl Preferences {
         !self.unsaved.load(Ordering::Relaxed)
     }
 
-    pub fn finish(&mut self, wall: &Wall, monitor: Option<&Monitor>) -> Receiver<bool> {
+    pub fn finish(&mut self, wall: &Wall, monitor: Option<&Monitor>, send: mpsc::Sender<bool>) {
         self.update(wall, monitor);
-        self.flush()
+        self.flush_to(send);
     }
 
     // Wake any delayed retry immediately. Cancelling a close drops only
     // the response, preserving the writer's conflict checks and next edits.
-    fn flush(&self) -> Receiver<bool> {
-        let (send, receive) = mpsc::channel();
+    fn flush_to(&self, send: mpsc::Sender<bool>) {
         if let Some(latest) = self.latest.upgrade() {
             latest.lock().unwrap().flush = Some(send);
             let _ = self.changes.try_send(());
         }
+    }
+
+    #[cfg(test)]
+    fn flush(&self) -> Receiver<bool> {
+        let (send, receive) = mpsc::channel();
+        self.flush_to(send);
         receive
     }
 }
@@ -353,6 +356,20 @@ mod tests {
         assert_eq!(saved.labels, now.labels);
         assert_eq!(saved.order, now.order);
         assert_ne!(saved.balanced, before.balanced);
+    }
+
+    #[test]
+    fn edits_during_restore_merge_alerts_per_camera() {
+        let mut before = settings();
+        before.alerts = vec!["porch".into()];
+        let mut now = before.clone();
+        now.alerts = vec!["gate".into()];
+        let mut saved = before.clone();
+        saved.alerts.push("barn".into());
+        saved.preserve_changes(&before, &now);
+        assert_eq!(saved.alerts, ["barn", "gate"]);
+        saved.preserve_changes(&before, &now);
+        assert_eq!(saved.alerts, ["barn", "gate"]);
     }
 
     #[test]

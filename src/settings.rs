@@ -147,7 +147,11 @@ fn bind_login(
                             "Retry disabling automatic launch"
                         });
                         retry.show();
-                        Outcome::WarningShown
+                        if status.is_mapped() {
+                            Outcome::WarningShown
+                        } else {
+                            Outcome::WarningUnseen
+                        }
                     }
                 },
             );
@@ -188,13 +192,42 @@ pub(super) fn check_login_retry() {
     check.set_active(false);
     wait();
     assert!(!check.is_active() && retry.is_visible());
+    assert!(
+        desktop_io::unconfirmed(),
+        "hidden warning must reach the wall"
+    );
     retry.emit_clicked();
     wait();
     assert!(!check.is_active() && !retry.is_visible());
     assert_eq!(*calls.lock().unwrap(), [false, false]);
+    assert!(!desktop_io::unconfirmed());
 }
 
-fn layout(section: &gtk::Box, wall: &Rc<Wall>) {
+#[derive(Default)]
+pub struct Appearance {
+    labels: glib::WeakRef<CheckButton>,
+    large: glib::WeakRef<Button>,
+    rows: glib::WeakRef<Button>,
+}
+
+impl Appearance {
+    pub fn refresh(&self, wall: &Wall) {
+        if let Some(check) = self.labels.upgrade() {
+            // The toggled handler compares against the already restored wall.
+            check.set_active(wall.labels_visible());
+        }
+        if let (Some(large), Some(rows), Some(balanced)) = (
+            self.large.upgrade(),
+            self.rows.upgrade(),
+            wall.layout_choice(),
+        ) {
+            active(&large, !balanced);
+            active(&rows, balanced);
+        }
+    }
+}
+
+fn layout(section: &gtk::Box, wall: &Rc<Wall>, appearance: &Appearance) {
     let Some(balanced) = wall.layout_choice() else {
         return;
     };
@@ -209,6 +242,8 @@ fn layout(section: &gtk::Box, wall: &Rc<Wall>) {
         "Three rows",
         "Three cameras in each top row and four below",
     );
+    appearance.large.set(Some(&large));
+    appearance.rows.set(Some(&rows));
     for (button, selected) in [(&large, !balanced), (&rows, balanced)] {
         button.set_can_focus(true);
         active(button, selected);
@@ -230,7 +265,14 @@ fn layout(section: &gtk::Box, wall: &Rc<Wall>) {
 
 type Editor = Rc<dyn Fn(&Window, Section)>;
 
-fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor, saving: Rc<Cell<bool>>) {
+fn show(
+    parent: &Window,
+    wall: &Rc<Wall>,
+    profile: Profile,
+    edit: Editor,
+    saving: Rc<Cell<bool>>,
+    appearance: &Appearance,
+) {
     if wall.arranging() || wall.editing() {
         return;
     }
@@ -261,8 +303,9 @@ fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor, saving
 
     let look = col(10);
     look.add(&line("Camera grid", "zone-camera"));
-    layout(&look, wall);
+    layout(&look, wall, appearance);
     let labels = CheckButton::with_label("Show camera names and live indicators");
+    appearance.labels.set(Some(&labels));
     labels.set_active(wall.labels_visible());
     let wall = wall.clone();
     labels.connect_toggled(move |control| {
@@ -325,7 +368,7 @@ fn show(parent: &Window, wall: &Rc<Wall>, profile: Profile, edit: Editor, saving
         use gdk::keys::constants as key;
         let ctrl = event.state().contains(gdk::ModifierType::CONTROL_MASK);
         if ctrl && matches!(event.keyval(), key::q | key::Q) {
-            window.hide();
+            window.close();
             if let Some(parent) = parent.upgrade() {
                 parent.close();
             }
@@ -346,6 +389,7 @@ pub fn control(
     parent: &Window,
     wall: &Rc<Wall>,
     profile: Profile,
+    appearance: Rc<Appearance>,
     edit: impl Fn(&Window, Section) + 'static,
 ) -> Button {
     let edit = Rc::new(edit);
@@ -360,7 +404,14 @@ pub fn control(
     let wall = Rc::downgrade(wall);
     settings.connect_clicked(move |_| {
         if let (Some(parent), Some(wall)) = (parent.upgrade(), wall.upgrade()) {
-            show(&parent, &wall, profile, edit.clone(), saving.clone());
+            show(
+                &parent,
+                &wall,
+                profile,
+                edit.clone(),
+                saving.clone(),
+                &appearance,
+            );
         }
     });
     settings

@@ -461,7 +461,12 @@ impl Wall {
         (self.cfg.camera.len() == 10).then_some(self.balanced.get())
     }
     pub fn set_layout(&self, balanced: bool) {
-        if self.arranging() || self.layout_choice() != Some(!balanced) {
+        if !self.arranging() {
+            self.restore_layout(balanced);
+        }
+    }
+    fn restore_layout(&self, balanced: bool) {
+        if self.layout_choice() != Some(!balanced) {
             return;
         }
         self.balanced.set(balanced);
@@ -688,7 +693,12 @@ mod tests {
     fn leaving_arrange_returns_focus_to_the_visible_button() -> anyhow::Result<()> {
         gtk::init()?;
         let temp = tempfile::tempdir()?;
-        let cfg = Rc::new(Config::parse(include_str!("../cameras.example.toml"))?);
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.camera.resize(10, cfg.camera[0].clone());
+        for (i, camera) in cfg.camera.iter_mut().enumerate() {
+            camera.id = format!("cam{i}");
+        }
+        let cfg = Rc::new(cfg);
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         let top = row(0);
         let screen = Rc::new(Screen {
@@ -705,7 +715,13 @@ mod tests {
         root.add(&wall.view);
         window.add(&root);
         window.show_all();
-        wall.select(None);
+        wall.select(Some(1));
+        wall.restore_layout(true);
+        assert_eq!(wall.focus.get(), Some(1));
+        assert_eq!(wall.layout_choice(), Some(true));
+        wall.toggle_layout();
+        assert_eq!(wall.focus.get(), None);
+        assert_eq!(wall.layout_choice(), Some(false));
         for apply in [false, true] {
             wall.begin_arrange();
             let tile = wall.tiles.borrow()[0].shell.clone();
