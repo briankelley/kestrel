@@ -171,25 +171,27 @@ impl Plan {
         if !self.changed() {
             return Ok(Saved::Unchanged);
         }
-        folder.replace(
-            &self.profile.path,
-            &self.profile.original,
-            &self.data,
-            || {
-                check_destination(
-                    &self.location,
-                    self.profile
-                        .config
-                        .as_ref()
-                        .context("Missing camera profile")?,
-                    &self.config,
-                )?;
-                if self.changed_folder {
-                    require_empty(&self.location)?;
-                }
-                Ok(())
-            },
-        )
+        folder
+            .replace(
+                &self.profile.path,
+                &self.profile.original,
+                &self.data,
+                || {
+                    check_destination(
+                        &self.location,
+                        self.profile
+                            .config
+                            .as_ref()
+                            .context("Missing camera profile")?,
+                        &self.config,
+                    )?;
+                    if self.changed_folder {
+                        require_empty(&self.location)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map(|(saved, _)| saved)
     }
 }
 
