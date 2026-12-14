@@ -759,7 +759,7 @@ impl Panel {
                         }
                     }
                     Err(BUSY) => {
-                        // We never read or wrote the device. The visible form,
+                        // No settings were sent. The visible form,
                         // grid and preview are still valid. Retry goes through
                         // confirmation and every identity/freshness check.
                         panel.edit.replace(prior);
