@@ -230,13 +230,23 @@ fn read(path: &Path) -> Result<Option<(Settings, File)>> {
     Ok(Some((doc.settings, file)))
 }
 
+/// An editor can retry a contended directory without treating a camera's
+/// own file as damaged. Other lock failures are not transient contention.
+pub fn busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<fs::TryLockError>(),
+        Some(fs::TryLockError::WouldBlock)
+    )
+}
+
 pub fn load(path: &Path) -> Result<Settings> {
     let Some(dir) = directory(path, false)? else {
         return Ok(Settings::default());
     };
     // A recorder reload keeps the last accepted mask on errors and retries.
     // Do not block its other cameras behind a potentially slow disk sync.
-    dir.try_lock_shared().context("Motion settings busy")?;
+    dir.try_lock_shared()
+        .context("Motion settings are busy. Try again shortly.")?;
     let _lock = DirectoryLock(&dir);
     Ok(read(&pinned(&dir, path)?)?
         .map(|(settings, _)| settings)
@@ -445,9 +455,11 @@ fn save_with_sync(
     let synced = sync_directory(&dir)
         .and_then(|()| File::open(format!("/proc/self/fd/{}/..", dir.as_raw_fd())))
         .and_then(|parent| sync_directory(&parent));
-    // A restore can move the pinned directory without touching its lock.
-    // Do not claim that a publication in the old directory is visible.
-    if !still_active() || !same_file(&target, &published) || published.metadata()?.nlink() != 1 {
+    // An unlocked restore may rewrite the very same inode during sync.
+    // Recheck the submitted settings as well as both pinned identities.
+    let confirmed = matches!(read(&target), Ok(Some((s, file)))
+        if s == *settings && same_file(&target, &file) && same_file(&target, &published));
+    if !confirmed || !still_active() || published.metadata()?.nlink() != 1 {
         return Ok(SaveOutcome::Conflict);
     }
     Ok(if synced.is_ok() {
@@ -729,11 +741,10 @@ mod tests {
         );
         assert!(result.is_err());
         drop(lock);
-        assert!(load(&path).is_err());
-        assert_eq!(load(&previous)?, original);
         assert!(same_file(&pending, &File::open(&path)?));
-        fs::rename(&previous, &path)?;
         assert_eq!(load(&path)?, original);
+        assert!(same_file(&path, &checked));
+        assert!(!pending.exists() && !previous.exists());
         Ok(())
     }
 
@@ -843,6 +854,37 @@ mod tests {
         assert!(load(&path).is_err());
         drop(lock);
         assert_eq!(load(&path)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_restore_during_sync_conflicts_with_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let backup = dir.path().join("restored.toml");
+        let original = Settings::default();
+        let submitted = Settings {
+            sensitivity: 77,
+            ..original.clone()
+        };
+        let restored = Settings {
+            sensitivity: 72,
+            ..original.clone()
+        };
+        save(&backup, &restored)?;
+        for existing in [false, true] {
+            if existing {
+                save(&path, &original)?;
+            }
+            let outcome = save_with_sync(&path, &original, &submitted, |_| {
+                let file = File::open(&path)?;
+                fs::copy(&backup, &path)?;
+                assert!(same_file(&path, &file));
+                Ok(())
+            })?;
+            assert_eq!(outcome, SaveOutcome::Conflict);
+            assert_eq!(load(&path)?, restored);
+        }
         Ok(())
     }
 
