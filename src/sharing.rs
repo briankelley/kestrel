@@ -119,6 +119,9 @@ pub struct Sharing {
     mode: Cell<Mode>,
     busy: Cell<bool>,
     changing: Cell<bool>,
+    pending_since: Cell<Option<std::time::Instant>>,
+    quit_warned: Cell<bool>,
+    stale: Cell<bool>,
     unseen_change: Cell<bool>,
     cfg: Rc<Config>,
     path: PathBuf,
@@ -242,6 +245,9 @@ impl Sharing {
             mode: Cell::default(),
             busy: Cell::default(),
             changing: Cell::default(),
+            pending_since: Cell::default(),
+            quit_warned: Cell::default(),
+            stale: Cell::default(),
             unseen_change: Cell::default(),
             cfg,
             path,
@@ -354,10 +360,21 @@ impl Sharing {
     pub fn hold_quit(&self) -> bool {
         if self.changing.get() {
             self.window.present();
-            self.message(
-                "Finishing an account change. Review the result before quitting.",
-                true,
-            );
+            if self
+                .pending_since
+                .get()
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
+            {
+                if self.quit_warned.replace(true) {
+                    return false;
+                }
+                self.message("The account change is still pending. Quit again to exit without confirmation. Check access and the key folder before retrying.", true);
+            } else {
+                self.message(
+                    "Finishing an account change. Review the result before quitting.",
+                    true,
+                );
+            }
             return true;
         }
         if self.unseen_change.replace(false) {
@@ -409,7 +426,8 @@ impl Sharing {
         self.name.set_editable(selected.is_none());
         self.name
             .set_text(selected.map_or("", |a| a.username.as_str()));
-        self.form.set_sensitive(true);
+        self.form
+            .set_sensitive(!self.stale.get() || selected.is_some());
         for grant in &self.grants {
             grant.show(selected);
             grant.live.set_sensitive(selected.is_none());
@@ -569,6 +587,9 @@ impl Sharing {
         };
         let refresh = matches!(action, Action::Refresh);
         self.changing.set(!refresh);
+        self.quit_warned.set(false);
+        self.pending_since
+            .set((!refresh).then(std::time::Instant::now));
         self.message("Checking local web access…", false);
         if refresh {
             self.form.set_sensitive(false);
@@ -580,18 +601,38 @@ impl Sharing {
         cfg.password.clear();
         let path = self.path.clone();
         let (tx, rx) = mpsc::sync_channel(1);
+        let (done, receipts) = mpsc::sync_channel(1);
         let _ = std::thread::Builder::new()
             .name("web-profiles".into())
             .spawn(move || {
-                let _ = tx.send(operations::run(&path, &cfg, action));
+                let installed = companion::program().is_some();
+                let result = operations::run_with_receipt(&path, &cfg, action, |receipt| {
+                    let _ = done.send(receipt.clone());
+                });
+                let _ = tx.send((installed, result));
             });
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(25), move || {
             let Some(panel) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if let Ok(receipt) = receipts.try_recv() {
+                panel.changing.set(false);
+                panel.unseen_change.set(!panel.window.is_visible());
+                let completed = Outcome {
+                    users: Ok(Vec::new()),
+                    receipt: Some(receipt),
+                };
+                if let Some((message, warn)) = completed.notice() {
+                    panel.message(&format!("{message} Refreshing accounts…"), warn);
+                }
+                panel.show_key(completed.receipt);
+            }
             let result = match rx.try_recv() {
-                Ok(v) => v,
+                Ok((installed, v)) => {
+                    panel.web.installed.set(installed);
+                    v
+                }
                 Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                 Err(_) => Err("Unable to load local accounts. Try again."),
             };
@@ -617,21 +658,30 @@ impl Sharing {
         });
     }
 
-    fn unavailable(&self) {
-        // An old list is not evidence of current permissions.
-        self.users.borrow_mut().clear();
-        for row in self.list.children() {
-            self.list.remove(&row);
+    fn unavailable(self: &Rc<Self>) {
+        // Keep the exact revisions for checked revocation only. Never
+        // use the cached list to start the server or grant new access.
+        self.stale.set(true);
+        let mut cached = self.users.take();
+        for account in &mut cached {
+            account.valid = false;
         }
-        self.select(None);
-        self.form.set_sensitive(false);
+        let keep = self
+            .selected
+            .get()
+            .and_then(|i| cached.get(i))
+            .map(|a| a.username.clone());
+        self.populate(cached, keep.as_deref());
     }
 
     fn receive(self: &Rc<Self>, out: Outcome, requested: Option<&str>) {
         self.refresh_web();
         let notice = out.notice();
         match out.users {
-            Ok(users) => self.populate(users, requested),
+            Ok(users) => {
+                self.stale.set(false);
+                self.populate(users, requested)
+            }
             Err(message) => {
                 self.unavailable();
                 self.message(message, true);
@@ -641,7 +691,11 @@ impl Sharing {
             self.message(&message, warn);
             self.unseen_change.set(!self.window.is_visible());
         }
-        if let Some(Receipt::Created(key, _) | Receipt::Updated(key, _)) = out.receipt {
+        self.show_key(out.receipt);
+    }
+
+    fn show_key(&self, receipt: Option<Receipt>) {
+        if let Some(Receipt::Created(key, _) | Receipt::Updated(key, _)) = receipt {
             self.saved.set_text(&key.to_string_lossy());
             self.saved.set_tooltip_text(Some(&key.to_string_lossy()));
             self.key_path.replace(Some(key));

@@ -68,7 +68,18 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let data = std::fs::read_to_string(path).context("Cannot open the camera configuration")?;
+        Self::read_config(File::open(path).context("Cannot open the camera configuration")?)
+    }
+
+    pub(crate) fn read_config(file: File) -> Result<Self> {
+        use std::io::Read;
+        const LIMIT: u64 = 1024 * 1024;
+        let mut data = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut data)?;
+        ensure!(
+            data.len() as u64 <= LIMIT,
+            "Camera configuration too large (maximum 1 MiB)"
+        );
         Self::parse(&data)
     }
     pub fn parse(data: &str) -> Result<Self> {
