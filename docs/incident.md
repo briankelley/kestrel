@@ -1,0 +1,27 @@
+# Incident exports
+
+Choose one or more cameras, a start and end within a 24-hour span, and a local folder. Kestrel finds the recordings that overlap the window and creates a private folder named for the start time in UTC. It can use the Kestrel recorder or an imported archive. The recorder can continue running while you export.
+
+**The numbered files are complete originals.** The first and last clips can include footage before or after the selected window. Original metadata and any other tracks in those files are preserved. Review the contents before sharing any part of an incident.
+
+## Review the result
+
+Open **index.html** in a local browser. Keep the whole folder together. The page works offline.
+
+- **Play incident** starts the chronological review. Use **Previous**, **Next** or a camera clip to jump between excerpts. Simultaneous views play in sequence. The camera selector filters the clip list.
+- **Recording coverage** shows the indexed times for each selected camera. Expand a camera to see gaps. A camera with no accessible clips has a gap for the whole window.
+- **MP4** beside a clip saves its original file. Overlapping originals are available even when their entire time range is already in another clip.
+- **Review video** opens the optional silent H.264 compilation. It uses a 960 × 540 frame, samples up to ten pictures per second and labels each excerpt with its camera ID and start in UTC. It skips gaps and repeated coverage of the same camera. The final sampled picture of each excerpt displays for one tenth of a second. Playback duration differs from the elapsed wall-clock time.
+- **Manifest and checksums** opens `manifest.json`. It includes the selected range, per-camera coverage and gaps, original recording times, excerpt boundaries, playback order, file sizes and SHA-256 checksums. When a compilation is available, each chapter maps back to a numbered original with the first and last source frame times.
+
+The review video uses the camera's configured codec and square-pixel correction. If a source cannot be decoded, required plugins are missing, or a selection contains no frame from a required excerpt, the player uses original files instead. The manifest records why the compilation is missing. Some browsers need a desktop player for H.265 originals.
+
+## Selection and storage
+
+Times include the selected start and exclude the end. Recordings touching only the outside of either boundary are excluded. Adjacent or overlapping intervals on one camera are combined for coverage. Missing or inaccessible files cannot establish coverage. An indexed interval does not guarantee that every frame was recorded or decoded.
+
+The exporter accepts up to 100,000 matching index rows and camera IDs up to 128 characters. Choose fewer cameras or a shorter interval for especially large archives. Duplicate rows for the same camera, time and file produce one original. Conflicting assignments of one file to different cameras or intervals stop the export.
+
+Use a writable local folder that supports private permissions, outside the archive and configuration folders. Symbolic links are rejected. Kestrel stages all files privately, respects the recorder's free-space reserve and checks the source identities again before publishing the folder. Existing exports are never replaced. Cancel while the export is running to discard the partial copy. A cleanup warning means you should check the destination for a remaining partial folder.
+
+Exports do not change the archive or protect recordings from the recorder's expiry policy. If a source is retired or replaced during the copy, refresh the archive and retry. The export folder and its contents are independent of the original store.

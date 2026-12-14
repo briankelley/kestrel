@@ -1,5 +1,7 @@
 //! The copy worker owns a fixed local selection. Original clips are copied
 //! verbatim. A still request decodes one picture from a verified recording.
+#[path = "incident.rs"]
+pub(crate) mod incident;
 mod still;
 use crate::model::{Archive, Clip, Config};
 use kestrel_wall::RECORDING_RESERVE_BYTES;
