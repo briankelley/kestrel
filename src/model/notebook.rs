@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 #[derive(Clone, Debug)]
 pub struct Bookmark {
     pub id: i64,
+    pub generation: Option<[u8; 16]>,
     pub camera: Option<usize>,
     pub camera_id: String,
     pub pinned: usize,
@@ -40,7 +41,21 @@ impl Archive {
             self.identity.native && self.stream.is_none(),
             "Native desktop required"
         );
-        let mut statement = self.db.prepare(
+        // Keep the generation and the rows in one snapshot. Older catalogs
+        // remain readable but cannot supply a bound protection or removal.
+        let snapshot = self.db.unchecked_transaction()?;
+        let generation = if snapshot.table_exists(Some("main"), "kestrel_notebook")? {
+            snapshot
+                .query_row(
+                    "SELECT generation FROM main.kestrel_notebook WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        let mut statement = snapshot.prepare(
             "SELECT id,camera,start_time,end_time,substr(title,1,120),protected,
             (SELECT COUNT(*) FROM recordings r WHERE r.camera=b.camera AND
                 r.end_time>b.start_time AND r.start_time<b.end_time),
@@ -56,6 +71,7 @@ impl Archive {
             let camera = cameras.iter().position(|c| c.id == name);
             list.push(Bookmark {
                 id: r.get(0)?,
+                generation,
                 camera,
                 start: r.get(2)?,
                 end: r.get(3)?,

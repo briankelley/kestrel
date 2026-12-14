@@ -1,5 +1,5 @@
 //! A snapshot of playback at the moment the user opened Bookmarks.
-//! Recorder edits use stable IDs. Reopening a bookmark rechecks the archive.
+//! Recorder edits bind IDs to the catalog that supplied the list. Reopening a bookmark rechecks the archive.
 use super::*;
 use crate::desktop_io::{self, Outcome};
 use gtk::{CheckButton, Entry, Window};
@@ -145,10 +145,12 @@ impl Notebook {
                 "Bookmark saved. Its clips are protected from automatic cleanup.",
             ),
             Action::Bookmark { .. } => (None, "Bookmark saved. Normal retention still applies."),
-            Action::Protect { id, protect: true } => (Some(id), "Protection is on."),
-            Action::Protect { id, protect: false } => {
-                (Some(id), "Protection released for this bookmark.")
-            }
+            Action::Protect {
+                id, protect: true, ..
+            } => (Some(id), "Protection is on."),
+            Action::Protect {
+                id, protect: false, ..
+            } => (Some(id), "Protection released for this bookmark."),
             Action::Remove { .. } => (None, "Bookmark removed. Footage was left in place."),
             _ => return,
         };
@@ -160,6 +162,11 @@ impl Notebook {
             move || desk::change(&cfg, &action),
             move |result| {
                 let saved = matches!(result, Ok(Reply::Saved));
+                let keep = if matches!(result, Ok(Reply::Changed)) {
+                    None
+                } else {
+                    keep
+                };
                 let ui = weak.upgrade();
                 if let Some(window) = &ui {
                     let message = if saved {
@@ -186,12 +193,19 @@ impl Notebook {
         let Some(parent) = self.window.upgrade() else {
             return;
         };
+        let Some(generation) = mark.generation else {
+            self.refresh(None, "Update the recorder to edit existing bookmarks.");
+            return;
+        };
         let (title, description, verb, action) = if remove {
             (
                 "Remove this bookmark?",
                 "The recording files will remain on disk.",
                 "Remove bookmark",
-                Action::Remove { id: mark.id },
+                Action::Remove {
+                    id: mark.id,
+                    generation,
+                },
             )
         } else {
             (
@@ -200,6 +214,7 @@ impl Notebook {
                 "Release protection",
                 Action::Protect {
                     id: mark.id,
+                    generation,
                     protect: false,
                 },
             )
@@ -464,7 +479,11 @@ impl Review {
                 .connect_clicked(glib::clone!(@weak ui => move |_| {
                     if let Some(b)=ui.current(){
                         if b.protected {ui.confirm(&b,false);}
-                        else {ui.change(Action::Protect{id:b.id,protect:true});}
+                        else if let Some(generation)=b.generation {
+                            ui.change(Action::Protect{id:b.id,generation,protect:true});
+                        } else {
+                            ui.refresh(None,"Update the recorder to edit existing bookmarks.");
+                        }
                     }
                 }));
             ui.remove.connect_clicked(glib::clone!(@weak ui => move |_|{
