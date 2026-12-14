@@ -61,6 +61,12 @@ impl Location {
         &self.root
     }
 
+    /// Compare pinned filesystem identities. On Btrfs the per-subvolume
+    /// device numbers can differ within one shared pool of free space.
+    pub fn shares_volume(&self, directory: &File) -> Result<bool> {
+        Ok(Volume::from_directory(&self.directory)? == Volume::from_directory(directory)?)
+    }
+
     pub fn media(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
     }
@@ -160,6 +166,7 @@ impl Location {
 
 // Linux btrfs subvolumes have an anonymous st_dev. Read only the mounted
 // filesystem's ID from the pinned directory, never the underlying raw disk.
+#[derive(PartialEq, Eq)]
 enum Volume {
     Device(u64),
     Btrfs(String),
