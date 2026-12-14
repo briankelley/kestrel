@@ -129,7 +129,9 @@ fn at_or_before(times: &[f64], offset: f64) -> Option<usize> {
 }
 
 fn adjacent(times: &[f64], offset: f64, back: bool) -> Option<f64> {
-    let at = at_or_before(times, offset + 1e-9).unwrap_or(0);
+    let Some(at) = at_or_before(times, offset + 1e-9) else {
+        return times.first().copied().filter(|_| !back);
+    };
     let neighbor = if back { at.checked_sub(1)? } else { at + 1 };
     times.get(neighbor).copied()
 }
@@ -166,14 +168,34 @@ fn first_later(
     Ok(None)
 }
 
-fn previous(intervals: impl Iterator<Item = (f64, f64)>, at: f64) -> Option<usize> {
-    // A nested recording should not roll the clock back past the final
-    // frames of an earlier, longer recording.
-    intervals
+fn previous(intervals: impl Iterator<Item = (f64, f64)>, at: f64) -> Vec<usize> {
+    // A nested recording should not hide the end of a longer one.
+    let mut choices: Vec<_> = intervals
         .enumerate()
         .filter(|(_, (start, _))| *start < at)
-        .max_by(|(_, (_, a)), (_, (_, b))| a.total_cmp(b))
-        .map(|(i, _)| i)
+        .map(|(i, (_, end))| (i, end))
+        .collect();
+    choices.sort_unstable_by(|(i, a), (j, b)| b.total_cmp(a).then(j.cmp(i)));
+    choices.into_iter().map(|(i, _)| i).collect()
+}
+
+fn first_earlier(
+    clips: &[Clip],
+    cut: f64,
+    active: &dyn Fn() -> bool,
+    load: impl Fn(&Clip) -> Result<Table>,
+) -> Result<Option<(Table, usize, f64)>> {
+    for i in previous(clips.iter().map(|c| (c.start, c.end)), cut) {
+        ensure!(active(), "Frame step canceled");
+        let result = load(&clips[i]);
+        ensure!(active(), "Frame step canceled");
+        if let Ok(table) = result {
+            if let Some(t) = last_before(&table.times, cut - clips[i].start) {
+                return Ok(Some((table, i, t)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 enum Request {
@@ -216,23 +238,20 @@ impl Review {
             return;
         }
         let mut p = self.player.borrow_mut();
-        let Some(clip) = p.clips.get(p.active) else {
+        if p.clips.get(p.active).is_none() {
             return;
-        };
+        }
         let offset = steps.cursor.get().or(p.seek).or_else(|| {
             let feed = p.feed.as_ref()?;
             feed.displayed_time().or_else(|| feed.position())
         });
         let Some(offset) = offset else { return };
         let i = p.active;
-        let mut crossing = None;
-        if back {
-            if let Some(j) = previous(p.clips[..i].iter().map(|c| (c.start, c.end)), clip.start) {
-                crossing = Some((j, clip.start - p.clips[j].start));
-            }
+        let crossing = if back {
+            None
         } else {
-            crossing = p.next_clip(self.compare.alternate(p.camera));
-        }
+            p.next_clip(self.compare.alternate(p.camera))
+        };
         if !p.paused {
             if let Some(feed) = &p.feed {
                 if feed.pipeline.set_state(gst::State::Paused).is_err() {
@@ -246,7 +265,7 @@ impl Review {
         self.find_frame(i, offset, Request::Step { back, crossing });
     }
 
-    fn find_frame(&self, mut i: usize, offset: f64, request: Request) {
+    fn find_frame(&self, i: usize, offset: f64, request: Request) {
         let db = self.archive.borrow();
         let Some(index) = db.as_ref() else { return };
         let clips = self.player.borrow().clips.clone();
@@ -266,14 +285,13 @@ impl Review {
         steps.marker.set(marker);
         steps.loading.set(true);
         let weak = self.weak.clone();
-        let open = index.opener();
-        steps.reader.request_then(
+        steps.reader.request_private(
             index,
-            Some(std::time::Duration::from_secs(3)),
-            |_, _| Ok(()),
-            move |(), active| {
-                let open = |clip: &Clip| open(clip, active);
-                let mut table = match table {
+            &self.cfg,
+            std::time::Duration::from_secs(3),
+            move |db, active| {
+                let open = |clip: &Clip| db.open_clip_active(clip, active);
+                let table = match table {
                     Some(t) => t,
                     None => Table::load(&open, &clips[i], active)?,
                 };
@@ -284,27 +302,24 @@ impl Review {
                 };
                 let target = if let Some(t) = adjacent(&table.times, offset, back) {
                     t
-                } else if let Some((j, boundary)) = crossing {
-                    if back {
-                        table = Table::load(&open, &clips[j], active)?;
-                        i = j;
-                        last_before(&table.times, boundary).context("No earlier picture")?
-                    } else {
-                        // A catalog end can extend beyond the last encoded
-                        // picture. Never clamp an exhausted cut backwards.
-                        if let Some((next, candidate, t)) =
-                            first_later(&clips, j, clips[i].end, active, |clip| {
-                                Table::load(&open, clip, active)
-                            })?
-                        {
-                            return Ok((next, candidate, Some(t)));
-                        }
-                        // The last overlapping clip had no later picture.
-                        // Keep the original cursor and skip an extra seek.
-                        return Ok((table, i, None));
-                    }
                 } else if back {
-                    table.times[0]
+                    if let Some((earlier, j, t)) =
+                        first_earlier(&clips[..i], clips[i].start, active, |clip| {
+                            Table::load(&open, clip, active)
+                        })?
+                    {
+                        return Ok((earlier, j, Some(t)));
+                    }
+                    return Ok((table, i, None));
+                } else if let Some((j, _)) = crossing {
+                    if let Some((next, candidate, t)) =
+                        first_later(&clips, j, clips[i].end, active, |clip| {
+                            Table::load(&open, clip, active)
+                        })?
+                    {
+                        return Ok((next, candidate, Some(t)));
+                    }
+                    return Ok((table, i, None));
                 } else {
                     table.times[table.times.len() - 1]
                 };
@@ -324,9 +339,14 @@ impl Review {
                     return;
                 }
                 if let Some((table, i, target)) = result {
+                    steps.failed.set(false);
                     if let Some(target) = target {
                         review.seek_clip(i, target, true);
                         steps.restore(Some(target), marker);
+                    } else {
+                        review.time.set_text(
+                            &steps.label(review.scale.value(), review.timeline.duration()),
+                        );
                     }
                     steps.cache.replace(Some(table));
                 } else if marker.is_some() {
@@ -390,6 +410,9 @@ mod tests {
 
     #[test]
     fn follows_variable_picture_timing_after_an_inexact_seek() {
+        assert_eq!(adjacent(&[0.12, 0.44], 0., false), Some(0.12));
+        assert_eq!(adjacent(&[0.12, 0.44], 0.12, false), Some(0.44));
+        assert_eq!(adjacent(&[0.12, 0.44], 0., true), None);
         let times = [0., 0.04, 0.12, 0.14, 0.48];
         assert_eq!(adjacent(&times, 0., true), None);
         assert_eq!(adjacent(&times, 0., false), Some(0.04));
@@ -444,6 +467,27 @@ mod tests {
         let (_, index, at) = first_later(&clips, 0, 1., &|| true, load)?.unwrap();
         assert_eq!((index, at), (1, 0.125));
         assert!(first_later(&clips[..1], 0, 1., &|| true, load)?.is_none());
+        let back = |clip: &Clip| {
+            ensure!(clip.start == 1., "Truncated");
+            Ok(Table {
+                clip: clip.clone(),
+                times: vec![0.4],
+            })
+        };
+        assert_eq!(
+            first_earlier(&clips, 3., &|| true, back)?.map(|(_, i, t)| (i, t)),
+            Some((0, 0.4))
+        );
+        assert_eq!(
+            first_earlier(&clips, 3., &|| true, load)?.map(|(_, i, t)| (i, t)),
+            Some((1, 0.125))
+        );
+        assert!(first_earlier(&clips, 3., &|| true, |clip| Ok(Table {
+            clip: clip.clone(),
+            times: vec![5.]
+        }))?
+        .is_none());
+        assert!(first_earlier(&clips, 3., &|| false, back).is_err());
         let active = Cell::new(true);
         assert!(first_later(&clips, 0, 1., &|| active.get(), |clip| {
             assert!(active.replace(false));
@@ -456,8 +500,8 @@ mod tests {
     #[test]
     fn previous_segment_skips_nested_results_and_equal_starts() {
         let clips = [(10., 19.), (12., 13.), (30., 39.), (30., 44.)];
-        assert_eq!(previous(clips.into_iter(), 30.), Some(0));
-        assert_eq!(previous(clips.into_iter(), 40.), Some(3));
-        assert_eq!(previous(clips.into_iter(), 10.), None);
+        assert_eq!(previous(clips.into_iter(), 30.), [0, 1]);
+        assert_eq!(previous(clips.into_iter(), 40.), [3, 2, 0, 1]);
+        assert!(previous(clips.into_iter(), 10.).is_empty());
     }
 }

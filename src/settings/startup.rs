@@ -81,6 +81,14 @@ impl Login {
     }
 
     pub fn set(&self, enable: bool) -> Result<()> {
+        self.set_with_sync(enable, fs::File::sync_all)
+    }
+
+    fn set_with_sync(
+        &self,
+        enable: bool,
+        mut sync: impl FnMut(&fs::File) -> std::io::Result<()>,
+    ) -> Result<()> {
         let folder = self.target.parent().context("Missing login folder")?;
         if enable {
             self.check_program()?;
@@ -100,7 +108,15 @@ impl Login {
             "Expected a user login folder"
         );
         fs2::FileExt::try_lock_exclusive(&dir)?;
+        if enable {
+            // A previous attempt may have created autostart but failed
+            // before its parent directory entry was durable.
+            sync(&fs::File::open(
+                folder.parent().context("Missing config folder")?,
+            )?)?;
+        }
         if self.enabled()? == enable {
+            sync(&dir)?;
             return Ok(());
         }
         if enable {
@@ -111,7 +127,7 @@ impl Login {
         } else {
             fs::remove_file(&self.target)?;
         }
-        dir.sync_all()?;
+        sync(&dir)?;
         Ok(())
     }
 }
@@ -131,6 +147,35 @@ mod tests {
         let config = root.join(".config");
         fs::create_dir_all(&config)?;
         Ok((dir, Login::new(&root, &config, &program)?))
+    }
+
+    #[test]
+    fn enabling_retries_the_config_directory_flush_before_publication() -> Result<()> {
+        let (_dir, login) = fixture()?;
+        let parent = login
+            .target
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .metadata()?
+            .ino();
+        for _ in 0..2 {
+            assert!(login
+                .set_with_sync(true, |folder| {
+                    if folder.metadata()?.ino() == parent {
+                        Err(std::io::Error::other("sync failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err());
+            assert!(login.target.parent().unwrap().is_dir());
+            assert!(!login.enabled()?);
+        }
+        login.set(true)?;
+        assert!(login.enabled()?);
+        Ok(())
     }
 
     #[test]

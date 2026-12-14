@@ -173,11 +173,15 @@ fn directory(state: &Path, create: bool) -> Result<Option<File>> {
                     Ok(()) | Err(Errno::EEXIST) => (),
                     Err(e) => return Err(e.into()),
                 }
-                folder.sync_all()?;
                 open()?
             }
             other => other?,
         };
+        // Retry the parent flush even if an interrupted first import
+        // already created this component.
+        if create {
+            folder.sync_all()?;
+        }
         folder = File::from(child);
     }
     ensure!(
@@ -269,7 +273,12 @@ fn save(state: &Path, id: String, input: &Path) -> Result<()> {
         stage.persist_noclobber(target)
     };
     publish.map_err(|_| anyhow!("Cannot publish survey"))?;
-    finish_save(state, &folder)
+    finish_save(state, &folder)?;
+    ensure!(
+        existing(&folder, &document.binding)?.as_ref() == Some(&document.survey),
+        "Cannot verify the published survey"
+    );
+    Ok(())
 }
 
 fn finish_save(state: &Path, folder: &File) -> Result<()> {

@@ -197,11 +197,9 @@ impl Replay {
         let weak = Rc::downgrade(self);
         let motion = review.cfg.motion_only;
         let config = self.config.clone();
-        self.reader.request_then(index, Some(decode::TIMEOUT), move |db, _| {
+        self.reader.request_private(index,&review.cfg,decode::TIMEOUT, move |db, active| {
             ensure!(clip.end - start <= 30., "Long segment");
             let (file, matched) = db.open_for_replay(&clip, &cam)?;
-            Ok((file, matched, cam))
-        }, move |(file, matched, cam), active| {
             decode::isolated(active, move |active| {
                 let frames = decode::analyze(&file, &cam, active)?;
                 ensure!(!frames.is_empty() && active(), "Empty replay");

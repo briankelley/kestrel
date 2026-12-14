@@ -174,7 +174,15 @@ pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
     if !unchanged(info, &file.metadata()?) || create(&file, info)? != stamp {
         return Ok(false);
     }
-    Ok(unchanged(info, &fs::symlink_metadata(path)?))
+    still_at_path(path, info)
+}
+
+fn still_at_path(path: &Path, info: &Metadata) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(current) => Ok(unchanged(info, &current)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +229,7 @@ mod tests {
             let expected = PlaybackStamp::parse(&info, &stamp).unwrap();
             cache.verify(&file, &info, &expected, || true)?;
             cache.verify(&file, &info, &expected, || true)?;
+            assert!(cache.verify(&file, &info, &expected, || false).is_err());
             assert_eq!(cache.0.lock().unwrap().len(), (i + 1).min(CACHE_LIMIT));
             let wrong = PlaybackStamp::Sealed(Arc::from(format!(
                 "{}:sha256:{}",
@@ -229,6 +238,18 @@ mod tests {
             )));
             assert!(cache.verify(&file, &info, &wrong, || true).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vanished_after_hashing_is_unverified() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"sample")?;
+        let info = file.as_file().metadata()?;
+        create(file.as_file(), &info)?;
+        assert!(still_at_path(file.path(), &info)?);
+        fs::remove_file(file.path())?;
+        assert!(!still_at_path(file.path(), &info)?);
         Ok(())
     }
 
