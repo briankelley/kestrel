@@ -593,6 +593,9 @@ enum Search {
     At {
         at: f64,
     },
+    Playhead {
+        playhead: f64,
+    },
     Follow {
         at: f64,
         target: String,
@@ -647,6 +650,9 @@ async fn list_events(
         None => Query::Direct(EventPage::Latest),
         Some(Search::At { at }) => Query::Direct(EventPage::Near(
             Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+        )),
+        Some(Search::Playhead { playhead }) => Query::Direct(EventPage::Near(
+            Moment::playhead(playhead, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         )),
         Some(Search::Follow {
             at,

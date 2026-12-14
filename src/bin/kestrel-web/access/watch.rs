@@ -58,6 +58,8 @@ fn changed(monitor: &Inotify) -> Result<bool> {
 }
 
 pub(super) enum Work {
+    #[cfg(test)]
+    Pause(mpsc::Sender<()>, mpsc::Receiver<()>),
     Check(Profile),
     Poll(mpsc::Sender<()>),
 }
@@ -141,14 +143,6 @@ impl Watch {
     }
 
     fn refresh(&mut self, active: &Mutex<Active>) -> Result<()> {
-        // Expiry also applies to a quiet or unavailable directory. Release
-        // any per-session cursor files before waiting for more disk I/O.
-        let expired = active
-            .lock()
-            .ok()
-            .context("Cannot update web accounts")?
-            .expired();
-        drop(expired);
         let Some(monitor) = &self.changes else {
             return Ok(());
         };
@@ -201,6 +195,21 @@ impl Watch {
                 "Web account notifications unavailable. Restart the companion to load new keys."
             );
         }
+        // A stalled account read must not pin anonymous cursor files.
+        // Keep expiry independent even when notifications are unavailable.
+        let registry = Arc::downgrade(&state);
+        std::thread::Builder::new()
+            .name("web-session-expiry".into())
+            .spawn(move || loop {
+                std::thread::sleep(TICK);
+                let Some(active) = registry.upgrade() else {
+                    break;
+                };
+                let Ok(mut active) = active.lock() else { break };
+                let retired = active.expired();
+                drop(active);
+                drop(retired);
+            })?;
         let (sender, queue) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("web-account-watch".into())
@@ -225,6 +234,11 @@ impl Watch {
                         next = Instant::now() + TICK;
                     }
                     match work {
+                        #[cfg(test)]
+                        Some(Work::Pause(ready, release)) => {
+                            let _ = ready.send(());
+                            let _ = release.recv_timeout(Duration::from_secs(6));
+                        }
                         Some(Work::Check(profile)) => { let _ = confirm(&self.dir, &state, &profile); }
                         Some(Work::Poll(done)) => { let _ = done.send(()); }
                         None => (),
