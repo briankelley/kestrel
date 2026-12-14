@@ -598,6 +598,15 @@ impl std::fmt::Display for UnconfirmedKey {
 }
 impl std::error::Error for UnconfirmedKey {}
 
+#[derive(Debug)]
+pub struct UnconfirmedGrant;
+impl std::fmt::Display for UnconfirmedGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not confirm the account change. Keep both keys and check the account.")
+    }
+}
+impl std::error::Error for UnconfirmedGrant {}
+
 struct KeyChecks {
     slots: Semaphore,
     timeout: Duration,
@@ -700,8 +709,9 @@ fn install_key_with(
         })
     };
     install().map_err(|error| {
-        if uncertain.get() {
-            // The read may still be blocked. Never retry it synchronously
+        if uncertain.get() || error.is::<UnconfirmedGrant>() {
+            // The grant may already require this key, or a metadata
+            // read may still be blocked. Never retry it synchronously
             // or unlink an unverified destination on a timeout.
             return error;
         }
@@ -841,10 +851,11 @@ impl Selected {
                 && fresh.matches(&stage).unwrap_or(false)
             {
                 let _ = fs::remove_file(&stage);
+                anyhow::bail!("Web account changed during publication. Check the restored profile");
             }
-            anyhow::bail!(
-                "Web account changed during publication. Check the retained private profile"
-            );
+            // The new grant might be public. Never discard its key
+            // unless the rollback positively identified the displaced grant.
+            return Err(UnconfirmedGrant.into());
         }
         Ok((file, stage))
     }
@@ -1169,6 +1180,39 @@ camera = [
             assert!(File::open(path)?.metadata()?.len() > 0);
         }
         assert_eq!(list(&cfg, &dir)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rollback_never_removes_a_possibly_active_key() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let folder = open_directory(&dir)?.unwrap();
+        let path = dir.join("reader.toml");
+        let key = root.path().join("rotation");
+        let (_, old) = read_pinned(&path)?;
+        let (body, _) = profile_body(
+            &cfg,
+            "reader",
+            KeyDigest::hash("new").0,
+            &["b".into(), "".into(), "".into()],
+        )?;
+        let replacement = stage_profile(&folder, &body)?;
+        let result = install_key(
+            &folder,
+            &key,
+            "new",
+            || true,
+            |check| {
+                check()?;
+                old.exchange(&path, replacement, &body)?;
+                // Fail after publication without proof of a reverse exchange.
+                Err(UnconfirmedGrant.into())
+            },
+        );
+        assert!(result.is_err_and(|e| e.is::<UnconfirmedGrant>()));
+        let key = fs::read_to_string(key)?;
+        assert!(credentials(&cfg, &dir)?[0].1 == KeyDigest::hash(key.trim_end()));
         Ok(())
     }
 

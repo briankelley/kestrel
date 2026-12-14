@@ -317,7 +317,8 @@ fn saving_releases_the_folder_lock_even_with_the_editor_still_open() -> Result<(
     let first = Profile::read(&file)?;
     first.save(&[simple()], &Login::default())?;
     let lock = File::open(temp.path())?;
-    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let guard = crate::desktop_io::DirectoryLock::try_acquire(&lock)?;
+    let _inherited = lock.try_clone()?;
     let second = Profile::read(&file)?;
     let folder = second.folder.as_ref().unwrap();
     let attempt = || {
@@ -330,6 +331,7 @@ fn saving_releases_the_folder_lock_even_with_the_editor_still_open() -> Result<(
         .unwrap()
         .to_string()
         .contains("Someone else"));
+    drop(guard);
     drop(lock);
     assert!(attempt()
         .err()

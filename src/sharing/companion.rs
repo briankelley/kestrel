@@ -138,7 +138,7 @@ fn begin(
 ) -> Option<Startup> {
     static SLOT: Semaphore = Semaphore::const_new(1);
     let slot = SLOT.try_acquire().ok()?;
-    let (stop, shutdown) = oneshot::channel();
+    let (stop, mut shutdown) = oneshot::channel();
     let (report, ready) = oneshot::channel();
     let (done, exited) = oneshot::channel();
     let deadline = Instant::now() + START_LIMIT;
@@ -152,9 +152,26 @@ fn begin(
                     return;
                 };
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || report.is_closed() {
+                if remaining.is_zero()
+                    || report.is_closed()
+                    || !matches!(
+                        shutdown.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    )
+                {
                     child.force_exit();
                 } else {
+                    let running = child.clone();
+                    context.spawn_local(async move {
+                        let _ = shutdown.await;
+                        // EOF requests graceful drain, including on viewer exit.
+                        if running
+                            .stdin_pipe()
+                            .is_none_or(|stream| stream.close(gio::Cancellable::NONE).is_err())
+                        {
+                            running.force_exit();
+                        }
+                    });
                     let reply = context
                         .block_on(glib::future_with_timeout(remaining, start(&child, stamp)));
                     let result = match reply.as_ref().ok().and_then(|s| s.as_deref()) {
@@ -165,18 +182,6 @@ fn begin(
                     };
                     if report.send(result).is_err() || result.is_err() {
                         child.force_exit();
-                    } else {
-                        let running = child.clone();
-                        context.spawn_local(async move {
-                            let _ = shutdown.await;
-                            // EOF requests graceful drain, including on viewer exit.
-                            if running
-                                .stdin_pipe()
-                                .is_none_or(|stream| stream.close(gio::Cancellable::NONE).is_err())
-                            {
-                                running.force_exit();
-                            }
-                        });
                     }
                 }
                 let _ = context.block_on(child.wait_future());
@@ -193,6 +198,10 @@ fn begin(
 }
 
 impl Sharing {
+    pub(crate) fn stop_web(&self) {
+        self.web.stop();
+    }
+
     pub(super) fn sync_web(&self) {
         let server = &self.web;
         let (caption, enabled, hint) = match server.state.get() {
@@ -291,6 +300,9 @@ impl Sharing {
         glib::MainContext::default().spawn_local(async move {
             let result = glib::future_with_timeout(START_LIMIT, ready).await;
             if let Some(panel) = weak.upgrade() {
+                if panel.web.shutdown.borrow().is_none() {
+                    return;
+                }
                 match result {
                     Ok(Ok(Ok(()))) => panel.web_state(State::Running, "http://127.0.0.1:8976/"),
                     other => {
@@ -336,6 +348,25 @@ mod tests {
         drop(startup.ready);
         release.send(()).unwrap();
         context.block_on(startup.exited).unwrap();
+        // Quit may start a nested export cleanup loop before spawn
+        // returns. The still-live UI receiver must not start a session.
+        let (release, wait) = std::sync::mpsc::channel();
+        let canceled = begin(
+            move || {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                gio::Subprocess::newv(
+                    &["/usr/bin/cat".as_ref()],
+                    gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE,
+                )
+                .ok()
+            },
+            [b'x'; 32],
+        )
+        .unwrap();
+        drop(canceled.stop);
+        release.send(()).unwrap();
+        context.block_on(canceled.exited).unwrap();
+        assert!(context.block_on(canceled.ready).is_err());
         // Verify a real local child is reaped after a failed handshake.
         let failed = begin(
             || {

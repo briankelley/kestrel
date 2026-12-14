@@ -471,6 +471,7 @@ fn main() -> anyhow::Result<()> {
     let rev = review.clone();
     let trial = replay.clone();
     let status = monitor.clone();
+    let local_web = sharing.clone();
     let account_changes = sharing.clone();
     window.connect_key_press_event(move |win, e| {
         use gdk::keys::constants as key;
@@ -722,6 +723,11 @@ fn main() -> anyhow::Result<()> {
     });
     session.run();
     heartbeat.remove();
+    // The cleanup dialog can dispatch GTK events long after the wall
+    // closes. End any browser session before waiting for the disk.
+    if let Some(panel) = local_web {
+        panel.stop_web();
+    }
     window.hide();
     review.leave();
     library.leave();

@@ -585,10 +585,10 @@ impl Monitor {
                 a.observe(
                     i,
                     at,
-                    self.report.ticks.get(i).copied(),
-                    (now, clock),
+                    now,
                     enabled,
                     &row.alert,
+                    (self.report.ticks.get(i).copied(), clock),
                 )
             });
             flagged |= lit;
