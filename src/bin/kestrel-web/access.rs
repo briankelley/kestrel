@@ -588,7 +588,7 @@ camera = [
     }
 
     #[tokio::test]
-    async fn terminal_retirement_drops_late_previews_and_download_chunks() -> Result<()> {
+    async fn terminal_profile_change_drops_late_previews_and_download_chunks() -> Result<()> {
         use axum::{body::to_bytes, response::IntoResponse};
         use futures_util::StreamExt;
         use std::io;
@@ -609,6 +609,14 @@ camera = [
         let root = tempfile::tempdir()?;
         let (cfg, _) = issue_test_account(root.path())?;
         let (access, key) = Access::terminal(&cfg, "a", "b")?;
+        let path = root.path().join("cameras.toml").canonicalize()?;
+        let location = crate::Location {
+            launch: path.clone(),
+            resolved: path.clone(),
+            terminal_file: Some(crate::ConfigStamp::read(&path)?),
+            changed: Default::default(),
+        };
+        assert!(location.check(&access).is_ok());
         let cookie = sign_in(&access, "away", &key);
         let profile = access.user(&cookie).unwrap().0;
         let grant = access.terminal_grant().unwrap();
@@ -636,7 +644,10 @@ camera = [
         );
         let client = tokio::spawn(to_bytes(body, 128));
         tokio::time::timeout(Duration::from_secs(3), started).await??;
-        access.stop_terminal();
+        let replacement = root.path().join("new.toml");
+        fs::copy(&path, &replacement)?;
+        fs::rename(replacement, path)?;
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
         release.send(())?;
         assert!(client.await?.is_err());
         assert!(partial.next().await.unwrap().is_err());

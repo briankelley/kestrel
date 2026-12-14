@@ -315,6 +315,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn removing_only_the_notification_table_restores_legacy_alert_settings() -> Result<()> {
+        let base = "balanced=true\nlabels=false\nalerts=['gate']\nalert_hours='22:30-07:15'\n";
+        let previous: ViewSettings = toml::from_str(base)?;
+        let current: ViewSettings = toml::from_str(&format!(
+            "{base}[notifications]\nenabled=true\nsound=true\nrepeat_seconds=30"
+        ))?;
+        let saved = toml::to_string(&current)?;
+        let (legacy, _) = saved
+            .split_once("[notifications]")
+            .context("Missing notification table")?;
+        assert!(toml::from_str::<ViewSettings>(legacy)? == previous);
+        Ok(())
+    }
+
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
     }
