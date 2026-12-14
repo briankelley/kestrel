@@ -1620,6 +1620,11 @@ impl Archive {
         Ok(Some(clip))
     }
     pub fn sample_file(&self, cam: &Camera) -> Result<File> {
+        self.sample_versioned(cam).map(PlaybackFile::into_file)
+    }
+
+    /// Keep the verified version until an offline preview is sealed.
+    pub fn sample_versioned(&self, cam: &Camera) -> Result<PlaybackFile> {
         // Missing files can cover an arbitrarily long run at the end of an
         // imported archive. Bound file probes while retaining camera scope,
         // journal checks and descriptor pinning for every candidate.
@@ -1640,7 +1645,7 @@ impl Archive {
         };
         while let Some(row) = rows.next()? {
             if let Some(clip) = self.checked_clip(cam, journal, self.motion_listing, row)? {
-                if let Ok(file) = self.open_clip(&clip) {
+                if let Ok(file) = self.open_clip_versioned(&clip, &self.playback_cache, || true) {
                     return Ok(file);
                 }
             }
