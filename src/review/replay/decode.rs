@@ -7,7 +7,7 @@ use kestrel_wall::{changes::Sample, mp4, stream, zones};
 use std::{
     fs::File,
     os::fd::AsRawFd,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -168,6 +168,37 @@ impl Batch {
     }
 }
 
+// A driver can stall even while transitioning to NULL. The reader must
+// be reusable once its reply is cancelled. A second slot admits the next
+// clip, but repeated stalls must never create unbounded decoder threads.
+static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+pub(super) fn isolated<T: Send + 'static>(
+    active: &dyn Fn() -> bool,
+    run: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    ensure!(active(), "Replay cancelled");
+    let slot = DECODERS.try_acquire().context("Replay decoders busy")?;
+    let (send, result) = mpsc::sync_channel(1);
+    let interest = Arc::new(());
+    let current = Arc::downgrade(&interest);
+    std::thread::Builder::new()
+        .name("replay-decoder".into())
+        .spawn(move || {
+            let value = run(&|| current.strong_count() > 0);
+            drop(slot);
+            let _ = send.send(value);
+        })?;
+    while active() {
+        match result.recv_timeout(Duration::from_millis(20)) {
+            Ok(value) => return value,
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Replay interrupted"),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+    }
+    bail!("Replay cancelled")
+}
+
 pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> Result<Vec<Frame>> {
     let started = Instant::now();
     let check = || -> Result<()> {
@@ -272,6 +303,34 @@ mod tests {
     use super::*;
     use kestrel_wall::zones::Settings;
     use std::cell::Cell;
+
+    #[test]
+    fn cancelled_teardown_does_not_block_next_replay_or_accumulate_workers() -> Result<()> {
+        let mut stalled = Vec::new();
+        for _ in 0..2 {
+            let (running, started) = mpsc::sync_channel(1);
+            let (release, wait) = mpsc::sync_channel(1);
+            let (finish, finished) = mpsc::sync_channel(1);
+            let active = || started.try_recv().is_err();
+            let result = isolated(&active, move |active| {
+                running.send(())?;
+                wait.recv_timeout(Duration::from_secs(3))?;
+                finish.send(active())?;
+                Ok(())
+            });
+            assert!(result.is_err());
+            stalled.push((release, finished));
+            if stalled.len() == 1 {
+                assert_eq!(isolated(&|| true, |_| Ok(17))?, 17);
+            }
+        }
+        assert!(isolated(&|| true, |_| Ok(0)).is_err());
+        for (release, finished) in stalled {
+            release.send(())?;
+            assert!(!finished.recv_timeout(Duration::from_secs(2))?);
+        }
+        Ok(())
+    }
 
     fn camera(codec: &str) -> Camera {
         Camera {

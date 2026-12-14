@@ -96,7 +96,7 @@ fn usable(z: &Zone) -> bool {
 }
 
 #[derive(Default)]
-struct Draft {
+pub(crate) struct Draft {
     path: PathBuf,
     original: Settings,
     settings: Settings,
@@ -110,7 +110,7 @@ struct Draft {
 }
 
 impl Draft {
-    fn load(path: PathBuf) -> Self {
+    pub(crate) fn load(path: PathBuf) -> Self {
         let loaded = zones::load(&path);
         let invalid_file = loaded.is_err();
         let settings = loaded.unwrap_or_default();
@@ -474,10 +474,9 @@ impl Editor {
     pub fn recorded<'a>(
         &self,
         name: &str,
-        path: Option<PathBuf>,
+        draft: Draft,
         samples: impl Iterator<Item = &'a kestrel_wall::changes::Sample>,
     ) {
-        let draft = path.map(Draft::load).unwrap_or_default();
         self.test.recorded(samples, &draft.original);
         self.begin(name, draft, None);
     }
