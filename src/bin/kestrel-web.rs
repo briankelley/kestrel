@@ -884,11 +884,12 @@ async fn main() -> Result<()> {
     let port = listener.local_addr()?.port();
     let mut zone_epoch = [0; 16];
     getrandom::fill(&mut zone_epoch).map_err(|_| anyhow::anyhow!("Cannot initialize zone tags"))?;
+    let activity = (!args.sample)
+        .then(|| activity::Address::from_resolved(&path, &cfg))
+        .transpose()?;
     let app = Arc::new(App {
-        previews: preview::Previews::new(cfg.clone(), samples),
-        activity: (!args.sample)
-            .then(|| activity::Address::from_resolved(&path, &cfg))
-            .transpose()?,
+        previews: preview::Previews::new(cfg.clone(), samples, activity.clone()),
+        activity,
         status_cache: Arc::default(),
         probe_slots: Arc::new(Semaphore::new(4)),
         camera_probes: cfg
