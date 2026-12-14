@@ -64,11 +64,11 @@ impl Notebook {
 
     fn show_mark(&self) {
         let selection = self.current();
-        let available = selection
-            .as_ref()
-            .is_some_and(|b| b.camera.is_some() && b.playable.is_some());
+        let configured = selection.as_ref().filter(|b| b.camera.is_some());
+        let available = configured.is_some_and(|b| b.clips > 0);
         self.play.set_sensitive(available);
-        self.export.set_sensitive(available);
+        // Other cameras can still cover this interval after local expiry.
+        self.export.set_sensitive(configured.is_some());
         let protected = selection.as_ref().is_some_and(|b| b.protected);
         self.protect
             .set_label(if protected { "Release…" } else { "Protect" });
@@ -367,7 +367,12 @@ impl Review {
         choices
     }
 
-    pub fn notebook(&self, parent: &Window, profile: PathBuf, jump: impl Fn(usize, f64) + 'static) {
+    pub fn notebook(
+        &self,
+        parent: &Window,
+        profile: PathBuf,
+        jump: impl Fn(usize, Target) + 'static,
+    ) {
         let dialog = Window::new(gtk::WindowType::Toplevel);
         dialog.set_title("Kestrel · Bookmarks");
         dialog.set_transient_for(Some(parent));
@@ -450,9 +455,9 @@ impl Review {
             ui.chosen
                 .connect_changed(glib::clone!(@weak ui => move |_|ui.show_mark()));
             ui.play.connect_clicked(glib::clone!(@weak ui => move |_| {
-                if let Some(Bookmark{camera:Some(i),playable:Some(at),..})=ui.current(){
+                if let Some(Bookmark{camera:Some(i),start,end,..})=ui.current(){
                     if let Some(w)=ui.window.upgrade(){w.close();}
-                    jump(i,at);
+                    jump(i,Target::Bookmark{start,end});
                 }
             }));
             ui.export.connect_clicked(glib::clone!(@weak ui => move |_|{

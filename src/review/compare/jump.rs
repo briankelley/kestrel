@@ -58,6 +58,25 @@ struct Nearby {
 enum Answer {
     Open(Point, PlaybackFile),
     Gap(Vec<Option<Nearby>>),
+    EmptyBookmark,
+}
+
+fn find_bookmark(
+    db: &Archive,
+    cam: &Camera,
+    camera: usize,
+    window: std::ops::Range<f64>,
+    active: &dyn Fn() -> bool,
+) -> Result<Answer> {
+    let start = window.start;
+    let Some((clip, file)) = db.open_bookmark(cam, window, active)? else {
+        return Ok(Answer::EmptyBookmark);
+    };
+    let at = start.max(clip.start);
+    let clips = db.comparison_clips(cam, at, active)?;
+    let point = Point::other(camera, at, &clip, clips)?;
+    ensure!(active(), "Bookmark lookup canceled");
+    Ok(Answer::Open(point, PlaybackFile::inspect(file)?))
 }
 
 fn find(
@@ -395,7 +414,7 @@ impl Search {
         self: &Rc<Self>,
         neighbor: Option<usize>,
         alert: Option<u8>,
-        bookmark: Option<f64>,
+        bookmark: Option<std::ops::Range<f64>>,
     ) {
         if !self.go.is_sensitive() {
             return;
@@ -406,7 +425,6 @@ impl Search {
         let (Some(camera), Some(at)) = (self.camera.active(), self.target()) else {
             return;
         };
-        let at = bookmark.unwrap_or(at as f64);
         let camera = camera as usize;
         let cam = lookup_camera(&review.cfg.camera[camera]);
         let db = review.archive.borrow();
@@ -425,7 +443,10 @@ impl Search {
         let weak = Rc::downgrade(self);
         self.reader.request_active(
             index,
-            move |db, active| find(db, &cam, camera, at, chosen, active),
+            move |db, active| match bookmark {
+                Some(window) => find_bookmark(db, &cam, camera, window, active),
+                None => find(db, &cam, camera, at as f64, chosen, active),
+            },
             move |result| {
                 if let Some(s) = weak.upgrade() {
                     s.complete(result, alert);
@@ -443,6 +464,9 @@ impl Search {
                     review.open_moment(point, file);
                 }
             }
+            Some(Answer::EmptyBookmark) => self
+                .note
+                .set_text("No recordings remain available in this bookmark."),
             Some(Answer::Gap(choices)) => {
                 if let (Some(at), Some(remaining)) = (self.target(), alert) {
                     // Recorder alerts have second precision. At startup the
@@ -533,7 +557,7 @@ impl Review {
     pub(in crate::review) fn jump_to_recording(&self, camera: usize, target: Target) {
         let at = match target {
             Target::Alert(at) => at,
-            Target::Bookmark(at) => at.floor() as i64,
+            Target::Bookmark { start, .. } => start.floor() as i64,
         };
         let Some(dialog) = self.time_search() else {
             return;
@@ -552,8 +576,8 @@ impl Review {
         dialog.clock.grab_focus();
         dialog.clock.select_region(0, -1);
         if dialog.target() == Some(at) {
-            if let Target::Bookmark(exact) = target {
-                dialog.submit_at(None, None, Some(exact));
+            if let Target::Bookmark { start, end } = target {
+                dialog.submit_at(None, None, Some(start..end));
                 return;
             }
             // Recheck only an alert that could still be waiting on the
@@ -673,6 +697,32 @@ mod tests {
             assert_eq!(file.file().metadata()?.len(), "outer".len() as u64);
             assert!(find(&archive, camera, 0, 102, None, &|| false).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_uses_first_remaining_overlap_and_preserves_fractional_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = fixture(dir.path())?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = Archive::motion_reader(&cfg)?;
+        let lookup = |end| find_bookmark(&db, &cfg.camera[0], 0, 100.875..end, &|| true);
+        let Answer::Open(point, _) = lookup(109.)? else {
+            panic!("The first clip is available");
+        };
+        assert_eq!((point.at, point.offset), (100.875, 0.625));
+        fs::remove_file(dir.path().join("outer.mp4"))?;
+        let Answer::Open(point, _) = lookup(109.)? else {
+            panic!("The nested clip is still in the bookmark");
+        };
+        assert_eq!((point.at, point.offset), (101., 0.));
+        rusqlite::Connection::open(dir.path().join("index.db"))?
+            .execute("DELETE FROM recordings WHERE path='nested.mp4'", [])?;
+        assert!(matches!(lookup(108.5)?, Answer::EmptyBookmark));
+        let Answer::Open(point, _) = lookup(108.625)? else {
+            panic!("A partial second is still inside the bookmark");
+        };
+        assert_eq!((point.at, point.offset), (108.5, 0.));
         Ok(())
     }
 

@@ -407,9 +407,10 @@ fn a_web_stream_can_never_use_the_desktop_export_query() -> anyhow::Result<()> {
     f.add("gate", "private.mp4", 1., 3.)?;
     let reader = Archive::stream_reader(&f.cfg, 0)?;
     let mut found = 0;
-    assert!(reader
+    let error = reader
         .visit_recordings(&f.cfg.camera[0], 1.0..3.0, || true, |_| found += 1)
-        .is_err());
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Desktop archive required");
     assert_eq!(found, 0);
     Ok(())
 }

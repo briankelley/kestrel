@@ -469,8 +469,8 @@ fn main() -> anyhow::Result<()> {
                 &events
             };
             let open = open.clone();
-            active.notebook(&parent, profile.clone(), move |i, at| {
-                open("recordings", Some((i, Some(review::Target::Bookmark(at)))));
+            active.notebook(&parent, profile.clone(), move |i, target| {
+                open("recordings", Some((i, Some(target))));
             });
         });
     }
