@@ -208,6 +208,8 @@ fn each_row_of_a_22_column_grid_keeps_its_two_padding_bits() {
 #[derive(Clone, Copy)]
 enum Behavior {
     Accept,
+    ReplaceLate,
+    Conditional,
     Ignore,
     Replace,
     Edited,
@@ -244,6 +246,9 @@ fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
     let mut body = vec![0; count];
     stream.read_exact(&mut body).unwrap();
     stream.get_mut().write_all(reply.as_bytes()).unwrap();
+    if reply.starts_with("HTTP/1.1 412") {
+        assert!(headers.contains("If-Match: \"rev1\"\r\n"));
+    }
     if reply.starts_with("HTTP/1.1 200") {
         assert!(headers.contains("Authorization: Digest "));
     }
@@ -264,8 +269,19 @@ fn simulate(behavior: Behavior) -> Result<(Page, Readback)> {
         let exchange = |request: &str, reply: &str| {
             let challenge="HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"fixture\", nonce=\"nonce\", algorithm=SHA-256, qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
             assert!(respond(&listener, request, challenge).is_empty());
+            let conditional = matches!(behavior, Behavior::Conditional);
+            let status = if conditional && request.starts_with("PUT ") {
+                "412 Precondition Failed"
+            } else {
+                "200 OK"
+            };
+            let tag = if conditional {
+                "ETag: \"rev1\"\r\n"
+            } else {
+                ""
+            };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {status}\r\n{tag}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
             respond(&listener, request, &response)
@@ -283,8 +299,19 @@ fn simulate(behavior: Behavior) -> Result<(Page, Readback)> {
         match behavior {
             Behavior::Replace => read("b", IMAGE),
             Behavior::Edited => read("a", &updated),
+            Behavior::ReplaceLate => {
+                read("a", IMAGE);
+                exchange(
+                    "GET /ISAPI/System/deviceInfo ",
+                    "<DeviceInfo><serialNumber>b</serialNumber></DeviceInfo>",
+                );
+            }
             _ => {
                 read("a", IMAGE);
+                exchange(
+                    "GET /ISAPI/System/deviceInfo ",
+                    "<DeviceInfo><serialNumber>a</serialNumber></DeviceInfo>",
+                );
                 let code = if matches!(behavior, Behavior::Reject) {
                     4
                 } else {
@@ -294,7 +321,7 @@ fn simulate(behavior: Behavior) -> Result<(Page, Readback)> {
                     format!("<ResponseStatus><statusCode>{code}</statusCode></ResponseStatus>");
                 let received = exchange("PUT /ISAPI/Image/channels/1 ", &reply);
                 assert_eq!(received, updated);
-                if code == 1 {
+                if code == 1 && !matches!(behavior, Behavior::Conditional) {
                     read(
                         "a",
                         if matches!(behavior, Behavior::Accept) {
@@ -321,7 +348,12 @@ fn digest_put_requires_unchanged_origin_and_verified_readback() {
     let (page, result) = simulate(Behavior::Accept).unwrap();
     assert_eq!(page.draft().values, ["45"]);
     assert_eq!(result, Readback::Verified);
-    for failure in [Behavior::Replace, Behavior::Edited] {
+    for failure in [
+        Behavior::Replace,
+        Behavior::Edited,
+        Behavior::ReplaceLate,
+        Behavior::Conditional,
+    ] {
         assert_eq!(simulate(failure).err(), Some(CHANGED));
     }
     for failure in [Behavior::Ignore, Behavior::Reject] {
@@ -339,5 +371,73 @@ fn changed_profile_or_missing_credentials_stop_before_contact() {
     assert_eq!(target.check().err(), Some(CONFIG));
     cfg.password.clear();
     assert!(Target::new(&path, &cfg, 0).is_err());
-    assert!(transport::put("", "demo", "demo", "@file").is_err());
+    assert!(transport::put("", "demo", "demo", "@file", None).is_err());
+}
+
+#[test]
+fn one_writer_per_device_across_channels_profiles_and_protocols() {
+    let cfg = Config::parse(PROFILE).unwrap();
+    let mut target = Target::new(Path::new("test"), &cfg, 0).unwrap();
+    let local = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    target.origin = format!("http://{}/", local.local_addr().unwrap());
+    let mut other = target.clone();
+    other.id = 102;
+    other.profile = "other".into();
+    other.origin = other.origin.replace("http:", "https:");
+    let guard = target.reserve().unwrap();
+    let page = parse(Section::Image, IMAGE, CAP).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "45".into();
+    assert_eq!(other.apply(&page, &draft).err(), Some(BUSY));
+    drop(guard);
+    // Parallel tests may briefly inherit the socket between fork and exec.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while other.reserve().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn range_endpoint_and_combined_timing_match_the_recorders_limits() {
+    let video="<StreamingChannel><id>101</id><Video><videoInputChannelID>1</videoInputChannelID><maxFrameRate>1000</maxFrameRate><GovLength>31</GovLength></Video></StreamingChannel>";
+    let caps = r#"<StreamingChannel><Video><maxFrameRate opt="500,1000,2000"/><GovLength min="1" max="4096" step="10"/></Video></StreamingChannel>"#;
+    let page = parse(Section::Video, video, caps).unwrap();
+    assert!(matches!(
+        page.fields()[1].limits,
+        Limits::Range { max: 4091, .. }
+    ));
+    let mut draft = page.draft();
+    draft.values[1] = "151".into();
+    assert!(page.review(&draft).unwrap().is_some());
+    draft.values[0] = "500".into();
+    assert!(page.review(&draft).is_err());
+    assert!(page.edit(&draft).is_err());
+    draft.values[0] = "2000".into();
+    assert_eq!(page.review(&draft), Ok(None));
+    let fixed = caps.replace("<maxFrameRate opt=\"500,1000,2000\"/>", "");
+    let page = parse(Section::Video, video, &fixed).unwrap();
+    let mut draft = page.draft();
+    draft.values[0] = "301".into();
+    assert!(page.edit(&draft).is_err());
+    draft.values[0] = "291".into();
+    let body = page.edit(&draft).unwrap();
+    let after = parse(Section::Video, &body.replace(">1000<", ">500<"), &fixed).unwrap();
+    assert!(page.readback(&draft, &after).is_err());
+}
+
+#[test]
+fn unsafe_revision_values_stop_before_contact() {
+    for revision in [
+        "*",
+        "W/\"foo\"",
+        "\"foo\r\nInjected: true\"",
+        "\"a\\b\"",
+        "\"a\",\"b\"",
+    ] {
+        assert_eq!(
+            transport::put("", "user", "test", IMAGE, Some(revision)),
+            Err(INVALID)
+        );
+    }
 }
