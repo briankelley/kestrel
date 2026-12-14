@@ -226,7 +226,7 @@ impl Replay {
                 ensure!(clip.end - start <= 30., "Long segment");
                 let (file, matched) = db.open_for_replay(&clip, &cam)?;
                 let (frames, cam) = decode::isolated(active, move |active| {
-                    let frames = decode::analyze(&file, &cam, active)?;
+                    let frames = decode::analyze_indexed(&file, &cam, clip.end - start, active)?;
                     ensure!(!frames.is_empty() && active(), "Empty replay");
                     Ok((frames, cam))
                 })?;
