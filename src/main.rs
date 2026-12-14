@@ -8,6 +8,10 @@ use model::{Archive, Config};
 use std::{cell::Cell, rc::Rc};
 use wall::Wall;
 use widgets::*;
+fn live_preferences(path: &std::path::Path, default_path: &std::path::Path, samples: bool) -> bool {
+    !samples && Config::resolve(default_path).is_ok_and(|default| path == default)
+}
+
 fn main() -> anyhow::Result<()> {
     let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
         return Ok(());
@@ -237,7 +241,7 @@ fn main() -> anyhow::Result<()> {
     wall.select(None);
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
     // An archive-only launch must never rewrite the live wall settings.
-    let preferences = if !samples && path == default_path {
+    let preferences = if live_preferences(&path, &default_path, samples) {
         wall::preferences::Session::restore(&wall, default_path.with_file_name("view.toml"))
             .inspect_err(|_| {
                 eprintln!("Display preferences unavailable. Keeping the existing file.")
@@ -271,4 +275,25 @@ fn main() -> anyhow::Result<()> {
     library.leave();
     wall.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn linked_default_restores_only_its_live_profile() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("live.toml");
+        std::fs::write(&file, "")?;
+        let default = root.path().join("cameras.toml");
+        std::os::unix::fs::symlink(&file, &default)?;
+        let path = Config::resolve(&default)?;
+        assert!(live_preferences(&path, &default, false));
+        assert!(!live_preferences(&path, &default, true));
+        std::fs::remove_file(&default)?;
+        assert!(!live_preferences(&path, &default, false));
+        std::fs::write(&default, "")?;
+        assert!(!live_preferences(&path, &default, false));
+        Ok(())
+    }
 }

@@ -20,6 +20,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+fn capture_stamp(time: SystemTime) -> Result<i128> {
+    let (sign, elapsed) = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (1, duration),
+        Err(before) => (-1, before.duration()),
+    };
+    Ok(sign * i128::try_from(elapsed.as_nanos())?)
+}
+
 const GIB: u64 = 1 << 30;
 const RESERVE: u64 = 10 * GIB;
 const SEGMENT_SECS: u64 = 10;
@@ -106,10 +114,7 @@ impl Capture {
         let pattern = format!(
             "{prefix}/{}-{}-%08d.part",
             cam.id,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("Clock outside range")?
-                .as_nanos()
+            capture_stamp(SystemTime::now())?
         );
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
         writer.set_property("location", pattern);
@@ -424,6 +429,21 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn capture_names_keep_signed_nanoseconds() -> Result<()> {
+        let elapsed = Duration::new(1, 234);
+        assert_eq!(
+            capture_stamp(UNIX_EPOCH - elapsed)?.to_string(),
+            "-1000000234"
+        );
+        assert_eq!(capture_stamp(UNIX_EPOCH)?, 0);
+        assert_eq!(
+            capture_stamp(UNIX_EPOCH + elapsed)?.to_string(),
+            "1000000234"
+        );
+        Ok(())
+    }
 
     #[test]
     fn timeout_is_not_a_clean_shutdown() {
