@@ -202,6 +202,10 @@ Choose **Review** beside an alert to open the first observed second paused. For 
 
 ### Storage and recovery
 
+Keep the viewer and recorder on the same version when cameras share a login. The viewer checks that motion previews and status come from the same camera profile. After an upgrade, restart both programs to reconnect.
+
+Continuous recording writes a small hidden `.kestrel-close-v1-…` receipt when a segment closes. Leave these files with the archive and its unfinished clips. On restart Kestrel verifies the completed segments and restores their index entries. Files it cannot verify stay on disk for inspection.
+
 Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording never selects new clips for expiration. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
