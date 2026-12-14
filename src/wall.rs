@@ -523,6 +523,12 @@ impl Wall {
                 };
                 match start {
                     Ok(mut feed) => {
+                        let editor = Rc::downgrade(&self.editor);
+                        feed.watch_picture(move || {
+                            if let Some(editor) = editor.upgrade() {
+                                editor.set_aspect(None);
+                            }
+                        });
                         if editing == Some(i) {
                             feed.editing(true);
                         }
