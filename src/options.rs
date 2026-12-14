@@ -11,7 +11,6 @@ pub enum Program {
 pub struct Options {
     pub path: PathBuf,
     pub samples: bool,
-    pub setup: bool,
     pub check_store: bool,
     pub import_device: Option<(String, PathBuf)>,
 }
@@ -21,7 +20,7 @@ impl Program {
         let options = self.parse(std::env::args_os().skip(1))?;
         if options.is_none() {
             println!("{}", match self {
-                Self::Viewer => "Usage: kestrel [CONFIG] [--sample | --setup | --import-device ID FILE]\n\n  --setup                    Set up cameras or edit an existing camera list\n  --sample                   Loop archived clips without opening camera connections\n  --import-device ID FILE    Save an offline device survey from private JSON and exit\n  --import-device=ID FILE    Use this form for IDs starting with --",
+                Self::Viewer => "Usage: kestrel [CONFIG] [--sample | --import-device ID FILE]\n\n  --sample                   Loop archived clips without opening camera connections\n  --import-device ID FILE    Save an offline device survey from private JSON and exit\n  --import-device=ID FILE    Use this form for IDs starting with --",
                 Self::Recorder => "Usage: kestrel-record [--check-store] [CONFIG]\n\n  --check-store    Verify an existing store without writing or opening cameras\n  Set store in CONFIG before recording. Ctrl+C finalizes active segments.\n  KESTREL_LIMIT_GIB sets the recording budget (default 30).",
             });
             println!("\nDefault config: ~/.config/kestrel/cameras.toml");
@@ -31,7 +30,6 @@ impl Program {
 
     fn parse(self, mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
         let mut samples = false;
-        let mut setup = false;
         let mut check_store = false;
         let mut path = None;
         let mut import_device = None;
@@ -39,7 +37,6 @@ impl Program {
             match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
                 Some("--sample") if self == Self::Viewer => samples = true,
-                Some("--setup") if self == Self::Viewer => setup = true,
                 Some(flag)
                     if self == Self::Viewer
                         && (flag == "--import-device" || flag.starts_with("--import-device=")) =>
@@ -80,13 +77,8 @@ impl Program {
             !samples || import_device.is_none(),
             "Import surveys separately from sample playback"
         );
-        ensure!(
-            !setup || (!samples && import_device.is_none()),
-            "Run camera setup separately from playback or device import"
-        );
         Ok(Some(Options {
             samples,
-            setup,
             check_store,
             import_device,
             path: path.unwrap_or_else(|| glib::user_config_dir().join("kestrel/cameras.toml")),
@@ -129,21 +121,6 @@ mod tests {
         let opts = parse(Program::Viewer, line).unwrap().unwrap();
         assert_eq!(opts.import_device, Some(("--gate".into(), "survey".into())));
     }
-    #[test]
-    fn setup_is_viewer_only_and_never_mixed_with_another_action() {
-        let parse = |program: Program, line: &str| {
-            program.parse(line.split_whitespace().map(OsString::from))
-        };
-        assert!(parse(Program::Recorder, "--setup").is_err());
-        assert!(parse(Program::Viewer, "--setup --sample").is_err());
-        assert!(parse(Program::Viewer, "--import-device a b --setup").is_err());
-        let options = parse(Program::Viewer, "test.toml --setup")
-            .unwrap()
-            .unwrap();
-        assert!(options.setup && !options.samples);
-        assert_eq!(options.path, PathBuf::from("test.toml"));
-    }
-
     #[test]
     fn a_typo_must_not_start_live_cameras() {
         for program in [Program::Viewer, Program::Recorder] {

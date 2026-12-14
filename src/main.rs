@@ -13,8 +13,18 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     };
     let samples = options.samples;
-    let path = options.path;
-    let cfg = Rc::new(Config::load(&path)?);
+    let path = Config::resolve(&options.path)?;
+    let cfg = Rc::new(kestrel_wall::accounts::load_resolved(&path)?);
+    if let Some((id, file)) = options.import_device {
+        let camera = cfg
+            .camera
+            .iter()
+            .find(|camera| camera.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown camera ID"))?;
+        kestrel_wall::inventory::import(&path, camera, &file)?;
+        println!("Device survey saved.");
+        return Ok(());
+    }
     if !samples {
         cfg.check_transport()?;
     }
