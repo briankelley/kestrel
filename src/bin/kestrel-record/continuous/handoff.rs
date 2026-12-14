@@ -224,9 +224,23 @@ fn replay_directory(db: &Connection, store: &Store, root: &Path, create: bool) -
     let mut held = 0;
     for path in names {
         store.check_catalog(db)?;
-        let Ok(receipt) = Receipt::replay(&path, store) else {
-            held += 1;
-            continue;
+        let receipt = match Receipt::replay(&path, store) {
+            Ok(receipt) => receipt,
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|e| {
+                    e.kind() != io::ErrorKind::NotFound
+                        && !matches!(
+                            e.raw_os_error(),
+                            Some(nix::libc::ELOOP | nix::libc::ENAMETOOLONG)
+                        )
+                }) =>
+            {
+                return Err(error.context("Cannot read a continuous receipt or staged clip"))
+            }
+            Err(_) => {
+                held += 1;
+                continue;
+            }
         };
         // A verified receipt must reach a durable journal. A busy, full or
         // damaged catalog is an operational failure, not an identity conflict.
@@ -410,6 +424,37 @@ mod tests {
         super::super::recover(&db, &store)?;
         assert_eq!(fs::read(part.with_extension("mp4"))?, b"clip");
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_and_stage_read_failures_remain_recoverable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if Uid::effective().is_root() {
+            return Ok(()); // Permission mode cannot deny root.
+        }
+        let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+        let (part, pending) = receipt(&store, 0)?;
+        let path = marker(&store, &pending.stage.path);
+        drop(pending);
+        for file in [&path, &part] {
+            let original = file.metadata()?.permissions();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o200))?;
+            let result = super::super::recover(&db, &store);
+            fs::set_permissions(file, original)?;
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(path.exists() && part.exists());
+        }
+        super::super::recover(&db, &store)?;
+        assert!(!path.exists() && !part.exists());
+        assert_eq!(fs::read(part.with_extension("mp4"))?, b"clip");
         Ok(())
     }
 

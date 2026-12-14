@@ -263,6 +263,9 @@ impl Closed {
                 wall + length.as_secs_f64(),
             )?))
         } else {
+            // Report at the mux close, even if drain times out before
+            // admission or the camera never receives the writer's reply.
+            eprintln!("{camera}: preserving an untimed continuous fragment without a timing receipt. Automatic indexing cannot recover this file.");
             None
         };
         Ok(Self { receipt })
@@ -1368,6 +1371,38 @@ mod tests {
             (1., 9.)
         );
         assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"queued");
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_untimed_close_leaves_the_stage_without_a_receipt_or_index() -> Result<()> {
+        use continuous::handoff::{Deferred, Handoffs};
+        let (_temp, _cfg, store, db) = accounting_store()?;
+        let path = store.media.join("continuous-a-1-00000000.part");
+        std::fs::write(&path, b"untimed")?;
+        let closed = Closed::prepare(
+            &store,
+            "a",
+            &path,
+            Fragment {
+                timing: None,
+                opened: Instant::now(),
+            },
+            None,
+            0,
+        )?;
+        assert!(closed.receipt.is_none());
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        let mut deferred = Deferred::new(Arc::new(Handoffs::default()), Some(closed));
+        assert!(!deferred.flush(&output, "a")?);
+        assert!(deferred.flush(&output, "a")?);
+        assert!(jobs.try_recv().is_err());
+        release.send(())?;
+        output.finish()?;
+        continuous::recover(&db, &store)?;
+        assert_eq!(std::fs::read(path)?, b"untimed");
+        assert_eq!(indexed_bytes(&db)?, 50);
         Ok(())
     }
 

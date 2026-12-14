@@ -612,9 +612,18 @@ impl Capture {
                         let frame_ns = self.frame_duration_ns.load(Ordering::Relaxed);
                         if let Some(motion) = &mut self.motion {
                             // Only anonymous tmpfs files may be inspected here.
-                            let movie = std::fs::File::open(&path)
+                            let movie = match std::fs::File::open(&path)
                                 .and_then(|file| mp4::duration(&file))
-                                .context("Cannot read a closed motion fragment")?;
+                            {
+                                Ok(movie) => movie,
+                                Err(error) => {
+                                    motion.discard_closed(&path)?;
+                                    eprintln!("{}: cannot read a closed motion fragment ({error}). Discarding it and draining this camera.", cam.id);
+                                    self.mux.invalid_timing = true;
+                                    self.drain();
+                                    continue;
+                                }
+                            };
                             let Some((start, wall, length)) = fragment.span(stamp, movie, frame_ns)
                             else {
                                 motion.discard_closed(&path)?;
@@ -776,12 +785,11 @@ impl ZoneReader {
                 }
             };
             self.pending = false;
-            self.ready = true;
+            self.ready |= result.is_ok();
             return Some(result);
         }
         if refresh {
             if self.request.try_send(()).is_err() {
-                self.ready = true;
                 return Some(Err(anyhow::anyhow!("Motion settings worker stopped")));
             }
             self.pending = true;
@@ -890,17 +898,24 @@ impl Source {
                 self.settings = settings;
                 self.invalid_settings = false;
             }
-            Err(_) => {
+            Err(error) => {
                 if !self.invalid_settings {
-                    eprintln!(
-                        "{}: invalid motion zones, keeping previous settings",
-                        self.cam.id
-                    );
+                    let action = if reader.ready {
+                        "keeping previous settings"
+                    } else {
+                        "waiting for valid settings before starting motion capture"
+                    };
+                    eprintln!("{}: motion zones unavailable, {action}", self.cam.id);
                 }
                 self.invalid_settings = true;
+                if !reader.ready && !zones::busy(&error) {
+                    // Retry a held editor lock on the next poll. Back off
+                    // damaged files or a stopped reader until a regular refresh.
+                    self.retry = Instant::now() + Duration::from_secs(3);
+                }
             }
         }
-        true
+        reader.ready
     }
 }
 
@@ -1193,6 +1208,9 @@ mod tests {
         let reader = ZoneReader::spawn(move || {
             attempt.send(())?;
             let sensitivity = blocked.recv_timeout(Duration::from_secs(5))?;
+            if sensitivity == 1 {
+                return Err(fs::TryLockError::WouldBlock.into());
+            }
             ensure!(sensitivity != 0, "Malformed sidecar");
             Ok(Settings {
                 sensitivity,
@@ -1223,6 +1241,15 @@ mod tests {
         finish(&mut peer);
         assert_eq!(peer.settings.sensitivity, 78);
         assert!(!slow.reload(true));
+        for failed in [1, 0] {
+            release.send(failed)?;
+            finish(&mut slow);
+            assert!(!slow.reload(false));
+            assert!(slow.status().invalid_zones);
+            assert!(peer.reload(false));
+            assert!(!slow.reload(true));
+            attempts.recv_timeout(Duration::from_secs(2))?;
+        }
         release.send(21)?;
         finish(&mut slow);
         assert!(slow.reload(true));
