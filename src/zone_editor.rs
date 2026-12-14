@@ -20,7 +20,7 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 
 type Point = (f64, f64);
@@ -112,6 +112,7 @@ pub(crate) struct Draft {
     invalid_file: bool,
     outcome: Option<SaveOutcome>,
     sync_pending: bool,
+    confirmation: Option<Arc<zones::UnconfirmedSave>>,
 }
 
 impl Draft {
@@ -165,10 +166,12 @@ impl Draft {
             path: self.path.clone(),
             original: self.original.clone(),
             settings: self.settings.clone(),
+            confirmation: self.confirmation.clone(),
         })
     }
 
     fn published(&mut self, outcome: SaveOutcome) {
+        self.confirmation = None;
         self.outcome = Some(outcome);
         // A retry may stop at the directory lock before syncing anything.
         // Only confirmed durability clears a previous publication warning.
@@ -183,7 +186,7 @@ impl Draft {
     }
 
     fn needs_image(&self) -> bool {
-        !self.sync_pending || self.original != self.settings
+        self.confirmation.is_none() && (!self.sync_pending || self.original != self.settings)
     }
 }
 
@@ -196,6 +199,7 @@ struct Publication {
     path: PathBuf,
     original: Settings,
     settings: Settings,
+    confirmation: Option<Arc<zones::UnconfirmedSave>>,
 }
 
 impl Drop for Publication {
@@ -210,6 +214,9 @@ impl Drop for Publication {
 
 impl Publication {
     fn save(self) -> anyhow::Result<SaveOutcome> {
+        if let Some(previous) = &self.confirmation {
+            return previous.recheck(&self.path, &self.settings);
+        }
         zones::save_checked(&self.path, &self.original, &self.settings)
     }
 }
@@ -697,8 +704,7 @@ impl Editor {
         self.failed_load.take();
         self.retry.hide();
         self.saving.take();
-        self.controls.set_sensitive(true);
-        self.surface.set_sensitive(true);
+        self.checking_save(false);
         self.test.stop();
         self.panel.hide();
         self.surface.hide();
@@ -726,8 +732,25 @@ impl Editor {
             || self.failed_load.borrow().is_some()
     }
 
+    fn checking_save(&self, checking: bool) {
+        // Keep the submitted draft frozen until the read-only check resolves.
+        self.controls.set_sensitive(!checking);
+        self.surface.set_sensitive(!checking);
+        self.save
+            .set_label(if checking { "Check save" } else { "Save zones" });
+        self.save.set_tooltip_text(Some(if checking {
+            "Check the last save without writing  (Ctrl+S)"
+        } else {
+            "Apply to this camera  (Ctrl+S)"
+        }));
+    }
+
     pub fn commit(self: &Rc<Self>, saved: impl FnOnce() + 'static) {
-        if self.sample || self.busy() || !self.save.is_sensitive() {
+        if self.sample
+            || self.busy()
+            || !self.save.is_sensitive()
+            || (self.aspect.get().is_none() && self.draft.borrow().needs_image())
+        {
             return;
         }
         if desktop_io::saving() {
@@ -755,8 +778,11 @@ impl Editor {
         self.cancel.set_label("Close");
         self.cancel
             .set_tooltip_text(Some("Close and finish saving in the background  (Esc)"));
-        self.feedback
-            .set_text("Saving… Closing won’t cancel this save.");
+        self.feedback.set_text(if snapshot.confirmation.is_some() {
+            "Checking the last save…"
+        } else {
+            "Saving… Closing won’t cancel this save."
+        });
         self.feedback.show();
         let weak = Rc::downgrade(self);
         desktop_io::save_for(
@@ -771,8 +797,7 @@ impl Editor {
                     };
                 };
                 editor.saving.take();
-                editor.controls.set_sensitive(true);
-                editor.surface.set_sensitive(true);
+                editor.checking_save(false);
                 editor.cancel.set_label("Cancel");
                 editor
                     .cancel
@@ -795,7 +820,20 @@ impl Editor {
                         }
                         editor.refresh();
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        if let Ok(receipt) = error.downcast::<zones::UnconfirmedSave>() {
+                            editor.draft.borrow_mut().confirmation = Some(Arc::new(receipt));
+                        }
+                        if editor.draft.borrow().confirmation.is_some() {
+                            editor.checking_save(true);
+                            editor.cancel.set_label("Close");
+                            editor
+                                .cancel
+                                .set_tooltip_text(Some("Close this editor  (Esc)"));
+                            editor.refresh();
+                            editor.save.grab_focus();
+                            return Outcome::WarningShown;
+                        }
                         editor.refresh();
                         let d = editor.draft.borrow();
                         editor.feedback.set_text(&save_feedback(
@@ -944,6 +982,14 @@ impl Editor {
             return;
         }
         let d = self.draft.borrow();
+        if d.confirmation.is_some() {
+            self.feedback.set_text(
+                "The changes may already be active. Choose Check save to verify them without writing again."
+            );
+            self.feedback.show();
+            self.save.set_sensitive(!self.sample);
+            return;
+        }
         let zones = &d.settings.zones;
         let tool = d.tool();
         active(&self.watch, tool == Tool::Watch);
@@ -1086,6 +1132,33 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn offline_retry_cannot_publish_a_new_sensitivity() -> anyhow::Result<()> {
+        gtk::init()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 77;
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        draft.published(SaveOutcome::VisibleNotSynced);
+        let editor = Editor::new(false, true);
+        editor.begin("Gate", draft, Some(16. / 9.));
+        editor.set_aspect(None);
+        assert!(editor.save.is_sensitive());
+        editor.sensitivity.set_value(88.);
+        assert!(!editor.save.is_sensitive());
+        // Simulate a stale accelerator or a button not refreshed on time.
+        editor.save.set_sensitive(true);
+        editor.commit(|| {});
+        assert!(!editor.busy());
+        assert_eq!(zones::load(&path)?.sensitivity, 77);
+        editor.sensitivity.set_value(77.);
+        assert!(editor.save.is_sensitive());
+        editor.close();
+        Ok(())
+    }
 
     #[test]
     fn losing_video_cannot_hide_an_uncertain_save() {
