@@ -699,6 +699,28 @@ fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
     put(40, &current)?.expect(204);
     assert_eq!(zones::load(&file)?.sensitivity, 40);
 
+    // Enabling night settings on desktop must lock out a stale browser
+    // draft even when the daytime rule still matches its ETag.
+    let single = zones::load_profile(&file)?;
+    let mut pair = single.clone();
+    pair.night = Some(zones::Night {
+        start: 1080,
+        end: 360,
+        settings: original,
+    });
+    let cached = get_tag(path)?;
+    assert_eq!(
+        zones::save_profile_checked(&file, &single, &pair)?,
+        zones::SaveOutcome::Saved
+    );
+    server.get(path, &cookie)?.expect(423);
+    put(80, &cached)?.expect(423);
+    assert_eq!(zones::load_profile(&file)?, pair);
+    assert_eq!(
+        zones::save_profile_checked(&file, &pair, &single)?,
+        zones::SaveOutcome::Saved
+    );
+
     // A malformed replacement is never treated as unconfigured.
     let tag = get_tag(path)?;
     fs::write(&file, "private fixture")?;

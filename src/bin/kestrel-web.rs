@@ -201,7 +201,14 @@ impl App {
     // Scope validators to this server's camera assignments without including
     // stream URLs, file paths or their hashes in anything sent to browsers.
     fn zone_snapshot(&self, index: usize) -> WebResult<(zones::Settings, String)> {
-        let current = zones::load(&self.zone_paths[index]).map_err(|_| StatusCode::CONFLICT)?;
+        let profile =
+            zones::load_profile(&self.zone_paths[index]).map_err(|_| StatusCode::CONFLICT)?;
+        // The browser edits one all-day mask. Never flatten a scheduled
+        // camera or return a validator for a partial view of its rules.
+        if profile.night.is_some() {
+            return Err(StatusCode::LOCKED);
+        }
+        let current = profile.day;
         let bytes = serde_json::to_vec(&(self.zone_epoch, &self.config.camera[index].id, &current))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok((current, format!("\"{:x}\"", Sha256::digest(bytes))))

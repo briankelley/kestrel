@@ -1357,6 +1357,18 @@ class WebInteractions(unittest.TestCase):
         self.assertTrue(page.is_disabled("#undo-zone"))
         self.assertFalse(self.saved_zones)
 
+    def test_scheduled_camera_explains_the_desktop_editor_and_disables_save(self):
+        page = self.open_zone_editor()
+        page.route("**/0/zones", lambda route: route.fulfill(status=423))
+        for action in ("#save", "#edit"):
+            page.click(action)
+            page.wait_for_selector("#editor-message:has-text('day and night')")
+            self.assertTrue(page.is_disabled("#save"))
+            self.assertTrue(page.is_disabled("#sensitivity"))
+            page.click("#cancel")
+            page.wait_for_selector("#editor", state="hidden")
+        self.assertFalse(self.saved_zones)
+
     def test_zone_conflict_keeps_the_draft_until_a_versioned_reload_succeeds(self):
         page = self.open_zone_editor()
         page.click("#zone-edit")

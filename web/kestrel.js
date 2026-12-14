@@ -2245,6 +2245,11 @@ function openEditor() {
 }
 $("edit").onclick = openEditor;
 
+function scheduledZones(draft) {
+  draft.ready = draft.stale = false;
+  $("editor-message").textContent = "This camera uses separate day and night settings. Edit them in Kestrel on the desktop.";
+}
+
 async function loadZones() {
   // Keep the stale draft visible and read-only until its replacement and
   // version have both arrived. Ignore responses after closing the editor.
@@ -2263,9 +2268,10 @@ async function loadZones() {
       ready: true, stale: false, selected: null, exclude: false, history: []});
     $("sensitivity").value = value.sensitivity;
     $("editor-message").textContent = "";
-  } catch {
+  } catch (error) {
     if (editor !== draft) return;
-    $("editor-message").textContent = draft.stale ? "Couldn’t reload. Draft kept. Try again." :
+    if (error.message === "423") scheduledZones(draft);
+    else $("editor-message").textContent = draft.stale ? "Couldn’t reload. Draft kept. Try again." :
       "Couldn’t load zones. Close and try again.";
   }
   draft.loading = false;
@@ -2327,7 +2333,9 @@ $("editor").onsubmit = async event => {
     if (editor !== draft) return;
     draft.saving = false;
     const message = $("editor-message");
-    if (["412", "428"].includes(error.message)) {
+    if (error.message === "423") {
+      scheduledZones(draft);
+    } else if (["412", "428"].includes(error.message)) {
       draft.ready = false;
       draft.stale = true;
       message.textContent = "Zones changed elsewhere. Reload to discard this draft and see the latest settings.";
