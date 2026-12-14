@@ -137,6 +137,7 @@ impl Identity {
 
 pub(super) struct Stage {
     file: File,
+    sealed: Metadata,
     path: String,
     camera: String,
     identity: Identity,
@@ -179,6 +180,7 @@ impl Stage {
         );
         Ok(Self {
             file,
+            sealed: info,
             path: path.to_owned(),
             camera: camera.to_owned(),
             identity,
@@ -329,9 +331,11 @@ fn finish(
     let parent = directory.metadata()?;
     match (inspect(&stage)?, inspect(&target)?) {
         (Some(file), None) if identity.matches(&file, &parent) => {
-            // The live worker just hashed the open stage. On restart,
-            // check it before moving it out of the staging namespace.
-            if live.is_none() && !seal::verify(&stage, &file, &identity.modified)? {
+            // A stage can change in place after sealing, even before a live rename.
+            // The open file pins the original inode. Reuse the checksum only
+            // while every identity field including ctime is still unchanged.
+            let cached = live.is_some_and(|(staged, _, _)| seal::unchanged(&staged.sealed, &file));
+            if !cached && !seal::verify(&stage, &file, &identity.modified)? {
                 return Ok(false);
             }
             store.check_catalog(&tx)?;
@@ -540,6 +544,22 @@ mod tests {
             assert_eq!(fs::read(&legacy)?, b"clip");
             assert_eq!(fs::read(&good)?, b"clip");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn altered_live_stage_never_takes_the_final_name() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let file = part(&store, 0);
+        fs::write(&file, b"clip")?;
+        let stage = Stage::open(&store, CAMERA, &file)?;
+        let modified = file.metadata()?.modified()?;
+        fs::write(&file, b"edit")?;
+        File::open(&file)?.set_modified(modified)?;
+        assert!(stage.publish(&db, &store, 1., 2.).is_err());
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(&file)?, b"edit");
+        assert!(!file.with_extension("mp4").exists());
         Ok(())
     }
 

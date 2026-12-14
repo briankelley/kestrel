@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use kestrel_wall::activity::Storage;
 use rusqlite::Connection;
 use std::{
+    collections::VecDeque,
     fs::File,
     path::{Path, PathBuf},
     sync::{
@@ -343,44 +344,67 @@ fn maintain(
     storage: &StorageCache,
     budget: &mut Budget,
 ) -> Result<()> {
+    while maintain_batch(db, cfg, store, limit, stop, storage, budget)? {}
+    Ok(())
+}
+
+// True means the store is still under pressure and the last batch made
+// progress. Recheck the stop flag, catalog and limits on every continuation.
+fn maintain_batch(
+    db: &Connection,
+    cfg: &Config,
+    store: &Store,
+    limit: u64,
+    stop: &AtomicBool,
+    storage: &StorageCache,
+    budget: &mut Budget,
+) -> Result<bool> {
     // A continuous-mode restart replays the journal once, but can never
     // claim a new expiry, even if the profile still has a retention value.
     let cutoff = cfg
         .retention_hours
         .filter(|_| cfg.motion_only)
         .map(|hours| now() - hours as f64 * 3600.);
-    while !stop.load(Ordering::Relaxed) {
-        let mut measure = || -> Result<_> {
-            store.verify_catalog(cfg, db)?;
-            let expired = match cutoff {
-                Some(t) => budget.expire_until(db, store, t, stop)?,
-                None => 0,
-            };
-            if stop.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            let mut used = budget.used(db)?;
-            if expired == 0 && used >= limit {
-                // Confirm the full index before reporting a budget stop. Avoid
-                // rescanning between productive backlog batches.
-                budget.total = None;
-                used = budget.used(db)?;
-            }
-            Ok(Some((storage.check(&store.media, used, limit)?, expired)))
-        };
-        // Keep a trustworthy last observation when the limit itself stops
-        // capture. Only a failed verification or measurement invalidates it.
-        let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
-            return Ok(());
-        };
-        let Some(reason) = storage_limit(sample) else {
-            return Ok(());
-        };
-        if expired == 0 {
-            bail!(reason);
-        }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(false);
     }
-    Ok(())
+    let mut measure = || -> Result<_> {
+        store.verify_catalog(cfg, db)?;
+        let expired = match cutoff {
+            Some(t) => budget.expire_until(db, store, t, stop)?,
+            None => 0,
+        };
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let mut used = budget.used(db)?;
+        if expired == 0 && used >= limit {
+            // Confirm the full index before reporting a budget stop. Avoid
+            // rescanning between productive backlog batches.
+            budget.total = None;
+            used = budget.used(db)?;
+        }
+        Ok(Some((storage.check(&store.media, used, limit)?, expired)))
+    };
+    // Keep a trustworthy last observation when the limit itself stops
+    // capture. Only a failed verification or measurement invalidates it.
+    let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
+        return Ok(false);
+    };
+    let Some(reason) = storage_limit(sample) else {
+        return Ok(false);
+    };
+    if expired == 0 {
+        bail!(reason);
+    }
+    Ok(true)
+}
+
+// Keep the maintenance slot while handing the writer to queued clips. A
+// finite snapshot also lets retention run under sustained save traffic.
+fn resume_after_saves(ready: &mut VecDeque<Job>, jobs: &mpsc::Receiver<Job>, slot: Slot) {
+    ready.extend(jobs.try_iter().take(MAX_CLIPS));
+    ready.push_back(Job::Maintain(slot));
 }
 
 impl Publisher {
@@ -406,7 +430,8 @@ impl Publisher {
                 // until the last accepted save and closing SQLite both finish.
                 let _lock = lock;
                 let index = db;
-                for job in jobs {
+                let mut ready = VecDeque::new();
+                while let Some(job) = ready.pop_front().or_else(|| jobs.recv().ok()) {
                     let maintenance = matches!(job, Job::Maintain(_));
                     let result = match job {
                         Job::Continuous {
@@ -434,8 +459,13 @@ impl Publisher {
                         } => budget
                             .publish(&index, &store, &camera, &segment, &mut file)
                             .with_context(|| format!("{}: cannot publish motion clip", camera.id)),
-                        Job::Maintain(_slot) => {
-                            maintain(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
+                        Job::Maintain(slot) => {
+                            maintain_batch(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
+                                .map(|more| {
+                                    if more {
+                                        resume_after_saves(&mut ready, &jobs, slot);
+                                    }
+                                })
                         }
                     };
                     if let Err(error) = result {
@@ -1187,6 +1217,53 @@ mod tests {
         )?;
         assert_eq!(counts, (2, 2, 2));
         Ok(())
+    }
+
+    #[test]
+    fn runtime_retention_yields_with_a_single_maintenance_slot() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.motion_only = true;
+        cfg.retention_hours = Some(1);
+        let mut budget = Budget::default();
+        for n in 1..=33 {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+        }
+        let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
+        p.request_maintenance()?;
+        let Job::Maintain(slot) = jobs.try_recv()? else {
+            panic!("missing maintenance")
+        };
+        let stop = AtomicBool::new(false);
+        assert!(p
+            .save(&cfg.camera[0], segment(), tempfile::tempfile()?)?
+            .is_none());
+        assert!(maintain_batch(
+            &db,
+            &cfg,
+            &store,
+            1,
+            &stop,
+            &p.storage,
+            &mut budget
+        )?);
+        assert_eq!(
+            db.query_one(
+                "SELECT count(*) FROM recordings WHERE camera=?1",
+                [&cfg.camera[0].id],
+                |r| r.get::<_, u32>(0)
+            )?,
+            1
+        );
+        let mut ready = VecDeque::new();
+        resume_after_saves(&mut ready, &jobs, slot);
+        p.request_maintenance()?;
+        assert!(jobs.try_recv().is_err());
+        assert!(matches!(ready.pop_front(), Some(Job::Save { .. })));
+        assert_eq!(p.clips.load(Ordering::Relaxed), 0);
+        assert!(matches!(ready.pop_front(), Some(Job::Maintain(_))));
+        assert_eq!(p.maintenance.load(Ordering::Relaxed), 0);
+        release.send(())?;
+        p.finish(Instant::now() + Duration::from_secs(1))
     }
 
     #[test]
