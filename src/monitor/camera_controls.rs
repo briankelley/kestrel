@@ -7,7 +7,9 @@ use crate::{
     widgets::*,
 };
 use gtk::{gdk, prelude::*, Button, Label, ResponseType, Window};
-use kestrel_wall::inventory::isapi::controls::{Draft, Field, Limits, Page, Section, Target};
+use kestrel_wall::inventory::isapi::controls::{
+    Draft, Field, Limits, Page, Readback, Section, Target,
+};
 use std::{
     cell::{Cell, RefCell},
     path::Path,
@@ -471,7 +473,7 @@ impl Panel {
                     "Could not confirm the save. Reload the camera settings.",
                 ));
                 let Some(panel) = weak.upgrade() else {
-                    return if answer.is_ok() {
+                    return if matches!(answer, Ok((_, Readback::Verified))) {
                         Outcome::Saved
                     } else {
                         Outcome::WarningUnseen
@@ -480,7 +482,7 @@ impl Panel {
                 panel.saving.set(false);
                 panel.busy(false);
                 match answer {
-                    Ok(page) => {
+                    Ok((page, readback)) => {
                         if panel.section.get() == Section::Video {
                             panel.stop_preview();
                             if codec {
@@ -490,13 +492,20 @@ impl Panel {
                             }
                         }
                         panel.display(page);
-                        let text = if codec {
-                            "Encoding verified. Update Camera setup and restart the viewer and recorder."
-                        } else {
-                            "Applied and verified on the camera."
+                        let text = match (readback,codec) {
+                            (Readback::GridChanged, _) => "Edits applied. The camera also changed or stopped reporting its grid. Check the motion area.",
+                            (Readback::Adjusted, true) => "Encoding verified. Other values changed too. Update Camera setup and restart the viewer and recorder.",
+                            (Readback::Adjusted, false) => "Edits applied. The camera adjusted other settings. Review the refreshed values.",
+                            (Readback::Verified, true) => "Encoding verified. Update Camera setup and restart the viewer and recorder.",
+                            (Readback::Verified, false) => "Applied and verified on the camera.",
                         };
-                        panel.message(text, codec);
-                        Outcome::Saved
+                        let adjusted = readback != Readback::Verified;
+                        panel.message(text, codec || adjusted);
+                        if adjusted {
+                            Outcome::WarningShown
+                        } else {
+                            Outcome::Saved
+                        }
                     }
                     Err(message) => {
                         // A failed readback may still follow a successful write.
