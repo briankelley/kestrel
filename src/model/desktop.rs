@@ -527,7 +527,12 @@ mod tests {
             )?;
             assert_eq!(archive.events.len(), count);
             if count > 0 {
-                assert_eq!(archive.overview.objects.last(), Some(&[83, 77, 0]));
+                if label == "motion" {
+                    assert_eq!(archive.events[0].start, 150);
+                    assert_eq!(archive.overview.objects[0], [0, 0, 0]);
+                }
+                assert_eq!(archive.events[count - 1].start, 100);
+                assert_eq!(archive.overview.objects[count - 1], [83, 77, 0]);
                 assert!(archive.events.iter().all(|e| e.label == "motion"));
             }
         }

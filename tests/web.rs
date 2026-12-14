@@ -861,7 +861,10 @@ fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
         days: 31,
         start: 540,
         end: 1020,
-        settings: filtered.day.clone(),
+        settings: zones::Settings {
+            sensitivity: if single.day.sensitivity == 50 { 51 } else { 50 },
+            ..single.day.clone()
+        },
     });
     for advanced in [filtered, weekly] {
         assert_eq!(
