@@ -786,6 +786,9 @@ mod tests {
         let other = dir.path().join("another.toml");
         fs::write(&other, "")?;
         assert!(!is_default_profile(&other, &default)?);
+        fs::remove_file(&default)?;
+        std::os::unix::fs::symlink(&other, &default)?;
+        assert!(is_default_profile(&Config::resolve(&default)?, &default)?);
         Ok(())
     }
 

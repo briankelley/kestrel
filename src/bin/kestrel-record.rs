@@ -34,6 +34,21 @@ use std::{
 };
 use store::Store;
 
+fn capture_stamp(time: SystemTime) -> Result<i128> {
+    let (sign, elapsed) = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (1, duration),
+        Err(before) => (-1, before.duration()),
+    };
+    Ok(sign * i128::try_from(elapsed.as_nanos())?)
+}
+
+// The recovery parser reserves '-' as a delimiter. Preserve all bits of
+// pre-epoch timestamps in the upper half of its unsigned namespace so they
+// cannot look like an ordinary timestamp on a camera whose ID ends in '-'.
+fn capture_id(time: SystemTime) -> Result<u128> {
+    Ok(capture_stamp(time)?.cast_unsigned())
+}
+
 const GIB: u64 = 1 << 30;
 const RESERVE: u64 = kestrel_wall::RECORDING_RESERVE_BYTES;
 const SEGMENT_SECS: u64 = 10;
@@ -386,10 +401,7 @@ impl Capture {
     ) -> Result<Self> {
         timing::attach(&pipe)?;
         let directory = &session.store.media;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("Clock outside range")?
-            .as_nanos();
+        let stamp = capture_id(SystemTime::now())?;
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
         let motion = if let Some(sink) = pipe.by_name("detector") {
             let stem = events::motion_stem(cam, stamp);
@@ -1385,6 +1397,27 @@ mod tests {
             State::TimedOut { unfinished: true }
         );
         assert!(State::cutoff_status(false, Some(now)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_names_keep_signed_nanoseconds() -> Result<()> {
+        let elapsed = Duration::new(1, 234);
+        assert_eq!(capture_id(UNIX_EPOCH + elapsed)?, elapsed.as_nanos());
+        assert_eq!(
+            capture_id(UNIX_EPOCH - elapsed)?.cast_signed(),
+            -1_000_000_234
+        );
+        assert_eq!(capture_id(UNIX_EPOCH - Duration::from_nanos(1))?, u128::MAX);
+        assert_eq!(
+            capture_stamp(UNIX_EPOCH - elapsed)?.to_string(),
+            "-1000000234"
+        );
+        assert_eq!(capture_stamp(UNIX_EPOCH)?, 0);
+        assert_eq!(
+            capture_stamp(UNIX_EPOCH + elapsed)?.to_string(),
+            "1000000234"
+        );
         Ok(())
     }
 
