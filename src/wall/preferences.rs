@@ -11,7 +11,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
@@ -131,14 +131,19 @@ impl ViewSettings {
 pub struct Preferences {
     last: ViewSettings,
     changes: SyncSender<()>,
-    latest: Arc<Mutex<Option<ViewSettings>>>,
-    finished: Receiver<bool>,
+    latest: Weak<Mutex<Pending>>,
     unsaved: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Pending {
+    view: Option<ViewSettings>,
+    flush: Option<mpsc::Sender<bool>>,
 }
 
 fn write_pending(
     pending: Receiver<()>,
-    latest: &Mutex<Option<ViewSettings>>,
+    latest: &Mutex<Pending>,
     unsaved: &AtomicBool,
     mut write: impl FnMut(&ViewSettings) -> Result<()>,
 ) -> bool {
@@ -154,7 +159,8 @@ fn write_pending(
         };
         // A newer edit supersedes a failed snapshot. Never hold the lock
         // while touching the filesystem or waiting for another viewer.
-        let next = latest.lock().unwrap().take().or(retry.take());
+        let Pending { view, flush } = std::mem::take(&mut *latest.lock().unwrap());
+        let next = view.or(retry.take());
         if let Some(view) = next {
             let result = write(&view);
             unsaved.store(result.is_err(), Ordering::Relaxed);
@@ -166,6 +172,9 @@ fn write_pending(
                 }
                 retry = Some(view);
             }
+        }
+        if let Some(reply) = flush {
+            let _ = reply.send(retry.is_none());
         }
         if closing {
             return true;
@@ -192,37 +201,36 @@ impl Preferences {
     }
 
     fn writer(mut store: Store, last: ViewSettings) -> Result<Self> {
-        let latest = Arc::new(Mutex::new(None));
-        let current = latest.clone();
+        // Only the worker owns the queue. A failed worker disconnects
+        // outstanding flush receivers even if the wall stays open.
+        let current = Arc::new(Mutex::new(Pending::default()));
+        let latest = Arc::downgrade(&current);
         let (changes, pending) = mpsc::sync_channel(1);
-        let (done, finished) = mpsc::channel();
         let unsaved = Arc::new(AtomicBool::new(false));
         let failed = unsaved.clone();
         std::thread::Builder::new()
             .name("wall-preferences".into())
             .spawn(move || {
-                let ok = write_pending(pending, &current, &failed, |view| store.write(view));
-                let _ = done.send(ok);
+                write_pending(pending, &current, &failed, |view| store.write(view));
             })?;
         Ok(Self {
             last,
             changes,
             latest,
-            finished,
             unsaved,
         })
     }
 
     pub fn update(&mut self, wall: &Wall, monitor: Option<&Monitor>) -> bool {
-        if !matches!(self.finished.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-            return false;
-        }
         self.submit(ViewSettings::capture(wall, monitor, Some(&self.last)))
     }
 
     fn submit(&mut self, view: ViewSettings) -> bool {
+        let Some(latest) = self.latest.upgrade() else {
+            return false;
+        };
         if view != self.last {
-            *self.latest.lock().unwrap() = Some(view.clone());
+            latest.lock().unwrap().view = Some(view.clone());
             self.last = view;
             // A queued wakeup always reads the latest snapshot.
             if matches!(
@@ -235,15 +243,20 @@ impl Preferences {
         !self.unsaved.load(Ordering::Relaxed)
     }
 
-    pub fn finish(mut self, wall: &Wall, monitor: Option<&Monitor>) -> Receiver<bool> {
-        // Closing the channel wakes a delayed retry for one final attempt.
+    pub fn finish(&mut self, wall: &Wall, monitor: Option<&Monitor>) -> Receiver<bool> {
         self.update(wall, monitor);
-        self.drain()
+        self.flush()
     }
 
-    fn drain(self) -> Receiver<bool> {
-        drop(self.changes);
-        self.finished
+    // Wake any delayed retry immediately. Cancelling a close drops only
+    // the response, preserving the writer's conflict checks and next edits.
+    fn flush(&self) -> Receiver<bool> {
+        let (send, receive) = mpsc::channel();
+        if let Some(latest) = self.latest.upgrade() {
+            latest.lock().unwrap().flush = Some(send);
+            let _ = self.changes.try_send(());
+        }
+        receive
     }
 }
 
@@ -317,7 +330,7 @@ mod tests {
         let mut view = settings();
         view.labels = !view.labels;
         assert!(prefs.submit(view.clone()));
-        let finished = prefs.drain();
+        let finished = prefs.flush();
         assert!(matches!(
             finished.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -325,6 +338,10 @@ mod tests {
         assert!(!path.exists());
         drop(lock);
         assert!(finished.recv_timeout(Duration::from_secs(3))?);
+        assert!(Store::open(path.clone())?.1 == Some(view.clone()));
+        view.balanced = !view.balanced;
+        assert!(prefs.submit(view.clone()));
+        assert!(prefs.flush().recv_timeout(Duration::from_secs(3))?);
         assert!(Store::open(path)?.1 == Some(view));
         Ok(())
     }
@@ -337,7 +354,10 @@ mod tests {
             let (mut store, _) = Store::open(path.clone())?;
             let mut newer = settings();
             newer.labels = replace;
-            let latest = Mutex::new(Some(settings()));
+            let latest = Mutex::new(Pending {
+                view: Some(settings()),
+                flush: None,
+            });
             let failed = AtomicBool::new(false);
             let (changes, pending) = mpsc::sync_channel(1);
             changes.send(())?;
@@ -347,7 +367,7 @@ mod tests {
                 attempts += 1;
                 if attempts == 1 {
                     if replace {
-                        *latest.lock().unwrap() = Some(newer.clone());
+                        latest.lock().unwrap().view = Some(newer.clone());
                     }
                     if conflict {
                         std::fs::write(&path, "external")?;

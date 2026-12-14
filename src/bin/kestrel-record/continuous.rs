@@ -217,7 +217,7 @@ impl Stage {
     pub fn publish(self, db: &Connection, store: &Store, start: f64, end: f64) -> Result<u64> {
         self.journal(db, store, start, end)?;
         ensure!(
-            finish(db, store, &self.path, Some(&self.identity))?,
+            finish(db, store, &self.path, Some((&self, start, end)))?,
             "Continuous publication conflict. Preserving files and journal"
         );
         Ok(self.identity.bytes)
@@ -272,7 +272,12 @@ fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
 
 // A conflict is held in the pending table for inspection. Do not silently
 // promote a replacement, remove its predecessor, or block other replays.
-fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -> Result<bool> {
+fn finish(
+    db: &Connection,
+    store: &Store,
+    path: &str,
+    live: Option<(&Stage, f64, f64)>,
+) -> Result<bool> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
     let pending = tx
@@ -315,7 +320,11 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -
     let Some(target) = target(store, path, &camera) else {
         return Ok(false);
     };
-    if !seal::present(&identity.modified) || live.is_some_and(|expected| expected != &identity) {
+    if !seal::present(&identity.modified)
+        || live.is_some_and(|(stage, from, to)| {
+            stage.identity != identity || stage.camera != camera || from != start || to != end
+        })
+    {
         return Ok(false);
     }
     let stage = target.with_extension("part");
@@ -788,6 +797,40 @@ mod tests {
         events::prepare(&db, &cfg, &store, 100)?;
         assert!(!held.exists() && !first.exists());
         assert_eq!(fs::read(second)?, b"clip");
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn live_publication_requires_the_original_span_after_commit() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let file = part(&store, 0);
+        fs::write(&file, b"clip")?;
+        let stage = Stage::open(&store, CAMERA, &file)?;
+        stage.journal(&db, &store, 100., 101.)?;
+        let other = Connection::open(store.root.join("index.db"))?;
+        other.execute(
+            "UPDATE kestrel_continuous_pending SET start_time=200,end_time=201",
+            [],
+        )?;
+        assert!(!finish(
+            &db,
+            &store,
+            &stage.path,
+            Some((&stage, 100., 101.))
+        )?);
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(file)?, b"clip");
+        other.execute(
+            "UPDATE kestrel_continuous_pending SET start_time=100,end_time=101",
+            [],
+        )?;
+        assert!(finish(
+            &db,
+            &store,
+            &stage.path,
+            Some((&stage, 100., 101.))
+        )?);
         assert_eq!(counts(&db)?, (1, 0));
         Ok(())
     }

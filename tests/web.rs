@@ -47,11 +47,13 @@ impl Fixture {
              CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM recordings;
              CREATE VIEW event AS SELECT *,camera AS id,'test' AS label FROM motion_events;",
         )?;
-        let mut text = format!(
-            "store = {store:?}\nrecordings = {store:?}\narchive_db = {:?}\n\
-             username = 'fixture-user'\npassword = 'fixture-password'\n",
-            store.join("index.db"),
-        );
+        let mut text = toml::to_string(&json!({
+            "store": store,
+            "recordings": store,
+            "archive_db": store.join("index.db"),
+            "username": "fixture-user",
+            "password": "fixture-password",
+        }))?;
         for (id, data) in [("a", "0123456789"), ("b", "abcdefghij"), ("c", "hidden")] {
             text.push_str(&format!(
                 "[[camera]]\nid='{id}'\nname='Camera {id}'\ncodec='h264'\nurl='rtsps://127.0.0.1:1/internal-{id}'\n"
@@ -283,10 +285,26 @@ impl Server {
     }
 
     fn login(&self, user: &str, key: &str) -> Result<String> {
+        self.sign_in(user, key, false)
+    }
+
+    // Only grants issued while this process is running can still be
+    // awaiting asynchronous publication. Never retry a revocation check.
+    fn login_after_issue(&self, user: &str, key: &str) -> Result<String> {
+        self.sign_in(user, key, true)
+    }
+
+    fn sign_in(&self, user: &str, key: &str, wait_for_grant: bool) -> Result<String> {
         let body = json!({"username":user, "key":key});
-        let res = self
-            .request("POST /api/login", "", Some(&body), &[])?
-            .expect(204);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let res = loop {
+            let res = self.request("POST /api/login", "", Some(&body), &[])?;
+            if !wait_for_grant || res.code != 401 || Instant::now() >= deadline {
+                break res.expect(204);
+            }
+            assert!(!res.headers.contains_key("set-cookie"));
+            thread::sleep(Duration::from_millis(300));
+        };
         let value = &res.headers["set-cookie"];
         assert!(
             value.starts_with(&format!("kestrel_session_{}=", self.addr.port()))
@@ -364,6 +382,14 @@ fn other_loopback_ports_cannot_reuse_a_cookie_or_a_different_sessions_clip() -> 
     server
         .request("POST /api/logout", cookie, Some(&json!({})), &[])?
         .expect(401);
+    server
+        .request(
+            "POST /api/logout",
+            &format!("{other}|{proof}"),
+            Some(&json!({})),
+            &[],
+        )?
+        .expect(401);
     let path = "/api/cameras/a/events";
     let clips = server.get(path, &first)?.expect(200).json()?;
     let id = clips["events"][0]["clips"][0]["id"]
@@ -397,6 +423,14 @@ fn other_loopback_ports_cannot_reuse_a_cookie_or_a_different_sessions_clip() -> 
         .get("/api/cameras", &format!("{cookie}; {cookie}|{proof}"))?
         .expect(401);
     another.get("/api/cameras", &first)?.expect(401);
+    for _ in 0..2 {
+        let retired = server
+            .request("POST /api/logout", &first, Some(&json!({})), &[])?
+            .expect(204);
+        assert!(!retired.headers.contains_key("set-cookie"));
+        server.get(&clip, cookie)?.expect(401);
+        server.get("/api/cameras", &second)?.expect(200);
+    }
     Ok(())
 }
 
@@ -461,7 +495,7 @@ fn account_lifecycle_and_request_boundaries() -> Result<()> {
     let logout = server
         .request("POST /api/logout", &cookie, Some(&json!({})), &[])?
         .expect(204);
-    assert!(logout.headers["set-cookie"].contains("Max-Age=0"));
+    assert!(!logout.headers.contains_key("set-cookie"));
     server.get("/api/cameras", &cookie)?.expect(401);
 
     let old = server.login("reader", &key)?;
@@ -474,7 +508,7 @@ fn account_lifecycle_and_request_boundaries() -> Result<()> {
     server.get("/api/cameras", &old)?.expect(401);
     login(&[])?.expect(401);
     let fresh = f.issue("reader", &["--live", "b"])?;
-    let replacement = server.login("reader", &fresh)?;
+    let replacement = server.login_after_issue("reader", &fresh)?;
     server.get("/api/cameras", &replacement)?.expect(200);
     server.get("/api/cameras", &old)?.expect(401);
     login(&[])?.expect(401);
@@ -1113,6 +1147,17 @@ fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
         assert_eq!(clip["end"], 109.625);
         assert_eq!(at(109.624)?["clip"], *clip);
         let id = clip["id"].as_str().context("Missing handle")?;
+        let follow = |target: &str| {
+            server.request(
+                "POST /api/cameras/b/events",
+                &cookie,
+                Some(&json!({"at":103, "target":target})),
+                &[],
+            )
+        };
+        follow("invalid")?.expect(422);
+        follow(&"0".repeat(64))?.expect(409);
+        follow(id)?.expect(200);
         let path = format!("/api/cameras/b/clips/{id}");
         assert_eq!(server.get(&path, &cookie)?.expect(200).body, b"abcdefghij");
         server
@@ -1171,6 +1216,65 @@ fn comparison_handles_are_bounded_without_evicting_primary_playback() -> Result<
     server
         .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
         .expect(200);
+    Ok(())
+}
+
+#[test]
+fn oversized_imported_boundaries_round_trip_only_on_their_own_camera_and_session() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+         INSERT INTO event SELECT 'a','motion',printf('%03d',i),101.125,106 FROM n;",
+    )?;
+    // The same prefix crosses the page boundary. Even a 64 KiB request
+    // cannot carry the larger ID and shortening either would skip rows.
+    let prefix = "050".to_owned() + &"x".repeat(4093);
+    let older = format!("{prefix}a");
+    let newer = format!("{prefix}b{}", "z".repeat(70_000));
+    db.execute("UPDATE event SET id=?1 WHERE id='051'", [&newer])?;
+    db.execute("UPDATE event SET id=?1 WHERE id='050'", [&older])?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let path = "/api/cameras/a/events";
+    let request = |session: &str, camera: &str, data: &Value| {
+        server.request(
+            &format!("POST /api/cameras/{camera}/events"),
+            session,
+            Some(data),
+            &[],
+        )
+    };
+    let first = server.get(path, &session)?.json()?;
+    assert_eq!(first["events"][49]["id"], newer);
+    let page = json!({"older":first["older"]});
+    assert!(page.to_string().len() < 120);
+    request(&server.login("reader", &key)?, "a", &page)?.expect(410);
+    request(&session, "b", &page)?.expect(410);
+    request(
+        &session,
+        "a",
+        &json!({"older":{"start":101.125, "id":older}}),
+    )?
+    .expect(422);
+    let second = request(&session, "a", &page)?.json()?;
+    assert_eq!(second["events"][0]["id"], older);
+    let previous = json!({"newer":second["newer"]});
+    assert!(previous.to_string().len() < 120);
+    let back = request(&session, "a", &previous)?.json()?;
+    assert_eq!(back["events"], first["events"]);
+    let refresh = json!({"older":back["older"]});
+    db.execute("DELETE FROM event WHERE id=?1", [&newer])?;
+    for _ in 0..3 {
+        assert_eq!(
+            request(&session, "a", &refresh)?.json()?["events"],
+            second["events"]
+        );
+    }
+    request(&session, "a", &page)?.expect(410);
     Ok(())
 }
 

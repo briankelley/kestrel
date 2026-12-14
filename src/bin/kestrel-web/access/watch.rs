@@ -96,6 +96,7 @@ pub(super) struct Watch {
     _original: File,
     changes: Option<Inotify>,
     last: Stamp,
+    retry_at: Option<Instant>,
 }
 
 impl Watch {
@@ -112,6 +113,7 @@ impl Watch {
             changes: subscribe(&dir).ok(),
             dir,
             last: Stamp::new(original.metadata()?),
+            retry_at: None,
             _original: original,
         };
         let grants = start.read()?;
@@ -143,13 +145,22 @@ impl Watch {
             return Ok(());
         };
         match changed(monitor) {
-            Ok(false) => return Ok(()),
+            Ok(false) if self.retry_at.is_none_or(|due| Instant::now() < due) => return Ok(()),
             Err(e) => {
                 self.changes = None;
                 return Err(e);
             }
-            Ok(true) => (),
+            Ok(_) => (),
         }
+        // Reading inotify consumes the event even when a publisher still
+        // holds the directory lock. Unlocking sends no new notification.
+        // Retry at most once per tick until a complete snapshot publishes.
+        let result = self.scan(active);
+        self.retry_at = result.is_err().then(|| Instant::now() + TICK);
+        result
+    }
+
+    fn scan(&mut self, active: &Mutex<Active>) -> Result<()> {
         let now = Stamp::new(self.dir.symlink_metadata()?);
         if (now.dev, now.ino) != (self.last.dev, self.last.ino) {
             self.changes = None;
@@ -199,7 +210,7 @@ impl Watch {
                                 warned = true;
                             }
                         } else {
-                            warned = false;
+                            warned = self.retry_at.is_some() && warned;
                         }
                         next = Instant::now() + TICK;
                     }
@@ -251,22 +262,37 @@ mod tests {
         let bad = dir.join("invalid.toml");
         fs::copy(dir.join("first.toml"), &bad)?;
         assert!(watch.refresh(&active).is_err());
-        // One damaged directory generation causes only one failed scan.
+        // Immediate polls during backoff do not rescan a damaged generation.
         watch.refresh(&active)?;
+        assert_eq!(active.lock().unwrap().users.len(), 1);
+        watch.retry_at = Some(Instant::now());
+        assert!(watch.refresh(&active).is_err());
         assert_eq!(active.lock().unwrap().users.len(), 1);
         fs::remove_file(bad)?;
         watch.refresh(&active)?;
         assert_eq!(active.lock().unwrap().users.len(), 2);
+        add("released")?;
+        let lock = File::open(&dir)?;
+        lock.lock()?;
+        assert!(watch.refresh(&active).is_err());
+        lock.unlock()?;
+        assert!(!changed(watch.changes.as_ref().unwrap())?);
+        watch.refresh(&active)?;
+        assert_eq!(active.lock().unwrap().users.len(), 2);
+        watch.retry_at = Some(Instant::now());
+        watch.refresh(&active)?;
+        assert_eq!(active.lock().unwrap().users.len(), 3);
+        assert!(watch.retry_at.is_none());
         // Watch exhaustion retains the startup policy. No new grants and
         // every existing profile still has its independent revocation check.
         watch.changes = None;
         add("third")?;
         watch.refresh(&active)?;
         let first = active.lock().unwrap().users["first"].profile.clone();
-        assert_eq!(active.lock().unwrap().users.len(), 2);
+        assert_eq!(active.lock().unwrap().users.len(), 3);
         accounts::revoke(&dir, "first")?;
         assert!(!confirm(&dir, &active, &first).unwrap());
-        assert_eq!(active.lock().unwrap().users.len(), 1);
+        assert_eq!(active.lock().unwrap().users.len(), 2);
         Ok(())
     }
 }

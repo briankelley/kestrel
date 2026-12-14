@@ -4,7 +4,11 @@ use kestrel_wall::{
     accounts::{self, Account, Change},
     model::Config,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Path, PathBuf},
+};
 
 type Result<T> = std::result::Result<T, &'static str>;
 pub(super) enum Action {
@@ -22,6 +26,7 @@ pub(super) enum Action {
 
 const READ: &str = "Cannot read the accounts. Check profile files and their permissions.";
 
+#[derive(Clone)]
 pub(super) enum Receipt {
     Created(PathBuf, Change),
     Updated(PathBuf, Change),
@@ -74,7 +79,33 @@ pub(super) fn valid(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<PathBuf> {
+struct KeyOutput {
+    directory: File,
+    path: PathBuf,
+}
+
+impl KeyOutput {
+    fn pinned(&self) -> Result<PathBuf> {
+        let file = self.path.file_name().ok_or(RELOAD)?;
+        Ok(PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd())).join(file))
+    }
+
+    fn active(&self, config: &Path, original: &Config) -> bool {
+        let Some(dir) = self.path.parent() else {
+            return false;
+        };
+        let (Ok(before), Ok(now)) = (self.directory.metadata(), dir.symlink_metadata()) else {
+            return false;
+        };
+        now.is_dir()
+            && now.mode() & 0o077 == 0
+            && now.uid() == nix::unistd::Uid::effective().as_raw()
+            && (before.dev(), before.ino()) == (now.dev(), now.ino())
+            && active_config(config, original).is_ok_and(|cfg| &cfg == original)
+    }
+}
+
+fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<KeyOutput> {
     const PRIVATE: &str = "Cannot create a private key folder beside this configuration.";
     if !valid(account) {
         return Err("Choose a short account name with letters, digits, dashes or underscores.");
@@ -93,11 +124,14 @@ fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<PathBuf> {
             Err(_) => return Err(PRIVATE),
         }
     }
-    accounts::prepare_sidecar(&folder).map_err(|_| PRIVATE)?;
+    let directory = accounts::prepare_sidecar(&folder).map_err(|_| PRIVATE)?;
     // An earlier, revoked key may still exist. Do not overwrite or open it.
     let mut id = [0; 8];
     getrandom::fill(&mut id).map_err(|_| PRIVATE)?;
-    Ok(folder.join(format!("{account}-{:016x}.key", u64::from_le_bytes(id))))
+    Ok(KeyOutput {
+        directory,
+        path: folder.join(format!("{account}-{:016x}.key", u64::from_le_bytes(id))),
+    })
 }
 
 const RELOAD: &str = "Camera configuration changed or unavailable. Reopen the viewer.";
@@ -118,7 +152,17 @@ fn active_config(path: &Path, cfg: &Config) -> Result<Config> {
     Ok(disk)
 }
 
-pub(super) fn run(config: &Path, cfg: &Config, action: Action) -> Result<Outcome> {
+#[cfg(test)]
+fn run(config: &Path, cfg: &Config, action: Action) -> Result<Outcome> {
+    run_with_receipt(config, cfg, action, |_| {})
+}
+
+pub(super) fn run_with_receipt(
+    config: &Path,
+    cfg: &Config,
+    action: Action,
+    deliver: impl FnOnce(&Receipt),
+) -> Result<Outcome> {
     let dir = accounts::resolved_directory(config);
     // A missing or edited configuration prevents granting access, but it
     // should never trap a selected account. Read it only after revocation.
@@ -132,23 +176,37 @@ pub(super) fn run(config: &Path, cfg: &Config, action: Action) -> Result<Outcome
                 return Err("This account name is in use. Choose a different name.");
             }
             let output = key_path(config, &disk, &name)?;
-            let change = accounts::issue(&disk, &dir, &name, &output, &rights).map_err(|_| {
+            let change = accounts::issue_if_current(
+                &disk,
+                &dir,
+                &name,
+                &output.pinned()?,
+                &rights,
+                || output.active(config, &disk),
+            )
+            .map_err(|_| {
                 "Could not create the account. Refresh and check the key folder before retrying."
             })?;
-            (disk, Some(Receipt::Created(output, change)))
+            let receipt = Receipt::Created(output.path, change);
+            deliver(&receipt);
+            (disk, Some(receipt))
         }
         Action::Update { account, rights } => {
             let disk = disk()?;
             let output = key_path(config, &disk, &account.username)?;
-            let change = accounts::update_checked(&disk, &dir, &account, &output, &rights)
+            let change = accounts::update_checked_if_current(&disk, &dir, &account, &output.pinned()?, &rights, || output.active(config, &disk))
                 .map_err(|_| "Could not save permissions. Refresh and check the account and key folder before retrying.")?;
-            (disk, Some(Receipt::Updated(output, change)))
+            let receipt = Receipt::Updated(output.path, change);
+            deliver(&receipt);
+            (disk, Some(receipt))
         }
         Action::Revoke(expected) => {
             let change = accounts::revoke_config_checked(config, &expected).map_err(|_| {
                 "Could not verify revocation. The account may have changed. Refresh and check again."
             })?;
-            let receipt = Some(Receipt::Revoked(change));
+            let done = Receipt::Revoked(change);
+            deliver(&done);
+            let receipt = Some(done);
             match disk() {
                 Ok(disk) => (disk, receipt),
                 Err(error) => {
@@ -211,6 +269,61 @@ mod tests {
         .unwrap();
         let cfg = Config::load(&path).unwrap();
         (path, cfg)
+    }
+
+    #[test]
+    fn folder_replacement_and_camera_changes_prevent_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let out = key_path(&path, &cfg, "viewer").unwrap();
+        let keys = out.path.parent().unwrap();
+        let dir = accounts::resolved_directory(&path);
+        let issue = || {
+            accounts::issue_if_current(
+                &cfg,
+                &dir,
+                "viewer",
+                &out.pinned().unwrap(),
+                &["door".into(), String::new(), String::new()],
+                || out.active(&path, &cfg),
+            )
+        };
+        let old = temp.path().join("old");
+        fs::rename(keys, &old).unwrap();
+        std::os::unix::fs::symlink(temp.path(), keys).unwrap();
+        assert!(issue().is_err());
+        assert_eq!(old.read_dir().unwrap().count(), 0);
+        assert!(!temp.path().join(out.path.file_name().unwrap()).exists());
+        fs::remove_file(keys).unwrap();
+        fs::rename(&old, keys).unwrap();
+        let changed = fs::read_to_string(&path).unwrap().replace("/test", "/new");
+        fs::write(&path, changed).unwrap();
+        assert!(issue().is_err());
+        assert_eq!(keys.read_dir().unwrap().count(), 0);
+        assert!(accounts::list(&cfg, &dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn revoked_receipt_precedes_reading_the_configuration_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let issued = run(
+            &path,
+            &cfg,
+            Action::Issue {
+                name: "viewer".into(),
+                rights: ["door".into(), String::new(), String::new()],
+            },
+        )
+        .unwrap();
+        let account = issued.users.unwrap().remove(0);
+        let result = run_with_receipt(&path, &cfg, Action::Revoke(account), |done| {
+            assert!(matches!(done, Receipt::Revoked(_)));
+            fs::remove_file(&path).unwrap();
+        })
+        .unwrap();
+        assert!(result.users.is_err());
+        assert!(matches!(result.receipt, Some(Receipt::Revoked(_))));
     }
 
     #[test]

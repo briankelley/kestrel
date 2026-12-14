@@ -13,7 +13,7 @@ pub(super) enum Tool {
     Edit,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Corner {
     TopLeft,
     TopRight,
@@ -37,6 +37,7 @@ impl Corner {
         matches!(self, Self::TopLeft | Self::TopRight)
     }
 
+    #[cfg(test)]
     fn position(self, z: &Zone) -> Point {
         (
             if self.left() { z.x } else { z.x + z.w },
@@ -46,12 +47,35 @@ impl Corner {
 
     // The hit area and the visible grip share a center, even on a frame edge.
     pub fn handle(self, z: &Zone, f: Frame) -> (f64, f64, f64) {
-        let (x, y) = self.position(z);
         let half = (0.2 * (z.w * f.w).min(z.h * f.h)).clamp(1.5, 4.);
-        let margin = half + 1.;
+        // Fit the pair together. At an edge a tiny zone may have no room
+        // between its move target and the frame, so shift both grips inward.
+        let axis = |start: f64, size: f64, length: f64, first: bool| {
+            let margin = (half + 1.).min(length / 6.);
+            let start = start * length;
+            let width = size * length;
+            let mut lo = start.max(margin);
+            let mut hi = (start + width).min(length - margin);
+            if lo >= start + width * 0.25 {
+                lo = (start + width + margin).min(length - 3. * margin);
+                hi = lo + margin * 2.;
+            } else if hi <= start + width * 0.75 {
+                hi = (start - margin).max(3. * margin);
+                lo = hi - margin * 2.;
+            } else if hi - lo < margin * 2. {
+                let min = (lo + hi) / 2. - margin;
+                lo = min.max(margin).min(length - margin * 3.);
+                hi = lo + margin * 2.;
+            }
+            if first {
+                lo
+            } else {
+                hi
+            }
+        };
         (
-            (x * f.w).max(margin).min(f.w - margin),
-            (y * f.h).max(margin).min(f.h - margin),
+            axis(z.x, z.w, f.w, self.left()),
+            axis(z.y, z.h, f.h, self.top()),
             half,
         )
     }
@@ -374,6 +398,34 @@ mod tests {
         d.drag_to(F, (0.45, 0.45), true);
         assert_eq!(d.settings, initial);
         assert!(d.history.is_empty());
+    }
+
+    #[test]
+    fn every_rendered_corner_resizes_and_the_center_moves_tiny_edge_zones() {
+        for w in [STEP_X, 0.0035, 0.012, 0.02] {
+            for h in [STEP_Y, 0.0035, 0.022, 0.25] {
+                for x in [0., 0.5, 1. - w] {
+                    for y in [0., 0.5, 1. - h] {
+                        let z = Zone {
+                            x,
+                            y,
+                            w,
+                            h,
+                            exclude: false,
+                        };
+                        assert!(Corner::hit(&z, F, (x + w / 2., y + h / 2.)).is_none());
+                        for corner in Corner::ALL {
+                            let (a, b, _) = corner.handle(&z, F);
+                            assert_eq!(
+                                Corner::hit(&z, F, (a / F.w, b / F.h)),
+                                Some(corner),
+                                "{z:?} at {a},{b}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

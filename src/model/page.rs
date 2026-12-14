@@ -27,6 +27,8 @@ pub(super) fn limit_query_work(db: &mut rusqlite::Connection, end: Instant) -> R
 pub struct EventKey {
     pub start: f64,
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<i64>,
 }
 
 impl From<&Event> for EventKey {
@@ -34,6 +36,7 @@ impl From<&Event> for EventKey {
         Self {
             start: event.exact_start,
             id: event.id.clone(),
+            row: event.row,
         }
     }
 }
@@ -41,7 +44,8 @@ impl From<&Event> for EventKey {
 impl From<Moment> for EventKey {
     fn from(at: Moment) -> Self {
         Self {
-            start: at.0 as f64,
+            start: at.0,
+            row: None,
             id: None,
         }
     }
@@ -96,8 +100,8 @@ impl EventPage {
                 // Match SQLite's NULL-first ascending order for imported IDs.
                 let predicate = if imported {
                     format!(
-                        "AND (start_time,id IS NOT NULL,COALESCE(id,'')) {op}
-                             (:start,:tie IS NOT NULL,COALESCE(:tie,''))"
+                        "AND (start_time,id IS NOT NULL,COALESCE(id,'') COLLATE BINARY,position) {op}
+                             (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
                     )
                 } else {
                     format!("AND start_time {op} :start")
@@ -111,10 +115,7 @@ impl EventPage {
 impl Event {
     pub(super) fn window(&self, at: Option<Moment>) -> std::ops::Range<f64> {
         let (left, right) = match at {
-            Some(at) => (
-                (at.0 - Moment::RADIUS) as f64,
-                (at.0 + Moment::RADIUS) as f64,
-            ),
+            Some(at) => (at.0 - Moment::RADIUS, at.0 + Moment::RADIUS),
             None => (self.exact_end - 3600., self.exact_end),
         };
         self.exact_start.max(left)..self.exact_end.min(right)
@@ -135,6 +136,28 @@ impl Archive {
         at: f64,
         active: impl Fn() -> bool,
     ) -> Result<Option<Clip>> {
+        self.lookup_at(cam, at, active, false)
+    }
+
+    /// Jump and comparison must offer only a readable candidate. Keep
+    /// searching older overlaps when a newer seal fails to verify.
+    pub fn verified_clip_at(
+        &self,
+        cam: &Camera,
+        at: f64,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<Clip>> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        self.lookup_at(cam, at, active, true)
+    }
+
+    fn lookup_at(
+        &self,
+        cam: &Camera,
+        at: f64,
+        active: impl Fn() -> bool,
+        verify: bool,
+    ) -> Result<Option<Clip>> {
         ensure!(at.is_finite(), "Invalid playhead time");
         ensure!(active(), "Archive scan canceled");
         let Some(journal) = self.clip_journal(cam)? else {
@@ -149,6 +172,8 @@ impl Archive {
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera=?1 AND r.start_time<=?2 AND r.end_time>?2 {filter}
+               AND typeof(r.start_time) IN ('integer','real')
+               AND typeof(r.end_time) IN ('integer','real')
              ORDER BY r.start_time DESC,r.end_time DESC,r.path {limit}"
         ))?;
         let mut rows = match &self.stream {
@@ -164,7 +189,10 @@ impl Archive {
             );
             examined += 1;
             if let Some(clip) = self.checked_clip(cam, journal, self.stream.is_some(), row)? {
-                return Ok(Some(clip));
+                if !verify || self.open_clip_active(&clip, &active).is_ok() {
+                    return Ok(Some(clip));
+                }
+                ensure!(active(), "Archive scan canceled");
             }
         }
         Ok(None)
@@ -211,7 +239,7 @@ impl Archive {
         with_marks: bool,
     ) -> Result<Vec<(usize, Clip)>> {
         ensure!(
-            self.events.len() <= 50 && limit <= 512,
+            self.events.len() <= if at.is_some() { MAX_CANDIDATES } else { 50 } && limit <= 512,
             "Oversized playback page"
         );
         ensure!(active(), "Archive scan canceled");
@@ -247,7 +275,7 @@ impl Archive {
         let order = match at {
             Some(when) => {
                 args.push(when.0.into());
-                "MAX(0,r.start_time-:at,:at-r.end_time),r.start_time DESC,w.pos,r.path"
+                "MAX(0,r.start_time-:at,:at-r.end_time),r.end_time<=:at,r.start_time DESC,w.pos,r.path"
             }
             None => "w.pos,r.start_time DESC,r.path",
         };
@@ -271,6 +299,8 @@ impl Archive {
         ))?;
         let mut rows = query.query(params_from_iter(args))?;
         let mut clips = Vec::new();
+        let mut included = vec![false; self.events.len()];
+        let mut count = 0;
         for examined in 0.. {
             if clips.len() == limit {
                 break;
@@ -281,7 +311,15 @@ impl Archive {
             if let Some(clip) =
                 self.checked_media(cam, journal, self.motion_listing, row, with_marks)?
             {
-                clips.push((row.get::<_, usize>(3)?, clip));
+                let index = row.get::<_, usize>(3)?;
+                if !included[index] {
+                    if count == 50 {
+                        break;
+                    }
+                    count += 1;
+                    included[index] = true;
+                }
+                clips.push((index, clip));
             }
         }
         clips.sort_by(|(a, first), (b, second)| {

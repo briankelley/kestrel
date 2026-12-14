@@ -79,7 +79,11 @@ impl Plan {
         if changed_folder {
             cfg.store_uuid = None;
         }
-        let location = Location::inspect(&cfg)?;
+        let location = if changed_folder || cfg.store_uuid.is_some() {
+            Location::inspect(&cfg)?
+        } else {
+            Location::for_recorder(&cfg)?
+        };
         if changed_folder {
             require_empty(&location)?;
             cfg.store_uuid = detect(&location);
@@ -88,7 +92,7 @@ impl Plan {
                 "Cannot verify a filesystem UUID here. Choose a folder on an identified disk."
             );
         }
-        let available = location.recheck(&cfg)?;
+        let available = check_destination(&location, current, &cfg)?;
         let mut doc = profile.document()?;
         let root = doc.as_table_mut();
         if changed_folder {
@@ -158,7 +162,14 @@ impl Plan {
             &self.profile.original,
             &self.data,
             || {
-                self.location.recheck(&self.config)?;
+                check_destination(
+                    &self.location,
+                    self.profile
+                        .config
+                        .as_ref()
+                        .context("Missing camera profile")?,
+                    &self.config,
+                )?;
                 if self.changed_folder {
                     require_empty(&self.location)?;
                 }
@@ -166,6 +177,34 @@ impl Plan {
             },
         )
     }
+}
+
+fn check_destination(location: &Location, old: &Config, cfg: &Config) -> Result<u64> {
+    if cfg.store != old.store {
+        return location.recheck(cfg);
+    }
+    // Existing unguarded profiles can name a legacy symlink. Check both
+    // its resolution and the pinned device and directory on every save.
+    let path = cfg.store.as_ref().context("Missing recording folder")?;
+    ensure!(
+        old.store_uuid == cfg.store_uuid
+            && (cfg.store_uuid.is_none() || path.as_os_str() == location.root().as_os_str())
+            && path.canonicalize()? == location.root(),
+        "Recording folder changed. Check the folder again."
+    );
+    location.verify(cfg)?;
+    if relaxes_expiry(old, cfg) {
+        return Ok(fs2::available_space(location.media())?);
+    }
+    location.check_space()
+}
+
+fn relaxes_expiry(old: &Config, cfg: &Config) -> bool {
+    old.store == cfg.store
+        && old.motion_only == cfg.motion_only
+        && old
+            .retention_hours
+            .is_some_and(|before| cfg.retention_hours.is_none_or(|after| after > before))
 }
 
 fn require_empty(location: &Location) -> Result<()> {
@@ -256,6 +295,63 @@ mod tests {
         plan(&file, &draft)?.save(false)?;
         assert!(Draft::initial(&Config::load(&file)?) == draft);
         assert_eq!(fs::read(draft.path.join("kept"))?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_alias_can_relax_expiry_but_must_still_name_the_same_directory_at_save() -> Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let (root, file, mut draft) = fixture()?;
+        fs::write(draft.path.join("keep.mp4"), b"existing")?;
+        let alias = root.path().join("alias");
+        symlink(&draft.path, &alias)?;
+        let source = fs::read_to_string(&file)?;
+        fs::write(
+            &file,
+            format!(
+                "store='{}'\nmotion_only=true\nretention_hours=72\n{source}",
+                alias.display()
+            ),
+        )?;
+        draft.path = alias.clone();
+        draft.hours = Some(96);
+        let first = plan(&file, &draft)?;
+        assert!(!first.new_expiry && !first.changed_folder);
+        assert!(matches!(first.save(false)?, Saved::Done));
+        draft.hours = None;
+        let second = plan(&file, &draft)?;
+        fs::remove_file(&alias)?;
+        let other = root.path().join("other");
+        fs::DirBuilder::new().mode(0o700).create(&other)?;
+        symlink(other, alias)?;
+        assert!(second.save(false).is_err());
+        assert_eq!(Config::load(&file)?.retention_hours, Some(96));
+        Ok(())
+    }
+
+    #[test]
+    fn only_extending_or_disabling_existing_expiry_can_bypass_the_space_check() -> Result<()> {
+        let (_root, file, draft) = fixture()?;
+        let mut old = Config::load(&file)?;
+        old.store = Some(draft.path);
+        old.motion_only = true;
+        old.retention_hours = Some(72);
+        for (hours, allowed) in [
+            (Some(48), false),
+            (Some(72), false),
+            (Some(96), true),
+            (None, true),
+        ] {
+            let mut cfg = old.clone();
+            cfg.retention_hours = hours;
+            assert_eq!(relaxes_expiry(&old, &cfg), allowed);
+            cfg.motion_only = false;
+            assert!(!relaxes_expiry(&old, &cfg));
+            cfg.motion_only = true;
+            cfg.store = Some("/other".into());
+            assert!(!relaxes_expiry(&old, &cfg));
+        }
         Ok(())
     }
 

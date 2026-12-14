@@ -88,7 +88,6 @@ impl Trail {
         self.invalidate();
         self.recent.clear();
         self.counts.fill(0);
-        self.last_id = None;
     }
 
     fn invalidate(&self) {
@@ -104,12 +103,13 @@ impl Trail {
         if self.held {
             return;
         }
-        if self.legacy_polls() != id.is_none() {
-            self.reset();
-        }
-        if sample.is_some() && id.is_some() && self.last_id == id {
+        // A no-data reply says nothing about the protocol or sequence.
+        if sample.is_none() || (id.is_some() && self.last_id == id) {
             self.evict(at, false);
             return;
+        }
+        if self.legacy_polls() != id.is_none() {
+            self.reset();
         }
         self.last_id = id;
         self.update(at, sample);
@@ -120,7 +120,7 @@ impl Trail {
             return;
         }
         let Some(sample) = sample else {
-            self.reset();
+            self.evict(at, false);
             return;
         };
         self.evict(at, true);
@@ -135,6 +135,14 @@ impl Trail {
             }),
             sample,
         });
+    }
+
+    pub fn expire(&mut self, at: Instant) -> bool {
+        let count = self.recent.len();
+        if !self.held {
+            self.evict(at, false);
+        }
+        count != self.recent.len()
     }
 
     fn evict(&mut self, at: Instant, adding: bool) {
@@ -331,13 +339,15 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_hold_survives_an_outage_and_resume_starts_fresh() {
+    fn latest_can_go_quiet_and_only_an_explicit_hold_survives_thirty_seconds() {
         let mut trail = Trail::new(&Settings::default());
         let now = Instant::now();
         trail.toggle();
         assert!(!trail.held());
         trail.update(now, Some(sample()));
-        trail.update(now, None);
+        trail.update_live(now + Duration::from_secs(3), None, None);
+        assert_eq!(trail.strength(7, 4), 1);
+        assert!(trail.expire(now + SPAN));
         assert!(trail.summary(&Settings::default()).is_none());
         trail.update(now, Some(sample()));
         trail.toggle();
@@ -348,6 +358,24 @@ mod tests {
         assert!(!trail.held());
         assert_eq!(trail.strength(7, 4), 0);
         assert!(trail.summary(&Settings::default()).is_none());
+    }
+
+    #[test]
+    fn no_reply_and_resume_preserve_the_last_comparison_number() {
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let now = Instant::now();
+        trail.update_live(now, Some(1), Some(sample()));
+        trail.update_live(now, None, None);
+        trail.update_live(now, Some(1), Some(sample()));
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+        trail.toggle();
+        assert!(!trail.expire(now + SPAN));
+        trail.toggle();
+        trail.update_live(now + SPAN, Some(1), Some(sample()));
+        assert!(trail.summary(&settings).is_none());
+        trail.update_live(now + SPAN, Some(2), Some(sample()));
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
     }
 
     #[test]

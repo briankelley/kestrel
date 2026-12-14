@@ -75,7 +75,7 @@ enum Delivery {
     #[default]
     Ready,
     Pending,
-    Accepted(Instant),
+    Cooldown(Instant),
     Failed(Instant),
 }
 
@@ -84,7 +84,7 @@ impl Delivery {
         let ready = match *self {
             Self::Ready => true,
             Self::Pending => false,
-            Self::Accepted(last) => {
+            Self::Cooldown(last) => {
                 clock.saturating_duration_since(last) >= Duration::from_secs(seconds)
             }
             // Limit attempts against an unavailable service without silencing
@@ -97,9 +97,9 @@ impl Delivery {
         ready
     }
 
-    fn finish(&mut self, clock: Instant, accepted: bool) {
-        *self = if accepted {
-            Self::Accepted(clock)
+    fn finish(&mut self, clock: Instant, dispatched: bool) {
+        *self = if dispatched {
+            Self::Cooldown(clock)
         } else {
             Self::Failed(clock)
         };
@@ -267,11 +267,16 @@ impl Desktop {
             self.note.set_text("Sending a private test notification…");
         }
         glib::MainContext::ref_thread_default().spawn_local(async move {
-            let result =
-                glib::future_with_timeout(Duration::from_secs(3), panel.notify(motion)).await;
+            // The outer timeout can cancel the future at either stage. Once
+            // Notify was dispatched, a missing reply cannot rule out delivery.
+            let dispatched = Cell::new(false);
+            let result = glib::future_with_timeout(
+                Duration::from_secs(3),
+                panel.notify(motion, &dispatched),
+            )
+            .await;
             if let Some(camera) = camera {
-                panel.delivery.borrow_mut()[camera]
-                    .finish(Instant::now(), matches!(result, Ok(Some(()))));
+                panel.delivery.borrow_mut()[camera].finish(Instant::now(), dispatched.get());
             } else {
                 panel.testing.set(false);
                 panel.update();
@@ -282,6 +287,9 @@ impl Desktop {
                         "Test sent. Desktop notification and sound settings apply."
                     }
                     Ok(Some(())) => NOTE,
+                    _ if dispatched.get() => {
+                        "Desktop notification unconfirmed. Wall alerts still work."
+                    }
                     _ => "Desktop notification unavailable. Wall alerts still work.",
                 };
                 panel.note.set_text(note);
@@ -289,7 +297,7 @@ impl Desktop {
         });
     }
 
-    async fn notify(&self, motion: Option<Motion>) -> Option<()> {
+    async fn notify(&self, motion: Option<Motion>, dispatched: &Cell<bool>) -> Option<()> {
         let proxy = gio::DBusProxy::for_bus_future(
             gio::BusType::Session,
             gio::DBusProxyFlags::DO_NOT_LOAD_PROPERTIES
@@ -305,7 +313,8 @@ impl Desktop {
         // reuse the same notification ID for an unrelated application.
         let owner = proxy.name_owner()?;
         let bus = proxy.connection();
-        if !self.enabled.is_active()
+        if bus.is_closed()
+            || !self.enabled.is_active()
             || self.quiet.get()
             || crate::desktop_io::closing()
             || motion.as_ref().is_some_and(|m| {
@@ -314,6 +323,7 @@ impl Desktop {
         {
             return None;
         }
+        dispatched.set(true);
         let reply = bus
             .call_future(
                 Some(&owner),
@@ -326,6 +336,7 @@ impl Desktop {
                 2_000,
             )
             .await
+            .inspect_err(|error| delivery_error(dispatched, error))
             .ok()?;
         let (id,) = reply.get::<(u32,)>()?;
         if let Some(hit) = motion {
@@ -354,6 +365,17 @@ impl Desktop {
             });
         }
         Some(())
+    }
+}
+
+fn delivery_error(dispatched: &Cell<bool>, error: &glib::Error) {
+    // A timeout, disconnect or malformed reply can follow successful
+    // delivery. Only clear the reservation on a definite local rejection.
+    if error.matches(gio::IOErrorEnum::PermissionDenied)
+        || error.matches(gio::IOErrorEnum::InvalidArgument)
+        || error.matches(gio::IOErrorEnum::NotSupported)
+    {
+        dispatched.set(false);
     }
 }
 
@@ -447,6 +469,27 @@ mod tests {
         camera.finish(accepted, true);
         assert!(!camera.reserve(retry + Duration::from_secs(900), 900));
         assert!(camera.reserve(accepted + Duration::from_secs(900), 900));
+    }
+
+    #[test]
+    fn a_missing_reply_observes_the_full_repeat_interval() {
+        for (error, retry) in [
+            (None, 900), // The outer deadline cancelled an in-flight call.
+            (Some(gio::IOErrorEnum::TimedOut), 900),
+            (Some(gio::IOErrorEnum::Closed), 900),
+            (Some(gio::IOErrorEnum::PermissionDenied), 3),
+        ] {
+            let mut camera = Delivery::default();
+            let start = Instant::now();
+            assert!(camera.reserve(start, 900));
+            let dispatched = Cell::new(true);
+            if let Some(error) = error {
+                delivery_error(&dispatched, &glib::Error::new(error, "Synthetic failure"));
+            }
+            camera.finish(start, dispatched.get());
+            assert!(!camera.reserve(start + Duration::from_secs(retry - 1), 900));
+            assert!(camera.reserve(start + Duration::from_secs(retry), 900));
+        }
     }
 
     #[test]

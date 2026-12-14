@@ -37,6 +37,40 @@ fn anonymous_file() -> Result<File> {
     )?))
 }
 
+// Finish all potentially blocking source I/O under the ordinary bounded
+// reader quota before taking the sole hardware converter. Stop between
+// blocks when the client leaves, including after a delayed read returns.
+pub(super) fn snapshot(input: &File, active: impl Fn() -> bool) -> Result<File> {
+    use std::{io::Write, os::unix::fs::FileExt};
+    let meta = input.metadata()?;
+    ensure!(
+        meta.is_file() && (1..=MAX_INPUT).contains(&meta.len()),
+        "Invalid clip size"
+    );
+    let mut output = anonymous_file()?;
+    let mut block = vec![0; 64 * 1024];
+    let mut offset = 0;
+    while offset < meta.len() {
+        ensure!(active(), "Conversion expired");
+        let n = (meta.len() - offset).min(block.len() as u64) as usize;
+        input.read_exact_at(&mut block[..n], offset)?;
+        output.write_all(&block[..n])?;
+        offset += n as u64;
+    }
+    ensure!(active(), "Conversion expired");
+    output.rewind()?;
+    fcntl(
+        &output,
+        FcntlArg::F_ADD_SEALS(
+            SealFlag::F_SEAL_SHRINK
+                | SealFlag::F_SEAL_GROW
+                | SealFlag::F_SEAL_WRITE
+                | SealFlag::F_SEAL_SEAL,
+        ),
+    )?;
+    Ok(output)
+}
+
 pub fn convert(input: &File, cam: &Camera, deadline: Instant) -> Result<File> {
     ensure!(Instant::now() < deadline, "Conversion timed out");
     let meta = input.metadata()?;

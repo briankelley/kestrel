@@ -42,7 +42,39 @@ pub struct Observation {
 // Leave room for rapid switches, but never accumulate an unbounded
 // number of decoders if file reads are stuck during teardown.
 static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
+// Looping sample tiles can occupy the entire wall for the session. Keep
+// the review player's slots free, including during asynchronous teardown.
+static SAMPLE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(36);
+pub(crate) type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
+
+/// A parked decoder can be incompatible with the next file. Its permit
+/// remains held until asynchronous teardown finishes. Keep the common path
+/// immediate and let GTK continue processing input during a bounded wait.
+pub(crate) fn playback_slot(
+    ready: impl FnOnce(Option<PlaybackSlot>) + 'static,
+) -> Option<glib::JoinHandle<()>> {
+    request_slot(&PLAYBACK_SLOTS, Duration::from_secs(2), ready)
+}
+
+fn request_slot(
+    pool: &'static tokio::sync::Semaphore,
+    timeout: Duration,
+    ready: impl FnOnce(Option<PlaybackSlot>) + 'static,
+) -> Option<glib::JoinHandle<()>> {
+    if let Ok(slot) = pool.try_acquire() {
+        ready(Some(slot));
+        return None;
+    }
+    Some(
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let slot = glib::future_with_timeout(timeout, pool.acquire())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            ready(slot);
+        }),
+    )
+}
 
 /// Keep the decoder choice tied to the same descriptor the archive verified.
 /// Inspect on the archive reader thread, never on the GTK event loop.
@@ -96,10 +128,18 @@ pub struct Feed {
 struct GlReset {
     probe: Option<(gst::Pad, gst::PadProbeId)>,
     before: Arc<AtomicU64>,
+    armed: Arc<std::sync::Mutex<bool>>,
 }
 
 impl GlReset {
-    fn arm(filter: &gst::Element, sink: &gst::Element) -> Self {
+    fn arm(
+        filter: &gst::Element,
+        sink: &gst::Element,
+        reset: impl Fn(&gst::Element) + Send + Sync + 'static,
+    ) -> Self {
+        let armed = Arc::new(std::sync::Mutex::new(true));
+        let enabled = armed.clone();
+        let transform = filter.downgrade();
         let before = Arc::new(AtomicU64::new(u64::MAX));
         let count = before.clone();
         let sink = sink.downgrade();
@@ -107,13 +147,26 @@ impl GlReset {
             let id = pad.add_probe(
                 gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
                 move |_, _| {
-                    if count.load(Ordering::Relaxed) == u64::MAX {
+                    if count.load(Ordering::Acquire) == u64::MAX {
+                        // Both operations run on the serialized input of
+                        // the same buffer. A magnified frame cannot count
+                        // as delivered and a single fresh frame is enough.
+                        let Ok(armed) = enabled.lock() else {
+                            return gst::PadProbeReturn::Ok;
+                        };
+                        if !*armed {
+                            return gst::PadProbeReturn::Ok;
+                        }
+                        let Some(filter) = transform.upgrade() else {
+                            return gst::PadProbeReturn::Ok;
+                        };
+                        reset(&filter);
                         if let Some(rendered) = sink.upgrade().and_then(|s| {
                             s.property::<gst::Structure>("stats")
                                 .get::<u64>("rendered")
                                 .ok()
                         }) {
-                            count.store(rendered, Ordering::Relaxed);
+                            count.store(rendered, Ordering::Release);
                         }
                     }
                     gst::PadProbeReturn::Ok
@@ -122,16 +175,24 @@ impl GlReset {
             Some((pad, id))
         });
         // If the probe could not be armed, drawing must stay disabled.
-        Self { probe, before }
+        Self {
+            probe,
+            before,
+            armed,
+        }
     }
 
     fn delivered(&self, rendered: u64) -> bool {
-        rendered > self.before.load(Ordering::Relaxed)
+        rendered > self.before.load(Ordering::Acquire)
     }
 }
 
 impl Drop for GlReset {
     fn drop(&mut self) {
+        // Finish or cancel this property update before applying a new zoom.
+        if let Ok(mut armed) = self.armed.lock() {
+            *armed = false;
+        }
         if let Some((pad, id)) = self.probe.take() {
             pad.remove_probe(id);
         }
@@ -327,54 +388,64 @@ impl Feed {
         Ok(feed)
     }
 
-    pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
-        // Sample wall tiles use the configured codec without probing on GTK.
-        Self::recording(config, cam, PlaybackFile { file, codec: None }, zoom)
-    }
-
     pub fn recording(
         config: &Config,
         cam: &Camera,
         input: PlaybackFile,
         zoom: Zoom,
+        slot: PlaybackSlot,
     ) -> Result<Self> {
-        let PlaybackFile { file, codec } = input;
-        let slot = PLAYBACK_SLOTS
-            .try_acquire()
-            .context("Playback decoders busy")?;
-        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let mut feed = Self::new(config, cam, Some(Path::new(&path)), codec, zoom, true)?;
-        feed.clip = Some(file);
-        feed.playback_slot = Some(slot);
+        let feed = Self::file_feed(config, cam, input, zoom, slot)?;
         // Keep a single sample for the review player only. A paused sink may
         // be showing a preroll frame ahead of the pipeline's clock.
         feed.sink.set_property("enable-last-sample", true);
         Ok(feed)
     }
 
+    pub fn sample(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+        let slot = SAMPLE_SLOTS.try_acquire().context("Sample decoders busy")?;
+        // Sample wall tiles use the configured codec without probing on GTK.
+        Self::file_feed(config, cam, PlaybackFile { file, codec: None }, zoom, slot)
+    }
+
+    fn file_feed(
+        config: &Config,
+        cam: &Camera,
+        input: PlaybackFile,
+        zoom: Zoom,
+        slot: PlaybackSlot,
+    ) -> Result<Self> {
+        let PlaybackFile { file, codec } = input;
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let mut feed = Self::new(config, cam, Some(Path::new(&path)), codec, zoom, true)?;
+        feed.clip = Some(file);
+        feed.playback_slot = Some(slot);
+        Ok(feed)
+    }
+
     // Keep the GL sink and decoder context across files from the same
     // selection. READY closes the input. Discard old stream messages and
     // timing probes before opening a new verified descriptor.
-    pub fn park(&mut self) -> bool {
-        if self.clip.is_none() {
-            return false;
-        }
+    pub fn park(mut self) -> tokio::sync::oneshot::Receiver<Self> {
+        let (send, receive) = tokio::sync::oneshot::channel();
         self.watch.take();
         let Some(bus) = self.pipeline.bus() else {
-            return false;
+            return receive;
         };
         bus.set_flushing(true);
-        if !matches!(
-            self.pipeline.set_state(gst::State::Ready),
-            Ok(gst::StateChangeSuccess::Success)
-        ) {
-            return false;
-        }
-        if let Some((pad, id)) = self.trim.take() {
-            pad.remove_probe(id);
-        }
-        self.clip.take();
-        true
+        let transition = park_playback(self.pipeline.clone());
+        // Keep the descriptor, permit and GTK references on this context
+        // until READY completes, even when the next file has already won.
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            if matches!(transition.await, Ok(true)) {
+                if let Some((pad, id)) = self.trim.take() {
+                    pad.remove_probe(id);
+                }
+                self.clip.take();
+                let _ = send.send(self);
+            }
+        });
+        receive
     }
 
     pub fn can_reopen(&self, input: &PlaybackFile) -> bool {
@@ -544,12 +615,16 @@ impl Feed {
     fn set_zoom(&mut self, state: ZoomState) {
         let previous = self.zoom.replace(state);
         if let Some(filter) = &self.transform {
-            state.apply_gl(filter);
             if state.visible().scale() > 1. {
                 self.gl_reset = None;
+                state.apply_gl(filter);
             } else if previous.visible().scale() > 1. {
                 // Also cover a manual zoom reset immediately before editing.
-                self.gl_reset = Some(GlReset::arm(filter, &self.sink));
+                self.gl_reset = Some(GlReset::arm(filter, &self.sink, move |filter| {
+                    state.apply_gl(filter)
+                }));
+            } else if self.gl_reset.is_none() {
+                state.apply_gl(filter);
             }
         } else {
             self.widget.queue_draw();
@@ -732,6 +807,16 @@ impl Feed {
         self.state
     }
 }
+// READY can wait for a stalled filesrc just like NULL.
+fn park_playback(pipeline: gst::Pipeline) -> gtk::gio::JoinHandle<bool> {
+    gtk::gio::spawn_blocking(move || {
+        matches!(
+            pipeline.set_state(gst::State::Ready),
+            Ok(gst::StateChangeSuccess::Success)
+        )
+    })
+}
+
 // Wait for streaming threads away from GTK. Pin the descriptor until
 // filesrc is stopped and return the pipeline for final release on GTK.
 fn stop_playback(
@@ -805,7 +890,53 @@ mod tests {
     }
 
     #[test]
+    fn decoder_pressure_allows_async_replacement_cancellation_and_timeout() -> Result<()> {
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let old = POOL.try_acquire()?;
+            let wait = Duration::from_secs(2);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let superseded = request_slot(&POOL, wait, move |_| {
+                let _ = send.send(());
+            })
+            .unwrap();
+            let (send, next) = tokio::sync::oneshot::channel();
+            let _replacement = request_slot(&POOL, wait, move |slot| {
+                let _ = send.send(slot);
+            })
+            .unwrap();
+            ctx.spawn_local(async move {
+                glib::timeout_future(Duration::from_millis(10)).await;
+                superseded.abort();
+                drop(old);
+            });
+            let replacement = ctx.block_on(next)?.context("decoder not replaced")?;
+            assert!(ctx.block_on(receive).is_err());
+            assert_eq!(POOL.available_permits(), 0);
+
+            let (send, timeout) = tokio::sync::oneshot::channel();
+            let _pending = request_slot(&POOL, Duration::from_millis(10), move |slot| {
+                let _ = send.send(slot);
+            })
+            .unwrap();
+            assert!(ctx.block_on(timeout)?.is_none());
+            drop(replacement);
+            assert!(request_slot(&POOL, wait, |slot| assert!(slot.is_some())).is_none());
+            assert_eq!(POOL.available_permits(), 1);
+            Ok(())
+        })?
+    }
+
+    #[test]
     fn blocked_playback_teardown_keeps_its_file_and_does_not_block_the_caller() -> Result<()> {
+        for ready in [true, false] {
+            blocked_transition(ready)?;
+        }
+        Ok(())
+    }
+
+    fn blocked_transition(ready: bool) -> Result<()> {
         use std::sync::{mpsc, Mutex};
         gst::init()?;
         let pipeline =
@@ -831,6 +962,18 @@ mod tests {
         let slot = PLAYBACK_SLOTS.try_acquire()?;
         pipeline.set_state(gst::State::Playing)?;
         blocked.recv_timeout(Duration::from_secs(2))?;
+        if ready {
+            let parked = park_playback(pipeline.clone());
+            assert!(Path::new(&descriptor).exists());
+            release.send(())?;
+            let ctx = glib::MainContext::new();
+            assert!(ctx
+                .block_on(glib::future_with_timeout(Duration::from_secs(3), parked))?
+                .unwrap());
+            assert_eq!(pipeline.current_state(), gst::State::Ready);
+            pipeline.set_state(gst::State::Null)?;
+            return Ok(());
+        }
         let stopped = stop_playback(pipeline, Some(file), slot);
         // If shutdown was synchronous the probe timed out, dropping wait.
         assert!(Path::new(&descriptor).exists());
@@ -930,12 +1073,18 @@ mod tests {
         .unwrap();
         let sink = pipeline.by_name("sink").unwrap();
         let filter = pipeline.by_name("filter").unwrap();
-        let reset = GlReset::arm(&filter, &sink);
+        let applied = Arc::new(AtomicU64::new(0));
+        let count = applied.clone();
+        let reset = GlReset::arm(&filter, &sink, move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(applied.load(Ordering::Relaxed), 0);
         // A sink update before the next input cannot release the editor.
         assert!(!reset.delivered(1));
         let result = (|| {
             pipeline.set_state(gst::State::Paused)?;
             pipeline.state(gst::ClockTime::from_seconds(3)).0?;
+            anyhow::ensure!(applied.load(Ordering::Relaxed) == 1);
             anyhow::ensure!(reset.before.load(Ordering::Relaxed) == 0);
             anyhow::ensure!(!reset.delivered(0));
             pipeline.set_state(gst::State::Playing)?;
@@ -946,6 +1095,7 @@ mod tests {
                 .property::<gst::Structure>("stats")
                 .get::<u64>("rendered")?;
             anyhow::ensure!(reset.delivered(rendered));
+            anyhow::ensure!(applied.load(Ordering::Relaxed) == 1);
             Ok::<_, anyhow::Error>(())
         })();
         pipeline.set_state(gst::State::Null)?;

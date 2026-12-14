@@ -19,6 +19,8 @@ use std::{
 
 mod mask;
 
+const LEGACY_WARNING: &str = "HTTP cannot verify this camera. Someone on the network could read or change settings in transit and fake a successful save. Use HTTP only on an isolated camera network. Closing Camera controls restores HTTPS.";
+
 fn copy(text: &str, style: &str) -> Label {
     let value = label(text, style);
     value.set_xalign(0.);
@@ -40,7 +42,8 @@ struct Edits {
 
 struct Panel {
     window: glib::WeakRef<Window>,
-    target: Result<Target, &'static str>,
+    target: RefCell<Result<Target, &'static str>>,
+    legacy: Label,
     config: Config,
     index: usize,
     section: Cell<Section>,
@@ -134,7 +137,7 @@ impl Panel {
             self.preview_status("Waiting for camera settings…", false);
         }
         self.message("Reading camera settings…", false);
-        let target = self.target.clone();
+        let target = self.target.borrow().clone();
         let weak = Rc::downgrade(self);
         desktop_io::read(
             move || Ok(target.and_then(|t| t.read(section))),
@@ -152,6 +155,14 @@ impl Panel {
                         }
                         panel.hint.set_text("Controls unavailable");
                         panel.form.add(&copy(message, "signal"));
+                        if panel
+                            .target
+                            .borrow()
+                            .as_ref()
+                            .is_ok_and(|t| t.offer_legacy_http(message))
+                        {
+                            panel.offer_http();
+                        }
                         panel.form.show_all();
                         panel.message(
                             "Choose another page or reload after checking camera access.",
@@ -161,6 +172,39 @@ impl Panel {
                 }
             },
         );
+    }
+
+    fn offer_http(self: &Rc<Self>) {
+        self.form.add(&copy(
+            "Check HTTPS support and certificate trust first. For older cameras without HTTPS, you can allow HTTP for this editor only.",
+            "zone-copy",
+        ));
+        let button = Button::with_label("Use legacy HTTP…");
+        class(&button, "outline");
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            let Some(panel) = weak.upgrade() else { return };
+            panel.confirm(
+                "Use unverified HTTP?",
+                LEGACY_WARNING,
+                "Allow HTTP for this editor",
+                |p| {
+                    if p.busy.get() || p.edit.borrow().is_some() {
+                        return;
+                    }
+                    let enabled = p
+                        .target
+                        .borrow_mut()
+                        .as_mut()
+                        .is_ok_and(|t| t.enable_legacy_http().is_ok());
+                    if enabled {
+                        p.legacy.show();
+                        p.load(p.section.get());
+                    }
+                },
+            );
+        });
+        self.form.add(&button);
     }
 
     fn preview_status(&self, text: &str, live: bool) {
@@ -414,6 +458,10 @@ impl Panel {
         let edit = self.edit.borrow();
         let Some(edit) = edit.as_ref() else { return };
         let mut changes=vec!["Apply only if you are the sole editor and this address will stay with this camera. A swap or another edit during the save could change the wrong device or overwrite work.".to_owned()];
+        let legacy = self.target.borrow().as_ref().is_ok_and(Target::legacy_http);
+        if legacy {
+            changes.insert(0, LEGACY_WARNING.to_owned());
+        }
         match edit.page.review(&draft) {
             Err(message) => {
                 self.message(message, true);
@@ -459,7 +507,11 @@ impl Panel {
         self.confirm(
             &title,
             &changes.join("\n"),
-            "Apply to camera",
+            if legacy {
+                "Apply over HTTP"
+            } else {
+                "Apply to camera"
+            },
             move |panel| panel.save(draft.clone(), codec),
         );
     }
@@ -470,7 +522,7 @@ impl Panel {
             return;
         }
         let Some(edit) = self.edit.take() else { return };
-        let target = self.target.clone();
+        let target = self.target.borrow().clone();
         self.saving.set(true);
         self.busy(true);
         self.message("Applying changes and checking the camera…", false);
@@ -501,7 +553,14 @@ impl Panel {
                             }
                         }
                         panel.display(page);
+                        let legacy = panel
+                            .target
+                            .borrow()
+                            .as_ref()
+                            .is_ok_and(Target::legacy_http);
                         let text = match (readback,codec) {
+                            (Readback::Verified | Readback::Adjusted, true) if legacy => "HTTP reported the new encoding. Update Camera setup, restart viewers and recorder, then pair Away again.",
+                            (Readback::Verified, false) if legacy => "HTTP readback matches. Camera identity is unverified.",
                             (Readback::GridChanged, _) => "Edits applied. The camera also changed or stopped reporting its grid. Check the motion area.",
                             (Readback::Adjusted, true) => "Encoding verified. Other values changed too. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Adjusted, false) => "Edits applied. The camera adjusted other settings. Review the refreshed values.",
@@ -509,7 +568,7 @@ impl Panel {
                             (Readback::Verified, false) => "Applied and verified on the camera.",
                         };
                         let adjusted = readback != Readback::Verified;
-                        panel.message(text, codec || adjusted);
+                        panel.message(text, codec || adjusted || legacy);
                         if adjusted {
                             Outcome::WarningShown
                         } else {
@@ -588,6 +647,10 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
     class(&close, "outline");
     header.add(&close);
     body.add(&header);
+    let legacy = copy("Unverified HTTP · Settings can be read or altered in transit. Close this editor to restore HTTPS.", "signal");
+    legacy.set_max_width_chars(96);
+    legacy.set_no_show_all(true);
+    body.add(&legacy);
     body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let work = row(18);
     let left = col(10);
@@ -637,7 +700,8 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
     window.add(&body);
     let panel = Rc::new(Panel {
         window: window.downgrade(),
-        target: Target::new(config_path, cfg, index),
+        target: RefCell::new(Target::new(config_path, cfg, index)),
+        legacy,
         config: cfg.clone(),
         index,
         section: Cell::new(Section::Image),
