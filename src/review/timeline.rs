@@ -186,10 +186,14 @@ impl EventBar {
         }
     }
 
-    pub fn clear(&self) {
+    pub fn cancel_seek(&self) {
         if let Some(timer) = self.pending.take() {
             timer.remove();
         }
+    }
+
+    pub fn clear(&self) {
+        self.cancel_seek();
         self.event.take();
         self.widget.hide();
     }
@@ -235,9 +239,8 @@ impl EventBar {
             let Some(event) = bar.current() else {
                 return glib::Propagation::Stop;
             };
-            if let Some(timer) = bar.pending.take() {
-                timer.remove();
-            }
+            review.timeline.cancel_seek();
+            bar.cancel_seek();
             let value = value.clamp(0., event.exact_end - event.exact_start);
             let at = event.exact_start + value;
             bar.position(at);

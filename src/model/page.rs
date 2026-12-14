@@ -17,6 +17,12 @@ pub(super) fn deadline() -> Instant {
 // Browser catalogs live for one request. SQLite can spend the entire request
 // grouping or ranking rows before the caller gets a chance to check active().
 pub(super) fn limit_query_work(db: &mut rusqlite::Connection, end: Instant) -> Result<()> {
+    // Stop oversized values inside SQLite, before a window partition
+    // or temporary sort can copy a single unbounded imported row.
+    db.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        MAX_IMPORTED_TEXT as i32,
+    )?;
     db.progress_handler(4096, Some(move || Instant::now() >= end))?;
     Ok(())
 }
@@ -85,7 +91,14 @@ impl EventPage {
     pub(super) fn sql(&self, imported: bool) -> (String, String, &'static str) {
         match self {
             Self::Latest => (String::new(), String::new(), "DESC"),
-            Self::Near(_) => {
+            Self::Near(when) => {
+                // Reserve an overlapping event before truncating a crowded
+                // page. Follow still rechecks the exact clip in that window.
+                let target = if imported && when.1.is_some() {
+                    "(:target_start<=end_time AND (start_time=end_time OR :target_start<end_time) AND :target_end>start_time) DESC,"
+                } else {
+                    ""
+                };
                 let end = if imported {
                     "COALESCE(end_time,start_time+10)"
                 } else {
@@ -97,7 +110,7 @@ impl EventPage {
                         "AND start_time < :at + {radius} AND ({end} > :at - {radius}
                          OR (start_time = {end} AND start_time = :at - {radius}))"
                     ),
-                    format!("MAX(0,start_time - :at,:at - {end}) ASC,"),
+                    format!("{target}MAX(0,start_time - :at,:at - {end}) ASC,"),
                     "DESC",
                 )
             }
@@ -129,12 +142,15 @@ impl EventPage {
 }
 
 impl Event {
-    pub(super) fn window(&self, at: Option<Moment>) -> std::ops::Range<f64> {
+    pub(super) fn window(&self, at: Option<Moment>) -> Option<std::ops::Range<f64>> {
         let (left, right) = match at {
             Some(at) => (at.0 - Moment::RADIUS, at.0 + Moment::RADIUS),
             None => (self.exact_end - 3600., self.exact_end),
         };
-        self.exact_start.max(left)..self.exact_end.min(right)
+        let overlap = self.exact_start.max(left)..self.exact_end.min(right);
+        let point = self.exact_start == self.exact_end
+            && (at.is_none() || (left..right).contains(&self.exact_start));
+        (point || !overlap.is_empty()).then_some(overlap)
     }
 }
 
@@ -185,7 +201,7 @@ impl Archive {
         let Some(journal) = self.clip_journal(cam)? else {
             return Ok(None);
         };
-        let filter = self.clip_filter();
+        let filter = self.clip_filter(false);
         let limit = if self.stream.is_some() {
             format!("LIMIT {}", MAX_CANDIDATES + 1)
         } else {
@@ -307,11 +323,9 @@ impl Archive {
             if event.camera != camera {
                 continue;
             }
-            let window = event.window(at);
-            let point = event.exact_start == event.exact_end;
-            if window.start > window.end || (window.start == window.end && !point) {
+            let Some(window) = event.window(at) else {
                 continue;
-            }
+            };
             spans.push("(?,?,?,?)");
             args.extend([
                 Value::Integer(index as i64),
@@ -374,7 +388,7 @@ impl Archive {
                 AND r.end_time>w.lo {}
              ORDER BY {priority}{order} LIMIT {}",
             spans.join(","),
-            self.clip_filter(),
+            self.clip_filter(journal && self.motion_listing),
             MAX_CANDIDATES + 1
         ))?;
         let mut rows = query.query(params_from_iter(args))?;
@@ -428,6 +442,21 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_sort_input_is_stopped_inside_sqlite() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        limit_query_work(&mut db, deadline())?;
+        let err = db
+            .query_row(
+                "SELECT row_number() OVER (ORDER BY zeroblob(?1))",
+                [MAX_IMPORTED_TEXT + 1],
+                |row| row.get::<_, usize>(0),
+            )
+            .unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
+        Ok(())
+    }
 
     #[test]
     fn expired_search_interrupts_sqlite_before_the_first_sorted_row() -> Result<()> {

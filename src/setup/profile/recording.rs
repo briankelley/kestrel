@@ -1,4 +1,4 @@
-//! A recording change is scoped to four existing fields. Prepare and
+//! A recording change is scoped to storage and retention. Prepare and
 //! save both run off the GTK thread and never launch a recorder.
 use super::{replace, Config, Profile, Saved, MAX_BYTES};
 use anyhow::{ensure, Context, Result};
@@ -78,6 +78,7 @@ impl Plan {
         cfg.retention_hours = draft.hours;
         if changed_folder {
             cfg.store_uuid = None;
+            cfg.store_identity = None;
         }
         let location = if changed_folder || cfg.store_uuid.is_some() {
             Location::inspect(&cfg)?
@@ -92,6 +93,13 @@ impl Plan {
                 "Cannot verify a filesystem UUID here. Choose a folder on an identified disk."
             );
         }
+        if changed_folder
+            || (cfg.retention_hours.is_some()
+                && current.retention_hours != cfg.retention_hours
+                && cfg.store_identity.is_none())
+        {
+            cfg.store_identity = Some(location.identity()?);
+        }
         let available = check_destination(&location, current, &cfg)?;
         let mut doc = profile.document()?;
         let root = doc.as_table_mut();
@@ -100,6 +108,13 @@ impl Plan {
             if let Some(uuid) = &cfg.store_uuid {
                 replace(root, "store_uuid", value(uuid));
             }
+        }
+        if let Some(identity) = cfg
+            .store_identity
+            .as_ref()
+            .filter(|_| cfg.store_identity != current.store_identity)
+        {
+            replace(root, "store_identity", value(identity.as_str()));
         }
         if cfg.motion_only != current.motion_only {
             replace(root, "motion_only", value(cfg.motion_only));
@@ -253,6 +268,22 @@ mod tests {
 
     fn plan(file: &std::path::Path, draft: &Draft) -> Result<Plan> {
         Plan::build(Arc::new(Profile::read(file)?), draft.clone(), |_| None)
+    }
+
+    #[test]
+    fn saved_expiry_does_not_follow_a_restored_archive_on_the_same_disk() -> Result<()> {
+        let (root, file, draft) = fixture()?;
+        plan(&file, &draft)?.save(true)?;
+        let cfg = Config::load(&file)?;
+        Location::for_recorder(&cfg)?;
+        fs::rename(&draft.path, root.path().join("previous"))?;
+        fs::DirBuilder::new().mode(0o700).create(&draft.path)?;
+        let clip = draft.path.join("private.mp4");
+        fs::write(&clip, b"restored")?;
+        assert!(Location::for_recorder(&cfg).is_err());
+        assert!(plan(&file, &draft).is_err());
+        assert_eq!(fs::read(clip)?, b"restored");
+        Ok(())
     }
 
     #[test]

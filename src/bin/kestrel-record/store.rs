@@ -78,7 +78,7 @@ impl Store {
         let path = cfg.store.as_deref().context("Set store before recording")?;
         ensure!(path.is_absolute(), "Use an absolute store path");
         // Never create the requested directory on an unmounted disk's parent.
-        if cfg.store_uuid.is_none() && !check_only {
+        if cfg.store_uuid.is_none() && cfg.store_identity.is_none() && !check_only {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)

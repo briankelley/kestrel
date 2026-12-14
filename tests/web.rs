@@ -602,6 +602,19 @@ fn grants_are_checked_per_camera_and_action() -> Result<()> {
     Ok(())
 }
 
+// Only the first positive check waits for the fixture's IPC publisher.
+// A failed activity sample can stay cached for one second.
+fn first_published(mut read: impl FnMut() -> Result<Response>) -> Result<Response> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let response = read()?;
+        if response.code != 503 || Instant::now() >= deadline {
+            return Ok(response);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn zone_test_scores_only_an_authorized_draft_and_never_publishes_it() -> Result<()> {
     let f = Fixture::new()?;
@@ -645,7 +658,7 @@ fn zone_test_scores_only_an_authorized_draft_and_never_publishes_it() -> Result<
     let zones = "/api/cameras/a/zones";
     let tag = server.get(zones, &editor)?.expect(200).headers["etag"].clone();
     assert_eq!(
-        test(&editor, &full)?.json()?,
+        first_published(|| test(&editor, &full))?.json()?,
         json!({"changed":40,"ignored":0,"threshold":35,"triggered":true})
     );
     let ignore_left = json!({"sensitivity":50,"zones":[
@@ -681,6 +694,8 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
     let a = server.login("first", &a)?;
     let bc = server.login("second", &bc)?;
 
+    // Exercise the one-second failure cache while the publisher starts.
+    server.get(route, &a)?.expect(503);
     let address = activity::Address::new(&f.config, &Config::load(&f.config)?)?;
     let source = address.listen()?;
     let (stop, done) = mpsc::channel::<()>();
@@ -706,7 +721,7 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
         }
         Ok(())
     });
-    let first = server.get(route, &a)?.json()?;
+    let first = first_published(|| server.get(route, &a))?.json()?;
     let remaining = first["cameras"][0]["motion_ms"]
         .as_u64()
         .context("Missing motion duration")?;
@@ -1115,7 +1130,7 @@ fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
             .expect(404);
         query(json!({"at":103.75,"from":"c"}))?.expect(404);
         for bad in [
-            json!({"at":-0.01,"from":"a"}),
+            json!({"at":-62_135_596_801_i64,"from":"a"}),
             json!({"at":253402300800_i64,"from":"a"}),
             json!({"at":103.75,"from":"a","other":true}),
             json!({"at":103.75}),
@@ -1167,6 +1182,52 @@ fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
 }
 
 #[test]
+fn imported_comparison_reaches_an_early_clip_and_skips_empty_files() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    fs::write(f.store.join("empty.mp4"), [])?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "UPDATE recordings SET start_time=-10,end_time=-2 WHERE camera='b';
+        INSERT INTO recordings VALUES ('b','empty.mp4',-6,-2,0);
+        DROP VIEW event;
+        CREATE TABLE event(camera,label,id TEXT,start_time REAL,end_time REAL);
+        INSERT INTO event VALUES('b','early','early',-11,-2);",
+    )?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let query = |at| {
+        server.request(
+            "POST /api/cameras/b/compare",
+            &cookie,
+            Some(&json!({"from":"a","at":at})),
+            &[],
+        )
+    };
+    let comparison = query(-5.)?.json()?;
+    assert_eq!(comparison["clip"]["start"], -10.);
+    let id = &comparison["clip"]["id"];
+    let follow = |at| {
+        server.request(
+            "POST /api/cameras/b/events",
+            &cookie,
+            Some(&json!({"at":at,"target":id})),
+            &[],
+        )
+    };
+    follow(-5.)?.expect(200);
+    // At the exact cut newer, zero-duration detections ending just
+    // before the selected recording must not hide its original event.
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1100)
+        INSERT INTO event SELECT 'b','earlier',printf('%05d',i),-10.5,-10 FROM n;",
+    )?;
+    let list = follow(-10.)?.json()?;
+    assert_eq!(list["events"][0]["clips"][0]["id"], *id);
+    Ok(())
+}
+
+#[test]
 fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> Result<()> {
     let f = Fixture::new()?;
     let key = f.issue("reader", &["--events", "a,b"])?;
@@ -1200,14 +1261,16 @@ fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> R
         server.request("POST /api/cameras/b/events", session, Some(&data), &[])
     };
     for bad in [
-        json!({"at":110.5}),
+        json!({"at":-62_135_596_801_i64}),
         json!({"at":110.5,"target":null}),
         json!({"at":110.5,"target":"malformed"}),
-        json!({"at":-0.5,"target":id}),
+        json!({"at":-62_135_596_801_i64,"target":id}),
         json!({"at":253402300800_i64,"target":id}),
     ] {
         query(&cookie, bad)?.expect(422);
     }
+    let precise = query(&cookie, json!({"at":110.5}))?.json()?;
+    assert_eq!(precise["events"][0]["clips"][0]["start"], 110.4);
     let follow = |at: f64| query(&cookie, json!({"at":at,"target":id}));
     follow(110.)?.expect(409);
     follow(110.6)?.expect(409);
@@ -1551,9 +1614,9 @@ fn timed_lookup_filters_authorized_streams_before_the_event_limit() -> Result<()
             .request(route, &cookie, Some(&at), &[("Origin", "")])?
             .expect(403);
         for data in [
-            json!({"at":-1}),
+            json!({"at":-62_135_596_801_i64}),
             json!({"at":253402300800_i64}),
-            json!({"at":1.2}),
+            json!({"at":"1.2"}),
             json!({"at":5, "camera":"b"}),
         ] {
             query(data)?.expect(422);
