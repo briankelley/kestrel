@@ -686,15 +686,13 @@ impl Panel {
         let target = self.target.borrow().clone();
         self.saving.set(true);
         self.busy(true);
-        self.message("Applying changes and checking the camera…", false);
+        self.message("Applying changes… Wait here for confirmation. Close returns to the wall while the save continues. Ctrl+Q quits Kestrel.", false);
         let weak = Rc::downgrade(self);
-        desktop_io::save_for(
-            desktop_io::Setting::Camera(
-                self.config.camera[self.index].id.clone(),
-                self.section.get(),
-            ),
-            move || {
-                let answer = target.and_then(|t| t.apply(&edit.page, &draft));
+        desktop_io::save_camera(
+            self.config.camera[self.index].id.clone(),
+            self.section.get(),
+            move |allowed| {
+                let answer = target.and_then(|t| t.apply_if(&edit.page, &draft, allowed));
                 Ok((answer, edit))
             },
             move |result| {
@@ -706,7 +704,7 @@ impl Panel {
                     ),
                 };
                 let Some(panel) = weak.upgrade() else {
-                    return if matches!(answer, Ok((_, readback)) if readback.verified()) {
+                    return if !codec && matches!(answer, Ok((_, readback)) if readback.verified()) {
                         Outcome::Saved
                     } else {
                         Outcome::WarningUnseen
@@ -967,6 +965,9 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
         {
             if let Some(panel) = weak.upgrade() {
                 let parent = parent.clone();
+                if panel.saving.get() {
+                    window.close();
+                }
                 panel.discard(move |_| {
                     if let Some(parent) = parent.upgrade() {
                         parent.close();
@@ -990,10 +991,8 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
     window.present();
     panel.load(Section::Image);
     window.connect_delete_event(move |_, _| {
-        if panel.saving.get() {
-            panel.message("Waiting for the camera to confirm the save…", false);
-            return glib::Propagation::Stop;
-        }
+        // Ownership of an accepted Apply lives in desktop_io, independent
+        // of this dialog. Closing the controls never starts another write.
         if panel.dirty() {
             panel.discard(|p| {
                 p.edit.take();
