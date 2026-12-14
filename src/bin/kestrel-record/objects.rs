@@ -576,6 +576,20 @@ fn exchange<W>(
     result
 }
 
+// Keep the worker warm while the writer is consuming results. A full
+// channel can stall indefinitely, so release the GPU before waiting for
+// space. Preserve both the pending reply and its place in the queue.
+fn deliver<T>(worker: &mut Option<Worker>, results: &SyncSender<T>, value: T) -> bool {
+    match results.try_send(value) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(pending)) => {
+            *worker = None;
+            results.send(pending).is_ok()
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
 type Reply = (Job, Option<[u8; 3]>);
 struct Queue {
     tx: SyncSender<Job>,
@@ -609,7 +623,7 @@ impl Queue {
                             // The receiver checks publication and permission again
                             // under the same transaction as the status update.
                             job.problem = Some("Cannot read recording");
-                            if results.send((job, None)).is_err() {
+                            if !deliver(&mut worker, &results, (job, None)) {
                                 break;
                             }
                             continue;
@@ -637,7 +651,7 @@ impl Queue {
                     } else {
                         None
                     };
-                    if results.send((job, scores)).is_err() {
+                    if !deliver(&mut worker, &results, (job, scores)) {
                         break;
                     }
                 }
@@ -1238,6 +1252,30 @@ mod tests {
             frame(&File::open(path)?, 0, &Shutdown::default())?.len(),
             FRAME
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stalled_result_queue_releases_the_worker_without_losing_a_reply() -> Result<()> {
+        let shutdown = Shutdown::default();
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .env_clear()
+            .args(["-I", "-c", "import os;os.write(1,b'KOB1');os.read(0,1)"]);
+        let mut worker = Some(Worker::start(command, &shutdown)?);
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(deliver(&mut worker, &tx, 1));
+        assert!(worker.is_some());
+        let sender = thread::spawn(move || deliver(&mut worker, &tx, 2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shutdown.children().processes.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let unloaded = shutdown.children().processes.is_empty();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, 1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, 2);
+        assert!(sender.join().unwrap());
+        assert!(unloaded, "the stalled writer pinned the idle worker");
         Ok(())
     }
 

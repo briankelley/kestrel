@@ -8,7 +8,7 @@ The confidence threshold starts at 45%. Raise it to see fewer uncertain labels o
 
 ## What runs
 
-* The recorder submits up to three trigger frames per saved motion clip. The frames stay on this computer. The worker starts on demand and releases the GPU after two minutes idle.
+* The recorder submits up to three trigger frames per saved motion clip. The frames stay on this computer. The worker starts on demand and releases the GPU after two minutes idle. It releases the GPU earlier if the recorder falls behind and the result queue fills. The pending result stays in order.
 * Frame extraction uses FFmpeg on the CPU. Each decoder has a 768 MiB address-space limit. If a frame cannot be decoded within that limit, the recording stays available without that score. Object classification uses NVIDIA CUDA with CPU fallback disabled. The viewer can use any supported video decoder independently.
 * If a camera moves too briefly, the queue fills or GPU analysis fails, events may have no labels. Saving footage and sending motion alerts work independently. Nothing goes back through older clips.
 * The local archive holds settings tied to the configured stream and scores tied to each saved clip. The desktop shows labels. Existing web permissions do not grant access to them.
