@@ -41,7 +41,7 @@ name = "kestrel"
 path = "src/main.rs"
 
 [dependencies]
-gtk = "0.18"
+gtk = "0.19"
 glib = "0.18"
 gst = { package = "gstreamer", version = "0.21", features = ["v1_22"] }
 serde = { version = "1", features = ["derive"] }
