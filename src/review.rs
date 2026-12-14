@@ -2288,6 +2288,7 @@ mod tests {
         review.scan(filters, false);
         assert_eq!(review.days.active_id().as_deref(), Some("2025-10-01"));
         assert_eq!(review.kind.active_id().as_deref(), Some("person"));
+        wait(&|| review.scanning.borrow().is_none())?;
         let mut filters = review.filters();
         filters.day = None;
         filters.kind = None;
