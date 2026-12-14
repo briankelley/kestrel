@@ -213,22 +213,41 @@ pub(super) fn save_from(
     // stream happens to be configured when the recorder is upgraded.
     let tx = db.unchecked_transaction()?;
     store.check_catalog(&tx)?;
+    let source = stream_identity(camera);
+    let mut intent = Intent {
+        camera: camera.id.clone(),
+        start: seg.start,
+        end: seg.end,
+        source: Some(source.clone()),
+        marks: None,
+        damaged_marks: false,
+        bytes: size,
+        inode: m.ino(),
+        stamp,
+    };
+    intent.stamp = intent.bind(path, &source);
     let inserted = tx.execute(
         "INSERT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
          VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
-        (path, &camera.id, seg.start, seg.end, size, m.ino(), &stamp),
+        (
+            path,
+            &camera.id,
+            seg.start,
+            seg.end,
+            size,
+            m.ino(),
+            &intent.stamp,
+        ),
     )?;
     ensure!(inserted == 1, "Motion journal insert suppressed");
     // Recheck under the journal write lock. An unrelated table can use
     // the same column name with different semantics. Keep the old binding
     // insert on such stores, and never retry a rejected insert.
-    let source = stream_identity(camera);
-    let mut marks = None;
     let bound = if origins_schema(&tx)?.as_deref() == Some(ORIGINS) {
-        marks = seg.triggers.as_ref().and_then(|window| window.packed());
+        intent.marks = seg.triggers.as_ref().and_then(|window| window.packed());
         tx.execute(
             "INSERT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
-            (path, &source, &marks),
+            (path, &source, &intent.marks),
         )?
     } else {
         tx.execute(
@@ -237,17 +256,6 @@ pub(super) fn save_from(
         )?
     };
     ensure!(bound == 1, "Motion stream binding insert suppressed");
-    let intent = Intent {
-        camera: camera.id.clone(),
-        start: seg.start,
-        end: seg.end,
-        source: Some(source),
-        marks,
-        damaged_marks: false,
-        bytes: size,
-        inode: m.ino(),
-        stamp,
-    };
     ensure!(
         Intent::read(&tx, path, 0)? == intent,
         "Motion intent changed during staging"
@@ -425,6 +433,14 @@ struct Version {
     state: u8,
 }
 
+fn content_stamp(state: u8, stamp: &str) -> &str {
+    if state == 0 {
+        seal::pending_content(stamp).unwrap_or(stamp)
+    } else {
+        stamp
+    }
+}
+
 impl Version {
     // SQLite affinity does not enforce the declared storage classes.
     // Distinguish a bad row from an I/O failure stepping the statement.
@@ -444,7 +460,7 @@ impl Version {
             && version.end.is_finite()
             && version.bytes > 0
             && version.state <= 2
-            && seal::present(&version.stamp))
+            && seal::present(content_stamp(version.state, &version.stamp)))
         .then_some(version)
     }
 
@@ -568,6 +584,31 @@ struct Intent {
 }
 
 impl Intent {
+    // Trigger annotations are optional on recovery. Only a live save
+    // requires those exact bytes. The stream and time range are mandatory
+    // for every newly bound publication, even after a restart.
+    fn bind(&self, path: &str, source: &str) -> String {
+        seal::pending_stamp(
+            &self.stamp,
+            &[path, &self.camera, source],
+            &[
+                self.start.to_bits(),
+                self.end.to_bits(),
+                self.bytes,
+                self.inode,
+            ],
+        )
+    }
+
+    fn unpack(mut self, path: &str, legacy: bool) -> Option<Self> {
+        let Some(content) = seal::pending_content(&self.stamp) else {
+            return legacy.then_some(self);
+        };
+        let content = content.to_owned();
+        let pending = std::mem::replace(&mut self.stamp, content);
+        (pending == self.bind(path, self.source.as_deref()?)).then_some(self)
+    }
+
     fn read(tx: &Transaction<'_>, path: &str, state: u8) -> rusqlite::Result<Self> {
         let marks = if origins_schema(tx)?.as_deref() == Some(ORIGINS) {
             "o.kestrel_trigger_ms"
@@ -621,17 +662,26 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
     {
         return Ok(Outcome::Held);
     }
-    if version.state == 0 && live.is_none() {
-        match Intent::read(&tx, path, 0) {
+    let publication = if version.state == 0 {
+        let intent = match Intent::read(&tx, path, 0) {
             Err(
                 rusqlite::Error::InvalidColumnType(..)
-                | rusqlite::Error::FromSqlConversionFailure(..),
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::Utf8Error(..),
             ) => return Ok(Outcome::Held),
-            result => {
-                result?;
-            }
-        }
-    }
+            result => result?,
+        };
+        ensure!(
+            live.is_none_or(|expected| expected == &intent),
+            "Motion intent changed before publication"
+        );
+        let Some(unpacked) = intent.unpack(path, live.is_none()) else {
+            return Ok(Outcome::Held);
+        };
+        Some(unpacked)
+    } else {
+        None
+    };
     let Version {
         state,
         bytes,
@@ -639,6 +689,7 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
         stamp,
         ..
     } = version;
+    let stamp = content_stamp(state, &stamp);
     let indexed: Option<bool> = tx.query_row(
         "SELECT (SELECT r.camera IS m.camera AND r.start_time IS m.start_time
                         AND r.end_time IS m.end_time AND r.bytes IS m.bytes
@@ -660,8 +711,8 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
         if m.is_file()
             && m.len() == bytes
             && m.ino() == inode
-            && seal::same_time(&m, &stamp)
-            && (!check_bytes || seal::verify(p, &m, &stamp)?)
+            && seal::same_time(&m, stamp)
+            && (!check_bytes || seal::verify(p, &m, stamp)?)
         {
             Ok(Identity::Owned)
         } else {
@@ -705,14 +756,9 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
     }
     fs::File::open(output)?.sync_all()?;
     verify()?;
-    let outcome = if state == 0 {
+    let outcome = if let Some(intent) = publication {
         // A trigger can rewrite both rows to agree on the wrong time range,
         // or remove the stream binding. Compare to the original intent.
-        let intent = Intent::read(&tx, path, 0)?;
-        ensure!(
-            live.is_none_or(|expected| expected == &intent),
-            "Motion intent changed before publication"
-        );
         let inserted = tx.execute(
             "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
              SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
@@ -720,8 +766,8 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
         )?;
         ensure!(inserted == 1, "Motion recording insert suppressed");
         let published = tx.execute(
-            "UPDATE motion_clips SET state=1 WHERE path=?1 AND state=0",
-            [path],
+            "UPDATE motion_clips SET state=1,modified=?2 WHERE path=?1 AND state=0",
+            (path, stamp),
         )?;
         ensure!(published == 1, "Motion publication suppressed");
         // RETURNING cannot see trigger effects. Both rows must still agree
@@ -767,11 +813,19 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
                 unverified += 1;
                 continue;
             };
+            let Ok(state) = row.get::<_, u8>(1) else {
+                unverified += 1;
+                continue;
+            };
             if !matches!(local_name(&store.root, path), Ok(Some(_))) {
                 held += 1;
-            } else if !row.get_ref(2)?.as_str().is_ok_and(seal::present) {
+            } else if !row
+                .get_ref(2)?
+                .as_str()
+                .is_ok_and(|stamp| seal::present(content_stamp(state, stamp)))
+            {
                 unverified += 1;
-            } else if matches!(row.get::<_, i32>(1), Ok(0 | 2)) {
+            } else if matches!(state, 0 | 2) {
                 paths.push(path.to_owned());
             }
         }
@@ -795,7 +849,7 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
         }
     }
     if invalid > 0 {
-        eprintln!("Holding {invalid} malformed motion entries or unconfirmed expiry claims. Files were preserved.");
+        eprintln!("Holding {invalid} malformed motion entries or unconfirmed journal claims. Files were preserved.");
     }
     reserve_partials(store)
 }
@@ -1570,6 +1624,11 @@ mod tests {
             db.execute("INSERT INTO motion_clips SELECT * FROM motion_disputes", [])?,
             1
         );
+        // A real interrupted publication still has its original stream binding.
+        db.execute(
+            "INSERT INTO main.motion_origins(path,source) SELECT path,?1 FROM motion_disputes",
+            [stream_identity(&cfg.camera[0])],
+        )?;
         db.execute("DELETE FROM motion_disputes", [])?;
         assert_eq!(recover(&db, &store)?, 6);
         assert_eq!(expire(&db, &store, 100.)?, 0);
@@ -1747,6 +1806,85 @@ mod tests {
     }
 
     #[test]
+    fn recovery_publishes_only_content_seals_for_current_and_legacy_pending_clips() -> Result<()> {
+        use kestrel_wall::model::Archive;
+        for legacy in [false, true] {
+            let (temp, cfg, store, db) = setup()?;
+            db.execute_batch("CREATE TEMP TRIGGER stop_after_move BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT,'interruption'); END")?;
+            let cam = &cfg.camera[0];
+            assert!(save(&db, &store, cam, &source(temp.path(), 1)?).is_err());
+            let pending: String =
+                db.query_one("SELECT modified FROM motion_clips WHERE state=0", [], |r| {
+                    r.get(0)
+                })?;
+            let content = seal::pending_content(&pending).context("Missing pending seal")?;
+            if legacy {
+                db.execute("UPDATE motion_clips SET modified=?1", [content])?;
+                db.execute("DELETE FROM motion_origins", [])?;
+            } else {
+                db.execute("UPDATE motion_origins SET source='changed'", [])?;
+            }
+            drop(db);
+            let db = store.open_index()?;
+            if !legacy {
+                prepare(&db, &cfg, &store, 100)?;
+                assert_eq!(
+                    db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                        .get::<_, usize>(0))?,
+                    0
+                );
+                db.execute(
+                    "UPDATE motion_origins SET source=?1",
+                    [stream_identity(cam)],
+                )?;
+            }
+            prepare(&db, &cfg, &store, 100)?;
+            let published: String =
+                db.query_one("SELECT modified FROM motion_clips WHERE state=1", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(published, content);
+            assert!(seal::present(&published) && seal::pending_content(&published).is_none());
+            let archive = Archive::motion(&cfg)?;
+            let clip = archive
+                .clip_at(cam, 1.5, || true)?
+                .context("Missing clip")?;
+            assert_eq!(io::read_to_string(archive.open_clip(&clip)?)?, "motion");
+            assert_eq!(archive.open_for_replay(&clip, cam)?.1, !legacy);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_retimed_publication_cannot_expire_fresh_motion_on_replay() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        db.execute_batch("CREATE TEMP TRIGGER stop_after_move BEFORE INSERT ON recordings BEGIN SELECT RAISE(ABORT,'crash'); END")?;
+        let recent = source(temp.path(), 100)?;
+        assert!(save(&db, &store, &cfg.camera[0], &recent).is_err());
+        drop(db);
+        let file = store.media.join("motion-clip-100.mp4");
+        assert_eq!(fs::read(&file)?, b"motion");
+        let db = store.open_index()?;
+        db.execute("UPDATE motion_clips SET start_time=1,end_time=2", [])?;
+        prepare(&db, &cfg, &store, 100)?;
+        assert_eq!(expire(&db, &store, 50.)?, 0);
+        assert_eq!(fs::read(&file)?, b"motion");
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        db.execute("UPDATE motion_clips SET start_time=100,end_time=101", [])?;
+        prepare(&db, &cfg, &store, 100)?;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                .get::<_, usize>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn changed_motion_index_writes_leave_a_replayable_intent() -> Result<()> {
         for trigger in [
             "AFTER INSERT ON recordings BEGIN DELETE FROM recordings; END",
@@ -1759,6 +1897,7 @@ mod tests {
                 UPDATE recordings SET camera='other';
                 UPDATE motion_clips SET camera='other'; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN DELETE FROM motion_origins; END",
+            "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_clips SET modified=OLD.modified; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_origins SET kestrel_trigger_ms=NULL; END",
             "AFTER INSERT ON recordings BEGIN UPDATE motion_origins SET kestrel_trigger_ms=X'00000000'; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN UPDATE motion_origins SET source='other'; END",
