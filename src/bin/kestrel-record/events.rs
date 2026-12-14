@@ -215,7 +215,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn save(db: &Connection, store: &Store, cam: &Camera, seg: &Segment) -> Result<()> {
-    save_from(db, store, cam, seg, &mut fs::File::open(&seg.path)?).map(|_| ())
+    save_from(db, store, cam, seg, fs::File::open(&seg.path)?).map(|_| ())
 }
 
 // Retry only while the source and private temporary output are the whole
@@ -251,16 +251,31 @@ pub(super) fn motion_stem(camera: &Camera, stamp: u128) -> String {
     format!("{}-{stamp}", super::continuous::file_id(&camera.id))
 }
 
+// Carry the verified publication, never a live capture descriptor or a
+// fresh guess at the interval from a later catalog query.
+#[derive(Clone, Default)]
+pub(super) struct Publication {
+    pub path: String,
+    pub camera: String,
+    pub source: String,
+    pub start: f64,
+    pub end: f64,
+    pub bytes: u64,
+    pub inode: u64,
+    pub stamp: String,
+    pub marks: Option<Vec<u8>>,
+}
+
 /// The source may already be unlinked when the writer handles it.
 /// Only use the fragment path to construct the final filename.
-/// Return the bytes actually indexed, and only after the commit succeeds.
+/// Return the verified binding only after the commit succeeds.
 pub(super) fn save_from(
     db: &Connection,
     store: &Store,
     camera: &Camera,
     seg: &Segment,
-    src: &mut fs::File,
-) -> Result<u64> {
+    mut src: fs::File,
+) -> Result<Publication> {
     let output = &store.media;
     let stem = seg
         .path
@@ -273,10 +288,13 @@ pub(super) fn save_from(
     // A failed copy drops its private temporary file. A crash can still
     // leave a .part file, which recover() counts against the next budget.
     let size = src.metadata()?.len();
-    let (out, stamp) = copy_source(output, src, size)?;
+    let (out, stamp) = copy_source(output, &mut src, size)?;
     let m = out.as_file().metadata()?;
     store.check_catalog(db)?;
     ensure!(size == src.metadata()?.len(), "Motion source size changed");
+    // Once copied and synced, no catalog work or deferred analysis needs
+    // to hold the tmpfs reservation.
+    drop(src);
     out.persist_noclobber(stage)?;
     // The journal must never promise a staged file before its directory
     // entry is durable. Syncing the contents alone is not sufficient.
@@ -337,7 +355,17 @@ pub(super) fn save_from(
     // From here an interruption leaves a recoverable entry. A disputed
     // publication is still a failure even if recovery can safely skip it.
     match finish(db, store, path, Completion::Publish(&intent))? {
-        Outcome::Published(bytes) => Ok(bytes),
+        Outcome::Published(bytes) => Ok(Publication {
+            path: path.to_owned(),
+            camera: intent.camera,
+            source,
+            start: intent.start,
+            end: intent.end,
+            bytes,
+            inode: intent.inode,
+            stamp: content_stamp(0, &intent.stamp).to_owned(),
+            marks: intent.marks,
+        }),
         _ => {
             anyhow::bail!("Could not publish motion clip. Inspect staged files and motion_disputes")
         }
@@ -2222,7 +2250,7 @@ mod tests {
         let mut src = tempfile::tempfile_in(temp.path())?;
         src.write_all(b"queued motion")?;
         fs::write(&seg.path, b"different segment")?;
-        save_from(&db, &store, &cfg.camera[0], &seg, &mut src)?;
+        save_from(&db, &store, &cfg.camera[0], &seg, src)?;
         assert_eq!(
             fs::read(store.media.join("motion-clip.mp4"))?,
             b"queued motion"

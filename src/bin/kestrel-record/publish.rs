@@ -195,16 +195,16 @@ impl Budget {
         store: &Store,
         camera: &Camera,
         segment: &Segment,
-        file: &mut File,
-    ) -> Result<()> {
+        file: File,
+    ) -> Result<events::Publication> {
         let previous = self.take(db);
         let added = events::save_from(db, store, camera, segment, file)?;
         self.retention.published(segment.end);
         if let Some(cursor) = self.camera_retention.get_mut(&camera.id) {
             cursor.published(segment.end);
         }
-        self.added(db, previous, added);
-        Ok(())
+        self.added(db, previous, added.bytes);
+        Ok(added)
     }
 
     fn added(&mut self, db: &Connection, previous: Option<Total>, added: u64) {
@@ -753,15 +753,13 @@ impl Publisher {
                         Job::Save {
                             camera,
                             segment,
-                            mut file,
+                            file,
                             slot: _slot,
                         } => budget
-                            .publish(&index, &store, &camera, &segment, &mut file)
-                            .map(|()| {
+                            .publish(&index, &store, &camera, &segment, file)
+                            .map(|published| {
                                 budget.annotations(&index, || {
-                                    control
-                                        .objects
-                                        .submit(&index, &store, &camera, &segment, file)
+                                    control.objects.submit(&index, &store, published)
                                 })
                             })
                             .with_context(|| format!("{}: cannot publish motion clip", camera.id)),
@@ -1145,7 +1143,9 @@ mod tests {
             end: f64::from(n + 1),
             triggers: Some(TriggerWindow::fixture()),
         };
-        budget.publish(db, store, &cfg.camera[0], &segment, &mut file)
+        budget
+            .publish(db, store, &cfg.camera[0], &segment, file)
+            .map(|_| ())
     }
 
     #[test]
