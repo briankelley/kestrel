@@ -208,6 +208,37 @@ pub struct DesktopFilter {
     pub label: Option<String>,
 }
 
+impl DesktopFilter {
+    /// The contiguous local hour or day containing a scan match. Coalesce
+    /// adjoining UTC intervals when the clocks repeat an hour. Never let
+    /// padded event footage cross the exclusive upper boundary on open.
+    pub fn playback_range(&self, at: i64, zone: TimeZone) -> Result<Range<i64>> {
+        ensure!((0..253_402_300_800).contains(&at), "Invalid event time");
+        let offset = zone.offset(zone.find_interval(TimeType::Universal, at));
+        let mut scan = Scan::new(self, zone)?;
+        let day = scan
+            .day
+            .unwrap_or_else(|| (at + i64::from(offset)).div_euclid(DAY) * DAY);
+        let from = day + scan.hour.unwrap_or(0);
+        let until = from + if scan.hour.is_some() { HOUR } else { DAY };
+        let mut matched: Option<Range<i64>> = None;
+        for (local, offset) in scan.clock.local(from - DAY..until + DAY) {
+            let part = local.start.max(from) - offset..local.end.min(until) - offset;
+            if part.is_empty() {
+                continue;
+            }
+            match &mut matched {
+                Some(range) if range.end == part.start => range.end = part.end,
+                Some(range) if range.contains(&at) => break,
+                _ => matched = Some(part),
+            }
+        }
+        matched
+            .filter(|range| range.contains(&at))
+            .ok_or_else(|| anyhow::anyhow!("Local playback interval changed"))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overview {
     /// Local dates, newest first, before date/hour/label filtering.
@@ -663,9 +694,13 @@ mod tests {
         assert_eq!(next.finish().seek, [Some(spring)]);
         filter.day = Some("2025-11-02".into());
         filter.hour = Some(1);
-        let mut repeated = Scan::new(&filter, zone)?;
+        let mut repeated = Scan::new(&filter, zone.clone())?;
         let fall = unix("2025-11-02T06:00:00Z");
         for instant in [fall + 60, fall - 60] {
+            assert_eq!(
+                filter.playback_range(instant, zone.clone())?,
+                fall - HOUR..fall + HOUR
+            );
             assert!(repeated.accepts("motion", instant as f64, (instant + 1) as f64));
         }
         assert!(repeated.accepts("motion", (fall - HOUR - 60) as f64, (fall + 60) as f64));
@@ -679,6 +714,7 @@ mod tests {
             hour: Some(0),
             ..Default::default()
         };
+        assert_eq!(filter.playback_range(86400, TimeZone::utc())?, 86400..90000);
         let mut scan = Scan::new(&filter, TimeZone::utc())?;
         assert!(!scan.accepts("motion", 86300., 86400.));
         assert!(scan.accepts("motion", 86300., 86400.125));

@@ -16,6 +16,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Zone publication may outlive a dismissed dialog. Keep those waits
+// independent from analysis so practice replays can still decode.
+static DRAFT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn settings<T: Send + 'static>(
+    active: &dyn Fn() -> bool,
+    load: impl FnOnce(&dyn Fn() -> bool) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    super::isolated("replay-settings", DRAFT_READS.try_acquire()?, active, load)
+}
+
 pub struct Replay {
     pub button: Button,
     config: Option<PathBuf>,
@@ -199,15 +210,22 @@ impl Replay {
         self.reader.request_private_timed(index,&review.cfg,decode::TIMEOUT, move |db, active| {
             ensure!(clip.end - start <= 30., "Long segment");
             let (file, matched) = db.open_for_replay(&clip, &cam)?;
-            decode::isolated(active, move |active| {
+            let (frames, cam) = decode::isolated(active, move |active| {
                 let frames = decode::analyze(&file, &cam, active)?;
                 ensure!(!frames.is_empty() && active(), "Empty replay");
-                // Practice sessions never load real settings. Imported
-                // footage may show an entirely different camera.
-                let draft = config.filter(|p| matched && Config::resolve(p).ok().as_ref()==Some(p))
-                    .map(|p| Draft::load(zones::camera_path_resolved(&p, &cam)));
-                Ok((frames, cam.name, draft))
-            })
+                Ok((frames, cam))
+            })?;
+            // Imported or unmatched footage is practice only. Do not wait
+            // on the settings pool or read anything from the profile.
+            let Some(path) = config.filter(|_| matched) else {
+                return Ok((frames, cam.name, None));
+            };
+            let (name, draft) = settings(active, move |active| {
+                let draft = (Config::resolve(&path).ok().as_ref() == Some(&path) && active())
+                    .then(|| Draft::load(zones::camera_path_resolved(&path, &cam)));
+                Ok((cam.name, draft))
+            })?;
+            Ok((frames, name, draft))
         }, move |result| {
             let Some(r) = weak.upgrade() else {return};
             let Ok(Some((frames,name,draft)))=result else {
