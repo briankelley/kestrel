@@ -398,6 +398,10 @@ fn plain_profile() -> String {
 #[test]
 fn accepting_plain_rtsp_does_not_grant_plain_settings_access() {
     let cfg = Config::parse(&plain_profile()).unwrap();
+    let mut settings = Target::for_settings(Path::new("demo"), &cfg, 0).unwrap();
+    assert!(!settings.offer_legacy_http(transport::FAILED));
+    assert!(settings.enable_legacy_http().is_err());
+    assert!(settings.origin.starts_with("https://"));
     let new = || Target::new(Path::new("demo"), &cfg, 0).unwrap();
     let mut target = new();
     assert!(target.origin.starts_with("https://"));
