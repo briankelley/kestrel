@@ -41,7 +41,7 @@ struct StorageCache {
     reading: Mutex<Option<(Instant, Storage)>>,
     detached: AtomicBool,
     paused: AtomicBool,
-    buffer_low: AtomicBool,
+    buffer_low: AtomicUsize,
 }
 
 impl StorageCache {
@@ -61,7 +61,7 @@ impl StorageCache {
     }
 
     fn pause(&self) -> Option<Pause> {
-        if self.buffer_low.load(Ordering::Acquire) {
+        if self.buffer_low.load(Ordering::Acquire) != 0 {
             Some(Pause::Buffer)
         } else if self.paused.load(Ordering::Acquire) {
             Some(Pause::Archive)
@@ -73,21 +73,39 @@ impl StorageCache {
     // A failed runtime probe is also a reason to pause. Only the writer
     // can resume after measuring archive space and the motion buffer.
     fn check_buffer(&self, result: std::io::Result<u64>) -> bool {
-        if result.is_ok_and(|bytes| bytes > super::buffer::RESERVE) {
+        if result.is_ok_and(|bytes| bytes >= super::buffer::READY) {
             return true;
         }
-        if !self.buffer_low.swap(true, Ordering::AcqRel) {
-            eprintln!("Capture paused. Check free space on the motion buffer filesystem.");
-        }
+        self.buffer_refused();
         false
     }
 
+    fn buffer_refused(&self) {
+        // Zero means ready. Even a second refusal while paused must
+        // invalidate a concurrent writer's free-space measurement.
+        if self
+            .buffer_low
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.wrapping_add(1).max(1))
+            })
+            == Ok(0)
+        {
+            eprintln!("Capture paused. Check free space on the motion buffer filesystem.");
+        }
+    }
+
     fn resume(&self, motion: bool, available: impl FnOnce() -> std::io::Result<u64>) -> bool {
-        if self.pause().is_none() || (motion && !self.check_buffer(available())) {
+        let before = self.buffer_low.load(Ordering::Acquire);
+        if self.pause().is_none()
+            || (motion && !self.check_buffer(available()))
+            || self
+                .buffer_low
+                .compare_exchange(before, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
             return false;
         }
         self.paused.store(false, Ordering::Release);
-        self.buffer_low.store(false, Ordering::Release);
         true
     }
 
@@ -849,6 +867,10 @@ impl Output {
         }
     }
 
+    pub fn buffer_refused(&self) {
+        self.writer().storage.buffer_refused();
+    }
+
     pub fn paused(&self) -> bool {
         self.pause().is_some()
     }
@@ -1065,13 +1087,27 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_buffer_refusal_survives_the_writers_resume_check() {
+        let storage = StorageCache::default();
+        storage.buffer_refused();
+        assert!(!storage.resume(true, || {
+            storage.buffer_refused();
+            Ok(u64::MAX)
+        }));
+        assert_eq!(storage.pause(), Some(Pause::Buffer));
+        assert!(storage.resume(true, || Ok(u64::MAX)));
+        assert_eq!(storage.pause(), None);
+    }
+
+    #[test]
     fn resume_requires_fresh_buffer_space_only_for_motion_or_mixed() {
         let storage = StorageCache::default();
         storage.paused.store(true, Ordering::Release);
         assert!(!storage.resume(true, || Err(std::io::ErrorKind::PermissionDenied.into())));
         assert!(!storage.resume(true, || Ok(super::super::buffer::RESERVE)));
         assert!(storage.paused.load(Ordering::Acquire));
-        assert!(storage.resume(true, || Ok(super::super::buffer::RESERVE + 1)));
+        assert!(!storage.resume(true, || Ok(super::super::buffer::RESERVE + 4096)));
+        assert!(storage.resume(true, || Ok(super::super::buffer::READY)));
         assert!(!storage.paused.load(Ordering::Acquire));
         storage.paused.store(true, Ordering::Release);
         assert!(storage.resume(false, || panic!(
@@ -1166,7 +1202,7 @@ mod tests {
             let sample = output.storage().unwrap();
             assert_eq!(sample.used_bytes, 50);
             let low_buffer =
-                fs2::available_space(glib::user_runtime_dir())? <= super::super::buffer::RESERVE;
+                fs2::available_space(glib::user_runtime_dir())? < super::super::buffer::READY;
             assert_eq!(
                 output.paused(),
                 sample.available_bytes < RESERVE || low_buffer

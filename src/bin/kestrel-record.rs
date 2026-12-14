@@ -678,7 +678,17 @@ impl Capture {
                 // A partially written MP4 must never enter the publication
                 // queue. Give already selected complete clips a final drain.
                 m.flush(output.motion()?, cam, true)?;
-                return State::cutoff_status(m.awaiting_writer(), self.drain_until);
+                let waiting = m.awaiting_writer();
+                if m.reserve_refused() {
+                    output.buffer_refused();
+                    // Only already closed, selected clips may drain. Drop
+                    // all open fragments with the exhausted pipeline.
+                    if !waiting {
+                        return Ok(State::Closed);
+                    }
+                    self.drain();
+                }
+                return State::cutoff_status(waiting, self.drain_until);
             }
             m.flush(
                 output.motion()?,
@@ -883,6 +893,7 @@ fn main() -> Result<()> {
                 continue;
             }
             let connecting = !paused
+                && !output.paused()
                 && s.feed.is_none()
                 && !stop.load(Ordering::Relaxed)
                 && Instant::now() >= s.retry;

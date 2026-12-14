@@ -588,6 +588,10 @@ impl Motion {
         self.buffers.accept(message)
     }
 
+    pub fn reserve_refused(&self) -> bool {
+        self.buffers.reserve_refused()
+    }
+
     pub fn cut_off(&self) -> bool {
         self.buffers.cut_off()
     }
@@ -1577,6 +1581,16 @@ mod tests {
         };
         let mut bad = feed(&cfg.camera[0], "earlier")?;
         let mut peer = feed(&cfg.camera[1], "peer")?;
+        // An incomplete local fragment cannot end the shared writer. Even
+        // with no queued clip, reserve pressure must stay recoverable.
+        let mut exhausted = feed(&cfg.camera[0], "exhausted")?;
+        let motion = synthetic();
+        motion.buffers.simulate_reserve_refusal();
+        exhausted.motion = Some(motion);
+        assert_eq!(exhausted.poll(&output, &cfg.camera[0])?, State::Closed);
+        assert_eq!(output.pause(), Some(kestrel_wall::activity::Pause::Buffer));
+        assert!(!output.failed() && !stop.load(Ordering::Relaxed));
+        drop(exhausted);
         let bus = bad.pipeline.bus().unwrap();
         for (name, start, end) in [
             ("backwards", Some(10_000_000_000u64), Some(9_000_000_000u64)),
