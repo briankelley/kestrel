@@ -593,6 +593,7 @@ mod tests {
         let mut trail = Trail::new(&settings);
         let mut last = None;
         let read = |id| Reading {
+            running: None,
             at: Instant::now(),
             id: Some(id),
             sample: Some(Sample {
