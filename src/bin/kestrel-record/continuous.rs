@@ -222,6 +222,45 @@ impl Stage {
     }
 }
 
+// State 3 is a terminal dispute, not an in-flight retirement. A user may
+// protect a restored original without granting permission to expire it.
+pub(super) fn restored(tx: &Transaction<'_>, store: &Store, id: i64) -> Result<bool> {
+    let mut stmt = tx.prepare(
+        "SELECT c.path,c.camera,c.bytes,c.inode,c.modified,c.directory_inode,
+       c.camera=r.camera AND c.start_time=r.start_time AND c.end_time=r.end_time AND c.bytes=r.bytes
+       FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
+       JOIN main.kestrel_continuous_clips c ON c.path=r.path
+       WHERE b.id=?1 AND c.state=3 AND r.end_time>b.start_time AND r.start_time<b.end_time",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(6)? {
+            return Ok(false);
+        }
+        let Some(file) = target(store, &row.get::<_, String>(0)?, &row.get::<_, String>(1)?) else {
+            return Ok(false);
+        };
+        let identity = Identity {
+            bytes: row.get(2)?,
+            inode: row.get(3)?,
+            modified: row.get(4)?,
+            directory: row.get(5)?,
+        };
+        store.check_catalog(tx)?;
+        let Some(info) = inspect(&file)? else {
+            return Ok(false);
+        };
+        if !identity.matches(&info, &store.media.metadata()?)
+            || !seal::present(&identity.modified)
+            || !seal::verify(&file, &info, &identity.modified)?
+        {
+            return Ok(false);
+        }
+        store.check_catalog(tx)?;
+    }
+    Ok(true)
+}
+
 fn inspect(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -319,14 +358,25 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -
         [path],
     )?;
     ensure!(deleted == 1, "Continuous journal deletion suppressed");
-    super::desk::protect(&tx, Some(path))?;
     expiry::register(&tx, path, &camera, start, end, &identity)?;
+    super::desk::protect(&tx, Some(path))?;
     // A trigger can silently change the row after a successful INSERT.
     let published: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1 AND camera=?2
-            AND start_time=?3 AND end_time=?4 AND bytes=?5)
+        "SELECT EXISTS(SELECT 1 FROM main.recordings r JOIN main.kestrel_continuous_clips c
+            USING(path,camera,start_time,end_time,bytes)
+            WHERE r.path=?1 AND r.camera=?2 AND r.start_time=?3 AND r.end_time=?4 AND r.bytes=?5
+            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=1)
          AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)",
-        (path, camera, start, end, identity.bytes),
+        (
+            path,
+            camera,
+            start,
+            end,
+            identity.bytes,
+            identity.inode,
+            &identity.modified,
+            identity.directory,
+        ),
         |row| row.get(0),
     )?;
     ensure!(published, "Continuous index changed during publication");
@@ -405,6 +455,57 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM recordings),(SELECT COUNT(*) FROM kestrel_continuous_pending)",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
+    }
+
+    #[test]
+    fn registration_cannot_leave_a_protected_clip_without_a_pin() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        crate::desk::tables(&db)?;
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
+            [CAMERA],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER unpin AFTER INSERT ON kestrel_continuous_clips
+            BEGIN DELETE FROM kestrel_protected WHERE path=NEW.path; END",
+        )?;
+        let (_, file) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
+                .get::<_, usize>(0))?,
+            1
+        );
+        assert_eq!(expire(&db, &store, CAMERA, 100.)?.processed, 0);
+        assert_eq!(fs::read(file)?, b"clip");
+        Ok(())
+    }
+
+    #[test]
+    fn pin_trigger_cannot_damage_the_retention_claim() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        crate::desk::tables(&db)?;
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
+            [CAMERA],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER damage AFTER INSERT ON kestrel_protected
+             BEGIN UPDATE kestrel_continuous_clips SET inode=0 WHERE path=NEW.path; END",
+        )?;
+        let (_, file) = claim(&db, &store, 0)?;
+        assert!(recover(&db, &store).is_err());
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(&file)?, b"clip");
+        db.execute_batch("DROP TRIGGER damage")?;
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(expire(&db, &store, CAMERA, 100.)?.processed, 0);
+        assert_eq!(fs::read(file)?, b"clip");
+        Ok(())
     }
 
     #[test]
