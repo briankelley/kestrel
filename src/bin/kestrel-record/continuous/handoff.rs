@@ -388,6 +388,32 @@ mod tests {
     }
 
     #[test]
+    fn moved_stage_cannot_retire_a_receipt_or_commit_a_claim() -> Result<()> {
+        let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+        db.execute_batch(super::super::SCHEMA)?;
+        let (part, receipt) = receipt(&store, 0)?;
+        let path = marker(&store, &receipt.stage.path);
+        let original = part.with_extension("held");
+        fs::rename(&part, &original)?;
+        fs::write(&part, b"swap")?;
+        assert!(!receipt.transfer(&db, &store, true)?);
+        assert!(path.exists());
+        assert_eq!(fs::read(&part)?, b"swap");
+        assert_eq!(fs::read(&original)?, b"clip");
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM kestrel_continuous_pending", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        fs::rename(&part, part.with_extension("other"))?;
+        fs::rename(&original, &part)?;
+        super::super::recover(&db, &store)?;
+        assert_eq!(fs::read(part.with_extension("mp4"))?, b"clip");
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
     fn replay_surfaces_a_busy_catalog_without_losing_the_receipt() -> Result<()> {
         let (_dir, _cfg, store, db) = super::super::tests::setup()?;
         let (part, pending) = receipt(&store, 0)?;
