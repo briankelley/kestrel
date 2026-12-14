@@ -55,7 +55,7 @@ Each of up to 64 accounts can use two to eight sessions. Signing in at the limit
 
 Keep watching in the tab you signed into. Kestrel keeps a second sign-in check in that tab’s session storage. If the browser disables storage, refreshing can require another sign-in. Each browser session receives different playback links for the same video. Keep those links private. Up to eight tabs sharing a login can browse imported events independently. Opening more may require an older tab to return to **Latest**.
 
-Changing accounts asks other tabs on the same origin to clear their views. Signing out also clears duplicate tabs that share that login. A visible tab checks access about every 20 seconds, even on a paused event or comparison. It hides pictures when you switch away or a check fails. On return it verifies access before showing them again.
+When another tab signs in, Kestrel covers the pictures and checks whether your current sign-in still works. If the account or access changed, sign in again. Signing out also clears duplicate tabs that share that login. A visible tab checks access about every 20 seconds, even on a paused event or comparison. It hides pictures when you switch away or a check fails. On return it verifies access before showing them again.
 
 If Kestrel cannot verify access when you first open or reload the page, choose **Retry** after reconnecting or **Sign out** to end the session. During playback you can also wait for an automatic retry. Playback resumes paused. Close all tabs on shared machines.
 
@@ -121,4 +121,4 @@ When the profile has a recording store, **Live** previews wait for the matching 
 
 Playback first tries the original MP4. If the browser cannot decode it, Kestrel can produce an H.264 copy in memory, one conversion at a time. Input clips are limited to 30 seconds and 128 MiB for conversion, and the output limit is 16 MiB. Hardware codecs are preferred when available. A small cache supports seeking. **Download** keeps the original file. Nothing is transcoded in the recording store.
 
-For offline practice, run `kestrel-web --sample` with an imported archive and issued accounts. This mode uses archived previews and events. For imported footage, **Compare** and **Open event** follow the player across the full browser date range. The **Jump to time** picker accepts dates from 1970 through 9999. Camera connections, recorder status and zone edits are disabled.
+For offline practice, run `kestrel-web --sample` with an imported archive and issued accounts. This mode uses archived previews and events. For imported footage, **Compare** and **Open event** follow the player across the full browser date range. The **Jump to time** picker accepts local times that fall between January 1, 1970 at 00:00:00 UTC and December 31, 9999 at 23:59:59 UTC, inclusive. The first and last local times depend on your device’s time zone. Camera connections, recorder status and zone edits are disabled.

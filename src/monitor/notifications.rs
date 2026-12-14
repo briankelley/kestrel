@@ -28,6 +28,15 @@ pub(crate) struct Notifications {
     repeat_seconds: u64,
 }
 
+// A return to the initial value is still an explicit choice while
+// startup preferences are loading.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct NotificationEdits {
+    pub enabled: bool,
+    pub sound: bool,
+    pub repeat: bool,
+}
+
 impl Default for Notifications {
     fn default() -> Self {
         Self {
@@ -39,14 +48,14 @@ impl Default for Notifications {
 }
 
 impl Notifications {
-    pub(crate) fn preserve_changes(&mut self, before: Self, now: Self) {
-        if before.enabled != now.enabled {
+    pub(crate) fn preserve_changes(&mut self, before: Self, now: Self, edits: NotificationEdits) {
+        if edits.enabled || before.enabled != now.enabled {
             self.enabled = now.enabled;
         }
-        if before.sound != now.sound {
+        if edits.sound || before.sound != now.sound {
             self.sound = now.sound;
         }
-        if before.repeat_seconds != now.repeat_seconds {
+        if edits.repeat || before.repeat_seconds != now.repeat_seconds {
             self.repeat_seconds = now.repeat_seconds;
         }
     }
@@ -139,6 +148,7 @@ pub(super) struct Desktop {
     repeat: ComboBoxText,
     test: Button,
     note: Label,
+    edits: Cell<NotificationEdits>,
     quiet: Cell<bool>,
     since: Cell<Option<Boundary>>,
     testing: Cell<bool>,
@@ -181,6 +191,7 @@ impl Desktop {
             test,
             note,
             since: Cell::new(None),
+            edits: Cell::default(),
             quiet: Cell::new(true),
             testing: Cell::new(false),
             delivery: RefCell::new(vec![Delivery::Ready; cameras]),
@@ -188,9 +199,28 @@ impl Desktop {
         let weak = Rc::downgrade(&panel);
         panel.enabled.connect_toggled(move |_| {
             if let Some(panel) = weak.upgrade() {
+                panel
+                    .edits
+                    .update(|e| NotificationEdits { enabled: true, ..e });
                 panel.since.set(Some(Boundary::new(super::now())));
                 panel.note.set_text(NOTE);
                 panel.update();
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        panel.sound.connect_toggled(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel
+                    .edits
+                    .update(|e| NotificationEdits { sound: true, ..e });
+            }
+        });
+        let weak = Rc::downgrade(&panel);
+        panel.repeat.connect_changed(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel
+                    .edits
+                    .update(|e| NotificationEdits { repeat: true, ..e });
             }
         });
         let weak = Rc::downgrade(&panel);
@@ -207,13 +237,19 @@ impl Desktop {
     }
 
     pub fn restore(&self, options: Notifications) {
+        let edits = self.edits.get();
         let index = INTERVALS
             .iter()
             .position(|&(s, _)| s == options.repeat_seconds);
         self.repeat.set_active(index.map(|i| i as u32));
         self.sound.set_active(options.sound);
         self.enabled.set_active(options.enabled);
+        self.edits.set(edits);
         self.update();
+    }
+
+    pub fn take_edits(&self) -> NotificationEdits {
+        self.edits.take()
     }
 
     pub fn options(&self) -> Notifications {

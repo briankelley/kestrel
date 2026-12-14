@@ -1286,7 +1286,9 @@ impl Archive {
                             |r| r.get::<_, bool>(0)
                         )?)
                     && self.db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
+                        "SELECT EXISTS(SELECT 1 FROM recordings
+                     WHERE camera COLLATE BINARY=?1 AND typeof(camera)='text'
+                     AND path COLLATE BINARY=?2 AND typeof(path)='text'
                      AND start_time=?3 AND end_time=?4)",
                         (camera, path, clip.start, clip.end),
                         |row| row.get::<_, bool>(0),
@@ -1618,22 +1620,32 @@ impl Archive {
         Ok(Some(clip))
     }
     pub fn sample_file(&self, cam: &Camera) -> Result<File> {
-        self.open_clip(&self.sample_clip(cam)?)
-    }
-    fn sample_clip(&self, cam: &Camera) -> Result<Clip> {
-        let t: i64 = self.db.query_row(
-            &format!(
-                "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
-             WHERE camera=? AND end_time-start_time>8 AND {}",
-                page::VALID_BOUNDS
-            ),
-            [&cam.id],
-            |r| r.get(0),
-        )?;
-        self.clips(cam, t, t.saturating_add(2))?
-            .into_iter()
-            .rfind(|clip| clip.end - clip.start > 8.)
-            .context("Sample missing")
+        // Missing files can cover an arbitrarily long run at the end of an
+        // imported archive. Bound file probes while retaining camera scope,
+        // journal checks and descriptor pinning for every candidate.
+        let journal = self.clip_journal(cam)?.context("Sample missing")?;
+        let mut query = self.search.prepare_cached(&format!(
+            "SELECT r.path,r.start_time,r.end_time FROM recordings r
+             WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'
+               AND r.end_time-r.start_time>8
+               AND typeof(r.path)='text' AND length(CAST(r.path AS BLOB)) BETWEEN 1 AND 4095
+               AND {} {}
+             ORDER BY r.start_time DESC,r.end_time DESC,r.path COLLATE BINARY LIMIT 64",
+            page::VALID_BOUNDS,
+            self.clip_filter(journal && self.motion_listing),
+        ))?;
+        let mut rows = match &self.stream {
+            Some(stream) => query.query((&cam.id, &stream.source))?,
+            None => query.query([&cam.id])?,
+        };
+        while let Some(row) = rows.next()? {
+            if let Some(clip) = self.checked_clip(cam, journal, self.motion_listing, row)? {
+                if let Ok(file) = self.open_clip(&clip) {
+                    return Ok(file);
+                }
+            }
+        }
+        anyhow::bail!("Sample missing")
     }
 }
 
@@ -1761,6 +1773,48 @@ mod tests {
     }
 
     #[test]
+    fn sample_selection_bypasses_missing_files_but_bounds_older_probes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera NUMERIC COLLATE NOCASE,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','older.mp4',100,110),
+              ('gate','latest.mp4',200,210);",
+        )?;
+        let older = temp.path().join("older.mp4");
+        let latest = temp.path().join("latest.mp4");
+        fs::write(temp.path().join("unrelated.mp4"), b"wrong camera")?;
+        fs::write(&older, b"older")?;
+        let reader = Archive::imported_reader(&cfg)?;
+        let sample = || reader.sample_file(&cfg.camera[0]);
+        let pinned = sample()?;
+        db.execute_batch(
+            "INSERT INTO recordings VALUES ('GATE','unrelated.mp4',300,310),
+                ('1','unrelated.mp4',300,310);",
+        )?;
+        // A numeric column can coerce the distinct ID '01' into the number
+        // 1 even under BINARY collation. Never grant a sample on that match.
+        let mut numeric = cfg.camera[0].clone();
+        numeric.id = "01".into();
+        assert!(reader.sample_file(&numeric).is_err());
+        assert_eq!(io::read_to_string(sample()?)?, "older");
+        fs::remove_file(older)?;
+        assert_eq!(io::read_to_string(pinned)?, "older");
+        assert!(sample().is_err());
+        fs::write(&latest, b"restored")?;
+        assert_eq!(io::read_to_string(sample()?)?, "restored");
+        db.execute_batch(
+            "WITH RECURSIVE more(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM more WHERE i<64)
+             INSERT INTO recordings SELECT 'gate','missing',300+i,310+i FROM more;",
+        )?;
+        assert!(sample().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn imported_ties_page_in_both_directions_one_detection_at_a_time() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -1829,6 +1883,13 @@ mod tests {
         }
         db.execute(
             "UPDATE recordings SET end_time=30 WHERE path='missing.mp4'",
+            [],
+        )?;
+        // The same missing key only consumes one slot, even when repeated
+        // by an import. Distinct intervals must still exhaust the budget.
+        assert_eq!(read(None)?[0].1.start, 10.);
+        db.execute(
+            "UPDATE recordings SET start_time=11+rowid/1000.0 WHERE path='missing.mp4'",
             [],
         )?;
         assert!(matches!(read(None), Err(e) if e.to_string().contains("Too many unavailable")));

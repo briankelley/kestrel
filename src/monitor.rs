@@ -21,7 +21,7 @@ mod history;
 mod notifications;
 mod schedule;
 mod streams;
-pub(crate) use notifications::Notifications;
+pub(crate) use notifications::{NotificationEdits, Notifications};
 pub(crate) use schedule::AlertHours;
 
 struct Row {
@@ -528,6 +528,12 @@ impl Monitor {
                 .as_ref()
                 .is_some_and(schedule::Controls::take_edit),
         )
+    }
+    pub fn take_notification_edits(&self) -> NotificationEdits {
+        self.alerts
+            .as_ref()
+            .map(|a| a.desktop.take_edits())
+            .unwrap_or_default()
     }
     pub fn notifications(&self) -> Option<Notifications> {
         self.alerts.as_ref().map(|a| a.desktop.options())

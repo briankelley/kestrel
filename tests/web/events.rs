@@ -347,3 +347,218 @@ fn reverse_turn_includes_the_split_boundary_after_retention_removes_the_tail() -
     }
     Ok(())
 }
+
+#[test]
+fn capped_jump_browses_the_split_pivot_and_skips_a_complete_one() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera,label,id,start_time,end_time);
+         INSERT INTO event VALUES('a','motion','dense',1,514);
+         ALTER TABLE recordings RENAME TO old;
+         CREATE TABLE recordings AS SELECT * FROM old WHERE 0;
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<513)
+         INSERT INTO recordings SELECT camera,path,i,i+1,bytes FROM old,n WHERE camera='a';",
+    )?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let turn = |query: Value| server.request(POST, &session, Some(&query), &[])?.json();
+    let jump = || turn(json!({"at":90}));
+    let timed = jump()?;
+    assert_eq!(timed["events"][0]["clips"].as_array().unwrap().len(), 512);
+    assert_eq!(timed["events"][0]["clips"][511]["start"], 512.);
+    let browse = turn(json!({"older":timed["older"]}))?;
+    assert_eq!(browse["events"][0]["id"], timed["events"][0]["id"]);
+    assert_eq!(browse["events"][0]["clips"][511]["start"], 513.);
+    let end = turn(json!({"older":browse["older"]}))?;
+    assert_eq!(end["events"][0]["clips"][0]["start"], 1.);
+    assert!(end["older"].is_null());
+    db.execute("DELETE FROM recordings WHERE start_time=513", [])?;
+    let complete = jump()?;
+    assert_eq!(
+        complete["events"][0]["clips"].as_array().unwrap().len(),
+        512
+    );
+    for direction in ["older", "newer"] {
+        assert_eq!(
+            turn(json!({(direction):complete[direction]}))?["events"],
+            json!([])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_recording_keys_are_unique_per_event_before_page_limits() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE TABLE event(camera,label,id,start_time,end_time);
+         INSERT INTO event VALUES('a','motion','one',99,112),('a','motion','two',98,112);
+         ALTER TABLE recordings RENAME TO old;
+         CREATE TABLE recordings AS SELECT * FROM old WHERE 0;
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1100)
+         INSERT INTO recordings SELECT camera,path,100,110,bytes FROM old,n WHERE camera='a';
+         INSERT INTO recordings SELECT camera,path,99,110,bytes FROM old WHERE camera='a';
+         INSERT INTO recordings SELECT camera,path,100,111,bytes FROM old WHERE camera='a';",
+    )?;
+    let key = f.issue("reader", &["--events", "a"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    for page in [
+        server.get(PATH, &cookie)?.json()?,
+        server
+            .request(POST, &cookie, Some(&json!({"at":104})), &[])?
+            .json()?,
+    ] {
+        let rows = page["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["clips"], rows[1]["clips"]);
+        let clips = rows[0]["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 3);
+        assert_ne!(clips[1]["id"], clips[2]["id"]);
+        assert_eq!(clips[0]["start"], 99.);
+    }
+    Ok(())
+}
+
+fn imported_overlap(compare: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::Uid::effective().is_root() {
+        // Root bypasses the synthetic read denial.
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE VIEW event AS SELECT 'a' camera,'motion' label,'one' id,100 start_time,120 end_time;
+         UPDATE recordings SET end_time=120 WHERE camera='a';
+         INSERT INTO recordings VALUES ('a','later.mp4',105,115,5);",
+    )?;
+    fs::write(f.store.join("later.mp4"), b"later")?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let select = || -> Result<Value> {
+        if compare {
+            let answer = server
+                .request(
+                    "POST /api/cameras/a/compare",
+                    &cookie,
+                    Some(&json!({"at":110,"from":"b"})),
+                    &[],
+                )?
+                .json()?;
+            Ok(answer["clip"].clone())
+        } else {
+            let answer = server
+                .request(POST, &cookie, Some(&json!({"at":110})), &[])?
+                .json()?;
+            Ok(answer["events"][0]["clips"][0].clone())
+        }
+    };
+    let (winner, denied, fallback, expected) = if compare {
+        (105., "later.mp4", 100., b"0123456789".as_slice())
+    } else {
+        (100., "private-a.mp4", 105., b"later".as_slice())
+    };
+    assert_eq!(select()?["start"], winner);
+    fs::set_permissions(f.store.join(denied), fs::Permissions::from_mode(0o000))?;
+    let clip = select()?;
+    assert_eq!(clip["start"], fallback);
+    let id = clip["id"].as_str().context("missing fallback")?;
+    assert_eq!(
+        server
+            .get(&format!("/api/cameras/a/clips/{id}"), &cookie)?
+            .expect(200)
+            .body,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_jump_verifies_the_earliest_covering_clip() -> Result<()> {
+    imported_overlap(false)
+}
+
+#[test]
+fn imported_compare_verifies_the_latest_covering_clip() -> Result<()> {
+    imported_overlap(true)
+}
+
+#[test]
+fn imported_case_insensitive_columns_cannot_broaden_access_or_retain_handles() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE VIEW event AS SELECT 'a' camera,'motion' label,'one' id,100 start_time,120 end_time;
+         ALTER TABLE recordings RENAME TO old;
+         CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE,start_time,end_time,bytes);
+         INSERT INTO recordings VALUES('a','allowed.mp4',100,120,7),('A','other.mp4',105,115,5);",
+    )?;
+    fs::write(f.store.join("allowed.mp4"), b"allowed")?;
+    fs::write(f.store.join("other.mp4"), b"other")?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let page = server.get(PATH, &session)?.expect(200).json()?;
+    let clips = page["events"][0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1);
+    let id = clips[0]["id"].as_str().context("Missing recording")?;
+    let route = format!("/api/cameras/a/clips/{id}");
+    assert_eq!(server.get(&route, &session)?.expect(200).body, b"allowed");
+    let compare = || {
+        server
+            .request(
+                "POST /api/cameras/a/compare",
+                &session,
+                Some(&json!({"at":110,"from":"b"})),
+                &[],
+            )?
+            .json()
+    };
+    assert_eq!(compare()?["clip"]["start"], 100.);
+    db.execute(
+        "UPDATE recordings SET camera='A' WHERE path='allowed.mp4'",
+        [],
+    )?;
+    server.get(&route, &session)?.expect(404);
+    assert!(compare()?["clip"].is_null());
+    db.execute(
+        "UPDATE recordings SET camera='a',path='ALLOWED.mp4' WHERE path='allowed.mp4'",
+        [],
+    )?;
+    server.get(&route, &session)?.expect(404);
+    Ok(())
+}
+
+#[test]
+fn numeric_import_affinity_cannot_select_another_camera() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut cfg = fs::read_to_string(&f.config)?;
+    cfg = cfg.replace("id='a'", "id='01'");
+    fs::write(&f.config, cfg)?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    db.execute_batch(
+        "DROP VIEW event;
+         CREATE VIEW event AS SELECT '01' camera,'motion' label,'one' id,100 start_time,120 end_time;
+         ALTER TABLE recordings RENAME TO old;
+         CREATE TABLE recordings(camera NUMERIC,path,start_time,end_time,bytes);
+         INSERT INTO recordings VALUES(1,'private-c.mp4',100,110,6);",
+    )?;
+    let key = f.issue("reader", &["--events", "01"])?;
+    let server = f.server(true)?;
+    let session = server.login("reader", &key)?;
+    let page = server
+        .get("/api/cameras/01/events", &session)?
+        .expect(200)
+        .json()?;
+    assert_eq!(page["events"], json!([]));
+    Ok(())
+}

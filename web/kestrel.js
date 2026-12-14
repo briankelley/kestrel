@@ -96,7 +96,7 @@ async function api(path, {body, method = "GET", controller = new AbortController
     // tab has already invalidated the request that initiated the change.
     if (path === "/login") {
       notifyTabs("reset");
-      if (start !== epoch && (session || proof)) signIn("Session changed. Sign in again.");
+      if (start !== epoch && (session || proof)) invalidateTab("reset");
       if (start !== epoch) throw new Error("Session changed");
       const issued = response.headers.get("X-Kestrel-Session");
       if (response.status !== 204 || !validProof(issued)) throw new Error("Missing session proof");
@@ -276,8 +276,8 @@ function retryLogout(message = "Couldn’t confirm sign-out. Reconnect and retry
 }
 
 // Visible windows share the cookie but can play buffered footage without
-// contacting the server. Never send a cookie or proof. Each tab clears its
-// own page and waits for an explicit sign-in.
+// contacting the server. Never send a cookie or proof between tabs.
+// Cover the pictures until this tab has confirmed its own access.
 const channelName = "kestrel-session";
 let peers;
 function invalidateTab(message) {
@@ -294,6 +294,19 @@ function invalidateTab(message) {
   if (!session && logoutPending() && signal !== "retired") {
     if (signal === "reset" && $("retry-logout").hidden) {
       $("login-message").textContent = "Another tab signed in. Sign-out is not confirmed yet.";
+    }
+    return;
+  }
+  // Login notifications can arrive after a newer sign-in. Cancel any
+  // older grant check before verifying this proof against the shared cookie.
+  if (signal === "reset" && proof) {
+    if (session) {
+      suspend();
+      checkAccess();
+    } else {
+      epoch++;
+      $("key").value = "";
+      openSession();
     }
     return;
   }
@@ -757,8 +770,11 @@ function stopPreview(tile) {
   tile.canvas.width = tile.canvas.height = 0;
 }
 
-function setFrame(tile, frame) {
-  const changed = Boolean(tile.bitmap) !== Boolean(frame);
+function setFrame(tile, frame, compact = false) {
+  // The requested mode changes before decoding finishes. Editing must
+  // follow the actual picture, even if two variants have the same size.
+  const changed = Boolean(tile.bitmap) !== Boolean(frame) || tile.compact !== compact;
+  tile.compact = compact;
   if (!frame && gesture?.tile === tile) cancelPicture();
   if (frame && (!tile.bitmap || tile.bitmap.width !== frame.width || tile.bitmap.height !== frame.height)) {
     tile.canvas.style.setProperty("--aspect", frame.width / frame.height);
@@ -830,10 +846,11 @@ async function poll(tile) {
   tile.request = request;
   const start = performance.now();
   let frame = null, tag = null, unchanged = false, message = "Waiting for feed";
+  const compact = tile.mode === "tile" || tile.mode.startsWith("compact-");
   try {
     const reply = await api(cameraPath(tile.camera.id) + "/preview.jpg", {
       controller: request, jpeg: true, tagged: true,
-      compact: tile.mode === "tile" || tile.mode.startsWith("compact-"), seen: tile.etag
+      compact, seen: compact === tile.compact ? tile.etag : null
     });
     if (tile.request !== request) return;
     if (reply.unchanged) unchanged = true;
@@ -853,7 +870,7 @@ async function poll(tile) {
     tile.etag = tag;
     tile.button.classList.toggle("ready", Boolean(frame));
     tile.button.querySelector(".placeholder").textContent = message;
-    setFrame(tile, frame);
+    setFrame(tile, frame, compact);
     if (!focusTile) updateHealth();
   }
   // Poll promptly while a fresh pipeline negotiates its first keyframe.
@@ -1077,7 +1094,7 @@ document.addEventListener("keydown", event => {
   if (!accessStatus.hidden && event.key === "Escape") return leaveFullscreen();
   if (!session || viewBlocked() || event.defaultPrevented || event.isComposing ||
       event.altKey || $("activity-dialog").open || $("jump-dialog").open || $("compare-dialog").open) return;
-  if (editor?.ready && !editor.saving && zoneKey(event)) return;
+  if (canEditZones() && zoneKey(event)) return;
   if (event.ctrlKey || event.metaKey) return;
   const reviewing = !$("history").hidden;
   if (event.key === "Escape") {
@@ -1332,7 +1349,7 @@ function readJump() {
     offset.hidden = false;
   }
   if (ms < 0 || ms > 253402300799000) {
-    zone.textContent = "Choose a date from 1970 to 9999.";
+    zone.textContent = "Choose a local time within 1970–9999 UTC.";
     return null;
   }
   zone.classList.remove("invalid");
@@ -2337,14 +2354,18 @@ async function testDraft(test) {
   test.timer = setTimeout(() => testDraft(test), Math.max(50, interval - (performance.now() - start)));
 }
 
+function canEditZones() {
+  return editor?.ready && !editor.saving && focusTile?.bitmap && !focusTile.compact;
+}
+
 function syncZoneTest() {
   const enabled = editor?.ready && session?.motion_only && !session.sample && focusTile?.camera.zones;
   $("zone-test").hidden = !enabled;
-  if (!enabled || editor.saving || viewBlocked() || !focusTile.bitmap) {
+  if (!enabled || viewBlocked() || !canEditZones()) {
     clearTimeout(zoneTest?.timer);
     zoneTest?.request?.abort();
     if (enabled || zoneTest) showScore(null, !enabled ? "" :
-      editor.saving || viewBlocked() ? "Paused" : "Waiting for feed");
+      editor.saving || viewBlocked() ? "Paused" : focusTile.bitmap ? "Loading detail…" : "Waiting for feed");
     zoneTest = null;
     return;
   }
@@ -2360,8 +2381,8 @@ function syncZoneTest() {
 function updateEditor(retest = true) {
   const {zones, selected, drag, exclude} = editor;
   const editing = selected !== null;
-  $("tools").disabled = !editor.ready || editor.saving;
-  $("save").disabled = editor.loading || (!editor.stale && ($("tools").disabled || Boolean(drag) || !focusTile.bitmap));
+  $("tools").disabled = !canEditZones();
+  $("save").disabled = editor.loading || (!editor.stale && ($("tools").disabled || Boolean(drag)));
   $("save").textContent = editor.stale ? "Reload zones" : "Save zones";
   $("cancel").disabled = editor.saving;
   $("cancel").textContent = editor.ready ? "Cancel" : "Close";
@@ -2433,7 +2454,7 @@ function setTool(exclude) {
 // A keyboard user can start from a small, centered rectangle, then use
 // the existing move, resize, delete and undo controls before saving.
 function addZone() {
-  if (!editor.ready || editor.saving || editor.drag || editor.selected !== null || !focusTile.bitmap) return;
+  if (!canEditZones() || editor.drag || editor.selected !== null) return;
   const zone = {x: .375, y: .375, w: .25, h: .25, exclude: editor.exclude};
   setDraft([...editor.zones, zone], editor.zones.length);
 }
@@ -2477,7 +2498,7 @@ function frameMoved(a, b) {
 }
 
 function beginZone(tile, event) {
-  if (!editor?.ready || editor.saving || editor.drag || !tile.bitmap || !event.isPrimary) return;
+  if (!canEditZones() || editor.drag || !event.isPrimary) return;
   const p = point(tile.canvas, event);
   if (!inPicture(p)) return;
   if (event.button === 2) return deleteZone(zoneAt(p));
@@ -2495,7 +2516,7 @@ function beginZone(tile, event) {
 }
 
 function moveZone(tile, event) {
-  if (!editor?.ready || editor.saving || !tile.bitmap) return;
+  if (!canEditZones()) return;
   const {drag, selected, zones} = editor;
   if (!drag && selected === null) return;
   const p = point(tile.canvas, event);
@@ -2632,7 +2653,7 @@ $("sensitivity").oninput = () => {
 };
 // Test every adjustment, but keep one undo step per slider gesture.
 $("sensitivity").onchange = () => {
-  if (editor?.ready && !editor.saving) setDraft(editor.zones, editor.selected, false);
+  if (canEditZones()) setDraft(editor.zones, editor.selected, false);
 };
 $("cancel").onclick = closeEditor;
 $("clear-zones").onclick = () => setDraft([], null);
