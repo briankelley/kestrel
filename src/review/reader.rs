@@ -28,6 +28,18 @@ impl Index {
         }
     }
 
+    /// Frame stepping may discover another candidate only after inspecting
+    /// the previous file. Hold the archive solely for each verification.
+    pub fn opener(&self) -> impl Fn(&Clip) -> Result<File> + Send + 'static {
+        let archive = self.archive.clone();
+        move |clip| {
+            archive
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
+                .open_clip(clip)
+        }
+    }
+
     pub fn same_archive(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
@@ -303,6 +315,21 @@ mod tests {
         assert!(refreshed.file.is_none());
         let index = Index::new(archive);
         assert!(!index.same_archive(&Index::new(Archive::open(&cfg)?)));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_file_keeps_the_index_free_for_other_lookups() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let archive = Archive::open(&cfg)?;
+        let clips = archive.clips(&cfg.camera[0], 10, 25)?;
+        let index = Index::new(archive);
+        let open = index.opener();
+        let _file = open(&clips[0])?;
+        assert!(index.archive.try_lock().is_ok());
+        let _second = open(&clips[1])?;
+        assert!(index.archive.try_lock().is_ok());
         Ok(())
     }
 
