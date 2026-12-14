@@ -2758,6 +2758,7 @@ mod tests {
             "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',1,10,1)",
             [&cam.id],
         )?;
+        crate::desk::repair(&db)?;
         db.execute_batch(
             "CREATE TEMP TRIGGER release AFTER INSERT ON recordings
                           BEGIN UPDATE kestrel_bookmarks SET protected=0; END",

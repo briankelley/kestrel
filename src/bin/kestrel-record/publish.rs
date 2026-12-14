@@ -1510,6 +1510,7 @@ mod tests {
             (1,'gate','First',5,8,1),(2,'gate','Second',6,7,1),
             (3,'gate','Released',5,7,0),(4,'garage','Other',5,8,1)",
         )?;
+        crate::desk::repair(&db)?;
         let mut budget = Budget::default();
         for n in [4, 5, 6, 7, 8] {
             insert(&mut budget, &db, &cfg, &store, n)?;
@@ -1547,6 +1548,10 @@ mod tests {
     #[test]
     fn suppressed_pin_keeps_publication_pending_until_recovery() -> Result<()> {
         for trigger in [
+            "AFTER INSERT ON recordings BEGIN
+                UPDATE kestrel_hold_tokens SET activation=x'01010101010101010101010101010101';
+             END",
+            "AFTER INSERT ON kestrel_protected BEGIN DELETE FROM kestrel_hold_tokens; END",
             "BEFORE INSERT ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END",
             "AFTER INSERT ON kestrel_protected BEGIN
                 DELETE FROM kestrel_protected WHERE bookmark_id=NEW.bookmark_id;
@@ -1557,7 +1562,8 @@ mod tests {
             super::super::desk::tables(&db)?;
             db.execute_batch(&format!(
                 "INSERT INTO kestrel_bookmarks VALUES(1,'gate','Foo',5,8,1);
-            CREATE TEMP TRIGGER skip_pin {trigger}"
+                 INSERT INTO kestrel_hold_tokens VALUES(1,zeroblob(16));
+                 CREATE TEMP TRIGGER skip_pin {trigger}"
             ))?;
             assert!(insert(&mut Budget::default(), &db, &cfg, &store, 6).is_err());
             let path = store.media.join("continuous-gate-1-00000001.part");
@@ -1574,6 +1580,12 @@ mod tests {
                 )?)
             };
             assert_eq!(count()?, (0, 0));
+            assert!(db
+                .prepare(
+                    "SELECT 1 FROM kestrel_hold_tokens
+                          WHERE bookmark_id=1 AND activation=zeroblob(16)"
+                )?
+                .exists([])?);
             db.execute_batch("DROP TRIGGER skip_pin")?;
             events::prepare(&db, &cfg, &store, 100)?;
             assert_eq!(count()?, (2, 2));
@@ -1724,6 +1736,7 @@ mod tests {
              INSERT INTO motion_clips SELECT 'held-'||i,'garage',1.,2.,1,1,x'01',2 FROM n;
              INSERT INTO kestrel_bookmarks VALUES(1,'garage','Test',5,7,1);",
         )?;
+        crate::desk::repair(&db)?;
         let staged = store.media.join("continuous-garage-1-00000001.part");
         std::fs::write(&staged, b"video")?;
         continuous::Stage::open(&store, "garage", &staged)?.publish(&db, &store, 5., 7.)?;

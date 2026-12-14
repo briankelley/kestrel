@@ -171,7 +171,7 @@ impl PublicationHolds {
         start: f64,
         end: f64,
     ) -> Result<Self> {
-        const SCOPE: &str = "FROM main.kestrel_bookmarks
+        const SCOPE: &str = "FROM main.kestrel_bookmarks b
             WHERE protected=1 AND camera=?1 AND start_time<?3 AND end_time>?2";
         let range = (camera, start, end);
         if !tx.table_exists(Some("main"), "kestrel_bookmarks")?
@@ -181,10 +181,16 @@ impl PublicationHolds {
         {
             return Ok(Self(false));
         }
+        // Keep every matching bookmark even if its activation went missing.
+        // A NULL token cannot satisfy the final equality check, so the clip
+        // stays pending until repair instead of publishing without a hold.
         tx.execute(
             &format!(
                 "CREATE TEMP TABLE kestrel_publication_holds AS
-             SELECT id,camera,start_time,end_time {SCOPE}"
+                 SELECT id,camera,start_time,end_time,
+                   (SELECT t.activation FROM main.kestrel_hold_tokens t
+                    WHERE t.bookmark_id=b.id AND typeof(t.activation)='blob'
+                      AND length(t.activation)=16) AS activation {SCOPE}"
             ),
             range,
         )?;
@@ -199,7 +205,9 @@ impl PublicationHolds {
                     "SELECT 1 FROM temp.kestrel_publication_holds h
                  WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks b
                      JOIN main.kestrel_protected p ON p.bookmark_id=b.id
+                     JOIN main.kestrel_hold_tokens t ON t.bookmark_id=b.id
                      WHERE p.path=?1 AND b.id=h.id AND b.protected=1
+                       AND t.activation=h.activation
                        AND b.camera=h.camera AND b.start_time=h.start_time
                        AND b.end_time=h.end_time) LIMIT 1",
                 )?

@@ -596,11 +596,17 @@ mod tests {
             "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
             [CAMERA],
         )?;
+        let (_, file) = claim(&db, &store, 0)?;
+        // The hold must not vanish from the snapshot when upgrading a
+        // bookmark that has no activation yet. Leave the claim for repair.
+        assert!(recover(&db, &store).is_err());
+        assert_eq!(counts(&db)?, (0, 1));
+        assert_eq!(fs::read(&file)?, b"clip");
+        crate::desk::repair(&db)?;
         db.execute_batch(
             "CREATE TEMP TRIGGER unpin AFTER INSERT ON kestrel_continuous_clips
             BEGIN DELETE FROM kestrel_protected WHERE path=NEW.path; END",
         )?;
-        let (_, file) = claim(&db, &store, 0)?;
         recover(&db, &store)?;
         assert_eq!(counts(&db)?, (1, 0));
         assert_eq!(
@@ -670,6 +676,7 @@ mod tests {
             "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
             [CAMERA],
         )?;
+        crate::desk::repair(&db)?;
         db.execute_batch(
             "CREATE TEMP TRIGGER release AFTER INSERT ON recordings
                           BEGIN UPDATE kestrel_bookmarks SET protected=0; END",
@@ -698,6 +705,7 @@ mod tests {
             "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,30,1)",
             [CAMERA],
         )?;
+        crate::desk::repair(&db)?;
         db.execute_batch(
             "CREATE TEMP TRIGGER damage AFTER INSERT ON kestrel_protected
              BEGIN UPDATE kestrel_continuous_clips SET inode=0 WHERE path=NEW.path; END",
