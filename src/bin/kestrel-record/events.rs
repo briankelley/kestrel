@@ -607,6 +607,7 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
             [path],
         )?;
         ensure!(published == 1, "Motion publication suppressed");
+        super::desk::protect(&tx, Some(path))?;
         // RETURNING cannot see trigger effects. Both rows must still agree
         // after the last write, or roll back to the replayable intent.
         let intact: bool = tx.query_row(
