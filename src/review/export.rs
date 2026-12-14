@@ -1439,7 +1439,11 @@ mod tests {
     #[test]
     fn checked_profile_on_another_volume_does_not_prove_the_writer_moved() {
         let fixture = Fixture::new();
-        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let other = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/dev/shm")
+            .unwrap();
         let mut request = fixture.request(false);
         request.config.store = Some(other.path().to_owned());
         let dir = request.parent().unwrap();

@@ -996,12 +996,16 @@ camera = [
         // umask is process-wide. Isolate this check from parallel tests.
         const CHILD: &str = "KESTREL_TEST_PRIVATE_UMASK";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let result = std::process::Command::new(std::env::current_exe()?)
                 .arg("--exact")
                 .arg("accounts::tests::restrictive_umask_preserves_readable_private_files")
                 .env(CHILD, "yes")
-                .status()?;
-            assert!(status.success());
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
             return Ok(());
         }
         let tmp = tempfile::tempdir()?;
