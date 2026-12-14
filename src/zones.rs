@@ -572,8 +572,8 @@ pub enum SaveOutcome {
     VisibleNotSynced,
 }
 
-/// The rename completed, but the final read failed. Keep both identities
-/// pinned without holding the directory lock while the editor is waiting.
+/// Keep both published identities pinned without holding the directory lock
+/// while the editor is waiting to retry a failed sync or final read.
 #[derive(Debug)]
 pub struct UnconfirmedSave {
     dir: File,
@@ -607,6 +607,25 @@ fn save_with_sync(
     settings: &Settings,
     sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
+    publish(path, original, settings, sync_directory).map(|(outcome, _)| outcome)
+}
+
+/// Keep a receipt for the exact file that was installed. A visible but
+/// unsynced publication can then be retried without replacing that file.
+pub fn save_tracked(
+    path: &Path,
+    original: &Settings,
+    settings: &Settings,
+) -> Result<(SaveOutcome, Option<UnconfirmedSave>)> {
+    publish(path, original, settings, File::sync_all)
+}
+
+fn publish(
+    path: &Path,
+    original: &Settings,
+    settings: &Settings,
+    sync_directory: impl FnMut(&File) -> io::Result<()>,
+) -> Result<(SaveOutcome, Option<UnconfirmedSave>)> {
     settings.validate()?;
     let text = toml::to_string(&Document {
         format: FORMAT.to_owned(),
@@ -619,7 +638,7 @@ fn save_with_sync(
     let dir = directory(path, true)?.context("Missing motion settings directory")?;
     match dir.try_lock() {
         Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(SaveOutcome::Conflict),
+        Err(fs::TryLockError::WouldBlock) => return Ok((SaveOutcome::Conflict, None)),
         Err(e) => return Err(e).context("Cannot lock motion settings"),
     }
     let _lock = DirectoryLock(&dir);
@@ -648,13 +667,13 @@ fn save_with_sync(
         != original
         || !active_directory(path, &dir)
     {
-        return Ok(SaveOutcome::Conflict);
+        return Ok((SaveOutcome::Conflict, None));
     }
     let published = tmp.as_file().try_clone()?;
     if let Some((_, checked)) = current {
         if !exchange(tmp, &target, original, &checked)? {
             dir.sync_all()?;
-            return Ok(SaveOutcome::Conflict);
+            return Ok((SaveOutcome::Conflict, None));
         }
     } else {
         // Never fall back to a link/unlink pair. Failure of the unlink
@@ -667,7 +686,7 @@ fn save_with_sync(
             RenameFlags::RENAME_NOREPLACE,
         ) {
             Ok(()) => tmp.disable_cleanup(true),
-            Err(nix::errno::Errno::EEXIST) => return Ok(SaveOutcome::Conflict),
+            Err(nix::errno::Errno::EEXIST) => return Ok((SaveOutcome::Conflict, None)),
             Err(e) => {
                 return Err(e)
                     .context("Cannot create motion settings without replacing an existing file")
@@ -676,7 +695,11 @@ fn save_with_sync(
     }
     let result = confirm(path, &dir, &published, settings, sync_directory);
     drop(_lock);
-    result.with_context(|| UnconfirmedSave { dir, published })
+    let receipt = UnconfirmedSave { dir, published };
+    match result {
+        Ok(outcome) => Ok((outcome, Some(receipt))),
+        Err(error) => Err(error.context(receipt)),
+    }
 }
 
 fn confirm(
@@ -1486,11 +1509,17 @@ mod tests {
             sensitivity: 90,
             ..base.clone()
         };
-        let outcome = save_with_sync(&path, &base, &changed, |_| {
+        let (outcome, receipt) = publish(&path, &base, &changed, |_| {
             Err(io::Error::other("synthetic sync failure"))
         })?;
         assert_eq!(outcome, SaveOutcome::VisibleNotSynced);
         assert_eq!(load(&path)?, changed);
+        let visible = File::open(&path)?;
+        assert_eq!(
+            receipt.unwrap().recheck(&path, &changed)?,
+            SaveOutcome::Saved
+        );
+        assert!(same_file(&path, &visible));
         assert_eq!(save_checked(&path, &base, &base)?, SaveOutcome::Conflict);
         assert_eq!(save_checked(&path, &changed, &base)?, SaveOutcome::Saved);
         Ok(())
