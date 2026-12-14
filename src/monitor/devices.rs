@@ -147,7 +147,7 @@ impl Card {
                 None if camera.url.starts_with("rtsps:") => {
                     "Survey and controls use HTTPS and this stream’s login."
                 }
-                None => "Uses HTTP Digest and this stream’s login. Use only on a trusted network.",
+                None => "Survey uses HTTP Digest on a trusted network only. Controls start with verified HTTPS.",
             },
             false,
         );

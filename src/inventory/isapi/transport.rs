@@ -6,11 +6,30 @@ use std::{
     process::{Command, Stdio},
 };
 
-const FAILED: &str = "Camera did not respond. Check its connection and web service.";
+pub(super) const FAILED: &str = "Camera did not respond. Check its connection and web service.";
 const MAX_XML: usize = 64 * 1024;
 const MAX_TAG: usize = 256;
 const MAX_OUTPUT: usize = MAX_XML + MAX_TAG + 5; // two separators, ETag and three-digit status
 pub(super) const STALE: &str = "The camera rejected a stale revision. Reload before editing.";
+
+// The stream's security preference must never authorize an HTTP write.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum WriteMode {
+    VerifiedHttps,
+    LegacyHttp,
+}
+
+impl WriteMode {
+    pub(super) fn validate(self, url: &str) -> Result<()> {
+        let expected = match self {
+            Self::VerifiedHttps => "https://",
+            Self::LegacyHttp => "http://",
+        };
+        url.starts_with(expected)
+            .then_some(())
+            .ok_or(super::INVALID)
+    }
+}
 
 pub(super) struct Response {
     pub text: String,
@@ -29,6 +48,9 @@ fn strong_tag(header: &str) -> Option<&str> {
 }
 
 fn settings(url: &str, user: &str, password: &str) -> Result<String> {
+    if url.contains(['"', '\\']) || url.contains(char::is_control) {
+        return Err(super::INVALID);
+    }
     let mut config = format!("url = \"{url}\"\n");
     if !user.is_empty() {
         if user.contains(':')
@@ -60,7 +82,9 @@ pub(super) fn put(
     password: &str,
     body: &str,
     revision: Option<&str>,
+    mode: WriteMode,
 ) -> Result<()> {
+    mode.validate(url)?;
     if user.is_empty()
         || password.is_empty()
         || body.len() > MAX_XML
@@ -120,7 +144,11 @@ fn request(
             "--noproxy",
             "*",
             "--proto",
-            "=http,https",
+            if url.starts_with("https://") {
+                "=https"
+            } else {
+                "=http"
+            },
             "--connect-timeout",
             "2",
             "--max-time",

@@ -114,13 +114,18 @@ pub struct Target {
     user: String,
     password: String,
     origin: String,
+    mode: transport::WriteMode,
     id: u16,
 }
 
 impl Target {
     pub fn new(path: &Path, config: &Config, index: usize) -> Result<Self> {
         let camera = config.camera.get(index).ok_or(CONFIG)?;
-        let origin = portal(camera).ok_or(UNSUPPORTED)?;
+        // Camera controls always start on verified HTTPS, independent of the
+        // protocol used for read-only surveys and previews.
+        let origin = portal(camera)
+            .ok_or(UNSUPPORTED)?
+            .replacen("http://", "https://", 1);
         let id = channel(camera).ok_or(UNSUPPORTED)?;
         if config.username.is_empty() || config.password.is_empty() {
             return Err("Set a camera login in Camera setup before using camera controls.");
@@ -132,11 +137,32 @@ impl Target {
             user: config.username.clone(),
             password: config.password.clone(),
             origin,
+            mode: transport::WriteMode::VerifiedHttps,
             id,
         })
     }
 
+    pub fn legacy_http(&self) -> bool {
+        self.mode == transport::WriteMode::LegacyHttp
+    }
+
+    pub fn offer_legacy_http(&self, error: &str) -> bool {
+        error == transport::FAILED && self.camera.url.starts_with("rtsp://") && !self.legacy_http()
+    }
+
+    /// Only after a separate operator confirmation for this editor. HTTP
+    /// provides neither camera authentication nor message integrity.
+    pub fn enable_legacy_http(&mut self) -> Result<()> {
+        if !self.camera.url.starts_with("rtsp://") || self.legacy_http() {
+            return Err(INVALID);
+        }
+        self.origin = self.origin.replacen("https://", "http://", 1);
+        self.mode = transport::WriteMode::LegacyHttp;
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
+        self.mode.validate(&self.origin)?;
         let cfg = accounts::load_resolved(&self.profile).map_err(|_| CONFIG)?;
         if cfg.camera.get(self.index) != Some(&self.camera)
             || cfg.username != self.user
@@ -218,6 +244,7 @@ impl Target {
             &self.password,
             &body,
             page.revision.as_deref(),
+            self.mode,
         )
         .map_err(|error| {
             if error == transport::STALE {

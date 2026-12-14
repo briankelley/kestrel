@@ -226,6 +226,86 @@ codec="h264"
 url="rtsps://192.168.4.1/Streaming/Channels/101"
 "#;
 
+fn plain_profile() -> String {
+    format!(
+        "allow_insecure_rtsp=true\n{}",
+        PROFILE.replace("rtsps://", "rtsp://")
+    )
+}
+
+#[test]
+fn accepting_plain_rtsp_does_not_grant_plain_settings_access() {
+    let cfg = Config::parse(&plain_profile()).unwrap();
+    let new = || Target::new(Path::new("demo"), &cfg, 0).unwrap();
+    let mut target = new();
+    assert!(target.origin.starts_with("https://"));
+    assert!(!target.legacy_http());
+    assert!(!target.offer_legacy_http(CONFIG));
+    assert!(target.offer_legacy_http(transport::FAILED));
+    target.enable_legacy_http().unwrap();
+    assert!(target.legacy_http());
+    assert_eq!(Some(target.origin.clone()), portal(&cfg.camera[0]));
+    assert!(!target.offer_legacy_http(transport::FAILED));
+    assert!(!new().legacy_http());
+
+    let secure = Config::parse(PROFILE).unwrap();
+    let mut target = Target::new(Path::new("demo"), &secure, 0).unwrap();
+    assert!(!target.offer_legacy_http(transport::FAILED));
+    assert!(target.enable_legacy_http().is_err());
+    assert!(target.origin.starts_with("https://"));
+}
+
+#[test]
+fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
+    use transport::WriteMode::VerifiedHttps;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for url in [
+        format!("http://{address}/"),
+        format!("https://{address}/\nurl = http://{address}"),
+    ] {
+        assert_eq!(
+            transport::put(&url, "user", "test", IMAGE, None, VerifiedHttps),
+            Err(INVALID)
+        );
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let client = thread::spawn(move || {
+        transport::put(
+            &format!("https://{address}/"),
+            "user",
+            "test",
+            IMAGE,
+            None,
+            VerifiedHttps,
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        if let Ok((stream, _)) = listener.accept() {
+            break stream;
+        }
+        assert!(std::time::Instant::now() < deadline && !client.is_finished());
+        thread::sleep(Duration::from_millis(5));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut prefix = [0; 3];
+    stream.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix[..2], [0x16, 0x03]); // TLS handshake record
+    drop(stream);
+    assert!(client.join().unwrap().is_err());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
     let (stream, _) = listener.accept().unwrap();
     stream
@@ -260,8 +340,10 @@ fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
 fn simulate(behavior: Behavior) -> Result<(Page, Readback)> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demo.toml");
-    std::fs::write(&path, PROFILE).unwrap();
-    let mut target = Target::new(&path, &Config::parse(PROFILE).unwrap(), 0).unwrap();
+    let profile = plain_profile();
+    std::fs::write(&path, &profile).unwrap();
+    let mut target = Target::new(&path, &Config::parse(&profile).unwrap(), 0).unwrap();
+    target.enable_legacy_http()?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     target.origin = format!("http://{}/", listener.local_addr().unwrap());
     let (send, done) = mpsc::channel();
@@ -371,7 +453,15 @@ fn changed_profile_or_missing_credentials_stop_before_contact() {
     assert_eq!(target.check().err(), Some(CONFIG));
     cfg.password.clear();
     assert!(Target::new(&path, &cfg, 0).is_err());
-    assert!(transport::put("", "demo", "demo", "@file", None).is_err());
+    assert!(transport::put(
+        "https://127.0.0.1:1/",
+        "demo",
+        "demo",
+        "@file",
+        None,
+        transport::WriteMode::VerifiedHttps
+    )
+    .is_err());
 }
 
 #[test]
@@ -436,7 +526,14 @@ fn unsafe_revision_values_stop_before_contact() {
         "\"a\",\"b\"",
     ] {
         assert_eq!(
-            transport::put("", "user", "test", IMAGE, Some(revision)),
+            transport::put(
+                "https://127.0.0.1:1/",
+                "user",
+                "test",
+                IMAGE,
+                Some(revision),
+                transport::WriteMode::VerifiedHttps
+            ),
             Err(INVALID)
         );
     }
