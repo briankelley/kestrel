@@ -62,8 +62,10 @@ struct Handles {
     // A tab can inspect several other cameras while paused. Keep these
     // one-clip lookups separate so they never evict either playback page.
     comparisons: VecDeque<(String, Handle)>,
-    // Exactly two page generations, including pages with no playable files.
+    // Current and previous displayed pages. An empty turn only advances
+    // one edge, leaving both the displayed page and the other edge live.
     cursors: [Vec<Arc<SavedKey>>; 2],
+    empty_turns: [Vec<Arc<SavedKey>>; 2],
 }
 
 // Imported keys never leave the server. Keep short IDs in memory, but
@@ -210,9 +212,14 @@ impl Conversions {
         if let Some(hit) = self.lookup(&key)? {
             return Ok(Some(hit));
         }
-        let input = super::compat::snapshot(file, active)?;
+        let input = super::compat::snapshot(file, &active)?;
         source.checked_parts()?;
-        self.cached_or_convert(key, || super::compat::convert(&input, cam, deadline))
+        self.cached_or_convert(key, || {
+            // The final metadata check can block past cancellation. Only
+            // this closure runs under the converter lock on a cache miss.
+            anyhow::ensure!(active(), "Conversion expired");
+            super::compat::convert(&input, cam, deadline)
+        })
     }
 
     fn lookup(&self, key: &str) -> Result<Option<File>> {
@@ -265,7 +272,13 @@ impl Conversions {
     }
 }
 
+enum Turn {
+    Older,
+    Newer,
+}
+
 pub(super) struct Page {
+    turn: Option<Turn>,
     events: Vec<PendingEvent>,
     older: Value,
     newer: Value,
@@ -458,6 +471,11 @@ impl Page {
         };
         let mut cursors = Vec::new();
         Ok(Self {
+            turn: match page {
+                EventPage::Older(_) => Some(Turn::Older),
+                EventPage::Newer(_) => Some(Turn::Newer),
+                _ => None,
+            },
             events: events.into_iter().map(|(_, row)| row).collect(),
             older: SavedKey::encode(camera, sample, older, &mut cursors)?,
             newer: SavedKey::encode(camera, sample, newer, &mut cursors)?,
@@ -480,11 +498,14 @@ impl Catalog {
     }
 
     pub(super) fn cursor(&self, camera: usize, token: &str) -> Result<Arc<SavedKey>, StatusCode> {
-        self.handles
+        let handles = self
+            .handles
             .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        handles
             .cursors
             .iter()
+            .chain(&handles.empty_turns)
             .flatten()
             .find(|key| key.camera == camera && key.token == token)
             .cloned()
@@ -536,9 +557,16 @@ impl Catalog {
             .handles
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        handles.publish(index);
-        handles.cursors.rotate_right(1);
-        handles.cursors[0] = page.cursors;
+        if let Some(turn) = page.turn.filter(|_| events.is_empty()) {
+            // Keep at most the last response and its query per direction.
+            // This is bounded even across arbitrarily many missing pages.
+            handles.empty_turns[turn as usize] = page.cursors;
+        } else {
+            handles.publish(index);
+            handles.cursors.rotate_right(1);
+            handles.cursors[0] = page.cursors;
+            handles.empty_turns = Default::default();
+        }
         drop(handles);
         let mut body = json!({"older":page.older,"newer":page.newer});
         body["events"] = Value::Array(events);
@@ -1004,6 +1032,37 @@ mod tests {
         assert_eq!(snapshot.metadata()?.len(), 131072);
         assert!(snapshot.set_len(0).is_err());
         assert!(conversions.compatible.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_canceled_final_source_check_cannot_start_an_uncached_conversion() -> Result<()> {
+        let (_root, cfg) = playback_fixture()?;
+        let catalog = Catalog::default();
+        let page = catalog.list(&cfg, 0, true, None)?;
+        let id = page["events"][0]["clips"][0]["id"].as_str().unwrap();
+        let (source, _) = catalog.file_active(&cfg, 0, true, id, || true)?;
+        let conversions = Conversions::default();
+        let checked = std::cell::Cell::new(false);
+        let err = conversions
+            .compatible(
+                &cfg.camera[0],
+                source,
+                Instant::now() + Duration::from_secs(3),
+                || {
+                    let reading = conversions.converter.try_lock().is_ok();
+                    checked.set(!reading);
+                    reading
+                },
+            )
+            .unwrap_err();
+        assert!(
+            checked.get(),
+            "missing cancellation check under converter lock"
+        );
+        assert!(err.to_string().contains("expired"));
+        assert!(conversions.compatible.lock().unwrap().is_empty());
+        assert!(conversions.converter.try_lock().is_ok());
         Ok(())
     }
 
@@ -1559,6 +1618,7 @@ mod tests {
         // Even a full, successfully built page must not publish until a
         // requested comparison target is found. Current and recent stay put.
         let empty = Page {
+            turn: None,
             events: vec![],
             older: Value::Null,
             newer: Value::Null,
@@ -1589,6 +1649,7 @@ mod tests {
                             blocked.recv_timeout(Duration::from_secs(3))?;
                             let _ = finished.send(active());
                             Ok(Page {
+                                turn: None,
                                 events: Vec::new(),
                                 older: Value::Null,
                                 newer: Value::Null,
