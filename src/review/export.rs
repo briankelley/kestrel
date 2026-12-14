@@ -1277,6 +1277,29 @@ mod tests {
         assert!(f.empty());
     }
     #[test]
+    fn still_export_uses_original_pts_in_large_imports() {
+        let (f, source, _) = jpeg_fixture(5);
+        // Sparse padding in a valid free box, without a half-gigabyte fixture.
+        let mut input = File::options().append(true).open(&source).unwrap();
+        input.write_all(&(512u32 << 20).to_be_bytes()).unwrap();
+        input.write_all(b"free").unwrap();
+        input
+            .set_len(input.metadata().unwrap().len() - 8 + (512 << 20))
+            .unwrap();
+        let mut request = f.request(false);
+        request.clips.truncate(1);
+        request
+            .select_frame(&f.config.camera[0], 1.09, false)
+            .unwrap();
+        let Status::Complete(path) = request.save(&ample()).unwrap() else {
+            panic!()
+        };
+        let index = fs::read_to_string(path.join("index.txt")).unwrap();
+        assert!(index.contains(&still::timestamp(1.25 + 1.).unwrap()));
+        assert!(!index.contains(&still::timestamp(1.25 + 1.09).unwrap()));
+    }
+
+    #[test]
     fn one_verified_jpeg_uses_the_frame_clock_and_preserves_its_source() {
         let (f, source, original) = jpeg_fixture(5);
         let mut request = f.request(true);

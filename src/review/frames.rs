@@ -7,8 +7,10 @@ use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 
 mod times;
+mod worker;
 #[cfg(test)]
 pub(super) use times::fixture;
+pub(crate) use worker::run as frame_index_worker;
 
 /// A comparison target is a wall-clock instant, not necessarily a frame
 /// boundary on the other camera. Trim preroll only for a matching PTS.
@@ -29,7 +31,7 @@ pub(super) fn covering_frame(
     offset: f64,
     active: &dyn Fn() -> bool,
 ) -> Option<f64> {
-    let times = times::read(file, active).ok()?;
+    let times = times::around(file, offset, active).ok()?;
     let index = at_or_before(&times, offset + 1e-9)?;
     Some(times[index])
 }

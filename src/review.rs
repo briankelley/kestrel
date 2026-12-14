@@ -23,6 +23,7 @@ mod reader;
 mod replay;
 mod timeline;
 pub use copies::Copies;
+pub(crate) use frames::frame_index_worker;
 use preview::{Previews, Scan};
 use reader::{Index, Reader, Selection};
 pub use replay::Replay;
