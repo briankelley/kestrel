@@ -18,6 +18,9 @@ const IDLE: Duration = Duration::from_secs(10);
 const STALE: Duration = Duration::from_secs(2);
 const STALLED: Duration = Duration::from_secs(12);
 const RETRY: Duration = Duration::from_secs(10);
+// A camera may temporarily reject its configured credentials. Back off
+// across all viewers and only reconnect if another preview is requested.
+const REFUSAL_RETRY: Duration = Duration::from_secs(300);
 const MAX_JPEG: usize = 2 * 1024 * 1024;
 const RECENT: Duration = Duration::from_millis(180);
 const WAIT: Duration = Duration::from_millis(450);
@@ -85,7 +88,7 @@ enum State {
     Idle,
     Running,
     Retry(Instant),
-    Refused,
+    Refused(Instant),
 }
 
 struct Slot {
@@ -152,7 +155,9 @@ impl Previews {
             slot.requested = Instant::now();
             match slot.state {
                 State::Running => (),
-                State::Refused => anyhow::bail!("Camera rejected preview credentials"),
+                State::Refused(at) if slot.requested < at => {
+                    anyhow::bail!("Camera rejected preview credentials")
+                }
                 State::Retry(at) if slot.requested < at => return Ok(None),
                 _ => {
                     self.start(camera, shared)?;
@@ -379,7 +384,7 @@ fn run(
                 gst::MessageView::Error(e)
                     if e.error().matches(gst::ResourceError::NotAuthorized) =>
                 {
-                    return Ok(State::Refused)
+                    return Ok(State::Refused(Instant::now() + REFUSAL_RETRY))
                 }
                 gst::MessageView::Error(e)
                     if msg.src() == Some(source.upcast_ref())
@@ -436,7 +441,11 @@ mod tests {
         })?;
         assert!(matches!(result, State::Idle));
         assert_eq!(attempts, [true, false]);
-        for state in [State::Refused, State::Idle, State::Retry(Instant::now())] {
+        for state in [
+            State::Refused(Instant::now() + REFUSAL_RETRY),
+            State::Idle,
+            State::Retry(Instant::now()),
+        ] {
             let mut value = Some(state);
             try_decoders(true, |hw| {
                 assert!(hw);
@@ -487,9 +496,12 @@ mod tests {
         assert!(previews.jpeg(0, Size::Full, None).await?.is_none());
         slot.lock().unwrap().state = State::Retry(Instant::now() + RETRY);
         assert!(previews.jpeg(0, Size::Full, None).await?.is_none());
-        slot.lock().unwrap().state = State::Refused;
-        assert!(previews.jpeg(0, Size::Full, None).await.is_err());
-        assert!(matches!(slot.lock().unwrap().state, State::Refused));
+        let until = Instant::now() + REFUSAL_RETRY;
+        slot.lock().unwrap().state = State::Refused(until);
+        for size in [Size::Full, Size::Tile] {
+            assert!(previews.jpeg(0, size, None).await.is_err());
+            assert!(matches!(slot.lock().unwrap().state, State::Refused(at) if at == until));
+        }
         Ok(())
     }
 
@@ -649,6 +661,9 @@ mod tests {
         );
         fs::rename(&sample, dir.path().join("original.mp4"))?;
         fs::write(&sample, b"replacement")?;
+        // The first poll after an authentication backoff can start a fresh
+        // decoder. Verify the actual returned frame below without sleeping.
+        previews.slots[0].lock().unwrap().state = State::Refused(Instant::now());
         for (camera, width) in [384, 352].into_iter().enumerate() {
             let deadline = Instant::now() + Duration::from_secs(8);
             let jpeg = loop {
