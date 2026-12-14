@@ -49,6 +49,7 @@ By default it grants all cameras live only. Supplying either permission replaces
 Forward the same loopback port over SSH. Press Enter to stop. See docs/away.md.
 
 Use comma-separated camera IDs or '*' for all currently configured cameras.
+Use --live=-entry or --events=-entry for camera IDs beginning with a hyphen.
 Grant --live to an account before granting --zones on the same camera.
 For --revoke, specify the original configuration file without symlinks or '..'.
 New keys load automatically. Restart after camera changes. Revocation stops new requests.
@@ -77,6 +78,21 @@ impl Args {
                     .filter(|s| !s.is_empty() && !s.starts_with('-'))
                     .context("Missing option value")
             };
+            let (option, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            if let Some(index) = ["--live", "--events", "--zones"]
+                .iter()
+                .position(|&name| name == option)
+            {
+                ensure!(opts.rights[index].is_empty(), "Duplicate permission option");
+                opts.rights[index] = match inline {
+                    Some("") => bail!("Missing option value"),
+                    Some(ids) => ids.to_owned(),
+                    None => value()?,
+                };
+                continue;
+            }
             match arg.as_str() {
                 "-h" | "--help" => return Ok(None),
                 "--port" if opts.port.is_none() => opts.port = Some(value()?.parse()?),
@@ -86,9 +102,6 @@ impl Args {
                 "--issue" if opts.issue.is_none() => opts.issue = Some(value()?),
                 "--revoke" if opts.revoke.is_none() => opts.revoke = Some(value()?),
                 "--key-out" if opts.output.is_none() => opts.output = Some(value()?.into()),
-                "--live" if opts.rights[0].is_empty() => opts.rights[0] = value()?,
-                "--events" if opts.rights[1].is_empty() => opts.rights[1] = value()?,
-                "--zones" if opts.rights[2].is_empty() => opts.rights[2] = value()?,
                 s if !s.starts_with('-') && opts.path.is_none() => opts.path = Some(s.into()),
                 _ => bail!("Unknown or duplicate option. See --help"),
             }
@@ -1156,6 +1169,31 @@ mod tests {
         assert_eq!(default.rights, ["*", "", ""]);
         let one = parse("profile --events a --away").unwrap().unwrap();
         assert_eq!(one.rights, ["", "a", ""]);
+    }
+
+    #[test]
+    fn hyphenated_camera_ids_have_unambiguous_permission_values() -> Result<()> {
+        let parse = |line: &str| Args::parse(line.split_whitespace().map(String::from));
+        for omitted in [
+            "--away --events",
+            "--away --live",
+            "--away --events=",
+            "--away --live=",
+            "--away --live --events a",
+            "--away --events=a --events b",
+            "--away --live a --live=b",
+            "--away --zones=-entry",
+        ] {
+            assert!(parse(omitted).is_err(), "{omitted}");
+        }
+        let cfg = Config::parse(
+            "camera=[{id='-entry',name='Entry',codec='h264',url='rtsps://127.0.0.1/a'}, {id='yard',name='Yard',codec='h264',url='rtsps://127.0.0.1/b'}]"
+        )?;
+        let opts = parse("--away --live=-entry --events=-entry")?.unwrap();
+        assert_eq!(opts.rights, ["-entry", "-entry", ""]);
+        let (access, _) = access::Access::terminal(&cfg, &opts.rights[0], &opts.rights[1])?;
+        assert!(!access.terminal_done());
+        Ok(())
     }
 
     #[test]

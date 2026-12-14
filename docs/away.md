@@ -33,6 +33,8 @@ kestrel-web --away --live '*' --events gate
 kestrel-web /path/to/profile.toml --away --events garage
 ```
 
+If the first camera ID starts with a hyphen, use an equals sign as in `--live=-entry` or `--events=-entry,yard`.
+
 ## End the session
 
 One key works for a single sign-in during the first five minutes. Sign out or press **Enter** in the terminal to stop the companion. Closing the terminal ends it when the server detects the disconnect. A dropped connection can take longer to detect. The viewer also stops after eight hours. Closing a browser tab alone leaves the session running.
