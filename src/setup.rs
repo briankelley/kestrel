@@ -365,7 +365,7 @@ fn save(
     let slot = Rc::downgrade(&output);
     let weak = dialog.downgrade();
     desktop_io::save(work, move |result| {
-        let saved = matches!(result, Ok(Saved::Done));
+        let saved = matches!(result, Ok(Saved::Done | Saved::Unchanged));
         let shown = if let (Some(dialog), Some(slot)) = (weak.upgrade(), slot.upgrade()) {
             slot.replace(Some(result));
             dialog.response(ResponseType::Apply);
