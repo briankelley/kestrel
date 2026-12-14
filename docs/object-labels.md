@@ -9,7 +9,7 @@ The confidence threshold starts at 45%. Raise it to see fewer uncertain labels o
 ## What runs
 
 * The recorder submits up to three trigger frames per saved motion clip. The frames stay on this computer. The worker starts on demand and releases the GPU after two minutes idle.
-* Frame extraction uses FFmpeg on the CPU. Object classification uses NVIDIA CUDA with CPU fallback disabled. The viewer can use any supported video decoder independently.
+* Frame extraction uses FFmpeg on the CPU. Each decoder has a 768 MiB address-space limit. If a frame cannot be decoded within that limit, the recording stays available without that score. Object classification uses NVIDIA CUDA with CPU fallback disabled. The viewer can use any supported video decoder independently.
 * If a camera moves too briefly, the queue fills or GPU analysis fails, events may have no labels. Saving footage and sending motion alerts work independently. Nothing goes back through older clips.
 * The local archive holds settings tied to the configured stream and scores tied to each saved clip. The desktop shows labels. Existing web permissions do not grant access to them.
 
@@ -17,7 +17,7 @@ The confidence threshold starts at 45%. Raise it to see fewer uncertain labels o
 
 Use a trusted model and runtime you have permission to use. Kestrel does not download or bundle either. Skip this section for motion recording without object labels.
 
-1. Install the Rust binaries together with `tools/install-desktop.sh`. The recorder looks for `kestrel-objects` beside its own executable. Provide `/usr/bin/ffmpeg` and a CUDA-capable NVIDIA driver.
+1. Install the Rust binaries together with `tools/install-desktop.sh`. The recorder looks for `kestrel-objects` beside its own executable. Provide `/usr/bin/ffmpeg`, `/usr/bin/prlimit` (from `util-linux`) and a CUDA-capable NVIDIA driver.
 2. Supply a single-file YOLOv9-compatible ONNX model with one RGB float32 input of shape `[1,3,320,320]`, normalized to 0–1 with letterboxing. The output must be one float32 tensor of shape `[1,84,2100]` with four geometry rows followed by 80 COCO class probabilities. Exports with built-in non-maximum suppression use a different layout.
 3. On Ubuntu 24.04 or Linux Mint 22, install the virtual environment prerequisite with `sudo apt install python3-venv`.
 4. Run these commands as the recorder user. Substitute the absolute path of your model in the last line. Allow several gigabytes for the CUDA libraries.
