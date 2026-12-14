@@ -132,6 +132,9 @@ fn edit(db: &Connection, cfg: &Config, action: Action, available: bool) -> Resul
                 return Ok(Answer::Invalid);
             };
             if let Some(value) = threshold {
+                if !cfg.is_motion(&cam.id) {
+                    return Ok(Answer::Invalid);
+                }
                 if !(10..=99).contains(&value) {
                     return Ok(Answer::Invalid);
                 }

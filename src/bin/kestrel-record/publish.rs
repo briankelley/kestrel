@@ -433,7 +433,7 @@ impl Publisher {
                 let mut control = super::desk::Control::new(&index, &cfg);
                 loop {
                     if !stop.load(Ordering::Relaxed) && control.tick(&index, &store, &cfg) {
-                        budget.retention = events::Retention::default();
+                        budget.invalidate_pins();
                     }
                     let job = match jobs.recv_timeout(Duration::from_millis(150)) {
                         Ok(job) => job,
