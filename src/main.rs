@@ -102,10 +102,6 @@ fn main() -> anyhow::Result<()> {
     let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
         return Ok(());
     };
-    anyhow::ensure!(
-        !options.setup,
-        "This build uses an existing camera profile. Supply its path."
-    );
     let samples = options.samples;
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
     let path = Config::resolve(&options.path)?;
