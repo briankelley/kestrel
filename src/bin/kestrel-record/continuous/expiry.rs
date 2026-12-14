@@ -7,7 +7,6 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::OptionalExtension;
 use std::{
     cell::Cell,
-    io,
     os::unix::fs::MetadataExt,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -148,12 +147,15 @@ impl Claim {
     // a stale scan, a newly protected clip nor an SQL trigger may grant
     // deletion of a different file.
     fn intact(&self, tx: &Transaction<'_>, state: u8) -> Result<bool> {
+        Ok(self.matches(tx, state)? && !events::protected(tx, &self.path)?)
+    }
+
+    fn matches(&self, tx: &Transaction<'_>, state: u8) -> Result<bool> {
         Ok(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips c
             JOIN main.recordings USING(path,camera,start_time,end_time,bytes)
             WHERE c.path=?1 AND c.camera=?2 AND c.start_time=?3 AND c.end_time=?4 AND c.bytes=?5
-            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=?9)
-            AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE path=?1)",
+            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=?9)",
             (
                 &self.path,
                 &self.camera,
@@ -188,6 +190,15 @@ impl Claim {
     }
 
     fn finish(&self, db: &Connection, store: &Store) -> Result<bool> {
+        self.finish_with(db, store, seal::verify)
+    }
+
+    fn finish_with(
+        &self,
+        db: &Connection,
+        store: &Store,
+        checksum: impl Fn(&Path, &std::fs::Metadata, &str) -> Result<bool>,
+    ) -> Result<bool> {
         use events::Identity::{Changed, Missing, Owned};
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         let verify = || store.check_catalog(&tx);
@@ -195,7 +206,11 @@ impl Claim {
         let Some(file) = target(store, &self.path, &self.camera) else {
             return Ok(false);
         };
-        if !self.intact(&tx, 2)? || !self.eligible(store)? {
+        if !self.matches(&tx, 2)? || !self.eligible(store)? {
+            return Ok(false);
+        }
+        let protected = events::protected(&tx, &self.path)?;
+        if protected && (inspect(&file)?.is_some() || !events::active_hold(&tx, &self.path)?) {
             return Ok(false);
         }
         let parent = store.media.metadata()?;
@@ -207,14 +222,10 @@ impl Claim {
             if !self.identity.matches(&info, &parent) {
                 return Ok(Changed);
             }
-            match seal::verify(p, &info, &self.identity.modified) {
+            match checksum(p, &info, &self.identity.modified) {
                 Ok(true) => Ok(Owned),
                 Ok(false) => Ok(Changed),
-                Err(error)
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
-                {
+                Err(error) if events::unreadable_clip(&error, store, &tx)? => {
                     // Let retire restore a file it just moved, but leave the
                     // intent replayable. Never mask directory or sync errors.
                     inaccessible.set(true);
@@ -223,6 +234,12 @@ impl Claim {
                 Err(error) => Err(error),
             }
         };
+        if protected {
+            // Continuous playback uses the existing recording row. Keep
+            // the interrupted claim available for retry after release.
+            events::restore_held(&file, identify, verify)?;
+            return Ok(false);
+        }
         if !events::retire(&file, identify(&file)?, true, identify, verify)? {
             if inaccessible.get() {
                 return Ok(false);
@@ -281,6 +298,13 @@ impl Sweep {
         // An explicit release can make a previously scanned row eligible.
         // Leave interrupted work moving forward independently.
         self.cameras.clear();
+    }
+
+    pub fn scanning(&self, camera: Option<&str>) -> bool {
+        match camera {
+            Some(id) => self.cameras.contains_key(id),
+            None => !self.cameras.is_empty(),
+        }
     }
 
     pub fn unfinished(&self, db: &Connection) -> Result<bool> {
@@ -433,4 +457,64 @@ pub(crate) fn expire(
     cutoff: f64,
 ) -> Result<events::Batch> {
     Sweep::default().expire(db, store, camera, cutoff, &AtomicBool::new(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io};
+
+    #[test]
+    fn isolated_clip_read_failure_keeps_its_claim_and_detects_mount_loss() -> Result<()> {
+        let (temp, cfg, store, db) = super::super::tests::setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let publish = |index| -> Result<_> {
+            let stage = store
+                .media
+                .join(format!("continuous-gate-1-{index:08}.part"));
+            fs::write(&stage, b"video")?;
+            super::super::Stage::open(&store, "gate", &stage)?.publish(&db, &store, 1., 2.)?;
+            Ok(stage.with_extension("mp4"))
+        };
+        let original = publish(0)?;
+        let claim = db.query_one(
+            &format!("SELECT {COLUMNS} FROM kestrel_continuous_clips c"),
+            [],
+            Claim::decode,
+        )?;
+        assert!(claim.claim(&db, &store)?);
+        let failed =
+            || -> Result<bool> { Err(io::Error::from_raw_os_error(nix::libc::EIO).into()) };
+        for fail_at in [0, 1] {
+            let calls = Cell::new(0);
+            let removed = claim.finish_with(&db, &store, |path, info, stamp| {
+                let step = calls.replace(calls.get() + 1);
+                if step == fail_at {
+                    failed()
+                } else {
+                    seal::verify(path, info, stamp)
+                }
+            })?;
+            assert!(!removed);
+            assert_eq!(fs::read(&original)?, b"video");
+            assert_eq!(
+                db.query_one("SELECT state FROM kestrel_continuous_clips", [], |r| r
+                    .get::<_, u8>(0))?,
+                2
+            );
+        }
+        let neighbor = publish(1)?;
+        assert_eq!(expire(&db, &store, "gate", 10.)?.removed_bytes, 5);
+        assert!(!neighbor.exists() && original.exists());
+        assert!(claim
+            .finish_with(&db, &store, |_, _, _| {
+                fs::rename(&store.root, temp.path().join("previous"))?;
+                failed()
+            })
+            .is_err());
+        assert_eq!(fs::read(original)?, b"video");
+        fs::rename(temp.path().join("previous"), &store.root)?;
+        assert!(claim.finish(&db, &store)?);
+        Ok(())
+    }
 }
