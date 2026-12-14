@@ -272,8 +272,8 @@ impl Notebook {
                         let Some(reply) = request.poll() else {
                             return glib::ControlFlow::Continue;
                         };
-                        desktop_io::settled(
-                            Setting::Bookmarks,
+                        desktop_io::bookmark_reply(
+                            reply.is_ok(),
                             Self::complete(reply, keep, success),
                         );
                         glib::ControlFlow::Break
@@ -705,6 +705,15 @@ fn gtk_reopening_bookmarks_waits_for_the_original_recorder_reply() -> anyhow::Re
     assert!(ui.status.text().contains("Bookmark saved"));
     assert!(!desktop_io::unconfirmed());
     desk.next_edit(|_| panic!("Duplicate edit"));
+    // A timed-out edit has a pending warning until the recorder replies.
+    // The visible terminal rejection should clear only that warning.
+    ui.add.emit_clicked();
+    spin(&mut || !desktop_io::saving());
+    assert!(desktop_io::unconfirmed());
+    desk.next_edit(|_| Reply::Changed);
+    load(&mut desk, &ui);
+    assert!(ui.status.text().contains(Reply::Changed.message()));
+    assert!(!desktop_io::unconfirmed());
     drop(desk);
     ui.refresh(None, "Loaded");
     spin(&mut || ui.body.is_sensitive());
