@@ -316,7 +316,10 @@ impl Wall {
                         }
                     }
                     match button {
-                        1 if app.arranging() => app.pick_tile(i),
+                        1 if app.arranging() => {
+                            app.tiles.borrow()[i].shell.grab_focus();
+                            app.pick_tile(i);
+                        }
                         _ if app.arranging() || app.editing() => (),
                         1 if app.screen.mode.get() == ScreenMode::Window => {
                             app.select(Some(i));
