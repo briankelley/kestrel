@@ -696,6 +696,7 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
             };
             source.publish(&activity::Snapshot {
                 storage: None,
+                paused: None,
                 cameras: vec![
                     status(activity::State::Watching, now, false),
                     status(activity::State::Denied, now, false),
