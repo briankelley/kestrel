@@ -413,3 +413,23 @@ fn a_web_stream_can_never_use_the_desktop_export_query() -> anyhow::Result<()> {
     assert_eq!(found, 0);
     Ok(())
 }
+
+#[test]
+fn same_camera_can_change_codec_inside_the_selected_window() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    sample(&f.media.join("old.mp4"), "h264", "smpte", 10)?;
+    sample(&f.media.join("new.mp4"), "h265", "ball", 10)?;
+    f.add("gate", "old.mp4", 1., 3.)?;
+    f.add("gate", "new.mp4", 3., 5.)?;
+    let Status::Complete(path) = f.spec(true).save(&ample()).unwrap() else {
+        anyhow::bail!("Expected a complete bundle");
+    };
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(path.join("manifest.json"))?)?;
+    assert!(path.join("incident.mp4").is_file());
+    assert_eq!(
+        report["compilation"]["chapters"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(report["compilation"]["frames"], 37);
+    Ok(())
+}

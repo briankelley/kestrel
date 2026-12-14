@@ -329,7 +329,10 @@ fn excerpt(
     chapter: &Chapter<'_>,
     start: f64,
 ) -> Result<Cut> {
-    let codec = match camera.codec.as_str() {
+    // A single camera can change format inside an incident. Inspect the
+    // independently verified original at each chapter boundary.
+    let actual = kestrel_wall::mp4::video_codec(input).map_err(|_| DECODE)?;
+    let codec = match actual.unwrap_or(&camera.codec) {
         "h264" => "h264",
         "h265" => "h265",
         _ => return Err(DECODE),
