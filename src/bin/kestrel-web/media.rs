@@ -1201,10 +1201,13 @@ mod tests {
         )?;
         let listing = catalog.list(&cfg, 0, false, None)?;
         let handle = listing["events"][0]["clips"][0]["id"].as_str().unwrap();
+        // Every open now checks cancellation before opening the path,
+        // at cache entry, on a cache hit and again after publication.
+        // A three-block cold hash needs additional read checks.
         let blocks = std::cell::Cell::new(0);
         let check = || {
             blocks.set(blocks.get() + 1);
-            blocks.get() <= 2
+            blocks.get() <= 4
         };
         assert!(catalog.file_active(&cfg, 0, false, handle, check).is_err());
         blocks.set(0);

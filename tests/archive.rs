@@ -530,3 +530,30 @@ fn compare_at_the_exact_cut_rejects_gaps_and_skips_missing_overlaps() -> anyhow:
     assert!(stream.clip_at(&cfg.camera[1], 320., || true).is_err());
     Ok(())
 }
+
+#[test]
+fn legacy_inline_ordinals_cross_ties_with_different_end_times() -> anyhow::Result<()> {
+    use kestrel_wall::model::{EventKey, EventPage};
+    let (_temp, cfg) = fixture();
+    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+        "DELETE FROM event;
+         INSERT INTO event VALUES
+            ('x','gate','same',10,20),('x','gate','same',10,30),
+            ('other','gate','same',11,40);",
+    )?;
+    let inline = |row| EventKey {
+        start: 10.,
+        id: Some("x".into()),
+        row,
+        details: None,
+    };
+    let list = |page| Archive::camera_event_page(&cfg, false, 0, 50, &page);
+    let older = list(EventPage::Older(inline(Some(2))))?;
+    assert_eq!(older.events.len(), 1);
+    assert_eq!(older.events[0].exact_end, 20.);
+    let newer = list(EventPage::Newer(inline(None)))?;
+    assert_eq!(newer.events.len(), 2);
+    assert!(newer.events.iter().any(|e| e.exact_end == 30.));
+    assert!(!newer.events.iter().any(|e| e.exact_end == 20.));
+    Ok(())
+}
