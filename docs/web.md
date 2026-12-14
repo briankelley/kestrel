@@ -81,7 +81,7 @@ Leave that session open and visit [127.0.0.1:8976](http://127.0.0.1:8976/) on th
 - For an event with multiple clips, drag the timeline to any recorded moment. Amber marks show gaps. Release to seek. With the timeline focused, use the arrow keys for one second, **Page Up** and **Page Down** for ten seconds or **Home** and **End** for either end. Playback skips gaps and avoids replaying overlaps.
 - On Kestrel recordings with detector times, blue lines below the timeline show motion. Choose **Motion** to jump to the next burst or use the arrow beside it to go back. **Shift + Left / Right** also moves between bursts and wraps at either end. Hits up to one second apart share a mark unless there’s a recording gap. Older recordings and imports have no marks. The browser omits marks for any individual clip with more than 32 separate bursts.
 - While watching or paused, scroll over the recording or use **+** and **−** to zoom. Drag the picture to pan and click the magnification or press **0** to see the full frame again. Zoom follows you between clips in the same event. Some browsers show the full picture in their native full-screen player and restore your zoom on exit. Downloads always contain the original frame.
-- Turn on **Motion** to highlight current recorder activity, then choose which cameras should light up. The choices reset when you reload the page or sign out. Continuous mode labels this control **Recorder**. It produces no external notifications.
+- Turn on **Motion** for live alerts. Use the sliders button beside it to choose cameras. Continuous recording shows **Recorder** instead, with connection status only.
 - Cameras with separate day and night settings use the desktop zone editor. The browser keeps both rules intact, including when a schedule changes while a browser draft is open.
 - With zone permission, focus a camera to edit the full frame. **Motion test** checks the draft against recent movement using the recorder’s detection threshold. Only counts and the result go to the browser. Saving affects detection on the running motion recorder. If another editor saves first, **Reload zones** replaces your draft once the new settings arrive. Reapply your edits before saving.
 - To add a zone with the keyboard, choose **Watch** or **Ignore** and press **Enter** or **Space** on the picture. The new rectangle starts in the center. **Esc** finishes the selection.
@@ -89,7 +89,27 @@ Leave that session open and visit [127.0.0.1:8976](http://127.0.0.1:8976/) on th
 - Each request lists up to 50 events and 512 clips for the selected camera. Browsing shows up to the final hour of each event. **Jump to time** gives priority to events and clips near your chosen moment. Use the desktop viewer for the full event. Browser access is limited to motion clips recorded from the granted stream URL. Earlier builds did not store that association. Their clips remain available on the desktop.
 - If a search takes too long or too many indexed files are unavailable, the browser reports a failed request. Check the recording disk and try again. A failed search cannot establish whether video exists for that time.
 
-The browser requests JPEG previews for visible tiles, typically one update per second on the grid and four when focused. Small tiles use previews up to 512 pixels per side. Focus or zoom to request up to 960 pixels per side. Identical pictures can reuse the previous image while Kestrel checks for a fresh frame. On a scrolling wall the connection count covers the cameras in view. The first viewer of a camera opens a separate RTSP stream. Other web clients share it. The decoder stops after about ten idle seconds. Cameras with limited connection slots may need a smaller live grant.
+### Live alerts
+
+The motion bar lists selected cameras with motion in the last eight seconds, including cameras outside the visible grid. Tap a name to go straight to its live picture. Swipe across the names when several cameras trigger together. The same bar works while watching one camera in full screen. Uncheck **Show motion bar** to keep just the tile highlights.
+
+The speaker starts muted. Tap it to hear a short chime when a quiet camera detects motion. The tab plays at most one chime every 15 seconds, even when multiple cameras trigger. Returning from an outage shows current alerts silently. Leaving the wall, hiding the tab or closing the bar turns sound off. Alerts stay in this tab and require live permission. They never change the recorder's detection settings. Reloading or signing out resets the choices.
+
+### Data saver
+
+On a slow or metered connection, choose **Data saver** below the grid. On small screens look for the down arrow with signal bars. Tap again to restore normal previews. Reloading or signing out resets this choice.
+
+| View | Normal | Data saver |
+| --- | --- | --- |
+| Grid | Once a second | Every three seconds |
+| One camera | Four times a second | Once a second |
+| Zone editor | Four times a second | Four times a second |
+
+These are target refresh rates for connected cameras. Data saver requests JPEG previews up to 512 pixels per side. Zoom or edit zones to request more detail, up to 960 pixels per side. Motion updates, event playback and downloads are unchanged.
+
+By default, small tiles use compact previews and larger tiles and focused cameras use detailed previews. Identical pictures can reuse the previous image while Kestrel checks for a fresh frame. On a scrolling wall the connection count covers the cameras in view. The first viewer of a camera opens a separate RTSP stream. Other web clients share it. The decoder stops after about ten idle seconds. Cameras with limited connection slots may need a smaller live grant.
+
+### Recorded video
 
 Playback first tries the original MP4. If the browser cannot decode it, Kestrel can produce an H.264 copy in memory, one conversion at a time. Input clips are limited to 30 seconds and 128 MiB for conversion, and the output limit is 16 MiB. Hardware codecs are preferred when available. A small cache supports seeking. **Download** keeps the original file. Nothing is transcoded in the recording store.
 
