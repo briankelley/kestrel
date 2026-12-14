@@ -1,4 +1,5 @@
-//! Verify imported selections without searching an unindexed view per file.
+//! Batch final verification of imported selections. For individual opens,
+//! only ordinary tables can reuse membership across unchanged data versions.
 //! Native journals and file identity checks never use this shortcut.
 use super::{Archive, Clip};
 use anyhow::{ensure, Context, Result};

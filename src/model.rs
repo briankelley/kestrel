@@ -1567,14 +1567,13 @@ impl Archive {
             }
             // A view (e.g. WHERE expires > unixepoch()) or a virtual table
             // can lose a recording without changing main.data_version.
-            if check == export::Check::Open
-                || self
-                    .db
-                    .prepare_cached(
-                        "SELECT 1 FROM pragma_table_list('recordings')
-                 WHERE schema='main' AND type='table'",
-                    )?
-                    .exists([])?
+            if self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM pragma_table_list('recordings')
+                     WHERE schema='main' AND type='table'",
+                )?
+                .exists([])?
             {
                 if let Some(present) = batch.contains(&self.db, camera, path, clip, exact)? {
                     return Ok(present);
@@ -2984,10 +2983,12 @@ mod tests {
                     .get::<_, i64>(0))?,
             1
         );
+        assert!(reader.open_clip(&clips[1]).is_err());
         assert!(reader.recheck_publication(&clips[1]).is_err());
         assert!(reader.recheck_export(&clips, || true).is_err());
         reader.recheck_publication(&clips[0])?;
         reader.db.pragma_update(None, "cache_size", 42)?;
+        reader.open_clip(&clips[1])?;
         reader.recheck_export(&clips, || true)?;
         assert!(reader.recheck_export(&clips, || false).is_err());
         fs::write(dir.path().join("b.mp4"), b"altered")?;
@@ -3265,10 +3266,20 @@ mod tests {
                 Some(move || work.fetch_add(1, Ordering::Relaxed) > 500),
             )?;
             reader.open_clip(&clips[0])?;
+            // Only the last.mp4 fixture is on disk. The final query must
+            // verify all 1,025 prepared keys without expanding near matches.
+            reader.recheck_export(&clips[..1], || true)?;
             eprintln!(
                 "{collation} membership ticks {}",
                 ticks.load(Ordering::Relaxed)
             );
+            // Ordinary tables can also reuse membership across opens.
+            db.execute_batch(&format!(
+                "DROP VIEW recordings;
+                 CREATE TABLE recordings(camera TEXT,path TEXT COLLATE {collation},
+                                         start_time,end_time,_rowid_);
+                 INSERT INTO recordings SELECT *,NULL FROM originals;"
+            ))?;
             for clip in &clips {
                 let (_, camera, path) = clip.indexed.as_ref().unwrap();
                 assert!(reader.recording_member(camera, path, clip, export::Check::Open)?);
@@ -3317,13 +3328,13 @@ mod tests {
                 false
             }),
         )?;
-        // The view is batched for opens. Its final checks must be exact.
+        // A view needs a fresh check for every open, even without a commit.
+        // Its final membership check can still cover all keys at once.
         for clip in &clips {
             reader.open_clip(clip)?;
         }
         let work = ticks.load(Ordering::Relaxed);
         eprintln!("48 view opens required {work} SQLite progress ticks");
-        assert!(work < 180, "Unexpected full scans, {work} progress ticks");
         ticks.store(0, Ordering::Relaxed);
         reader.recheck_export(&clips, || true)?;
         let work = ticks.load(Ordering::Relaxed);
@@ -3343,7 +3354,7 @@ mod tests {
         assert!(reader.recheck_publication(&clips[0]).is_err());
 
         // The same selection on a shadowed-rowid table can still reuse a
-        // single membership scan for all final checks, until a real commit.
+        // single membership scan for opens and checks, until a real commit.
         db.execute_batch(
             "UPDATE originals SET end_time=1 WHERE path='clip-0.mp4';
              DROP VIEW recordings;
@@ -3351,6 +3362,13 @@ mod tests {
                                      start_time,end_time,_rowid_ TEXT);
              INSERT INTO recordings SELECT *,NULL FROM originals;",
         )?;
+        ticks.store(0, Ordering::Relaxed);
+        for clip in &clips {
+            reader.open_clip(clip)?;
+        }
+        let work = ticks.load(Ordering::Relaxed);
+        eprintln!("48 table opens required {work} SQLite progress ticks");
+        assert!(work < 180, "Table opens used {work} progress ticks");
         ticks.store(0, Ordering::Relaxed);
         for clip in &clips {
             reader.recheck_publication(clip)?;
