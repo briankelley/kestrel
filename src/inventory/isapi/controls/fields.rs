@@ -6,6 +6,7 @@ const WIDTH: &str = "Video/videoResolutionWidth";
 const HEIGHT: &str = "Video/videoResolutionHeight";
 const CODEC: &str = "Video/videoCodecType";
 const FPS: &str = "Video/maxFrameRate";
+const GOP: &str = "Video/GovLength";
 
 #[derive(Clone)]
 pub enum Limits {
@@ -179,7 +180,7 @@ const VIDEO: &[Spec] = &[
     ("Video/constantBitRate", "CBR · kb/s", Level(1, 500000)),
     ("Video/vbrUpperCap", "VBR limit · kb/s", Level(1, 500000)),
     ("Video/fixedQuality", "Quality", PERCENT),
-    ("Video/GovLength", "Keyframe interval", Level(1, 4096)),
+    (GOP, "Keyframe interval", Level(1, 4096)),
 ];
 const MOTION: &[Spec] = &[
     ("enabled", "Motion detection", SWITCH),
@@ -222,7 +223,12 @@ impl Kind {
         let max = integer(node.attribute("max")?)?;
         let step = integer(node.attribute("step").unwrap_or("1"))?;
         (min >= low && max <= high && min < max && step > 0 && step <= max - min)
-            .then_some(Limits::Range { min, max, step })
+            // GTK can snap to the raw upper bound even when off-step.
+            .then(|| Limits::Range {
+                min,
+                max: min + ((max - min) / step) * step,
+                step,
+            })
     }
 }
 
@@ -277,4 +283,34 @@ pub(super) fn discover(section: Section, root: Node<'_, '_>, caps: Node<'_, '_>)
             })
         })
         .collect()
+}
+
+// Check the effective pair even when only one field is editable. Frame
+// rates use hundredths of fps. splitmuxsink can need the next complete
+// GOP to close its first fragment, so allow two intervals before the
+// recorder's 60s MUX_TIMEOUT. Warn above its 10s segment target.
+pub(super) fn timing(root: Node<'_, '_>) -> Result<Option<&'static str>> {
+    let read = |key: &str, bound| {
+        scalar(root, key)
+            .and_then(integer)
+            .filter(|value| (1..=bound).contains(value))
+    };
+    let (Some(rate), Some(frames)) = (read(FPS, 24000), read(GOP, 4096)) else {
+        return Ok(Some("The camera omitted timing details. Check the keyframe interval and verify a new recording."));
+    };
+    if frames * 100 * 2 >= rate * 60 {
+        return Err(
+            "Keep keyframes under 30 seconds apart. Lower the interval or raise the frame rate.",
+        );
+    }
+    Ok((frames * 100 > rate * 10).then_some(
+        "Keyframes are over 10 seconds apart. Recording may be delayed. Verify a new clip.",
+    ))
+}
+
+pub(super) fn changes_timing(fields: &[Field], values: &[String]) -> bool {
+    fields
+        .iter()
+        .zip(values)
+        .any(|(f, new)| matches!(f.key(), FPS | GOP) && f.current() != new)
 }

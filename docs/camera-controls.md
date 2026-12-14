@@ -26,11 +26,23 @@ A preview requires an available stream connection. If the camera refuses another
 
 The preview shows what the camera currently sends. Moving controls only changes a draft. Choose **Apply…**, check the camera name and changes, then **Apply to camera**. This changes the device for everyone using it.
 
-**Changing video settings can interrupt live viewing and recording.** After an encoding change, set the same codec in **Camera setup** and restart the viewer and recorder. Kestrel leaves the running recorder and local profile alone.
+**Apply only as the sole administrator while the camera stays at this address.** Close other camera editors and pause any automated changes. Kestrel reserves the camera address across local Kestrel processes in the same Linux network namespace during a save. Other software, older versions and other computers can still write. The camera receives a whole page, so an intervening edit can be lost.
+
+Kestrel checks the serial number just before sending the page and includes an HTTP `If-Match` condition when the camera supplies a usable strong ETag. Firmware can omit or ignore this condition. The device serial check and the write are separate requests. Replacing or reassigning the device between them can direct the change to the replacement. If you cannot keep the device and editor stable, cancel the change.
 
 Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. A timeout or a failed verification can mean the new values took effect. **Reload** and inspect them before trying again. Kestrel never automatically retries or rolls back a write.
 
 **Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
+
+## Changing video settings
+
+**A stream change can interrupt live viewing and recording.** Camera readback only checks the device settings. Kestrel leaves the running recorder and local profile alone.
+
+1. For an encoding change, save the same codec in **Camera setup**. Restart the recorder and viewer using that profile.
+2. Restart any [web companion](web.md), including an independently launched `kestrel-web`. A changed profile invalidates [Away](away.md) access. Relaunch Away and pair again if you use it.
+3. Check the live tile and any web preview. For motion recording, trigger an event. Wait for a new clip to finish and verify playback. Check an older clip as well.
+
+The keyframe interval is a frame count. Divide it by the frame rate to get seconds between keyframes. At 15 fps, 30 frames gives two seconds. Kestrel warns when an edited pair exceeds the ten-second recording target or timing information is unavailable. It rejects intervals of 30 seconds or more to allow two groups of frames within the recorder’s 60-second timeout. Actual frame rates can fall below the configured maximum. If live video works but clips stop finishing, restore a shorter interval and verify a fresh clip. Restarting alone leaves the camera setting unchanged.
 
 ## Compatibility and privacy
 

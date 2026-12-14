@@ -2,7 +2,6 @@
 //! original selection remains pinned even while another camera is playing.
 use super::*;
 use anyhow::{ensure, Context, Result};
-use std::fs::File;
 mod day;
 mod jump;
 
@@ -632,12 +631,13 @@ impl Review {
                 Ok((point, file, match_frame))
             },
             |(mut point, file, match_frame), active| {
+                let file = PlaybackFile::inspect(file)?;
                 // Only a stepped pin justifies reading timestamps here. A
                 // different camera may have a different frame cadence.
                 if match_frame {
                     let clip = &point.clips[point.index];
                     if let Some(offset) =
-                        frames::near_frame(&file, point.offset, clip.end - clip.start, active)
+                        frames::near_frame(file.file(), point.offset, clip.end - clip.start, active)
                     {
                         point.offset = offset;
                         point.exact = true;
@@ -654,7 +654,7 @@ impl Review {
         );
     }
 
-    fn accept_point(&self, camera: usize, result: Option<(Point, File)>) {
+    fn accept_point(&self, camera: usize, result: Option<(Point, PlaybackFile)>) {
         {
             let mut session = self.compare.session.borrow_mut();
             let Some(session) = session.as_mut() else {
@@ -681,7 +681,7 @@ impl Review {
         }
     }
 
-    fn show_point(&self, point: Point, file: Option<File>) {
+    fn show_point(&self, point: Point, file: Option<PlaybackFile>) {
         let comparison = self.comparing();
         let offset = point.offset;
         let elapsed = point.relative_to(point.clips[0].start);
@@ -691,7 +691,9 @@ impl Review {
             Arc::ptr_eq(&point.clips, &p.clips)
                 && p.active == point.index
                 && p.zoom == point.zoom
-                && p.feed.is_some()
+                && p.feed
+                    .as_ref()
+                    .is_some_and(|feed| file.as_ref().is_none_or(|input| feed.can_reopen(input)))
                 && !p.finished
         };
         if !reuse {

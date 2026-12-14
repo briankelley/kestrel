@@ -56,7 +56,7 @@ struct Nearby {
 }
 
 enum Answer {
-    Open(Point, File),
+    Open(Point, PlaybackFile),
     Gap(Vec<Option<Nearby>>),
 }
 
@@ -100,12 +100,12 @@ pub(super) fn checked_moment(
     at: f64,
     clip: &Clip,
     active: &dyn Fn() -> bool,
-) -> Result<(Point, File)> {
+) -> Result<(Point, PlaybackFile)> {
     let clips = db.comparison_clips(cam, at, active)?;
     let point = Point::other(camera, at, clip, clips)?;
     ensure!(active(), "Time search canceled");
     let file = db.open_clip(&point.clips[point.index])?;
-    Ok((point, file))
+    Ok((point, PlaybackFile::inspect(file)?))
 }
 
 pub(super) struct Search {
@@ -581,7 +581,7 @@ impl Review {
         )
     }
 
-    pub(super) fn open_moment(&self, point: Point, file: File) {
+    pub(super) fn open_moment(&self, point: Point, file: PlaybackFile) {
         let previous = self.compare.close().unwrap_or_else(|| {
             Point::capture(self)
                 .map(Back::Result)
@@ -670,7 +670,7 @@ mod tests {
             };
             assert_eq!(first.at, 100.25);
             assert_eq!(first.offset, 0.);
-            assert_eq!(file.metadata()?.len(), "outer".len() as u64);
+            assert_eq!(file.file().metadata()?.len(), "outer".len() as u64);
             assert!(find(&archive, camera, 0, 102, None, &|| false).is_err());
         }
         Ok(())

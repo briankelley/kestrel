@@ -413,7 +413,16 @@ impl Panel {
         let Some(draft) = self.draft() else { return };
         let edit = self.edit.borrow();
         let Some(edit) = edit.as_ref() else { return };
-        let mut changes = Vec::new();
+        let mut changes=vec!["Apply only if you are the sole editor and this address will stay with this camera. A swap or another edit during the save could change the wrong device or overwrite work.".to_owned()];
+        match edit.page.review(&draft) {
+            Err(message) => {
+                self.message(message, true);
+                return;
+            }
+            Ok(Some(warning)) => changes.push(warning.to_owned()),
+            Ok(None) => {}
+        }
+        changes.push(String::new());
         let mut codec = false;
         for (field, new) in edit.page.fields().iter().zip(&draft.values) {
             if field.current() != new {
@@ -442,7 +451,7 @@ impl Panel {
         if self.section.get() == Section::Video {
             changes.push("\nThe stream may restart and interrupt recording.".into());
             if codec {
-                changes.push("Match the new encoding in Camera setup and restart the viewer and recorder to restore video.".into());
+                changes.push("Update Camera setup. Restart the viewer, recorder and any web companion. Pair Away again. Verify live video and a new clip.".into());
             }
         }
         let name = &self.config.camera[self.index].name;
@@ -494,9 +503,9 @@ impl Panel {
                         panel.display(page);
                         let text = match (readback,codec) {
                             (Readback::GridChanged, _) => "Edits applied. The camera also changed or stopped reporting its grid. Check the motion area.",
-                            (Readback::Adjusted, true) => "Encoding verified. Other values changed too. Update Camera setup and restart the viewer and recorder.",
+                            (Readback::Adjusted, true) => "Encoding verified. Other values changed too. Update Camera setup, restart viewers and recorder, then pair Away again.",
                             (Readback::Adjusted, false) => "Edits applied. The camera adjusted other settings. Review the refreshed values.",
-                            (Readback::Verified, true) => "Encoding verified. Update Camera setup and restart the viewer and recorder.",
+                            (Readback::Verified, true) => "Encoding verified. Update Camera setup and restart the viewer, recorder and any web companion. Pair Away again.",
                             (Readback::Verified, false) => "Applied and verified on the camera.",
                         };
                         let adjusted = readback != Readback::Verified;

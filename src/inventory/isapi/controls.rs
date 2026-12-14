@@ -4,7 +4,13 @@ use super::{channel, child, number, portal, transport, xml, Camera, Result, INVA
 use crate::{accounts, model::Config};
 use roxmltree::Node;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::{
+    os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixDatagram},
+    },
+    path::{Path, PathBuf},
+};
 
 mod fields;
 mod grid;
@@ -13,6 +19,7 @@ mod tests;
 pub use fields::{Field, Limits};
 pub use grid::Grid;
 
+const BUSY: &str = "Cannot reserve this camera for editing. Close other editors and reload.";
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
 const CONFIG: &str = "Camera setup changed or unavailable. Reopen Kestrel to use the latest setup.";
 const UNCONFIRMED: &str =
@@ -149,35 +156,76 @@ impl Target {
         .ok_or(UNSUPPORTED)
     }
 
-    pub fn read(&self, section: Section) -> Result<Page> {
-        self.check()?;
+    // An abstract bind coordinates local editors across processes without a
+    // lock file. One device can expose multiple channels via HTTP and HTTPS.
+    fn reserve(&self) -> Result<UnixDatagram> {
+        let address = self.origin.split_once("://").ok_or(INVALID)?.1;
+        let name = format!(
+            "kestrel-camera-write-{:x}",
+            Sha256::digest(address.as_bytes())
+        );
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|_| BUSY)?;
+        UnixDatagram::bind_addr(&addr).map_err(|_| BUSY)
+    }
+
+    fn fingerprint(&self) -> Result<[u8; 32]> {
         let info = self.get("System/deviceInfo")?;
         let doc = xml(&info, "DeviceInfo")?;
         let serial = scalar(doc.root_element(), "serialNumber")
             .filter(|s| !s.is_empty())
             .ok_or("Camera identity unavailable. Editing is disabled.")?;
-        let fingerprint = Sha256::digest(serial.as_bytes()).into();
-        let path = section.path(self.id);
-        let source = self.get(&path)?;
-        let capabilities = self.get(&format!("{path}/capabilities"))?;
-        Page::parse(section, self.id, fingerprint, source, capabilities)
+        Ok(Sha256::digest(serial.as_bytes()).into())
     }
 
-    /// Call only after explicit confirmation. Re-read just before writing
-    /// so a device swap or concurrent edit does not get silently overwritten.
+    pub fn read(&self, section: Section) -> Result<Page> {
+        self.check()?;
+        let fingerprint = self.fingerprint()?;
+        let path = section.path(self.id);
+        let source = transport::page(
+            &format!("{}ISAPI/{path}", self.origin),
+            &self.user,
+            &self.password,
+        )?;
+        let capabilities = self.get(&format!("{path}/capabilities"))?;
+        let mut page = Page::parse(section, self.id, fingerprint, source.text, capabilities)?;
+        page.revision = source.revision;
+        Ok(page)
+    }
+
+    /// Call only after explicit confirmation. Require a stable device and
+    /// a single administrator. No ISAPI serial precondition is available
+    /// and firmware can ignore HTTP revision checks.
     pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Readback)> {
         let body = page.edit(draft)?;
+        let _reservation = self.reserve()?;
         let latest = self.read(page.section)?;
         if page.fingerprint != latest.fingerprint
             || page.id != latest.id
             || page.source != latest.source
+            || page.revision != latest.revision
             || page.capabilities != latest.capabilities
         {
             return Err(CHANGED);
         }
         self.check()?;
         let url = format!("{}ISAPI/{}", self.origin, page.section.path(self.id));
-        transport::put(&url, &self.user, &self.password, &body).map_err(|_| UNCONFIRMED)?;
+        if self.fingerprint()? != page.fingerprint {
+            return Err(CHANGED);
+        }
+        transport::put(
+            &url,
+            &self.user,
+            &self.password,
+            &body,
+            page.revision.as_deref(),
+        )
+        .map_err(|error| {
+            if error == transport::STALE {
+                CHANGED
+            } else {
+                UNCONFIRMED
+            }
+        })?;
         let after = self.read(page.section).map_err(|_| UNCONFIRMED)?;
         if page.fingerprint != after.fingerprint {
             return Err(UNCONFIRMED);
@@ -202,6 +250,7 @@ pub struct Page {
     id: u16,
     fingerprint: [u8; 32],
     source: String,
+    revision: Option<String>,
     capabilities: String,
     fields: Vec<Field>,
     grid: Option<Grid>,
@@ -239,6 +288,7 @@ impl Page {
             id,
             fingerprint,
             source,
+            revision: None,
             capabilities,
             fields,
             grid,
@@ -256,7 +306,17 @@ impl Page {
         }
     }
 
+    /// Validate before the user confirms so an invalid combination leaves
+    /// the draft editable. Recheck on the worker regardless of UI state.
+    pub fn review(&self, draft: &Draft) -> Result<Option<&'static str>> {
+        self.prepare(draft).map(|(_, warning)| warning)
+    }
+
     fn edit(&self, draft: &Draft) -> Result<String> {
+        self.prepare(draft).map(|(body, _)| body)
+    }
+
+    fn prepare(&self, draft: &Draft) -> Result<(String, Option<&'static str>)> {
         if draft.values.len() != self.fields.len() || draft.grid.is_some() != self.grid.is_some() {
             return Err(INVALID);
         }
@@ -297,11 +357,20 @@ impl Page {
         for (range, new) in patches.into_iter().rev() {
             body.replace_range(range, &new)
         }
-        xml(&body, self.section.root())?;
-        Ok(body)
+        let result = xml(&body, self.section.root())?;
+        let warning = if fields::changes_timing(&self.fields, &draft.values) {
+            fields::timing(result.root_element())?
+        } else {
+            None
+        };
+        Ok((body, warning))
     }
 
     fn readback(&self, draft: &Draft, after: &Self) -> Result<Readback> {
+        if fields::changes_timing(&self.fields, &draft.values) {
+            let read = xml(&after.source, after.section.root())?;
+            fields::timing(read.root_element()).map_err(|_|"Camera reports unsafe timing. Restore a shorter keyframe interval and verify a new recording.")?;
+        }
         let mut feedback = Readback::Verified;
         for (old, new) in self.fields.iter().zip(&draft.values) {
             let current = after.fields.iter().find(|field| field.key() == old.key());
