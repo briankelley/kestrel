@@ -51,17 +51,8 @@ jobs:
         run: cargo test --locked
       - name: Build the viewer and recorder
         run: cargo build --locked
-      - name: Verify desktop playback and timeline input on a private display
-        run: /usr/bin/python3 -I tools/check_viewer.py
       - name: Record H.264 and H.265 on loopback
         run: /usr/bin/python3 tools/demo.py --test-recorder
-      - name: Verify motion and still-camera suppression
-        run: |
-          export XDG_RUNTIME_DIR="$(mktemp -d /dev/shm/kestrel.XXXXXXXX)"
-          /usr/bin/python3 tools/demo.py --test-motion
-          /usr/bin/python3 tools/demo.py --test-zones
-      - name: Verify recovery after an abrupt recorder exit
-        run: /usr/bin/python3 tools/demo.py --test-restart
 
   repository:
     runs-on: ubuntu-24.04

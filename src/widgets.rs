@@ -32,26 +32,12 @@ pub fn divider() -> gtk::Separator {
 }
 pub fn icon(name: &str, size: i32) -> Image {
     let d = match name {
-        "settings" => "M4 6h6M14 6h6M4 12h10M18 12h2M4 18h2M10 18h10M10 4v4M14 10v4M10 16v4",
         "wall" => "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
-        "bell" => "M6 10a6 6 0 0 1 12 0v4l2 3H4l2-3v-4M10 20a2.5 2.5 0 0 0 4 0M12 2v2",
-        "pulse" => "M2 12h5l3-9 4 18 3-9h5",
-        "chart" => "M3 20H21M5 16V11M10 16V4M15 16V8M20 16V13",
         "events" => "M3 12a9 9 0 1 0 2.2-6M3 3v5h5M12 7v5l3 2",
         "expand" => "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
         "shrink" => "M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5",
         "tiles" => "M2 4h20v16H2zM2 12h20M12 4v16M7 12v8M17 12v8",
         "rows" => "M2 3h20v18H2zM2 9h20M2 15h20M9 3v18M15 3v18",
-        "zones" => "M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6M8 8h8v8H8Z",
-        "minus" => "M3 3h18v18H3zM7 12h10",
-        "undo" => "M9 4L3 10l6 6M3 10h10a7 7 0 0 1 7 7v2",
-        "globe" => {
-            "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2a16 16 0 0 1 0 20 16 16 0 0 1 0-20"
-        }
-        "swap" => "M3 7h17m-5-5 5 5-5 5M21 17H4m5-5-5 5 5 5",
-        "save" => "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
-        "clear" => "M3 6h18M6 6l1 15h10l1-15M9 6V3h6v3M10 10v7M14 10v7",
-        "check" => "M4 12l5 5L20 6",
         "close" => "M6 6l12 12M6 18L18 6",
         "min" => "M5 12h14",
         "left" => "M15 5l-7 7 7 7",
@@ -72,38 +58,10 @@ pub fn icon(name: &str, size: i32) -> Image {
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">{body}</svg>"#
     );
-    if let Ok(loader) = gtk::gdk_pixbuf::PixbufLoader::with_type("svg") {
-        let read = loader.write(svg.as_bytes());
-        if loader.close().is_ok() && read.is_ok() {
-            if let Some(pixbuf) = loader.pixbuf() {
-                return Image::from_pixbuf(Some(&pixbuf));
-            }
-        }
-    }
-    // Minimal desktops may omit the SVG loader. Retain the native controls
-    // and fall back to the desktop's standard icon theme.
-    let symbol = match name {
-        "settings" => "preferences-system",
-        "close" => "window-close",
-        "min" => "window-minimize",
-        "pause" => "media-playback-pause",
-        "play" => "media-playback-start",
-        "camera" => "camera-video",
-        "bell" => "dialog-information",
-        "expand" => "view-fullscreen",
-        "shrink" => "view-restore",
-        "left" | "back" => "go-previous",
-        "right" => "go-next",
-        "undo" => "edit-undo",
-        "clear" => "edit-delete",
-        "save" => "document-save",
-        "minus" => "list-remove",
-        "plus" => "list-add",
-        _ => "applications-multimedia",
-    };
-    let image = Image::from_icon_name(Some(symbol), gtk::IconSize::Button);
-    image.set_pixel_size(size);
-    image
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    loader.write(svg.as_bytes()).unwrap();
+    loader.close().unwrap();
+    Image::from_pixbuf(loader.pixbuf().as_ref())
 }
 pub fn button(name: &str, text: &str, tip: &str) -> Button {
     let b = Button::new();

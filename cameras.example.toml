@@ -6,16 +6,7 @@
 # allow_insecure_rtsp = true
 
 # Optional. Set an absolute output directory to use kestrel-record.
-# store = '/srv/kestrel/recordings'
-# For a dedicated block device, pre-create the directory with mode 700.
-# Use its actual filesystem UUID from findmnt.
-# store_uuid = '00000000-0000-0000-0000-000000000000'
-
-# Optional. Motion clips only, with automatic expiry after three days.
-# Omitting retention_hours prevents new expiry claims. Recovery still
-# completes deletions already committed to the journal.
-# motion_only = true
-# retention_hours = 72
+# store = '/srv/kestrel'
 
 # Optional. Paths to an imported index and its media.
 # archive_db = '/srv/archive/index.db'
@@ -27,8 +18,6 @@ id = 'gate'
 name = 'Gate'
 url = 'rtsp://gate.example.invalid/stream'
 codec = 'h265'
-# Uncomment only if the camera incorrectly reports non-square pixels.
-# force_square_pixels = true
 
 [[camera]]
 id = 'garage'
