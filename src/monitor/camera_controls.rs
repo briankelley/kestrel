@@ -304,7 +304,9 @@ impl Panel {
         for (i, field) in page.fields().iter().enumerate() {
             self.add_field(i, field);
         }
-        if self.section.get() == Section::Motion {
+        if page.fields().is_empty() && self.mask.grid.borrow().is_none() {
+            self.form.add(&copy("The camera no longer reports editable controls on this page. Reload to check again.", "dim"));
+        } else if self.section.get() == Section::Motion {
             if self.mask.grid.borrow().is_some() {
                 self.form
                     .add(&gtk::Separator::new(gtk::Orientation::Horizontal));

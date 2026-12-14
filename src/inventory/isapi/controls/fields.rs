@@ -1,6 +1,7 @@
 //! Only offer recognized scalar controls that are present in the settings
 //! and have usable, bounded options in the corresponding capabilities.
-use super::{at, scalar, Node, Result, Section, INVALID};
+use super::{at, patch_range, scalar, Node, Result, Section, INVALID};
+use crate::inventory::isapi::codec_name;
 
 const WIDTH: &str = "Video/videoResolutionWidth";
 const HEIGHT: &str = "Video/videoResolutionHeight";
@@ -55,6 +56,28 @@ impl Field {
                 .map(|n| format!("{} fps", f64::from(n) / 100.))
                 .unwrap_or_default(),
             _ => text.to_owned(),
+        }
+    }
+
+    // Compare device values, irrespective of which controls the returned
+    // capabilities would permit us to edit next.
+    pub(super) fn reported(&self, root: Node<'_, '_>, expected: &str) -> bool {
+        let matches = |key, value: &str| {
+            scalar(root, key).is_some_and(|actual| {
+                actual == value
+                    || (integer(value).is_some()
+                        && !actual.is_empty()
+                        && actual.bytes().all(|b| b.is_ascii_digit())
+                        && actual.trim_start_matches('0') == value.trim_start_matches('0'))
+            })
+        };
+        match self.key {
+            CODEC => codec_name(expected)
+                .is_some_and(|name| scalar(root, CODEC).and_then(codec_name) == Some(name)),
+            WIDTH => expected
+                .split_once('x')
+                .is_some_and(|(w, h)| matches(WIDTH, w) && matches(HEIGHT, h)),
+            _ => matches(self.key, expected),
         }
     }
 
@@ -210,8 +233,8 @@ impl Kind {
     }
 
     fn limits(self, node: Node<'_, '_>) -> Option<Limits> {
-        if let Some(opts) = options(node) {
-            let values = opts
+        if let Some(opts) = node.attribute("opt") {
+            let values = options(opts)?
                 .into_iter()
                 .filter(|v| self.valid_option(v))
                 .map(str::to_owned)
@@ -232,20 +255,25 @@ impl Kind {
     }
 }
 
-fn options<'a>(node: Node<'a, '_>) -> Option<Vec<&'a str>> {
-    let values = node
-        .attribute("opt")?
+fn options(text: &str) -> Option<Vec<&str>> {
+    const MAX: usize = 128;
+    let values = text
         .split(',')
+        .take(MAX + 1)
         .map(str::trim)
         .collect::<Vec<_>>();
-    (values.len() <= 128).then_some(values)
+    (values.len() <= MAX).then_some(values)
+}
+
+fn editable<'a>(root: Node<'a, '_>, key: &str) -> Option<&'a str> {
+    root.document().input_text().get(patch_range(root, key)?)
 }
 
 fn resolution(root: Node<'_, '_>, caps: Node<'_, '_>) -> Option<(String, Limits)> {
     // The two lists are parallel. Offering their Cartesian product would
     // expose resolutions that the device never advertised.
-    let widths = options(at(caps, WIDTH)?)?;
-    let heights = options(at(caps, HEIGHT)?)?;
+    let widths = options(at(caps, WIDTH)?.attribute("opt")?)?;
+    let heights = options(at(caps, HEIGHT)?.attribute("opt")?)?;
     if widths.len() != heights.len() || at(caps, "Video/videoDiffResolutionList").is_some() {
         return None;
     }
@@ -256,7 +284,7 @@ fn resolution(root: Node<'_, '_>, caps: Node<'_, '_>) -> Option<(String, Limits)
         .map(|(w, h)| format!("{w}x{h}"))
         .collect();
     Some((
-        format!("{}x{}", scalar(root, WIDTH)?, scalar(root, HEIGHT)?),
+        format!("{}x{}", editable(root, WIDTH)?, editable(root, HEIGHT)?),
         Limits::Options(pairs),
     ))
 }
@@ -273,7 +301,10 @@ pub(super) fn discover(section: Section, root: Node<'_, '_>, caps: Node<'_, '_>)
             let (current, limits) = if matches!(kind, Resolution) {
                 resolution(root, caps)?
             } else {
-                (scalar(root, key)?.to_owned(), kind.limits(at(caps, key)?)?)
+                (
+                    editable(root, key)?.to_owned(),
+                    kind.limits(at(caps, key)?)?,
+                )
             };
             limits.accepts(&current).then_some(Field {
                 key,
@@ -290,12 +321,20 @@ pub(super) fn discover(section: Section, root: Node<'_, '_>, caps: Node<'_, '_>)
 // GOP to close its first fragment, so allow two intervals before the
 // recorder's 60s MUX_TIMEOUT. Warn above its 10s segment target.
 pub(super) fn timing(root: Node<'_, '_>) -> Result<Option<&'static str>> {
-    let read = |key: &str, bound| {
-        scalar(root, key)
-            .and_then(integer)
-            .filter(|value| (1..=bound).contains(value))
+    // Firmware can report zero-padded numbers and values outside the
+    // advertised edit range. Keep the outgoing integer parser strict.
+    let read = |key: &str| -> Result<Option<u128>> {
+        let Some(value) =
+            scalar(root, key).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            return Ok(None);
+        };
+        let n = value
+            .parse::<u64>()
+            .map_err(|_| "Camera timing exceeds the supported numeric range.")?;
+        Ok((n > 0).then_some(u128::from(n)))
     };
-    let (Some(rate), Some(frames)) = (read(FPS, 24000), read(GOP, 4096)) else {
+    let (Some(rate), Some(frames)) = (read(FPS)?, read(GOP)?) else {
         return Ok(Some("The camera omitted timing details. Check the keyframe interval and verify a new recording."));
     };
     if frames * 100 * 2 >= rate * 60 {
