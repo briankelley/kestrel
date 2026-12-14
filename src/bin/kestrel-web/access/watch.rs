@@ -141,6 +141,14 @@ impl Watch {
     }
 
     fn refresh(&mut self, active: &Mutex<Active>) -> Result<()> {
+        // Expiry also applies to a quiet or unavailable directory. Release
+        // any per-session cursor files before waiting for more disk I/O.
+        let expired = active
+            .lock()
+            .ok()
+            .context("Cannot update web accounts")?
+            .expired();
+        drop(expired);
         let Some(monitor) = &self.changes else {
             return Ok(());
         };
@@ -178,11 +186,13 @@ impl Watch {
             Stamp::new(self.config.symlink_metadata()?) == before,
             "Camera configuration changed during scan"
         );
-        active
+        let retired = active
             .lock()
             .ok()
             .context("Cannot update web accounts")?
-            .publish(grants)
+            .publish(grants)?;
+        drop(retired);
+        Ok(())
     }
 
     pub(super) fn start(mut self, state: Arc<Mutex<Active>>) -> Result<mpsc::SyncSender<Work>> {
