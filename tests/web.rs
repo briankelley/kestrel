@@ -696,6 +696,7 @@ fn recorder_retry_reaps_a_frozen_preview_without_stopping_the_companion() -> Res
     let source = activity::Address::new(&f.config, &Config::load(&f.config)?)?.listen()?;
     let publish = |state| {
         source.publish(&activity::Snapshot {
+            paused: None,
             cameras: vec![activity::CameraStatus {
                 state,
                 last_motion: None,
