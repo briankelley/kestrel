@@ -61,6 +61,7 @@ getrandom = "0.4"
 sha2 = "0.10"
 subtle = "2.6"
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "cuda", "api-26"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
