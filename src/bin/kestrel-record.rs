@@ -24,7 +24,7 @@ mod store;
 #[path = "kestrel-record/timing.rs"]
 mod timing;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -740,7 +740,7 @@ struct Source {
     zone_path: PathBuf,
     feed: Option<Capture>,
     session: Option<Arc<Session>>,
-    deferred: Option<continuous::handoff::Deferred>,
+    deferred: VecDeque<continuous::handoff::Deferred>,
     retry: Instant,
     mux_retry: Duration,
     denied: bool,
@@ -751,21 +751,43 @@ struct Source {
 }
 
 impl Source {
-    fn reap(&mut self, output: &Output) -> Result<bool> {
-        let done = Session::reap(&mut self.session)?;
-        if let Some(deferred) = &mut self.deferred {
-            // A late mux callback can still add a receipt until teardown
-            // finishes. Retry refused admissions even while teardown waits.
-            if !deferred.flush(output, &self.cam.id)? || !done {
-                return Ok(false);
-            }
-            self.deferred = None;
+    fn new(c: &Camera, zone_path: PathBuf) -> Self {
+        Self {
+            cam: c.clone(),
+            zone_path,
+            feed: None,
+            session: None,
+            deferred: VecDeque::new(),
+            retry: Instant::now(),
+            mux_retry: RETRY,
+            denied: false,
+            detector_stalled: false,
+            settings: Settings::default(),
+            invalid_settings: false,
+            last_motion: None,
         }
-        Ok(done)
+    }
+
+    fn reap(&mut self, output: &Output) -> Result<bool> {
+        // One reconnected input may overlap its previous writer backlog.
+        // A second drain fills the last slot, so repeated failures cannot
+        // accumulate unbounded file descriptors or outstanding receipts.
+        const MAX_DEFERRED: usize = 2;
+        let active = self.feed.is_some();
+        let released = active || Session::reap(&mut self.session)?;
+        let older = self.deferred.len() > 1;
+        if let Some(deferred) = self.deferred.front_mut() {
+            // A late mux callback can add a receipt to the newest entry
+            // until its teardown finishes. Older entries are always sealed.
+            if deferred.flush(output, &self.cam.id)? && (released || older) {
+                self.deferred.pop_front();
+            }
+        }
+        Ok(released && (active || self.deferred.len() < MAX_DEFERRED))
     }
 
     fn drained(&self) -> bool {
-        self.session.is_none() && self.deferred.is_none()
+        self.session.is_none() && self.deferred.is_empty()
     }
 
     fn status(&mut self) -> CameraStatus {
@@ -861,20 +883,7 @@ fn main() -> Result<()> {
     let mut sources = cfg
         .camera
         .iter()
-        .map(|c| Source {
-            cam: c.clone(),
-            zone_path: zones::camera_path_resolved(&path, c),
-            feed: None,
-            session: None,
-            deferred: None,
-            retry: Instant::now(),
-            mux_retry: RETRY,
-            denied: false,
-            detector_stalled: false,
-            settings: Settings::default(),
-            invalid_settings: false,
-            last_motion: None,
-        })
+        .map(|c| Source::new(c, zones::camera_path_resolved(&path, c)))
         .collect::<Vec<_>>();
     let stop = Arc::new(AtomicBool::new(false));
     let sig = stop.clone();
@@ -921,18 +930,16 @@ fn main() -> Result<()> {
             }
         }
         for s in &mut sources {
-            if s.feed.is_none() {
-                match s.reap(&output) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(error) => {
-                        s.deferred = None; // Any unsent receipts remain durable.
-                        reason.get_or_insert_with(|| {
-                            error.context(format!("{}: teardown failed", s.cam.id))
-                        });
-                        stop.store(true, Ordering::Relaxed);
-                        continue;
-                    }
+            match s.reap(&output) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    s.deferred.clear(); // Any unsent receipts remain durable.
+                    reason.get_or_insert_with(|| {
+                        error.context(format!("{}: teardown failed", s.cam.id))
+                    });
+                    stop.store(true, Ordering::Relaxed);
+                    continue;
                 }
             }
             if s.denied {
@@ -997,7 +1004,7 @@ fn main() -> Result<()> {
                 });
             }
             if matches!(state, State::TimedOut { .. }) {
-                s.deferred = f.defer_closes();
+                s.deferred.extend(f.defer_closes());
             }
             match state {
                 State::Running => {}
@@ -1791,7 +1798,10 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let lease = session(&cfg, temp.path())?;
         let (output, db) = continuous(&lease)?;
-        let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
+        let mut source = Source::new(cam, temp.path().join("unused"));
+        let session = Session::new(&lease.store, &lease._lock);
+        source.session = Some(session.clone());
+        let mut capture = Capture::start(pipe, cam, session.clone(), &Settings::default())?;
         let slots = (0..36).map(|_| output.occupy_slot()).collect::<Vec<_>>();
         let deadline = Instant::now() + Duration::from_secs(5);
         while capture.waiting.is_none() {
@@ -1804,17 +1814,43 @@ mod tests {
             capture.poll(&output, cam)?,
             State::TimedOut { unfinished: true }
         );
-        let mut deferred = capture.defer_closes().unwrap();
+        source.deferred.extend(capture.defer_closes());
         drop(capture);
-        assert!(!deferred.flush(&output, &cam.id)?);
+        // A real outstanding teardown reference must still block reopening.
+        assert!(!source.reap(&output)?);
+        drop(session);
+        while !source.reap(&output)? {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(source.session.is_none());
+        assert_eq!(source.deferred.len(), 1);
+        assert!(!source.drained());
+        if !restart {
+            // The old receipt does not prevent opening the replacement
+            // pipeline, and its retries must continue with that feed active.
+            let pipe = gst::parse_launch(
+                "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+            )?.downcast::<gst::Pipeline>().unwrap();
+            source.session = Some(lease.clone());
+            source.feed = Some(Capture::start(
+                pipe,
+                cam,
+                lease.clone(),
+                &Settings::default(),
+            )?);
+            assert!(source.reap(&output)?);
+            assert!(source.session.is_some() && !source.deferred.is_empty());
+        }
         drop(slots);
         if !restart {
-            while !deferred.flush(&output, &cam.id)? {
-                assert!(Instant::now() < deadline);
+            while !source.deferred.is_empty() {
+                assert!(source.reap(&output)?);
+                assert!(source.session.is_some() && Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        drop(deferred);
+        drop(source);
         output.finish()?;
         assert_eq!(
             db.query_one("SELECT COUNT(*) FROM recordings", [], |r| r
