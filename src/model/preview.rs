@@ -18,8 +18,7 @@ impl Archive {
         event: &Event,
         active: impl Fn() -> bool,
     ) -> Result<PreviewFrame> {
-        self.poster_candidates(cam, event, active, 1)?
-            .pop()
+        self.poster_candidates(cam, event, active, 1, Some)?
             .context("Preview unavailable")
     }
 
@@ -30,16 +29,35 @@ impl Archive {
         event: &Event,
         active: impl Fn() -> bool,
     ) -> Result<Vec<PreviewFrame>> {
-        self.poster_candidates(cam, event, active, 2)
+        let mut frames = Vec::new();
+        self.poster_candidates(cam, event, active, 2, |candidate| {
+            frames.push(candidate);
+            None::<()>
+        })?;
+        ensure!(!frames.is_empty(), "Preview unavailable");
+        Ok(frames)
     }
 
-    fn poster_candidates(
+    /// Try a preferred verified frame before spending time hashing another
+    /// candidate. The caller owns the shared deadline for both attempts.
+    pub fn try_preview<T>(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        active: impl Fn() -> bool,
+        decode: impl FnMut(PreviewFrame) -> Option<T>,
+    ) -> Result<Option<T>> {
+        self.poster_candidates(cam, event, active, 2, decode)
+    }
+
+    fn poster_candidates<T>(
         &self,
         cam: &Camera,
         event: &Event,
         active: impl Fn() -> bool,
         limit: usize,
-    ) -> Result<Vec<PreviewFrame>> {
+        mut decode: impl FnMut(PreviewFrame) -> Option<T>,
+    ) -> Result<Option<T>> {
         ensure!(self.identity.native, "Native archive required");
         let motion = event.label == "motion";
         let mut until = (event.exact_start + 20.).min(event.exact_end);
@@ -49,16 +67,16 @@ impl Archive {
         }
         // Retention may retire the winner between lookup and opening it.
         // Retry selection once, always checking identity and journal again.
-        let mut frames = Vec::new();
-        let mut opened = Vec::new();
+        let mut attempted = Vec::new();
+        let mut remaining = limit;
         for _ in 0..2 {
-            let remaining = limit - frames.len();
             ensure!(active(), "Preview canceled");
             let mut ranked = Vec::<(f64, Clip)>::new();
             let mut seen = 0;
             let select = |clip: Clip| {
                 seen += 1;
-                if opened.contains(&clip.path) {
+                if attempted.contains(&clip.path) || ranked.iter().any(|(_, c)| c.path == clip.path)
+                {
                     return;
                 }
                 // Prefer the first burst in absolute time. When annotations
@@ -85,6 +103,7 @@ impl Archive {
             let mut expired = false;
             for (rank, clip) in ranked {
                 ensure!(active(), "Preview canceled");
+                attempted.push(clip.path.clone());
                 let Ok(file) = self.open_clip_active(&clip, &active) else {
                     expired = true;
                     continue;
@@ -102,15 +121,16 @@ impl Archive {
                 } else {
                     None
                 };
-                opened.push(clip.path);
-                frames.push((file, burst));
+                remaining -= 1;
+                if let Some(value) = decode((file, burst)) {
+                    return Ok(Some(value));
+                }
             }
-            if !expired || frames.len() == limit {
+            if !expired || remaining == 0 {
                 break;
             }
         }
-        ensure!(!frames.is_empty(), "Preview unavailable");
-        Ok(frames)
+        Ok(None)
     }
 }
 
@@ -137,23 +157,78 @@ mod tests {
             )?;
         }
         let archive = Archive::footage(&cfg, true)?;
-        let calls = std::cell::Cell::new(0);
-        let frames = archive.preview_frames(cam, &archive.events[0], || {
-            calls.set(calls.get() + 1);
-            // One initial poll, three row polls, one after the scan, then
-            // one before each verified open. Retire both selected paths
-            // once the first descriptor has already been acquired.
-            if calls.get() == 7 {
-                fs::remove_file(dir.path().join("first.mp4")).unwrap();
-                fs::remove_file(dir.path().join("second.mp4")).unwrap();
-            }
-            true
-        })?;
+        let mut frames = Vec::new();
+        archive.try_preview(
+            cam,
+            &archive.events[0],
+            || true,
+            |frame| {
+                // Retire both ranked paths as soon as the first descriptor
+                // reaches the decoder, independent of cancellation polls.
+                if frames.is_empty() {
+                    fs::remove_file(dir.path().join("first.mp4")).unwrap();
+                    fs::remove_file(dir.path().join("second.mp4")).unwrap();
+                }
+                frames.push(frame);
+                None::<()>
+            },
+        )?;
         let names = frames
             .into_iter()
             .map(|(file, _)| io::read_to_string(file))
             .collect::<io::Result<Vec<_>>>()?;
         assert_eq!(names, ["first.mp4", "third.mp4"]);
+        Ok(())
+    }
+
+    #[test]
+    fn preferred_decode_stops_before_the_spare_and_bad_seals_do_not_repeat() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch("CREATE TABLE recordings(camera,path PRIMARY KEY,start_time,end_time);
+            CREATE TABLE motion_clips(path PRIMARY KEY,camera,start_time,end_time,bytes,inode,modified,state);")?;
+        for (i, name) in ["first.mp4", "spare.mp4", "third.mp4"].iter().enumerate() {
+            let path = dir.path().join(name);
+            fs::write(&path, name)?;
+            let info = path.metadata()?;
+            let stamp = crate::seal::create(&File::open(&path)?, &info)?;
+            db.execute(
+                "INSERT INTO motion_clips VALUES(?1,?2,?3,?3+1,?4,?5,?6,1)",
+                (name, &cam.id, i, info.len(), info.ino(), stamp),
+            )?;
+            if i == 1 {
+                fs::write(&path, b"wrong.mp4")?;
+                File::open(&path)?.set_modified(info.modified()?)?;
+            }
+        }
+        db.execute_batch(
+            "INSERT INTO recordings SELECT camera,path,start_time,end_time FROM motion_clips;",
+        )?;
+        let archive = Archive::footage(&cfg, true)?;
+        let event = &archive.events[0];
+        let selected = archive.try_preview(
+            cam,
+            event,
+            || true,
+            |(file, _)| io::read_to_string(file).ok(),
+        )?;
+        assert_eq!(selected.as_deref(), Some("first.mp4"));
+        let mut tried = vec![];
+        let chosen = archive.try_preview(
+            cam,
+            event,
+            || true,
+            |(file, _)| {
+                let text = io::read_to_string(file).ok()?;
+                tried.push(text.clone());
+                (text == "third.mp4").then_some(text)
+            },
+        )?;
+        assert_eq!(tried, ["first.mp4", "third.mp4"]);
+        assert_eq!(chosen.as_deref(), Some("third.mp4"));
         Ok(())
     }
 
@@ -238,6 +313,8 @@ mod tests {
             ("overlap.mp4".into(), Some([5500, 5600]))
         );
         marks("overlap.mp4", &[])?;
+        db.execute_batch("ALTER TABLE motion_origins DROP COLUMN kestrel_trigger_ms")?;
+        assert_eq!(desktop.clips(cam, 100, 130)?.len(), 4);
         assert_eq!(read(&desktop, event)?, ("second.mp4".into(), None));
         Ok(())
     }

@@ -105,8 +105,11 @@ fn warn_on_exit(status: Status) {
 fn frame_time(start: f64, end: f64, offset: f64) -> Option<f64> {
     // Even an exact stepped cursor can outlive a shortened catalog entry.
     // Never clamp it to a different frame.
-    let at = start + offset;
-    ((0.0..end - start).contains(&offset) && at < end).then_some(at)
+    // Only the nearby range choices need an absolute timestamp. Keep
+    // their rounded value inside the clip without changing the JPEG PTS.
+    (0.0..end - start)
+        .contains(&offset)
+        .then(|| (start + offset).min(end.next_down()))
 }
 
 impl Copies {
@@ -404,6 +407,9 @@ mod tests {
 
     #[test]
     fn a_shortened_clip_does_not_move_the_frame_cursor() {
+        let epoch = 1_700_000_000.;
+        assert!(frame_time(epoch, epoch + 1., 0.999_999_9).is_some());
+        assert!(frame_time(epoch, epoch + 1., 1.).is_none());
         assert_eq!(frame_time(0., 2., 1.8), Some(1.8));
         for invalid in [1.8, 2., -0.1, f64::NAN] {
             assert_eq!(frame_time(0., 1.8, invalid), None);

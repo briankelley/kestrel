@@ -31,6 +31,7 @@ struct Batch {
     aspect: f64,
     bytes: usize,
     previous: Vec<u8>,
+    interval: Option<f64>,
     changes: Sample,
     comparisons: u8,
     end: f64,
@@ -90,12 +91,34 @@ impl Batch {
         Ok(())
     }
 
+    fn observe_time(&mut self, time: f64) {
+        // Use the same one-second allowance beyond the negotiated
+        // period as the recorder. A timestamp jump may have no GAP flag.
+        if self.samples.last().is_some_and(|(last, _)| {
+            time < *last || time - *last > self.interval.unwrap_or(2.) + 1. + 1e-9
+        }) {
+            self.previous.clear();
+            self.changes = Sample::default();
+            self.comparisons = 0;
+        }
+    }
+
     fn record(&mut self, branch: &str, pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Result<()> {
         if let Some(event) = info.event() {
             ensure!(event.type_() != gst::EventType::Gap, "Missing clip frames");
             if let gst::EventView::Caps(caps) = event.view() {
                 if branch == "rate" {
                     self.aspect = aspect(caps.caps(), self.square)?;
+                } else if branch == "gray" {
+                    self.interval = Some(
+                        caps.caps()
+                            .structure(0)
+                            .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
+                            .filter(|fps| fps.numer() > 0 && fps.denom() > 0)
+                            .map_or(0., |fps| {
+                                (f64::from(fps.denom()) / f64::from(fps.numer())).min(30.)
+                            }),
+                    );
                 }
             }
             return Ok(());
@@ -127,6 +150,7 @@ impl Batch {
                     data.len() == zones::WIDTH * zones::HEIGHT,
                     "Invalid motion sample"
                 );
+                self.observe_time(time);
                 if !self.previous.is_empty() {
                     ensure!(
                         self.changes.advance(&self.previous, &data),
@@ -191,7 +215,10 @@ pub(super) fn isolated<T: Send + 'static>(
         })?;
     while active() {
         match result.recv_timeout(Duration::from_millis(20)) {
-            Ok(value) => return value,
+            Ok(value) => {
+                ensure!(active(), "Replay cancelled");
+                return value;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Replay interrupted"),
             Err(mpsc::RecvTimeoutError::Timeout) => (),
         }
@@ -305,7 +332,38 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn timestamp_gaps_break_comparisons_but_allow_slow_video() {
+        for (interval, next, reset) in [
+            (0.333, 5., true),
+            (3., 5., false),
+            (3., 5.1, true),
+            (1., 0.8, true),
+        ] {
+            let mut batch = Batch {
+                interval: Some(interval),
+                samples: vec![(1., None)],
+                previous: vec![1],
+                comparisons: 2,
+                ..Default::default()
+            };
+            batch.observe_time(next);
+            assert_eq!(batch.previous.is_empty(), reset);
+            assert_eq!(batch.comparisons == 0, reset);
+        }
+    }
+
+    #[test]
     fn cancelled_teardown_does_not_block_next_replay_or_accumulate_workers() -> Result<()> {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed = done.clone();
+        assert!(isolated(
+            &|| !done.load(std::sync::atomic::Ordering::Acquire),
+            move |_| {
+                completed.store(true, std::sync::atomic::Ordering::Release);
+                Ok(42)
+            }
+        )
+        .is_err());
         let mut stalled = Vec::new();
         for _ in 0..2 {
             let (running, started) = mpsc::sync_channel(1);

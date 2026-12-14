@@ -6,13 +6,12 @@ use anyhow::{ensure, Result};
 use nix::fcntl::OFlag;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     fs::{self, File, Metadata},
     io::{self, Read, Write},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 const SEPARATOR: &str = ":sha256:";
@@ -69,12 +68,12 @@ impl PlaybackStamp {
     }
 }
 
-// Cache successful content checks only for the lifetime of this pinned
-// archive. Every open still verifies the current journal and file identity.
+// Cache successful checks within an archive reader or one web session.
+// Every open still verifies the current journal and file identity.
 // A content edit with restored mtime changes ctime and forces a fresh hash.
 const CACHE_LIMIT: usize = 64;
 #[derive(Default)]
-pub(crate) struct PlaybackCache(RefCell<VecDeque<(Metadata, Arc<str>)>>);
+pub struct PlaybackCache(Mutex<VecDeque<(Metadata, Arc<str>)>>);
 
 impl PlaybackCache {
     pub(crate) fn verify(
@@ -89,17 +88,22 @@ impl PlaybackCache {
         };
         if self
             .0
-            .borrow()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Playback cache unavailable"))?
             .iter()
             .any(|(seen, digest)| unchanged(info, seen) && digest == expected)
         {
+            ensure!(active(), "Recording check canceled");
             return Ok(());
         }
         ensure!(
             create_while(file, info, active)? == expected.as_ref(),
             "Recording checksum changed"
         );
-        let mut cache = self.0.borrow_mut();
+        let mut cache = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Playback cache unavailable"))?;
         if cache.len() >= CACHE_LIMIT {
             cache.pop_front();
         }
@@ -170,7 +174,15 @@ pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
     if !unchanged(info, &file.metadata()?) || create(&file, info)? != stamp {
         return Ok(false);
     }
-    Ok(unchanged(info, &fs::symlink_metadata(path)?))
+    still_at_path(path, info)
+}
+
+fn still_at_path(path: &Path, info: &Metadata) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(current) => Ok(unchanged(info, &current)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -217,7 +229,8 @@ mod tests {
             let expected = PlaybackStamp::parse(&info, &stamp).unwrap();
             cache.verify(&file, &info, &expected, || true)?;
             cache.verify(&file, &info, &expected, || true)?;
-            assert_eq!(cache.0.borrow().len(), (i + 1).min(CACHE_LIMIT));
+            assert!(cache.verify(&file, &info, &expected, || false).is_err());
+            assert_eq!(cache.0.lock().unwrap().len(), (i + 1).min(CACHE_LIMIT));
             let wrong = PlaybackStamp::Sealed(Arc::from(format!(
                 "{}:sha256:{}",
                 modified(&info),
@@ -225,6 +238,18 @@ mod tests {
             )));
             assert!(cache.verify(&file, &info, &wrong, || true).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vanished_after_hashing_is_unverified() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"sample")?;
+        let info = file.as_file().metadata()?;
+        create(file.as_file(), &info)?;
+        assert!(still_at_path(file.path(), &info)?);
+        fs::remove_file(file.path())?;
+        assert!(!still_at_path(file.path(), &info)?);
         Ok(())
     }
 
@@ -246,7 +271,7 @@ mod tests {
             })
             .is_err());
         assert_eq!(checks.get(), 2);
-        assert!(cache.0.borrow().is_empty());
+        assert!(cache.0.lock().unwrap().is_empty());
         cache.verify(file, &info, &expected, || true)?;
         assert_eq!(file.stream_position()?, info.len());
         assert!(verify(clip.path(), &info, &stamp)?);

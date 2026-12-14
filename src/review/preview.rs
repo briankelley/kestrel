@@ -140,6 +140,8 @@ impl Scan {
                 .ok()?
                 .ok()?;
         let (send, result) = tokio::sync::oneshot::channel();
+        let interest = Arc::new(());
+        let pending = Arc::downgrade(&interest);
         let mut cfg = cfg.clone();
         cfg.username.clear();
         cfg.password.clear();
@@ -149,10 +151,11 @@ impl Scan {
         let _ = std::thread::Builder::new()
             .name("archive".into())
             .spawn(move || {
-                let state = if footage {
-                    Ok(cfg
-                        .native_store()
-                        .is_ok_and(|root| root.join("index.db").is_file()))
+                let state = if cfg.store.is_none() {
+                    Ok(false)
+                } else if footage {
+                    cfg.native_store()
+                        .and_then(|root| Ok(root.join("index.db").try_exists()?))
                 } else {
                     Archive::has_motion_index(&cfg)
                 };
@@ -170,7 +173,15 @@ impl Scan {
                     if !native && !footage {
                         thumbnails = cfg.thumbnails.as_deref().and_then(ImportedThumbnails::open);
                     }
-                    Archive::desktop_filtered(&cfg, native, footage, camera, &filter)
+                    let pending = pending.clone();
+                    Archive::desktop_filtered_active(
+                        &cfg,
+                        native,
+                        footage,
+                        camera,
+                        &filter,
+                        move || pending.strong_count() == 0,
+                    )
                 };
                 let mut archive = if use_native && (!native || native_unavailable) {
                     None
@@ -193,7 +204,7 @@ impl Scan {
                         }
                     }
                 }
-                let reader = archive.as_ref().filter(|_| use_native).and_then(|a| {
+                let mut reader = archive.as_ref().filter(|_| use_native).and_then(|a| {
                     Archive::motion_reader(&cfg)
                         .ok()
                         .filter(|reader| a.same_archive(reader))
@@ -221,20 +232,23 @@ impl Scan {
                     if !active() {
                         continue;
                     }
-                    let thumbnail = if let Some(reader) = &reader {
+                    let thumbnail = if let Some(reader) = &mut reader {
                         let cam = &cfg.camera[job.event.camera];
                         // A valid file identity does not guarantee a decodable
                         // picture. Both candidates share one deadline and slot.
                         let deadline = Instant::now() + Duration::from_secs(2);
                         let visible = || active() && Instant::now() < deadline;
                         reader
-                            .preview_frames(cam, &job.event, visible)
+                            .desktop_read(
+                                move || Instant::now() >= deadline,
+                                |reader| {
+                                    reader.try_preview(cam, &job.event, visible, |(file, burst)| {
+                                        decode(&file, cam, burst, active, deadline)
+                                    })
+                                },
+                            )
                             .ok()
-                            .and_then(|files| {
-                                files.into_iter().find_map(|(file, burst)| {
-                                    decode(&file, cam, burst, active, deadline)
-                                })
-                            })
+                            .flatten()
                     } else {
                         thumbnails
                             .as_ref()
@@ -247,12 +261,11 @@ impl Scan {
                     }
                 }
             });
-        // Time out the waiting UI only. The worker still owns the permit
-        // until the filesystem operation completes.
-        glib::future_with_timeout(std::time::Duration::from_secs(10), result)
-            .await
-            .ok()?
-            .ok()
+        // Dropping this future also interrupts an unindexed SQLite sort.
+        // The worker retains its permit through any blocked filesystem I/O.
+        let response = glib::future_with_timeout(std::time::Duration::from_secs(10), result).await;
+        drop(interest);
+        response.ok()?.ok()
     }
 }
 
@@ -379,7 +392,7 @@ fn motion_sample(
             return Some(hit);
         }
     }
-    seek(Seek::ACCURATE, target)
+    seek(Seek::ACCURATE, target).filter(inside)
 }
 
 struct Slot {
@@ -675,6 +688,9 @@ mod tests {
         assert!(!scoped.use_native);
         assert_eq!(scoped.archive.unwrap().events[0].label, "person");
         cfg.store_uuid = Some("00000000-0000-0000-0000-000000000000".into());
+        let movies = wait_for_scan(&cfg, true, None, None)?;
+        assert!(movies.native && movies.native_unavailable && movies.use_native && movies.imported);
+        assert!(movies.archive.is_none());
         let failed = scan(&cfg, None)?;
         assert!(failed.native_unavailable && failed.use_native && failed.imported);
         assert!(failed.archive.is_none());
@@ -816,6 +832,28 @@ mod tests {
             }
         }
         assert_eq!(fs::read_dir(temp.path())?.count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn an_untrimmed_seek_outside_the_burst_is_not_a_motion_poster() -> Result<()> {
+        gst::init()?;
+        let pipe = gst::Pipeline::new();
+        let seek = |_, _| {
+            let mut buf = gst::Buffer::new();
+            buf.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_mseconds(108));
+            let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+            Some(
+                gst::Sample::builder()
+                    .buffer(&buf)
+                    .segment(&segment)
+                    .build(),
+            )
+        };
+        assert!(motion_sample(&pipe, [110, 120], seek).is_none());
+        assert!(motion_sample(&pipe, [108, 108], seek).is_some());
         Ok(())
     }
 

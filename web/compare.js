@@ -111,7 +111,7 @@ function setupComparison({$, api, cameraPath, segment, capture, verify, openEven
     let readingMedia = false;
     try {
       if (follow) {
-        const data = await api(cameraPath(camera) + "/events", {...options, body: {at: Math.floor(at)}});
+        const data = await api(cameraPath(camera) + "/events", {...options, body: {at: Math.floor(at), target}});
         if (request !== controller) return;
         const grants = await api("/cameras", {controller});
         if (request !== controller) return;
@@ -142,6 +142,7 @@ function setupComparison({$, api, cameraPath, segment, capture, verify, openEven
       if (error.message === "403" || (!readingMedia && error.message === "404")) return expired();
       const message = {
         "404": "This recording is no longer available.",
+        "409": "That clip is no longer listed.",
         "429": "Playback is busy. Try again shortly.",
         "Gap": "The clip ends before this moment."
       }[error.message];

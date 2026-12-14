@@ -24,6 +24,7 @@ struct Observation {
 
 pub(super) struct History {
     seen: Vec<Observation>,
+    enabled_after: Vec<Option<u64>>,
     pub entries: VecDeque<Alert>,
     pub generation: u64,
     until: Option<Instant>,
@@ -34,6 +35,7 @@ impl History {
     pub fn new(cameras: usize) -> Self {
         Self {
             seen: vec![Observation::default(); cameras],
+            enabled_after: vec![None; cameras],
             entries: VecDeque::with_capacity(LIMIT),
             generation: 0,
             until: None,
@@ -68,21 +70,30 @@ impl History {
         }
         // A backwards clock step starts a new partial second. Preserve
         // the cutoff through that second, then accept genuinely new hits.
-        if let Some(end) = self.muted_through {
-            let cutoff = end.min(now);
-            self.muted_through = (now - cutoff < HIGHLIGHT).then_some(cutoff);
-        }
+        // Never discard the boundary based on age alone. The recorder
+        // can send a retained hit after a later wall-clock rollback.
+        self.muted_through = self.muted_through.map(|end| end.min(now));
         Duration::ZERO
+    }
+
+    pub fn alert_changed(&mut self, camera: usize, now: u64) {
+        self.seen[camera].accepted = false;
+        self.enabled_after[camera] = Some(now);
     }
 
     // Both the bell and the list use this decision. Consume muted, disabled
     // and out-of-hours hits so a setting change cannot replay them later.
     pub fn observe(&mut self, camera: usize, at: Option<u64>, now: u64, enabled: bool) -> bool {
+        let cutoff = &mut self.enabled_after[camera];
+        *cutoff = cutoff.map(|time| time.min(now));
         let Some(at) = at.filter(|&at| at <= now && now - at < HIGHLIGHT) else {
             return false;
         };
         let seen = &mut self.seen[camera];
-        let accept = enabled && self.until.is_none() && self.muted_through.is_none_or(|t| at > t);
+        let accept = enabled
+            && cutoff.is_none_or(|t| at > t)
+            && self.until.is_none()
+            && self.muted_through.is_none_or(|t| at > t);
         if at == seen.time {
             seen.accepted &= accept;
             return seen.accepted;
@@ -175,6 +186,31 @@ mod tests {
             assert!(h.observe(0, Some(now + 1), now + 1, true));
             assert_eq!(h.entries.len(), 1);
         }
+    }
+
+    #[test]
+    fn quiet_cutoff_survives_a_later_clock_rollback() {
+        let mut h = History::new(1);
+        let clock = Instant::now();
+        h.toggle(clock, 100);
+        h.toggle(clock, 105);
+        h.remaining(clock, 113);
+        h.remaining(clock, 106);
+        assert!(!h.observe(0, Some(105), 106, true));
+        assert!(h.observe(0, Some(106), 106, true));
+    }
+
+    #[test]
+    fn enabling_one_camera_ignores_earlier_hits_and_the_transition_second() {
+        let mut h = History::new(2);
+        h.alert_changed(0, 110);
+        assert!(!h.observe(0, Some(109), 111, true));
+        assert!(!h.observe(0, Some(110), 111, true));
+        assert!(h.observe(1, Some(109), 111, true));
+        assert!(h.observe(0, Some(111), 111, true));
+        h.alert_changed(0, 120);
+        assert!(!h.observe(0, Some(50), 50, true));
+        assert!(h.observe(0, Some(51), 51, true));
     }
 
     #[test]

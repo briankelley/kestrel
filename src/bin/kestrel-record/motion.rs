@@ -62,11 +62,17 @@ impl Rules {
         // If the clock is temporarily unavailable, keep the last local
         // minute. Use the day rule until the first successful clock read.
         let minute = minute.or(self.minute);
-        let mut clock_only = minute != self.minute;
+        let before = self.minute;
+        let mut clock_only = minute != before;
         self.minute = minute;
         match zones::load_profile(path) {
             Ok(profile) => {
-                clock_only &= profile == self.profile;
+                // A simultaneous edit elsewhere in the schedule must not
+                // interrupt a qualifying pair across this boundary.
+                clock_only &= before.zip(minute).is_some_and(|(from, to)| {
+                    self.profile.at(from) == profile.at(from)
+                        && self.profile.at(to) == profile.at(to)
+                });
                 self.profile = profile;
                 self.invalid = false;
             }
@@ -89,6 +95,7 @@ struct Detector {
     comparisons: u8,
     comparison_id: u64,
     interval: Option<Duration>,
+    cadence: Option<Duration>,
     hits: VecDeque<Duration>,
     last_frame: Option<Instant>,
     analyzed_through: Option<Duration>,
@@ -106,6 +113,7 @@ impl Default for Detector {
             comparisons: 0,
             comparison_id: 0,
             interval: None,
+            cadence: None,
             hits: VecDeque::new(),
             last_frame: None,
             analyzed_through: None,
@@ -148,6 +156,7 @@ impl Detector {
         self.previous.clear();
         self.changes = Sample::default();
         self.comparisons = 0;
+        self.cadence = None;
     }
 
     fn set_rate(&mut self, caps: &gst::CapsRef) {
@@ -167,7 +176,20 @@ impl Detector {
 
     fn late_after(&self) -> Duration {
         // Allow for RTSP jitter buffering and decode at slow negotiated rates.
-        Duration::from_secs(5).max(self.interval.unwrap_or_default() + Duration::from_secs(3))
+        Duration::from_secs(5).max(self.period() + Duration::from_secs(3))
+    }
+
+    fn period(&self) -> Duration {
+        self.interval.max(self.cadence).unwrap_or_default()
+    }
+
+    fn deadline(&self) -> Duration {
+        let period = if self.interval.is_none() && self.last_frame.is_none() {
+            MAX_INTERVAL
+        } else {
+            self.period()
+        };
+        Duration::from_secs(30).max(period + Duration::from_secs(8))
     }
 
     fn attach(sink: &gst::Element, state: Arc<Mutex<Self>>) -> Result<()> {
@@ -258,14 +280,23 @@ impl Detector {
             self.reset_comparisons();
             return;
         }
-        // A loss-free pause need not carry DISCONT or GAP. Allow one
-        // second of sampling jitter beyond the negotiated frame period.
-        // Use running time so a decoder burst cannot hide a stream break.
-        let period = self.interval.unwrap_or(Duration::from_secs(2));
-        if self.analyzed_through.is_some_and(|last| {
-            time < last || time.saturating_sub(last) > period + Duration::from_secs(1)
-        }) {
-            self.reset_comparisons();
+        // A drop-only sampler advertises a ceiling. A healthy feed can
+        // run more slowly. An isolated long gap starts a new baseline,
+        // but repeated matching intervals establish a slower cadence.
+        if let Some(last) = self.analyzed_through {
+            let gap = time.saturating_sub(last);
+            let tolerance = Duration::from_secs(1);
+            let period = self
+                .interval
+                .unwrap_or_default()
+                .max(Duration::from_secs(2));
+            let steady = self
+                .cadence
+                .is_some_and(|previous| gap.abs_diff(previous) <= tolerance);
+            if time < last || (gap > period + tolerance && !steady) {
+                self.reset_comparisons();
+            }
+            self.cadence = (gap <= MAX_INTERVAL).then_some(gap);
         }
         self.last_frame = Some(Instant::now());
         self.analyzed_through = Some(time);
@@ -535,6 +566,13 @@ impl Motion {
         let Ok(d) = self.detector.lock() else {
             return State::Stalled;
         };
+        if d.last_frame.is_none() {
+            return if input_age >= d.deadline() {
+                State::Stalled
+            } else {
+                State::Connecting
+            };
+        }
         if input_age > d.late_after() {
             return State::Stalled;
         }
@@ -549,9 +587,7 @@ impl Motion {
         self.detector.lock().is_ok_and(|d| {
             // Raw CAPS can arrive with the first picture. Until then allow
             // one slow frame plus the usual connection and decode margin.
-            let interval = d.interval.unwrap_or(MAX_INTERVAL);
-            let deadline = Duration::from_secs(30).max(interval + Duration::from_secs(8));
-            d.last_frame.unwrap_or(since).elapsed() < deadline
+            d.last_frame.unwrap_or(since).elapsed() < d.deadline()
         })
     }
 }
@@ -765,6 +801,31 @@ mod tests {
                 assert!(motion.sample().unwrap().score(rules.active()).triggered);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_morning_cutoff_does_not_break_the_evening_transition() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let motion = synthetic();
+        rules.reload(&path, "fixture", Some(1079), Some(&motion));
+        let dark = [0; PIXELS];
+        let mut pulse = dark;
+        pulse[..35].fill(255);
+        pulse[zones::WIDTH / 2] = 255;
+        let observe = |frame: &[u8], at| motion.detector.lock().unwrap().observe(frame, secs(at));
+        observe(&dark, 0.);
+        observe(&pulse, 1.);
+        let mut changed = profile.clone();
+        changed.night.as_mut().unwrap().end += 10;
+        assert_eq!(
+            zones::save_profile_checked(&path, &profile, &changed)?,
+            zones::SaveOutcome::Saved
+        );
+        rules.reload(&path, "fixture", Some(1080), Some(&motion));
+        observe(&dark, 2.);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
         Ok(())
     }
 
@@ -999,6 +1060,8 @@ mod tests {
             detector.set_rate(&caps);
             detector.last_frame = Some(Instant::now() - secs(seconds));
         };
+        assert_eq!(motion.status(secs(25.)), State::Connecting);
+        assert_eq!(motion.status(secs(40.)), State::Stalled);
         assert!(motion.healthy(Instant::now() - secs(35.)));
         assert!(!motion.healthy(Instant::now() - secs(40.)));
         set("1/30", 30.1);
@@ -1011,6 +1074,22 @@ mod tests {
         assert!(!motion.healthy(Instant::now()));
         set("1/999", 40.);
         assert!(!motion.healthy(Instant::now()));
+    }
+
+    #[test]
+    fn drop_only_sampling_preserves_slow_cadence_and_resets_on_a_pause() {
+        for period in [2., 5., 30.] {
+            let mut d = Detector {
+                interval: Some(secs(1. / 3.)),
+                ..Default::default()
+            };
+            for (n, v) in [0, 255, 0, 255].into_iter().enumerate() {
+                d.observe(&[v; PIXELS], secs(period * n as f64));
+            }
+            assert_eq!(d.hits.back(), Some(&secs(period * 3.)));
+            d.observe(&[0; PIXELS], secs(period * 4. + 4.));
+            assert_eq!(d.comparisons, 0);
+        }
     }
 
     #[test]

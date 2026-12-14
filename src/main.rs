@@ -80,13 +80,33 @@ fn desktop() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_default_profile(path: &std::path::Path, default: &std::path::Path) -> std::io::Result<bool> {
+    // First launch may have no file. Resolve both existing paths before
+    // claiming the desktop session, including .. across linked directories.
+    Ok(std::path::absolute(path)? == default
+        || matches!((path.canonicalize(), default.canonicalize()), (Ok(p), Ok(d)) if p == d))
+}
+
+fn sample_files(archive: &Archive, cfg: &Config) -> anyhow::Result<Vec<Option<std::fs::File>>> {
+    let clips: Vec<_> = cfg
+        .camera
+        .iter()
+        .map(|cam| archive.sample_file(cam).ok())
+        .collect();
+    anyhow::ensure!(
+        clips.iter().any(Option::is_some),
+        "No verified sample recordings could be opened. Check the archive and camera IDs."
+    );
+    Ok(clips)
+}
+
 fn main() -> anyhow::Result<()> {
     let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
         return Ok(());
     };
     let samples = options.samples;
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
-    let default_profile = std::path::absolute(&options.path)? == default_path;
+    let default_profile = is_default_profile(&options.path, &default_path)?;
     let default_live = !samples && options.import_device.is_none() && default_profile;
     // Equivalent default paths can have different spellings (extra slashes or ./).
     let launch_path = if default_live {
@@ -134,10 +154,7 @@ fn main() -> anyhow::Result<()> {
         let a = archive
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No recordings indexed"))?;
-        cfg.camera
-            .iter()
-            .map(|cam| a.sample_file(cam).ok())
-            .collect::<Vec<_>>()
+        sample_files(a, &cfg)?
     } else {
         vec![]
     };
@@ -288,7 +305,7 @@ fn main() -> anyhow::Result<()> {
                 tabs.set_sensitive(!bar.is_visible());
                 panel_button.set_sensitive(!bar.is_visible());
                 hints.set_text(if bar.is_visible() {
-                    "1–9, 0  Select camera     /     Ctrl+Z  Undo     /     Enter  Done     /     Esc  Cancel"
+                    "← →  Browse   /   Space or number  Pick   /   Ctrl+Z  Undo   /   Enter  Done   /   Esc  Cancel"
                 } else { WALL_HINTS });
             });
         }
@@ -439,6 +456,9 @@ fn main() -> anyhow::Result<()> {
             return glib::Propagation::Stop;
         }
         if wa.arranging() {
+            if wa.arrange_key(k) {
+                return glib::Propagation::Stop;
+            }
             match k {
                 key::Escape => wa.finish_arrange(false),
                 key::Return | key::KP_Enter => wa.finish_arrange(true),
@@ -506,7 +526,7 @@ fn main() -> anyhow::Result<()> {
             }
             key::m | key::M if !rev.open.get() => wa.begin_arrange(),
             key::h | key::H => wa.toggle_labels(),
-            key::z | key::Z if !rev.open.get() => wa.edit(wa.focus.get().unwrap_or(0)),
+            key::z | key::Z if !rev.open.get() && !ctrl => wa.edit(wa.focus.get().unwrap_or(0)),
             key::z | key::Z if rev.open.get() && !ctrl => trial.open(rev),
             key::F5 if rev.open.get() => rev.refresh(),
             key::c | key::C if rev.open.get() && !ctrl => rev.toggle_compare(),
@@ -589,18 +609,22 @@ fn main() -> anyhow::Result<()> {
         {
             return glib::Propagation::Stop;
         }
-        on_close.cancel();
-        let finished = close_settings.take().map(|p| {
+        let on_close = on_close.clone();
+        let finished = close_settings.borrow_mut().as_mut().map(|p| {
             p.finish(
                 &close_wall,
                 motion.then(|| close_monitor.borrow()).as_deref(),
             )
         });
         let session = closing.clone();
-        desktop_io::finish(window, finished, move || session.quit());
+        desktop_io::finish(window, finished, move || {
+            on_close.cancel();
+            session.quit();
+        });
         glib::Propagation::Stop
     });
     let autosave = settings.clone();
+    let initial_warning = unsaved.is_visible();
     let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
     let status = monitor.clone();
@@ -615,13 +639,21 @@ fn main() -> anyhow::Result<()> {
         }
         if last_check.elapsed() >= std::time::Duration::from_millis(400) {
             last_check = std::time::Instant::now();
-            if let Some(p) = autosave.borrow_mut().as_mut() {
-                unsaved.set_visible(!p.update(&wa, motion.then(|| status.borrow()).as_deref()));
-            }
+            let view_warning = initial_warning
+                || autosave
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|p| !p.update(&wa, motion.then(|| status.borrow()).as_deref()));
             if desktop_io::unconfirmed() {
                 unsaved.set_text("Check settings");
                 unsaved.set_tooltip_text(Some("A background save could not be confirmed. Reopen the affected settings to check them."));
                 unsaved.show();
+            } else {
+                unsaved.set_visible(view_warning);
+                if view_warning {
+                    unsaved.set_text("View not saved");
+                    unsaved.set_tooltip_text(Some("Check view.toml for errors or changes from another viewer. Your current choices will last for this session."));
+                }
             }
         }
         wa.tick();
@@ -644,4 +676,44 @@ fn main() -> anyhow::Result<()> {
     wall.stop();
     copies.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn launch_recognizes_the_missing_default_and_equivalent_existing_paths() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let default = dir.path().join("kestrel/cameras.toml");
+        assert!(is_default_profile(&default, &default)?);
+        fs::create_dir(dir.path().join("kestrel"))?;
+        let relative = dir.path().join("kestrel/../kestrel/cameras.toml");
+        fs::write(&default, "")?;
+        assert!(is_default_profile(&relative, &default)?);
+        let other = dir.path().join("another.toml");
+        fs::write(&other, "")?;
+        assert!(!is_default_profile(&other, &default)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sample_wall_needs_at_least_one_verified_clip() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+              INSERT INTO recordings VALUES ('gate','missing.mp4',1,12);",
+        )?;
+        let archive = Archive::imported_reader(&cfg)?;
+        assert!(sample_files(&archive, &cfg).is_err());
+        fs::write(dir.path().join("missing.mp4"), "test")?;
+        let samples = sample_files(&archive, &cfg)?;
+        assert!(samples[0].is_some() && samples[1].is_none());
+        Ok(())
+    }
 }

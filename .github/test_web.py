@@ -1,4 +1,4 @@
-"""Offline companion checks. Install Playwright and its Chromium to include interactions."""
+"""Offline companion checks. Pass WebAssets to run only dependency-free markup tests."""
 import base64
 import re
 import shutil
@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from collections import Counter
 from html.parser import HTMLParser
-from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,7 +20,7 @@ PAIRED = """if (location.origin === 'http://kestrel.invalid' && !sessionStorage.
 
 def synthetic_clip():
     if not shutil.which("ffmpeg"):
-        raise unittest.SkipTest("requires FFmpeg for the synthetic clip")
+        raise RuntimeError("requires FFmpeg for the synthetic clip")
     # Give the muxer a seekable output so the duration and index are present.
     with tempfile.TemporaryFile() as video:
         subprocess.run([
@@ -73,7 +72,6 @@ class WebAssets(unittest.TestCase):
         self.assertEqual(self.markup.inline, [])
 
 
-@unittest.skipUnless(find_spec("playwright"), "requires Playwright with Chromium")
 class WebInteractions(unittest.TestCase):
     """Intercept every request. No camera, local server, or archive is required."""
 
@@ -166,8 +164,9 @@ class WebInteractions(unittest.TestCase):
             route.fulfill(status=404)
 
     def login_page(self, block_storage=False):
-        page = self.browser.new_page(service_workers="block")
-        self.addCleanup(page.close)
+        context = self.browser.new_context(service_workers="block")
+        self.addCleanup(context.close)
+        page = context.new_page()
         page.set_default_timeout(4000)
         page.on("pageerror", self.errors.append)
         page.route("**/*", self.route)
@@ -249,20 +248,76 @@ class WebInteractions(unittest.TestCase):
         page.wait_for_selector("#account:enabled")
         self.assertFalse(page.is_visible("#app"))
 
-    def test_session_proof_expired_during_logout(self):
+    def test_mismatched_session_proof_cannot_confirm_logout(self):
         page = self.login_page()
         proof = "d" * 64
         page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
-        page.route("**/api/logout", lambda r: r.fulfill(status=401))
+        page.route("**/api/logout", lambda r: r.fulfill(status=401), times=1)
         page.fill("#account", "sample")
         page.fill("#key", "fixture")
         page.click("#login button.primary")
         page.click("#logout")
         page.wait_for_selector("#account:enabled")
-        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+        self.assertIn("not confirmed", page.inner_text("#login-message"))
+        self.assertTrue(page.is_visible("#retry-logout"))
+        self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "logout:" + proof)
         page.reload()
-        page.wait_for_selector("#account:enabled")
+        page.wait_for_selector("#retry-logout")
         self.assertFalse(page.is_visible("#app"))
+        page.route("**/api/logout", lambda r: r.fulfill(status=204))
+        with page.expect_request("**/api/logout") as request:
+            page.click("#retry-logout")
+        self.assertEqual(request.value.headers["x-kestrel-session"], proof)
+        page.wait_for_selector("#account:enabled")
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"))
+
+    def test_unpaired_tab_cannot_clear_another_tabs_failed_logout(self):
+        page = self.login_page()
+        sibling = page.context.new_page()
+        sibling.set_default_timeout(4000)
+        sibling.route("**/*", self.route)
+        sibling.goto("http://kestrel.invalid/")
+        sibling.wait_for_selector("#account:enabled")
+        proof = "b" * 64
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": proof}))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        page.click("#logout")
+        page.wait_for_selector("#retry-logout")
+        sibling.wait_for_selector("#login-message:text('original tab')")
+        self.assertFalse(sibling.is_visible("#retry-logout"))
+        self.assertEqual(self.calls["/api/logout"], 1)
+        self.assertEqual(page.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "logout:" + proof)
+        page.click("#retry-logout")
+        page.wait_for_selector("#account:enabled")
+        self.assertEqual(self.calls["/api/logout"], 2)
+
+    def test_delayed_sign_out_cannot_clear_a_new_session(self):
+        page = self.login_page()
+        page.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": "a"*64}))
+        page.fill("#account", "sample")
+        page.fill("#key", "fixture")
+        page.click("#login button.primary")
+        pending = []
+        page.route("**/api/logout", pending.append)
+        with page.expect_request("**/api/logout"):
+            page.click("#logout")
+        sibling = page.context.new_page()
+        sibling.set_default_timeout(4000)
+        sibling.route("**/*", self.route)
+        sibling.goto("http://kestrel.invalid/")
+        sibling.route("**/api/login", lambda r: r.fulfill(status=204, headers={"X-Kestrel-Session": "c"*64}))
+        sibling.fill("#account", "sample")
+        sibling.fill("#key", "fixture")
+        sibling.click("#login button.primary")
+        sibling.wait_for_selector(".tile.ready")
+        page.wait_for_selector("#login-message:text('not confirmed')")
+        with page.expect_response("**/api/logout"):
+            pending.pop().fulfill(status=204)
+        with sibling.expect_request("**/events"):
+            sibling.click("#events-tab")
+        self.assertEqual(sibling.evaluate("sessionStorage.getItem('kestrel-tab-proof')"), "c"*64)
 
     def test_retry_sign_out_after_failure_and_reload(self):
         page = self.page
@@ -333,8 +388,8 @@ class WebInteractions(unittest.TestCase):
             sibling.fill("#account", "second")
             sibling.fill("#key", "new")
             sibling.click("#login button.primary")
-            page.wait_for_function("signals.length >= 4 && !document.querySelector('#account').value")
-            self.assertEqual(page.evaluate("signals"), ["lock", "lock", "reset", "reset"])
+            page.wait_for_function("signals.length >= 3 && !document.querySelector('#account').value")
+            self.assertEqual(page.evaluate("signals"), ["lock", "retired", "reset"])
             self.assertEqual(page.input_value("#account"), "")
             self.assertEqual(page.input_value("#key"), "")
             self.assertFalse(page.is_visible("#app"))
@@ -780,7 +835,7 @@ class WebInteractions(unittest.TestCase):
     def test_unchanged_jpeg_does_not_decode_again_and_loss_forgets_validator(self):
         page = self.page
         self.cameras = [self.cameras[0]]
-        tag = '"fresh"'
+        page.set_viewport_size(dict(width=390, height=480))
         missing = False
         page.add_init_script("""{
             const create = window.createImageBitmap;
@@ -789,6 +844,7 @@ class WebInteractions(unittest.TestCase):
         }""")
 
         def preview(route):
+            tag = '"tile"' if route.request.headers.get("x-kestrel-preview") == "tile" else '"full"'
             if missing:
                 route.fulfill(status=204)
             elif route.request.headers.get("if-none-match") == tag:
@@ -799,9 +855,12 @@ class WebInteractions(unittest.TestCase):
         page.route("**/0/preview.jpg", preview)
         page.reload()
         page.wait_for_selector(".tile.ready")
-        with page.expect_response(lambda r: r.status == 304):
-            page.click(".tile")
         self.assertEqual(page.evaluate("decodes"), 1)
+        with page.expect_response(lambda r: r.status == 200 and r.headers.get("etag") == '"full"'):
+            page.click(".tile")
+        with page.expect_response(lambda r: r.status == 304 and r.headers.get("etag") == '"full"'):
+            page.wait_for_function("decodes === 2")
+        self.assertEqual(page.evaluate("decodes"), 2)
         self.assertTrue(page.is_visible(".tile.ready"))
         missing = True
         page.wait_for_selector(".tile:not(.ready)")
@@ -809,7 +868,7 @@ class WebInteractions(unittest.TestCase):
             missing = False
         page.wait_for_selector(".tile.ready")
         self.assertNotIn("if-none-match", resumed.value.headers)
-        self.assertEqual(page.evaluate("decodes"), 2)
+        self.assertEqual(page.evaluate("decodes"), 3)
 
     def test_late_grid_reply_cannot_replace_a_focused_camera(self):
         page = self.page
@@ -1382,7 +1441,7 @@ class WebInteractions(unittest.TestCase):
             dict(id="unrelated", start=90, end=104), dict(target, motion=[[1250, 1250]])])]
         with page.expect_request("**/2/events") as search:
             page.click("#compare-open")
-        self.assertEqual(search.value.post_data_json, {"at": 103})
+        self.assertEqual(search.value.post_data_json, {"at": 103, "target": "other"})
         page.wait_for_function("""() => {
             const v = document.querySelector("video");
             return v.currentSrc.endsWith("/2/clips/other/compatible") && v.readyState >= 2 &&
@@ -1443,8 +1502,14 @@ class WebInteractions(unittest.TestCase):
                             clips=[dict(id="replacement", start=100.375, end=108.375)])]
         page.click("#compare-open")
         page.wait_for_selector("#compare-status:text('no longer listed')")
+        page.route("**/10/events", lambda r: r.fulfill(status=409))
+        page.click("#compare-retry")
+        page.wait_for_selector("#compare-open:enabled")
+        page.click("#compare-open")
+        page.wait_for_selector("#compare-status:text('no longer listed')")
         page.click("#compare-close")
         self.assertEqual(page.input_value("#camera"), "0")
+        self.assertEqual(page.get_attribute("#download-clip", "href"), "/api/cameras/0/clips/test")
         self.assertTrue(page.locator("video").evaluate("v => v.currentSrc.endsWith('/0/clips/test')"))
         for path in ("2/clips/late", "6/clips/ends", "10/clips/replacement", "8/clips/short/compatible"):
             self.assertEqual(self.calls["/api/cameras/" + path], 0)
@@ -1839,6 +1904,47 @@ class WebInteractions(unittest.TestCase):
         self.assertAlmostEqual(lower["x"], .375, places=4)
         self.assertEqual(upper, self.zones[1])
 
+    def test_native_pause_survives_decode_recovery_and_retry(self):
+        page = self.page
+        self.video = synthetic_clip()
+        self.events = [dict(id=None, start=0, end=8, duration=8, clips=[dict(id="test", start=0, end=8)])]
+        page.route("**/clips/test/compatible", self.serve_video)
+        page.click("#events-tab")
+        page.wait_for_selector("#inspect-in:enabled")
+        page.click(".event")
+        video = page.locator("video")
+        page.wait_for_function("!document.querySelector('video').paused")
+        video.evaluate("""v => new Promise(resolve => {
+            v.addEventListener("pause", resolve, {once: true});
+            v.pause();
+        })""")
+        # Inject an error after playback starts so the test covers the
+        # native controls, not just a format rejected at initial load.
+        fail = """v => {
+            Object.defineProperty(v, "error", {configurable: true, value: {code: MediaError.MEDIA_ERR_DECODE}});
+            v.dispatchEvent(new Event("error"));
+            delete v.error;
+        }"""
+        video.evaluate(fail)
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/compatible") && v.readyState >= 2;
+        }""")
+        self.assertTrue(video.evaluate("v => v.paused"))
+        video.evaluate(fail)
+        page.click("#retry-playback")
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/test") && v.readyState >= 2;
+        }""")
+        self.assertTrue(video.evaluate("v => v.paused"))
+        video.evaluate("v => v.play()")
+        video.evaluate(fail)
+        page.wait_for_function("""() => {
+            const v = document.querySelector("video");
+            return v.currentSrc.endsWith("/compatible") && !v.paused && v.readyState >= 2;
+        }""")
+
     def test_suspension_while_checking_clip_prevents_fallback_autoplay(self):
         self.video = synthetic_clip()
         clips = [dict(id="test", start=0, end=8), dict(id="broken", start=8, end=16)]
@@ -1932,9 +2038,20 @@ class WebInteractions(unittest.TestCase):
         paused("first", .5)
         page.keyboard.press("Shift+ArrowRight")
         paused("first", 3.9)
+        # Manual seeks can intentionally land just before the same mark.
+        page.locator("video").evaluate("v => v.currentTime = 3.79")
+        paused("first", 3.79)
         # A decoder can land slightly before the requested frame. The next
         # jump still advances to the second clip, despite overlapping video.
-        page.locator("video").evaluate("v => v.currentTime = 3.79")
+        page.locator("video").evaluate("""v => {
+            const time = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+            Object.defineProperty(v, "currentTime", {
+                configurable: true, get: time.get,
+                set(t) { delete v.currentTime; window.requested = t; time.set.call(this, t - .11); }
+            });
+        }""")
+        page.keyboard.press("Shift+ArrowRight")
+        self.assertAlmostEqual(page.evaluate("window.requested"), 3.9)
         paused("first", 3.79)
         page.keyboard.press("Shift+ArrowRight")
         paused("second", 3.7)
