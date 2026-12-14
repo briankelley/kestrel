@@ -1,8 +1,6 @@
 //! An editor for one known ISAPI document at a time. The raw XML, device
 //! fingerprint and credentials stay in memory and out of diagnostics.
-use super::{
-    channel, child, number, portal, transport, value, xml, Camera, Result, INVALID, MISMATCH,
-};
+use super::{channel, child, number, portal, transport, xml, Camera, Result, INVALID, MISMATCH};
 use crate::{accounts, model::Config};
 use roxmltree::Node;
 use sha2::{Digest, Sha256};
@@ -46,21 +44,43 @@ impl Section {
         }
     }
 
-    fn verify(self, root: Node<'_, '_>, id: u16) -> Result<()> {
+    fn verify(self, root: Node<'_, '_>, id: u16, capabilities: bool) -> Result<()> {
         let input = id / 100;
-        let optional_id = |key| {
-            !root.children().any(|n| n.tag_name().name() == key) || number(root, key) == Ok(input)
-        };
-        let matching = match self {
-            Self::Image => number(root, "id") == Ok(input) && optional_id("videoInputID"),
-            Self::Video => {
-                number(root, "id") == Ok(id)
-                    && at(root, "Video")
-                        .is_some_and(|v| number(v, "videoInputChannelID") == Ok(input))
-            }
-            Self::Motion => optional_id("id") && optional_id("videoInputID"),
-        };
-        matching.then_some(()).ok_or(MISMATCH)
+        let check =
+            |parent: Node<'_, '_>, key: &str, expected: u16, required: bool| -> Result<()> {
+                // A capability can omit an ID or carry just an opt attribute.
+                // Reject duplicate, foreign or structured IDs.
+                if !parent.children().any(|n| n.tag_name().name() == key) {
+                    return if !required || capabilities {
+                        Ok(())
+                    } else {
+                        Err(MISMATCH)
+                    };
+                }
+                let node = at(parent, key).ok_or(MISMATCH)?;
+                if capabilities && (!node.has_children() || scalar(parent, key) == Some("")) {
+                    return Ok(());
+                }
+                (scalar(parent, key).and_then(|s| s.parse().ok()) == Some(expected))
+                    .then_some(())
+                    .ok_or(MISMATCH)
+            };
+        check(
+            root,
+            "id",
+            if self == Self::Video { id } else { input },
+            self != Self::Motion,
+        )?;
+        check(root, "videoInputID", input, false)?;
+        if self == Self::Video {
+            check(
+                at(root, "Video").ok_or(MISMATCH)?,
+                "videoInputChannelID",
+                input,
+                true,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -133,7 +153,7 @@ impl Target {
         self.check()?;
         let info = self.get("System/deviceInfo")?;
         let doc = xml(&info, "DeviceInfo")?;
-        let serial = value(doc.root_element(), "serialNumber")
+        let serial = scalar(doc.root_element(), "serialNumber")
             .filter(|s| !s.is_empty())
             .ok_or("Camera identity unavailable. Editing is disabled.")?;
         let fingerprint = Sha256::digest(serial.as_bytes()).into();
@@ -145,7 +165,7 @@ impl Target {
 
     /// Call only after explicit confirmation. Re-read just before writing
     /// so a device swap or concurrent edit does not get silently overwritten.
-    pub fn apply(&self, page: &Page, draft: &Draft) -> Result<Page> {
+    pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Readback)> {
         let body = page.edit(draft)?;
         let latest = self.read(page.section)?;
         if page.fingerprint != latest.fingerprint
@@ -159,11 +179,21 @@ impl Target {
         let url = format!("{}ISAPI/{}", self.origin, page.section.path(self.id));
         transport::put(&url, &self.user, &self.password, &body).map_err(|_| UNCONFIRMED)?;
         let after = self.read(page.section).map_err(|_| UNCONFIRMED)?;
-        if page.fingerprint != after.fingerprint || !page.verified(draft, &after) {
+        if page.fingerprint != after.fingerprint {
             return Err(UNCONFIRMED);
         }
-        Ok(after)
+        let readback = page.readback(draft, &after)?;
+        Ok((after, readback))
     }
+}
+
+/// The requested edits matched. Firmware may also update other controls,
+/// for example the gain in automatic exposure mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readback {
+    Verified,
+    Adjusted,
+    GridChanged,
 }
 
 #[derive(Clone)]
@@ -195,25 +225,8 @@ impl Page {
         let caps = xml(&capabilities, section.root())?;
         let root = doc.root_element();
         let support = caps.root_element();
-        section.verify(root, id)?;
-        // Some capability documents only carry attributes. If channel
-        // numbers are reported, they must agree with the requested endpoint.
-        for (path, expected) in [
-            (
-                "id",
-                if section == Section::Video {
-                    id
-                } else {
-                    id / 100
-                },
-            ),
-            ("videoInputID", id / 100),
-            ("Video/videoInputChannelID", id / 100),
-        ] {
-            if scalar(support, path).is_some_and(|s| !s.is_empty() && s.parse() != Ok(expected)) {
-                return Err(MISMATCH);
-            }
-        }
+        section.verify(root, id, false)?;
+        section.verify(support, id, true)?;
         let fields = fields::discover(section, root, support);
         let grid = (section == Section::Motion && at(support, grid::MASK).is_some())
             .then(|| Grid::parse(root))
@@ -288,13 +301,25 @@ impl Page {
         Ok(body)
     }
 
-    fn verified(&self, draft: &Draft, after: &Self) -> bool {
-        self.fields.iter().zip(&draft.values).all(|(old, new)| {
-            old.current() == new
-                || after
-                    .fields
-                    .iter()
-                    .any(|field| field.key() == old.key() && field.current() == new)
-        }) && (self.grid == draft.grid || after.grid == draft.grid)
+    fn readback(&self, draft: &Draft, after: &Self) -> Result<Readback> {
+        let mut feedback = Readback::Verified;
+        for (old, new) in self.fields.iter().zip(&draft.values) {
+            let current = after.fields.iter().find(|field| field.key() == old.key());
+            if current.is_none_or(|field| field.current() != new) {
+                if old.current() != new {
+                    return Err(UNCONFIRMED);
+                }
+                feedback = Readback::Adjusted;
+            }
+        }
+        if draft.grid != after.grid {
+            if self.grid != draft.grid {
+                return Err(UNCONFIRMED);
+            }
+            if self.grid.is_some() {
+                feedback = Readback::GridChanged;
+            }
+        }
+        Ok(feedback)
     }
 }

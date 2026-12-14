@@ -137,13 +137,50 @@ fn motion_grid_starts_at_upper_left_and_preserves_padding_at_right() {
             .replace("807F4000", "803F4080")
     );
     let after = parse(Section::Motion, &changed, GRID_CAP).unwrap();
-    assert!(page.verified(&draft, &after));
-    assert!(!page.verified(&draft, &page));
+    assert_eq!(page.readback(&draft, &after), Ok(Readback::Verified));
+    assert_eq!(page.readback(&draft, &page), Err(UNCONFIRMED));
     for bad in ["80", "807F40EF00", "GG7F4000", "807F40é"] {
         let partial = parse(Section::Motion, &GRID.replace("807F4000", bad), GRID_CAP).unwrap();
         assert!(partial.grid.is_none());
         assert!(partial.edit(&draft).is_err());
     }
+}
+
+#[test]
+fn sensitivity_readback_cannot_silently_erase_the_grid() {
+    let page = parse(Section::Motion, GRID, GRID_CAP).unwrap();
+    let mut draft = page.draft();
+    draft.values[1] = "60".into();
+    let edited = page.edit(&draft).unwrap();
+    let reset = parse(
+        Section::Motion,
+        &edited.replace("807F4000", "00000000"),
+        GRID_CAP,
+    )
+    .unwrap();
+    assert_eq!(page.readback(&draft, &reset), Ok(Readback::GridChanged));
+    let missing = parse(Section::Motion, &edited.replace("807F4000", ""), GRID_CAP).unwrap();
+    assert_eq!(page.readback(&draft, &missing), Ok(Readback::GridChanged));
+    let adjusted = parse(Section::Motion, &edited.replace("false", "true"), GRID_CAP).unwrap();
+    assert_eq!(page.readback(&draft, &adjusted), Ok(Readback::Adjusted));
+    draft.grid.as_mut().unwrap().set(8, 1, true);
+    assert_eq!(page.readback(&draft, &reset), Err(UNCONFIRMED));
+}
+
+#[test]
+fn malformed_channel_ids_are_never_treated_as_absent() {
+    for ids in [
+        "<id>1</id><id>2</id>",
+        "<id>2<extra/></id>",
+        "<id xmlns='urn:other'>1</id>",
+    ] {
+        let caps = CAP.replace("<Color>", &format!("{ids}<Color>"));
+        assert!(parse(Section::Image, IMAGE, &caps).is_err());
+    }
+    let empty = CAP.replace("<Color>", "<id opt='1,2'/><Color>");
+    assert!(parse(Section::Image, IMAGE, &empty).is_ok());
+    let nested = IMAGE.replace("<id>", "<id xmlns='urn:other'>");
+    assert!(parse(Section::Image, &nested, CAP).is_err());
 }
 
 #[test]
@@ -215,7 +252,7 @@ fn respond(listener: &TcpListener, request: &str, reply: &str) -> String {
 
 // Exercise the actual Digest exchange, including curl's initial empty PUT,
 // in a synthetic private profile. Production origins cannot target loopback.
-fn simulate(behavior: Behavior) -> Result<Page> {
+fn simulate(behavior: Behavior) -> Result<(Page, Readback)> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demo.toml");
     std::fs::write(&path, PROFILE).unwrap();
@@ -281,7 +318,9 @@ fn simulate(behavior: Behavior) -> Result<Page> {
 
 #[test]
 fn digest_put_requires_unchanged_origin_and_verified_readback() {
-    assert_eq!(simulate(Behavior::Accept).unwrap().draft().values, ["45"]);
+    let (page, result) = simulate(Behavior::Accept).unwrap();
+    assert_eq!(page.draft().values, ["45"]);
+    assert_eq!(result, Readback::Verified);
     for failure in [Behavior::Replace, Behavior::Edited] {
         assert_eq!(simulate(failure).err(), Some(CHANGED));
     }
