@@ -134,7 +134,7 @@ impl Form {
         view.add(&retention);
         mode.connect_changed(move |mode| retention.set_sensitive(mode.active() == Some(0)));
         view.add(&text(
-            "Individual camera settings take precedence. The recorder stops at its storage limit.",
+            "Individual camera settings take precedence. Capture can pause or stop if cleanup cannot free enough space.",
             "dim",
         ));
         Self {
