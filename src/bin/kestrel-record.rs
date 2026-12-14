@@ -272,6 +272,7 @@ struct Capture {
     drain_until: Option<Instant>,
     eos: bool,
     denied: bool,
+    detector_stalled: bool,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -469,6 +470,7 @@ impl Capture {
             drain_until: None,
             eos: false,
             denied: false,
+            detector_stalled: false,
         };
         stream::play(&stream.pipeline)?;
         Ok(stream)
@@ -686,6 +688,7 @@ impl Capture {
                 self.eos || self.activity.empty_drain(),
             )?;
             if self.drain_until.is_none() && !m.healthy(self.origin) {
+                self.detector_stalled = true;
                 eprintln!("{}: no motion analysis frames, reconnecting", cam.id);
                 self.drain();
             }
@@ -728,6 +731,7 @@ struct Source {
     mux_retry: Duration,
     denied: bool,
     rules: motion::Rules,
+    detector_stalled: bool,
     last_motion: Option<u64>,
 }
 
@@ -752,6 +756,7 @@ impl Source {
     fn status(&mut self) -> CameraStatus {
         let state = match &self.feed {
             _ if self.denied => CameraState::Denied,
+            _ if self.detector_stalled => CameraState::Stalled,
             None if !self.drained() && Instant::now() >= self.retry => CameraState::Stalled,
             None => CameraState::Retry,
             Some(f) if f.drain_until.is_some() => CameraState::Retry,
@@ -759,7 +764,7 @@ impl Source {
                 let last = f.activity.last();
                 let age = f.origin.elapsed().saturating_sub(last);
                 if let Some(m) = &f.motion {
-                    m.status(age)
+                    m.status(age, f.origin.elapsed())
                 } else if age > Duration::from_secs(5) {
                     CameraState::Stalled
                 } else if last.is_zero() {
@@ -830,6 +835,7 @@ fn main() -> Result<()> {
             mux_retry: RETRY,
             denied: false,
             rules: motion::Rules::default(),
+            detector_stalled: false,
             last_motion: None,
         })
         .collect::<Vec<_>>();
@@ -923,6 +929,8 @@ fn main() -> Result<()> {
             }
             let Some(f) = &mut s.feed else { continue };
             let poll = f.poll(&output, &s.cam);
+            // Keep the reason through drain and retry, up to the next capture.
+            s.detector_stalled = f.detector_stalled;
             if let Some(m) = &f.motion {
                 s.last_motion = m.last_motion().or(s.last_motion);
             }
