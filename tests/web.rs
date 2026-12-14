@@ -602,6 +602,19 @@ fn grants_are_checked_per_camera_and_action() -> Result<()> {
     Ok(())
 }
 
+// Only the first positive check waits for the fixture's IPC publisher.
+// A failed activity sample can stay cached for one second.
+fn first_published(mut read: impl FnMut() -> Result<Response>) -> Result<Response> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let response = read()?;
+        if response.code != 503 || Instant::now() >= deadline {
+            return Ok(response);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn zone_test_scores_only_an_authorized_draft_and_never_publishes_it() -> Result<()> {
     let f = Fixture::new()?;
@@ -645,7 +658,7 @@ fn zone_test_scores_only_an_authorized_draft_and_never_publishes_it() -> Result<
     let zones = "/api/cameras/a/zones";
     let tag = server.get(zones, &editor)?.expect(200).headers["etag"].clone();
     assert_eq!(
-        test(&editor, &full)?.json()?,
+        first_published(|| test(&editor, &full))?.json()?,
         json!({"changed":40,"ignored":0,"threshold":35,"triggered":true})
     );
     let ignore_left = json!({"sensitivity":50,"zones":[
@@ -681,6 +694,8 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
     let a = server.login("first", &a)?;
     let bc = server.login("second", &bc)?;
 
+    // Exercise the one-second failure cache while the publisher starts.
+    server.get(route, &a)?.expect(503);
     let address = activity::Address::new(&f.config, &Config::load(&f.config)?)?;
     let source = address.listen()?;
     let (stop, done) = mpsc::channel::<()>();
@@ -706,7 +721,7 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
         }
         Ok(())
     });
-    let first = server.get(route, &a)?.json()?;
+    let first = first_published(|| server.get(route, &a))?.json()?;
     let remaining = first["cameras"][0]["motion_ms"]
         .as_u64()
         .context("Missing motion duration")?;
