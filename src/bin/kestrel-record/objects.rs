@@ -12,16 +12,103 @@ use std::{
     io::{Read, Seek, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         mpsc::{self, Receiver, SyncSender},
-        Arc, Weak,
+        Arc, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
 };
 
 const FRAME: usize = 320 * 320 * 3;
+
+// The writer can be blocked on disk and the classifier can be blocked on
+// a socket. Give the publisher its own way to stop and reap both helpers.
+// Only nonblocking operations run under this lock.
+#[derive(Clone, Default)]
+pub(super) struct Shutdown(Arc<Mutex<Children>>);
+
+#[derive(Default)]
+struct Children {
+    stopping: bool,
+    next: u64,
+    // A reserved slot also covers spawn and normal teardown. Shutdown
+    // cannot report success while a child is between owners.
+    processes: HashMap<u64, Option<Child>>,
+}
+
+struct Process {
+    shutdown: Shutdown,
+    id: u64,
+}
+
+impl Shutdown {
+    fn children(&self) -> std::sync::MutexGuard<'_, Children> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn spawn(&self, command: &mut Command) -> Result<Process> {
+        let id = {
+            let mut children = self.children();
+            ensure!(!children.stopping, "Analysis stopped");
+            let id = children.next;
+            children.next = id.checked_add(1).context("Too many analysis processes")?;
+            children.processes.insert(id, None);
+            id
+        };
+        let process = Process {
+            shutdown: self.clone(),
+            id,
+        };
+        let child = command.spawn()?;
+        let mut children = self.children();
+        children.processes.insert(id, Some(child));
+        ensure!(!children.stopping, "Analysis stopped");
+        Ok(process)
+    }
+
+    // Called once per drain tick, using the same deadline as the publisher.
+    pub(super) fn cancel_and_reap(&self) -> bool {
+        let mut children = self.children();
+        children.stopping = true;
+        children.processes.retain(|_, slot| {
+            let Some(child) = slot else { return true };
+            let _ = child.kill();
+            !matches!(child.try_wait(), Ok(Some(_)))
+        });
+        children.processes.is_empty()
+    }
+}
+
+impl Process {
+    fn try_wait(&self) -> Result<Option<ExitStatus>> {
+        let mut children = self.shutdown.children();
+        let child = children
+            .processes
+            .get_mut(&self.id)
+            .and_then(Option::as_mut)
+            .context("Analysis stopped")?;
+        Ok(child.try_wait()?)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let child = self
+            .shutdown
+            .children()
+            .processes
+            .get_mut(&self.id)
+            .and_then(Option::take);
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.shutdown.children().processes.remove(&self.id);
+    }
+}
+
 struct Service {
     program: PathBuf,
     assets: PathBuf,
@@ -44,20 +131,37 @@ impl Service {
             .all(|p| self.assets.join(p).is_file())
             && Path::new("/usr/bin/ffmpeg").is_file()
     }
-    fn start(&self) -> Result<Worker> {
+    fn start(&self, shutdown: &Shutdown) -> Result<Worker> {
         ensure!(self.installed(), "GPU worker unavailable");
-        let (input, output) = UnixStream::pair()?;
-        input.set_read_timeout(Some(Duration::from_secs(12)))?;
-        input.set_write_timeout(Some(Duration::from_secs(4)))?;
-        let child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .env_clear()
             .env("LD_LIBRARY_PATH", &self.assets)
             .env("CUDA_CACHE_DISABLE", "1")
-            .arg(&self.assets)
-            .stdin(Stdio::from(OwnedFd::from(output.try_clone()?)))
-            .stdout(Stdio::from(OwnedFd::from(output)))
-            .stderr(Stdio::null())
-            .spawn()?;
+            .arg(&self.assets);
+        Worker::start(command, shutdown)
+    }
+}
+
+struct Worker {
+    child: Process,
+    pipe: UnixStream,
+}
+
+impl Worker {
+    fn start(mut command: Command, shutdown: &Shutdown) -> Result<Self> {
+        let (input, output) = UnixStream::pair()?;
+        input.set_read_timeout(Some(Duration::from_secs(12)))?;
+        input.set_write_timeout(Some(Duration::from_secs(4)))?;
+        let child = shutdown.spawn(
+            command
+                .stdin(Stdio::from(OwnedFd::from(output.try_clone()?)))
+                .stdout(Stdio::from(OwnedFd::from(output)))
+                .stderr(Stdio::null()),
+        )?;
+        // Command keeps copies of the child's socket until dropped. Close
+        // them before waiting so cancellation can interrupt startup too.
+        drop(command);
         let mut worker = Worker { child, pipe: input };
         let mut ready = [0; 4];
         worker.pipe.read_exact(&mut ready)?;
@@ -65,28 +169,44 @@ impl Service {
         Ok(worker)
     }
 }
-struct Worker {
-    child: Child,
-    pipe: UnixStream,
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+
+#[cfg(test)]
+impl Shutdown {
+    pub(super) fn stalled_worker(&self) -> Result<(u32, thread::JoinHandle<std::io::Result<()>>)> {
+        let mut command = Command::new("/usr/bin/python3");
+        command.env_clear().args([
+            "-I",
+            "-c",
+            "import os, sys, time
+os.write(1, b'KOB1')
+assert len(sys.stdin.buffer.read(320 * 320 * 3)) == 320 * 320 * 3
+os.write(1, os.getpid().to_bytes(4, 'little'))
+time.sleep(30)",
+        ]);
+        let mut worker = Worker::start(command, self)?;
+        worker.pipe.write_all(&vec![0; FRAME])?;
+        let mut pid = [0; 4];
+        worker.pipe.read_exact(&mut pid)?;
+        let reader = thread::spawn(move || {
+            let result = worker.pipe.read_exact(&mut [0; 3]);
+            drop(worker);
+            result
+        });
+        Ok((u32::from_le_bytes(pid), reader))
     }
 }
 
-fn frame(clip: &File, ms: u32) -> Result<Vec<u8>> {
+fn frame(clip: &File, ms: u32, shutdown: &Shutdown) -> Result<Vec<u8>> {
     // Keep the raw frame in anonymous memory even on systems with a disk-backed /tmp.
     let mut rgb = File::from(memfd_create("kestrel-rgb", MFdFlags::MFD_CLOEXEC)?);
-    let mut child=Command::new("/usr/bin/ffmpeg")
+    let child=shutdown.spawn(Command::new("/usr/bin/ffmpeg")
         .env_clear().args(["-nostdin","-loglevel","error","-threads","1","-filter_threads","1",
         "-protocol_whitelist","file","-ss",&format!("{:.3}",f64::from(ms)/1000.),"-f","mp4",
         "-i","/proc/self/fd/0","-an","-sn","-frames:v","1","-vf",
         "scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=0x727272",
         "-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"])
         .stdin(Stdio::from(clip.try_clone()?)).stdout(Stdio::from(rgb.try_clone()?))
-        .stderr(Stdio::null()).spawn()?;
+        .stderr(Stdio::null()))?;
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Some(result) = child.try_wait()? {
@@ -94,8 +214,6 @@ fn frame(clip: &File, ms: u32) -> Result<Vec<u8>> {
             break;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             anyhow::bail!("Video decoder timed out");
         }
         thread::sleep(Duration::from_millis(10));
@@ -113,7 +231,26 @@ struct Policy {
     threshold: u8,
 }
 
+#[derive(Default, PartialEq)]
+struct Binding {
+    start: f64,
+    end: f64,
+    bytes: u64,
+    inode: u64,
+}
+impl Binding {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            start: row.get(0)?,
+            end: row.get(1)?,
+            bytes: row.get(2)?,
+            inode: row.get(3)?,
+        })
+    }
+}
+
 struct Job {
+    binding: Binding,
     path: String,
     camera: String,
     stamp: String,
@@ -130,16 +267,18 @@ impl Job {
     // Publication has already committed. Save the scores and success status
     // together, then check both the original binding and the final label row
     // after any triggers have run.
-    fn save_labels(
+    fn save_result(
         &self,
         db: &Connection,
+        store: &Store,
         policy: &Policy,
-        [person, vehicle, animal]: [u8; 3],
+        scores: Result<[u8; 3], &'static str>,
     ) -> Result<()> {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        store.check_catalog(&tx)?;
         let current = || {
             tx.query_row(
-                "SELECT m.start_time FROM main.motion_clips m
+                "SELECT m.start_time,m.end_time,m.bytes,m.inode FROM main.motion_clips m
                  JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
                  JOIN main.motion_origins o ON o.path=m.path
                  JOIN main.kestrel_classifiers c ON c.camera=m.camera AND c.source=o.source
@@ -152,45 +291,61 @@ impl Job {
                     &policy.source,
                     self.threshold,
                 ),
-                |r| r.get::<_, f64>(0),
+                Binding::read,
             )
             .optional()
         };
-        let Some(start) = current()? else {
+        if current()?.as_ref() != Some(&self.binding) {
             // Expiry or a policy change can legitimately win this race.
             return Ok(());
-        };
-        let expected = (
-            &self.path,
-            &self.camera,
-            &self.stamp,
-            start,
-            person,
-            vehicle,
-            animal,
-        );
-        let inserted = tx.execute(
-            "INSERT OR REPLACE INTO main.kestrel_objects
-             (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            expected,
-        )?;
-        ensure!(inserted == 1, "Classifier insert suppressed");
+        }
+        let expected = scores.ok().map(|[person, vehicle, animal]| {
+            (
+                &self.path,
+                &self.camera,
+                &self.stamp,
+                self.binding.start,
+                person,
+                vehicle,
+                animal,
+            )
+        });
+        if let Some(values) = expected {
+            let inserted = tx.execute(
+                "INSERT OR REPLACE INTO main.kestrel_objects
+                 (path,camera,stamp,start_time,person,vehicle,animal) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                values,
+            )?;
+            ensure!(inserted == 1, "Classifier insert suppressed");
+        }
+        let status = scores.err().unwrap_or("GPU active");
+        let seen = super::now();
         let updated = tx.execute(
-            "UPDATE main.kestrel_classifiers SET status='GPU active',last_seen=?2 WHERE camera=?1",
-            (&self.camera, super::now()),
+            "UPDATE main.kestrel_classifiers SET status=?2,last_seen=?3 WHERE camera=?1",
+            (&self.camera, status, seen),
         )?;
         ensure!(updated == 1, "Classifier status update suppressed");
         let verified: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.kestrel_objects
-             WHERE path=?1 AND camera=?2 AND stamp=?3 AND start_time=?4
-               AND person=?5 AND vehicle=?6 AND animal=?7)",
-            expected,
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_classifiers
+             WHERE camera=?1 AND status=?2 AND last_seen=?3)",
+            (&self.camera, status, seen),
             |r| r.get(0),
         )?;
         ensure!(
-            verified && current()? == Some(start),
-            "Object labels changed during save"
+            verified && current()?.as_ref() == Some(&self.binding),
+            "Classifier status or recording changed during save"
         );
+        if let Some(values) = expected {
+            let verified: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.kestrel_objects
+                 WHERE path=?1 AND camera=?2 AND stamp=?3 AND start_time=?4
+                   AND person=?5 AND vehicle=?6 AND animal=?7)",
+                values,
+                |r| r.get(0),
+            )?;
+            ensure!(verified, "Object labels changed during save");
+        }
+        store.check_catalog(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -201,7 +356,7 @@ impl Job {
         for &ms in &self.frames {
             ensure!(self.active(), "Analysis cancelled");
             // A container may end just before its reported final mark.
-            let Ok(rgb) = frame(&self.clip, ms) else {
+            let Ok(rgb) = frame(&self.clip, ms, &worker.child.shutdown) else {
                 continue;
             };
             ensure!(self.active(), "Analysis cancelled");
@@ -255,7 +410,7 @@ struct Queue {
     rx: Receiver<Reply>,
 }
 impl Queue {
-    fn start() -> Result<Self> {
+    fn start(shutdown: Shutdown) -> Result<Self> {
         let service = Service::local()?;
         let (tx, jobs) = mpsc::sync_channel::<Job>(3);
         let (results, rx) = mpsc::sync_channel(2);
@@ -277,7 +432,7 @@ impl Queue {
                         continue;
                     }
                     if worker.is_none() && Instant::now() >= retry {
-                        worker = service.start().ok();
+                        worker = service.start(&shutdown).ok();
                     }
                     let scores = exchange(&mut worker, |w| job.analyze(w));
                     if !job.active() {
@@ -298,6 +453,7 @@ impl Queue {
 }
 
 pub(super) struct Objects {
+    pub(super) shutdown: Shutdown,
     enabled: HashMap<String, Arc<Policy>>,
     queue: Option<Queue>,
 }
@@ -305,6 +461,7 @@ pub(super) struct Objects {
 impl Objects {
     pub fn new(db: &Connection, cfg: &Config) -> Self {
         let mut s = Self {
+            shutdown: Shutdown::default(),
             enabled: HashMap::new(),
             queue: None,
         };
@@ -354,7 +511,7 @@ impl Objects {
         let Some(policy) = self.enabled.get(&camera.id) else {
             return;
         };
-        if !Classifier::supports_samples(db) {
+        if self.shutdown.children().stopping || !Classifier::supports_samples(db) {
             return;
         }
         let send = || -> Result<()> {
@@ -369,17 +526,18 @@ impl Objects {
                 .to_str()
                 .context("Path")?
                 .to_owned();
-            let sample: Option<(String, Vec<u8>)> = db
+            let sample: Option<(Binding, String, Vec<u8>)> = db
                 .query_row(
-                    "SELECT m.modified,o.kestrel_trigger_ms
+                    "SELECT m.start_time,m.end_time,m.bytes,m.inode,m.modified,o.kestrel_trigger_ms
                      FROM main.motion_clips m JOIN main.motion_origins o USING(path)
+                     JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
                      WHERE m.path=?1 AND m.camera=?2 AND o.source=?3
                        AND m.state=1 AND length(o.kestrel_trigger_ms) BETWEEN 4 AND 8192",
                     (&path, &camera.id, &policy.source),
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((Binding::read(r)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            let Some((stamp, packed)) = sample else {
+            let Some((binding, stamp, packed)) = sample else {
                 return Ok(());
             };
             // Bound the amount of temporary video retained after publication.
@@ -388,12 +546,13 @@ impl Objects {
                 "Fragment too large"
             );
             if self.queue.is_none() {
-                self.queue = Some(Queue::start()?);
+                self.queue = Some(Queue::start(self.shutdown.clone())?);
             }
             let queue = self.queue.as_ref().context("No GPU queue")?;
             queue
                 .tx
                 .try_send(Job {
+                    binding,
                     path,
                     stamp,
                     frames: samples(&packed),
@@ -420,24 +579,16 @@ impl Objects {
                 continue;
             }
             let status = if let Some(scores) = score {
-                if job.save_labels(db, &policy, scores).is_ok() {
+                if job.save_result(db, store, &policy, Ok(scores)).is_ok() {
                     continue;
                 }
                 "Could not save labels"
             } else {
                 "Check GPU, model and decoder"
             };
-            let _ = db.execute(
-                "UPDATE main.kestrel_classifiers SET status=?2,last_seen=?3
-                 WHERE camera=?1 AND source=?4 AND threshold=?5",
-                (
-                    &job.camera,
-                    status,
-                    super::now(),
-                    &policy.source,
-                    job.threshold,
-                ),
-            );
+            // Failure reporting must not let the same trigger mutate the clip
+            // outside the transaction that guarded the attempted label write.
+            let _ = job.save_result(db, store, &policy, Err(status));
         }
     }
 }
@@ -445,6 +596,33 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_reaps_idle_children_and_fences_new_spawns() -> Result<()> {
+        let shutdown = Shutdown::default();
+        let root = tempfile::tempdir()?;
+        assert!(shutdown
+            .spawn(&mut Command::new(root.path().join("absent")))
+            .is_err());
+        let idle = shutdown.spawn(Command::new("/bin/sleep").arg("30"))?;
+        let pid = shutdown.children().processes[&idle.id]
+            .as_ref()
+            .unwrap()
+            .id();
+        let child = PathBuf::from(format!("/proc/{pid}"));
+        assert!(child.exists());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shutdown.cancel_and_reap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!child.exists());
+        assert!(shutdown.spawn(&mut Command::new("/bin/true")).is_err());
+        drop(idle);
+        assert!(shutdown.cancel_and_reap());
+        Ok(())
+    }
+
     #[test]
     fn revocation_stops_queued_work_only_for_the_edited_stream() -> Result<()> {
         let mut cfg = Config::parse(
@@ -476,6 +654,7 @@ mod tests {
         let queued = |id: &str| -> Result<Job> {
             let policy = &objects.enabled[id];
             Ok(Job {
+                binding: Binding::default(),
                 camera: id.to_owned(),
                 path: String::new(),
                 stamp: String::new(),
@@ -528,18 +707,23 @@ mod tests {
         cfg.store = Some(temp.path().join("recordings"));
         let store = Store::open(&cfg, false)?;
         let db = store.open_index()?;
+        let file = store.root.join("motion-clip.mp4");
+        let path = file.to_str().unwrap();
         db.execute_batch(
-            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time,bytes);
-             INSERT INTO recordings VALUES('clip','a',1,2,4);",
+            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time,bytes)",
         )?;
+        db.execute("INSERT INTO recordings VALUES(?1,'a',1,2,4)", [path])?;
         super::super::events::init(&db)?;
         super::super::desk::tables(&db)?;
         let source = stream_identity(&cfg.camera[0]);
         db.execute(
-            "INSERT INTO motion_origins(path,source) VALUES ('clip',?1)",
-            [&source],
+            "INSERT INTO motion_origins(path,source,kestrel_trigger_ms) VALUES (?1,?2,x'00000000')",
+            (path, &source),
         )?;
-        db.execute_batch("INSERT INTO motion_clips VALUES('clip','a',1,2,4,10,'stamp',1)")?;
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'a',1,2,4,10,'stamp',1)",
+            [path],
+        )?;
         db.execute(
             "INSERT INTO kestrel_classifiers(camera,source,threshold,status)
              VALUES('a',?1,50,'Waiting for motion')",
@@ -547,30 +731,48 @@ mod tests {
         )?;
         // Feed a synthetic reply through the writer without starting any GPU worker.
         let mut objects = Objects::new(&db, &cfg);
-        let policy = Arc::downgrade(&objects.enabled["a"]);
         let (results, rx) = mpsc::sync_channel(1);
-        objects.queue = Some(Queue {
-            tx: mpsc::sync_channel(1).0,
-            rx,
-        });
-        let mut classify = || -> Result<String> {
-            let job = Job {
-                camera: "a".into(),
-                path: "clip".into(),
-                stamp: "stamp".into(),
-                frames: vec![0],
-                clip: tempfile::tempfile()?,
-                threshold: 50,
-                policy: policy.clone(),
-            };
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        let segment = Segment {
+            path: "clip.part".into(),
+            start: 1.,
+            end: 2.,
+            triggers: None,
+        };
+        let mut classify = |change: &str| -> Result<String> {
+            objects.submit(&db, &store, &cfg.camera[0], &segment, tempfile::tempfile()?);
+            let job = jobs.try_recv()?;
+            db.execute_batch(change)?;
             results.send((job, Some([93, 0, 0]))).unwrap();
             objects.receive(&db, &store, &cfg);
             Ok(db.query_row("SELECT status FROM kestrel_classifiers", [], |r| r.get(0))?)
         };
-        db.execute_batch("UPDATE motion_clips SET modified='replacement'")?;
-        assert_eq!(classify()?, "Waiting for motion");
-        db.execute_batch("UPDATE motion_clips SET modified='stamp'")?;
+        for change in [
+            "UPDATE motion_clips SET modified='replacement'",
+            "UPDATE motion_clips SET end_time=3; UPDATE recordings SET end_time=3",
+            "UPDATE motion_clips SET bytes=5; UPDATE recordings SET bytes=5",
+            "UPDATE motion_clips SET inode=11",
+        ] {
+            assert_eq!(classify(change)?, "Waiting for motion");
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM kestrel_objects", [], |r| r
+                    .get::<_, usize>(0))?,
+                0
+            );
+            db.execute_batch("UPDATE motion_clips SET modified='stamp',end_time=2,bytes=4,inode=10; UPDATE recordings SET end_time=2,bytes=4")?;
+        }
         for trigger in [
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE motion_clips SET end_time=3; UPDATE recordings SET end_time=3; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE motion_clips SET bytes=5; UPDATE recordings SET bytes=5; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE motion_clips SET inode=20; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE kestrel_classifiers SET status='Waiting for motion'; END",
+            "AFTER UPDATE OF status ON kestrel_classifiers WHEN NEW.status='GPU active'
+             BEGIN UPDATE kestrel_classifiers SET last_seen=NULL; END",
             "AFTER INSERT ON kestrel_objects BEGIN UPDATE kestrel_objects SET person=0,vehicle=87; END",
             "AFTER INSERT ON kestrel_objects BEGIN UPDATE kestrel_objects SET stamp='other'; END",
             "AFTER INSERT ON kestrel_objects BEGIN UPDATE motion_clips SET modified='other'; END",
@@ -579,18 +781,20 @@ mod tests {
              BEGIN UPDATE kestrel_objects SET animal=80; END",
         ] {
             db.execute_batch(&format!("CREATE TEMP TRIGGER alter_labels {trigger};"))?;
-            assert_eq!(classify()?, "Could not save labels");
+            assert_eq!(classify("")?, "Could not save labels");
             let intact: bool = db.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM kestrel_objects)
                  AND EXISTS(SELECT 1 FROM recordings JOIN motion_clips USING(path)
-                            WHERE path='clip' AND modified='stamp')",
-                [],
+                            WHERE path=?1 AND modified='stamp' AND inode=10
+                            AND motion_clips.end_time=2 AND recordings.end_time=2
+                            AND motion_clips.bytes=4 AND recordings.bytes=4)",
+                [path],
                 |r| r.get(0),
             )?;
             assert!(intact);
             db.execute_batch("DROP TRIGGER alter_labels")?;
         }
-        assert_eq!(classify()?, "GPU active");
+        assert_eq!(classify("")?, "GPU active");
         assert_eq!(
             db.query_row(
                 "SELECT person,vehicle,animal FROM kestrel_objects",

@@ -403,22 +403,24 @@ impl Sweep {
     }
 }
 
-pub(crate) fn recover_expiry(db: &Connection, store: &Store) -> Result<()> {
+pub(crate) fn recover_expiry(
+    db: &Connection,
+    store: &Store,
+    mut service: impl FnMut() -> Result<bool>,
+) -> Result<()> {
     init(db)?;
     let mut sweep = Sweep::default();
     loop {
+        if !service()? {
+            return Ok(());
+        }
         sweep.retry(db, store, &AtomicBool::new(false))?;
         if sweep.pending.is_none() {
             break;
         }
     }
-    let held: i64 = db.query_row(
-        "SELECT count(*) FROM main.kestrel_continuous_clips WHERE state=2",
-        [],
-        |r| r.get(0),
-    )?;
-    if held != 0 {
-        eprintln!("Holding {held} continuous expiry claim(s) for inspection.");
+    if sweep.unfinished(db)? {
+        eprintln!("Holding continuous expiry claims for inspection.");
     }
     Ok(())
 }

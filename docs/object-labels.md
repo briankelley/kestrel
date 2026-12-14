@@ -19,7 +19,8 @@ Use a trusted model and runtime you have permission to use. Kestrel does not dow
 
 1. Install the Rust binaries together with `tools/install-desktop.sh`. The recorder looks for `kestrel-objects` beside its own executable. Provide `/usr/bin/ffmpeg` and a CUDA-capable NVIDIA driver.
 2. Supply a single-file YOLOv9-compatible ONNX model with one RGB float32 input of shape `[1,3,320,320]`, normalized to 0–1 with letterboxing. The output must be one float32 tensor of shape `[1,84,2100]` with four geometry rows followed by 80 COCO class probabilities. Exports with built-in non-maximum suppression use a different layout.
-3. Run these commands as the recorder user. Substitute the absolute path of your model in the last line. Allow several gigabytes for the CUDA libraries.
+3. On Ubuntu 24.04 or Linux Mint 22, install the virtual environment prerequisite with `sudo apt install python3-venv`.
+4. Run these commands as the recorder user. Substitute the absolute path of your model in the last line. Allow several gigabytes for the CUDA libraries.
 
 ```sh
 python3 -m venv "$HOME/.cache/kestrel-ort"
