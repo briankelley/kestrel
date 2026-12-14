@@ -252,6 +252,8 @@ Set `archive_db` to that snapshot, `recordings` to the original recordings direc
 
 ## Development
 
+Install the `curl` package for the camera survey and its loopback tests. Both use `/usr/bin/curl`.
+
 Pull requests are welcome. Describe what changed and how you checked it. Keep real footage, credentials, and local configurations out of the repository.
 
 ```sh

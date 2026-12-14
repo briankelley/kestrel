@@ -137,6 +137,10 @@ fn bad_input_stays_private_and_no_more_requests_follow_a_denial() {
 }
 
 fn exchange(responses: Vec<String>) -> (Result<Option<String>>, Vec<String>) {
+    assert!(
+        std::path::Path::new("/usr/bin/curl").is_file(),
+        "Install curl at /usr/bin/curl to exercise the camera survey"
+    );
     let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!(
         "http://{}/ISAPI/System/deviceInfo",
@@ -176,7 +180,7 @@ fn exchange(responses: Vec<String>) -> (Result<Option<String>>, Vec<String>) {
 
 #[test]
 fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
-    let challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"test\", nonce=\"abc\", qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"test\", nonce=\"abc\", algorithm=SHA-256, qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     let ok = format!(
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{INFO}",
         INFO.len()
@@ -187,7 +191,27 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
         .iter()
         .all(|r| r.starts_with("GET /ISAPI/System/deviceInfo ") && !r.contains("secret")));
     assert!(!requests[0].contains("Authorization:"));
-    assert!(requests[1].contains("Authorization: Digest "));
+    // Verify what curl received after unescaping the config, including
+    // the literal backslash and quote in the fixture password.
+    use sha2::{Digest, Sha256};
+    let auth = requests[1]
+        .lines()
+        .find_map(|line| line.strip_prefix("Authorization: Digest "))
+        .unwrap();
+    let fields: std::collections::HashMap<_, _> = auth
+        .split(',')
+        .filter_map(|field| field.trim().split_once('='))
+        .map(|(key, value)| (key, value.trim_matches('"')))
+        .collect();
+    let hash = |text: &str| format!("{:x}", Sha256::digest(text));
+    let user = hash(r#"fixture:test:secret\"value"#);
+    let request = hash("GET:/ISAPI/System/deviceInfo");
+    let (count, nonce) = (fields["nc"], fields["cnonce"]);
+    assert_eq!(fields["username"], "fixture");
+    assert_eq!(
+        fields["response"],
+        hash(&format!("{user}:abc:{count}:{nonce}:auth:{request}"))
+    );
     let basic = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nConnection: close\r\n\r\n";
     assert!(exchange(vec![basic.into()])
         .0
