@@ -319,6 +319,7 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -
         [path],
     )?;
     ensure!(deleted == 1, "Continuous journal deletion suppressed");
+    super::desk::protect(&tx, Some(path))?;
     expiry::register(&tx, path, &camera, start, end, &identity)?;
     // A trigger can silently change the row after a successful INSERT.
     let published: bool = tx.query_row(

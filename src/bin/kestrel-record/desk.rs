@@ -1,6 +1,6 @@
 //! The recording writer remains the only owner of changes to the native index.
-//! A bookmark describes a time range. A hold protects the exact files already
-//! published in that range, never a future replacement or synthetic gap.
+//! A hold covers recordings in a half-open range, including fragments still
+//! waiting for the muxer when the bookmark was created.
 use super::{objects::Objects, Config, Store};
 use anyhow::{ensure, Result};
 use kestrel_wall::{
@@ -18,6 +18,8 @@ pub(super) fn tables(db: &Connection) -> Result<()> {
             path TEXT NOT NULL, bookmark_id INTEGER NOT NULL,
             PRIMARY KEY(path,bookmark_id)) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS kestrel_by_bookmark ON kestrel_protected(bookmark_id);
+         CREATE INDEX IF NOT EXISTS kestrel_active_holds
+            ON kestrel_bookmarks(camera,end_time,start_time) WHERE protected=1;
          CREATE TABLE IF NOT EXISTS kestrel_classifiers(
             camera TEXT PRIMARY KEY, source TEXT NOT NULL, threshold INTEGER NOT NULL,
             status TEXT, last_seen REAL);
@@ -27,6 +29,43 @@ pub(super) fn tables(db: &Connection) -> Result<()> {
             person INTEGER NOT NULL, vehicle INTEGER NOT NULL, animal INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS kestrel_by_time ON kestrel_objects(camera,start_time);",
     )?;
+    // Repair missed publications from previous versions before the first
+    // retention pass. Lead with active holds, never a full scan of recordings
+    // when the operator has no holds.
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    protect(&tx, None)?;
+    tx.commit()?;
+    Ok(())
+}
+
+// Include every overlapping hold in the same transaction as publication.
+// A failed pin must leave the fragment pending for recovery. A clip published
+// after the operator released a hold has no matching active bookmark.
+pub(super) fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
+    // Journal recovery can precede creation of the desktop tables.
+    if !tx.table_exists(Some("main"), "kestrel_bookmarks")? {
+        return Ok(());
+    }
+    let scope = if path.is_some() {
+        "FROM main.recordings r CROSS JOIN main.kestrel_bookmarks b WHERE r.path=?1"
+    } else {
+        "FROM main.kestrel_bookmarks b CROSS JOIN main.recordings r WHERE ?1 IS NULL"
+    };
+    let missing = format!(
+        "{scope} AND b.protected=1 AND r.camera=b.camera
+        AND r.end_time>b.start_time AND r.start_time<b.end_time
+        AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
+                       WHERE p.path=r.path AND p.bookmark_id=b.id)"
+    );
+    tx.prepare_cached(&format!(
+        "INSERT INTO main.kestrel_protected(path,bookmark_id)
+                                SELECT r.path,b.id {missing}"
+    ))?
+    .execute([path])?;
+    let incomplete: bool = tx
+        .prepare_cached(&format!("SELECT EXISTS(SELECT 1 {missing})"))?
+        .query_row([path], |r| r.get(0))?;
+    ensure!(!incomplete, "A protected recording is missing its hold");
     Ok(())
 }
 

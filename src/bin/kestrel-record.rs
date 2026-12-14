@@ -778,6 +778,9 @@ fn main() -> Result<()> {
         }
         if stop.load(Ordering::Relaxed) && exit.is_none() {
             exit = Some(Instant::now() + Duration::from_secs(8));
+        }
+        let paused = output.paused();
+        if paused || exit.is_some() {
             for s in &mut sources {
                 if let Some(f) = &mut s.feed {
                     f.drain();
@@ -804,8 +807,10 @@ fn main() -> Result<()> {
             if s.denied {
                 continue;
             }
-            let connecting =
-                s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
+            let connecting = !paused
+                && s.feed.is_none()
+                && !stop.load(Ordering::Relaxed)
+                && Instant::now() >= s.retry;
             if (refresh || connecting) && cfg.is_motion(&s.cam.id) {
                 s.rules.reload(
                     &s.zone_path,
@@ -849,7 +854,7 @@ fn main() -> Result<()> {
                     "One or more segments lack usable timestamps. Check the store for unfinished files."
                 ));
             }
-            if state.lost_finalization(stop.load(Ordering::Relaxed)) {
+            if state.lost_finalization(paused || stop.load(Ordering::Relaxed)) {
                 eprintln!(
                     "{}: video finalization timed out (received video {}, EOS {}, open fragments {}, awaiting index {}, buffered motion {})",
                     s.cam.id,
@@ -873,10 +878,14 @@ fn main() -> Result<()> {
                     s.feed = None;
                 }
                 State::Closed | State::TimedOut { .. } => {
-                    let delay = f.mux.retry_delay(&mut s.mux_retry);
+                    let delay = if paused {
+                        Duration::ZERO
+                    } else {
+                        f.mux.retry_delay(&mut s.mux_retry)
+                    };
                     s.feed = None;
                     s.retry = Instant::now() + delay;
-                    if exit.is_none() {
+                    if !paused && exit.is_none() {
                         eprintln!(
                             "{}: stream ended. Retrying once cleanup finishes, in at least {} seconds.",
                             s.cam.id,

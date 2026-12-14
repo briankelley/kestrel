@@ -36,7 +36,10 @@ fn indexed_bytes(db: &Connection) -> Result<u64> {
 
 // Share only the small observation. Never hold this lock over storage I/O.
 #[derive(Default)]
-struct StorageCache(Mutex<Option<(Instant, Storage)>>);
+struct StorageCache {
+    latest: Mutex<Option<(Instant, Storage)>>,
+    paused: AtomicBool,
+}
 
 impl StorageCache {
     fn check(&self, root: &Path, used_bytes: u64, budget_bytes: u64) -> Result<Storage> {
@@ -48,20 +51,20 @@ impl StorageCache {
             available_bytes,
             stale: false,
         };
-        if let Ok(mut previous) = self.0.lock() {
+        if let Ok(mut previous) = self.latest.lock() {
             *previous = Some((Instant::now(), sample));
         }
         Ok(sample)
     }
 
     fn snapshot(&self) -> Option<Storage> {
-        let (time, mut sample) = (*self.0.try_lock().ok()?)?;
+        let (time, mut sample) = (*self.latest.try_lock().ok()?)?;
         sample.stale |= time.elapsed() >= STALE_AFTER;
         Some(sample)
     }
 
     fn mark_stale(&self) {
-        if let Ok(mut previous) = self.0.lock() {
+        if let Ok(mut previous) = self.latest.lock() {
             if let Some((_, sample)) = previous.as_mut() {
                 sample.stale = true;
             }
@@ -83,12 +86,7 @@ fn storage_limit(s: Storage) -> Option<String> {
             RESERVE / super::GIB, s.available_bytes
         ));
     }
-    (!reasons.is_empty()).then(|| {
-        format!(
-            "{} Restart the recorder once there is room to record.",
-            reasons.join(" ")
-        )
-    })
+    (!reasons.is_empty()).then(|| reasons.join(" "))
 }
 
 struct Total {
@@ -398,10 +396,29 @@ fn maintain(
         // capture. Only a failed verification or measurement invalidates it.
         let (sample, expired) = measure().inspect_err(|_| storage.mark_stale())?;
         let Some(reason) = storage_limit(sample) else {
+            if storage.paused.swap(false, Ordering::Release) {
+                eprintln!("Recording space available again. Resuming capture.");
+            }
             return Ok(());
         };
         if expired == 0 {
-            bail!(reason);
+            // A protected store must still accept release requests through
+            // its only writer. Keep the control loop and mount checks alive
+            // while the camera pipelines drain. Resume only on a fresh,
+            // successful measurement, never merely on a release request.
+            let holds = db.table_exists(Some("main"), "kestrel_bookmarks")?
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE protected=1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            if storage.paused.load(Ordering::Acquire) || holds {
+                if !storage.paused.swap(true, Ordering::Release) {
+                    eprintln!("{reason} Capture paused. Release protected footage or free space to resume.");
+                }
+                return Ok(());
+            }
+            bail!("{reason} Restart the recorder once there is room to record.");
         }
     }
     Ok(())
@@ -419,6 +436,7 @@ impl Publisher {
         let storage = Arc::new(StorageCache::default());
         let mut budget = Budget::default();
         maintain(&db, &cfg, &store, limit, &stop, &storage, &mut budget)?;
+        let mut control = super::desk::Control::new(&db, &cfg);
         let checks = storage.clone();
         let failures = Arc::new(Failures::default());
         let report = failures.clone();
@@ -430,7 +448,6 @@ impl Publisher {
                 // until the last accepted save and closing SQLite both finish.
                 let _lock = lock;
                 let index = db;
-                let mut control = super::desk::Control::new(&index, &cfg);
                 loop {
                     if !stop.load(Ordering::Relaxed) && control.tick(&index, &store, &cfg) {
                         budget.invalidate_pins();
@@ -598,7 +615,7 @@ impl Output {
         store
             .check_mount(cfg)
             .inspect_err(|_| self.writer().storage.mark_stale())?;
-        if let Self::Motion(_) | Self::Mixed(_) = self {
+        if !self.paused() && matches!(self, Self::Motion(_) | Self::Mixed(_)) {
             ensure!(
                 fs2::available_space(glib::user_runtime_dir())? > super::buffer::RESERVE,
                 "Low motion buffer space"
@@ -611,6 +628,10 @@ impl Output {
         match self {
             Self::Continuous(p) | Self::Motion(p) | Self::Mixed(p) => p,
         }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.writer().storage.paused.load(Ordering::Acquire)
     }
 
     pub fn storage(&self) -> Option<Storage> {
@@ -677,7 +698,7 @@ mod tests {
             (empty.used_bytes, empty.budget_bytes, empty.stale),
             (0, 100, false)
         );
-        cache.0.lock().unwrap().as_mut().unwrap().0 -= STALE_AFTER;
+        cache.latest.lock().unwrap().as_mut().unwrap().0 -= STALE_AFTER;
         assert!(cache.snapshot().unwrap().stale);
         // A valid reading is still current when the budget is exhausted.
         assert!(storage_limit(cache.check(temp.path(), 100, 100)?).is_some());
@@ -803,6 +824,136 @@ mod tests {
             triggers: Some(TriggerWindow::fixture()),
         };
         budget.publish(db, store, &cfg.camera[0], &segment, &mut file)
+    }
+
+    #[test]
+    fn full_protected_store_accepts_release_before_restarting_capture() -> Result<()> {
+        use kestrel_wall::activity::desk::{change, Action, Answer};
+        for startup in [true, false] {
+            let (_temp, mut cfg, store, db) = accounting_store()?;
+            cfg.retention_hours = Some(1);
+            let store = Arc::new(store);
+            let lock = Arc::new(store.lock()?);
+            super::super::desk::tables(&db)?;
+            insert(&mut Budget::default(), &db, &cfg, &store, 5)?;
+            let path = store.media.join("motion-segment-5.mp4");
+            // Simulate a missed late pin on an older index and restart.
+            db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(1,'gate','Test',5,6,1)")?;
+            super::super::desk::tables(&db)?;
+            // A second hold needs its own release before the clip can expire.
+            db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(2,'gate','Second',5,6,1)")?;
+            super::super::desk::tables(&db)?;
+            let stop = Arc::new(AtomicBool::new(!startup));
+            let output = Output::new(db, &cfg, store.clone(), lock, 54, stop.clone())?;
+            let check = || -> Result<()> {
+                output.writer().request_maintenance()?;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while output.writer().maintenance.load(Ordering::Relaxed) != 0 {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!stop.load(Ordering::Relaxed));
+                Ok(())
+            };
+            if !startup {
+                assert!(!output.paused());
+                stop.store(false, Ordering::Relaxed);
+                check()?;
+            }
+            assert!(output.paused());
+            assert_eq!(output.storage().unwrap().used_bytes, 55);
+            for id in [1, 2] {
+                assert_eq!(std::fs::read(&path)?, vec![1; 5]);
+                assert_eq!(
+                    change(&cfg, &Action::Protect { id, protect: false })?,
+                    Answer::Saved
+                );
+                // Success on the desk is insufficient to start recording.
+                assert!(output.paused());
+                check()?;
+            }
+            assert!(!path.exists());
+            let sample = output.storage().unwrap();
+            assert_eq!(sample.used_bytes, 50);
+            assert_eq!(output.paused(), sample.available_bytes < RESERVE);
+            output.finish()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn motion_and_continuous_publication_join_each_active_hold() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        super::super::desk::tables(&db)?;
+        db.execute_batch(
+            "INSERT INTO kestrel_bookmarks VALUES
+            (1,'gate','First',5,8,1),(2,'gate','Second',6,7,1),
+            (3,'gate','Released',5,7,0),(4,'garage','Other',5,8,1)",
+        )?;
+        let mut budget = Budget::default();
+        for n in [4, 5, 6, 7, 8] {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+        }
+        let path = store.media.join("continuous-garage-1-00000001.part");
+        std::fs::write(&path, b"video")?;
+        continuous::Stage::open(&store, "garage", &path)?.publish(&db, &store, 5., 7.)?;
+        let held = || -> Result<Vec<(i64, String)>> {
+            let mut statement = db.prepare(
+                "SELECT bookmark_id,path FROM kestrel_protected ORDER BY bookmark_id,path",
+            )?;
+            let list = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(list)
+        };
+        let pins = held()?;
+        assert_eq!(pins.len(), 5);
+        for ((actual, path), (id, name)) in pins.iter().zip([
+            (1, "motion-segment-5.mp4"),
+            (1, "motion-segment-6.mp4"),
+            (1, "motion-segment-7.mp4"),
+            (2, "motion-segment-6.mp4"),
+            (4, "continuous-garage-1-00000001.mp4"),
+        ]) {
+            assert_eq!(*actual, id);
+            assert!(path.ends_with(name));
+        }
+        assert_eq!(budget.expire(&db, &store, 20.)?, 2);
+        assert_eq!(continuous::expire(&db, &store, "garage", 20.)?.processed, 0);
+        assert_eq!(held()?, pins);
+        Ok(())
+    }
+
+    #[test]
+    fn suppressed_pin_keeps_publication_pending_until_recovery() -> Result<()> {
+        let (_temp, cfg, store, db) = accounting_store()?;
+        super::super::desk::tables(&db)?;
+        db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(1,'gate','Foo',5,8,1);
+            CREATE TEMP TRIGGER skip_pin BEFORE INSERT ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END")?;
+        assert!(insert(&mut Budget::default(), &db, &cfg, &store, 6).is_err());
+        let path = store.media.join("continuous-gate-1-00000001.part");
+        std::fs::write(&path, b"video")?;
+        assert!(continuous::Stage::open(&store, "gate", &path)?
+            .publish(&db, &store, 5., 7.)
+            .is_err());
+        let count = || -> Result<(usize, usize)> {
+            Ok(db.query_row(
+                "SELECT (SELECT COUNT(*) FROM recordings WHERE camera='gate'),
+                (SELECT COUNT(*) FROM kestrel_protected)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        };
+        assert_eq!(count()?, (0, 0));
+        db.execute_batch("DROP TRIGGER skip_pin")?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        assert_eq!(count()?, (2, 2));
+        assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"video");
+        assert_eq!(
+            std::fs::read(store.media.join("motion-segment-6.mp4"))?,
+            vec![1; 6]
+        );
+        Ok(())
     }
 
     #[test]
