@@ -196,6 +196,12 @@ impl Selection {
             super::seek_target(clips.iter().map(|c| (c.start, c.end)), desired, false)
                 .unwrap_or((0, 0.));
         let first = clips.get(index);
+        // Ordinary scrubbing can clamp to the last picture. An explicit
+        // date/hour match cannot start before its lower bound.
+        anyhow::ensure!(
+            matching_time.is_none() || first.is_some_and(|clip| clip.end > desired),
+            "No recording reaches the requested time"
+        );
         // A refresh reconciles against the playhead when the reply arrives.
         let file = first
             .filter(|_| !refresh)
@@ -274,6 +280,18 @@ mod tests {
             Some(20),
         )?;
         assert_eq!((filtered.index, filtered.offset), (1, 6.));
+        for at in [25, 26] {
+            assert!(Selection::read(
+                &archive,
+                &cfg.camera[0],
+                event.clone(),
+                false,
+                false,
+                false,
+                Some(at),
+            )
+            .is_err());
+        }
         let refreshed = read(true)?;
         assert_eq!(refreshed.clips.len(), 2);
         assert!(refreshed.file.is_none());

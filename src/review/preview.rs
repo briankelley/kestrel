@@ -30,6 +30,7 @@ const IMPORT_SIZE: i32 = 56;
 pub(super) struct Scan {
     pub archive: Option<Index>,
     pub native: bool,
+    pub native_unavailable: bool,
     pub imported: bool,
     pub use_native: bool,
     requests: Option<SyncSender<Request>>,
@@ -148,12 +149,17 @@ impl Scan {
         let _ = std::thread::Builder::new()
             .name("archive".into())
             .spawn(move || {
-                let native = if footage {
-                    cfg.native_store()
-                        .is_ok_and(|root| root.join("index.db").is_file())
+                let state = if footage {
+                    Ok(cfg
+                        .native_store()
+                        .is_ok_and(|root| root.join("index.db").is_file()))
                 } else {
                     Archive::has_motion_index(&cfg)
                 };
+                // A failed disk check is evidence of a configured source,
+                // never evidence that this store has no motion events.
+                let native_unavailable = state.is_err();
+                let native = state.unwrap_or(true);
                 let imported = cfg.archive_db.is_some() && cfg.recordings.is_some();
                 // A recorder jump explicitly asks for this machine's clips.
                 // A missing native mount must not silently switch the source.
@@ -166,7 +172,7 @@ impl Scan {
                     }
                     Archive::desktop_filtered(&cfg, native, footage, camera, &filter)
                 };
-                let mut archive = if use_native && !native {
+                let mut archive = if use_native && (!native || native_unavailable) {
                     None
                 } else {
                     open(use_native).ok()
@@ -178,7 +184,7 @@ impl Scan {
                     && selected.is_none()
                     && use_native
                     && imported
-                    && archive.as_ref().is_none_or(|a| a.events.is_empty())
+                    && archive.as_ref().is_some_and(|a| a.events.is_empty())
                 {
                     if let Ok(previous) = open(false) {
                         if !previous.events.is_empty() {
@@ -199,6 +205,7 @@ impl Scan {
                 let response = Self {
                     archive: archive.map(Index::new),
                     native,
+                    native_unavailable,
                     imported,
                     use_native,
                     requests: previews.then_some(requests),
@@ -667,6 +674,13 @@ mod tests {
         let scoped = wait_for_scan(&cfg, false, None, Some(0))?;
         assert!(!scoped.use_native);
         assert_eq!(scoped.archive.unwrap().events[0].label, "person");
+        cfg.store_uuid = Some("00000000-0000-0000-0000-000000000000".into());
+        let failed = scan(&cfg, None)?;
+        assert!(failed.native_unavailable && failed.use_native && failed.imported);
+        assert!(failed.archive.is_none());
+        let explicit = scan(&cfg, Some(false))?;
+        assert!(explicit.native_unavailable && !explicit.use_native);
+        assert_eq!(explicit.archive.unwrap().events[0].label, "person");
         Ok(())
     }
 

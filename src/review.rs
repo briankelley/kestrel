@@ -798,8 +798,7 @@ impl Review {
         if scan.native || scan.use_native {
             self.source.append(
                 Some("native"),
-                if scan.use_native && archive.is_none() {
-                    self.refresh.set_label("Retry");
+                if scan.native_unavailable || (scan.use_native && archive.is_none()) {
                     "Kestrel unavailable"
                 } else if self.footage {
                     "Kestrel"
