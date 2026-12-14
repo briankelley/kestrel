@@ -454,7 +454,7 @@ fn show(
         pages.action(
             &devices,
             "Camera setup",
-            "Add or edit cameras and login details",
+            "Add cameras or edit names, stream addresses and codecs",
             || Route::Setup(Section::Cameras),
         );
         let capture = pages.page("recording", "save", "Recording");
@@ -500,13 +500,16 @@ fn show(
             ));
         }
         let notices = pages.page("alerts", "bell", "Alerts & access");
-        pages
-            .action(
-                &notices,
+        let (title, details) = if cfg.any_motion() {
+            (
                 "Recorder and alerts",
                 "Choose cameras, quiet hours, desktop notices and sound",
-                || Route::Alerts,
             )
+        } else {
+            ("Recorder status", "Check continuous recording and storage")
+        };
+        pages
+            .action(&notices, title, details, || Route::Alerts)
             .set_sensitive(cfg.store.is_some());
         pages.action(
             &notices,

@@ -17,6 +17,7 @@ pub(super) struct Session {
     // Rejections have no row in the catalog. Preserve them across page
     // remaps until this camera's next Apply succeeds or replaces the result.
     warnings: RefCell<HashMap<u32, &'static str>>,
+    rejected: RefCell<std::collections::HashSet<u32>>,
 }
 
 impl Session {
@@ -35,6 +36,11 @@ impl Session {
 
     fn complete(&self, active: u32, reply: anyhow::Result<Answer>) -> Outcome {
         self.applying.set(false);
+        if matches!(&reply,Ok(answer) if *answer!=Answer::Saved) {
+            self.rejected.borrow_mut().insert(active);
+        } else {
+            self.rejected.borrow_mut().remove(&active);
+        }
         let warning = match reply {
             Ok(Answer::Saved) => None,
             Ok(answer) => Some(answer.message()),
@@ -53,7 +59,8 @@ impl Session {
         }
         if warning.is_none() {
             Outcome::Saved
-        } else if panel.is_some_and(|p| p.message.is_mapped() && p.camera.active() == Some(active))
+        } else if self.rejected.borrow().contains(&active)
+            && panel.is_some_and(|p| p.message.is_mapped() && p.camera.active() == Some(active))
         {
             Outcome::WarningShown
         } else {
@@ -133,6 +140,23 @@ impl Panel {
             .set_sensitive(allow && self.enabled.is_active());
         self.save.set_sensitive(allow);
     }
+    fn acknowledge(&self) {
+        if let Some(active) = self.camera.active() {
+            if self.message.is_mapped()
+                && !self.session.applying.get()
+                && self.session.rejected.borrow().contains(&active)
+                && self
+                    .session
+                    .warnings
+                    .borrow()
+                    .get(&active)
+                    .is_some_and(|message| self.message.text().starts_with(message))
+            {
+                desktop_io::saw_rejection(active);
+            }
+        }
+    }
+
     fn load(self: &Rc<Self>) {
         self.editable(false);
         let Some(generation) = self.session.begin_read() else {
@@ -155,6 +179,7 @@ impl Panel {
         }
         self.message
             .set_text(warning.unwrap_or("Checking recorder…"));
+        self.acknowledge();
         let cfg = (*self.config).clone();
         let ui = Rc::downgrade(self);
         desktop_io::read(
@@ -202,6 +227,12 @@ impl Panel {
     pub fn connect(self, page: &gtk::Box) {
         let ui = Rc::new(self);
         ui.session.current.replace(Rc::downgrade(&ui));
+        let weak = Rc::downgrade(&ui);
+        ui.message.connect_map(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.acknowledge();
+            }
+        });
         let weak = Rc::downgrade(&ui);
         ui.camera.connect_changed(move |_| {
             if let Some(p) = weak.upgrade() {
@@ -344,6 +375,10 @@ fn gtk_delayed_classifier_reply_stays_visible_across_quit_and_reopen() -> anyhow
     desk.next_edit(|_| Answer::Unavailable);
     spin(&mut || ui.save.is_sensitive());
     assert!(ui.message.text().contains(Answer::Unavailable.message()));
+    assert!(
+        !desktop_io::unconfirmed(),
+        "A visible, definite rejection has been acknowledged"
+    );
     dialog.close();
     drop(ui);
     let (dialog, ui) = open();
