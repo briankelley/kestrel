@@ -424,7 +424,7 @@ enum Scope<'a> {
 /// One browser-local time converted to an absolute instant by the caller.
 /// Bound the search window independently of the length of a motion event.
 #[derive(Clone, Copy)]
-pub struct Moment(f64);
+pub struct Moment(f64, Option<(f64, f64)>);
 
 impl Moment {
     const RADIUS: f64 = 1800.;
@@ -434,9 +434,18 @@ impl Moment {
     }
 
     pub fn precise(seconds: f64) -> Option<Self> {
-        (0.0..253_402_300_800.0)
+        Self::search(seconds, false)
+    }
+
+    pub fn search(seconds: f64, imported: bool) -> Option<Self> {
+        let first = if imported { -62_135_596_800.0 } else { 0.0 };
+        (first..253_402_300_800.0)
             .contains(&seconds)
-            .then_some(Self(seconds))
+            .then_some(Self(seconds, None))
+    }
+
+    pub fn following(self, target: &Clip) -> Self {
+        Self(self.0, Some((target.start, target.end)))
     }
 
     pub fn distance(self, clip: &Clip) -> f64 {
@@ -830,6 +839,12 @@ impl Archive {
             let at = page.moment();
             if let Some(when) = &at {
                 args.push(&when.0);
+                if imported {
+                    if let Some((start, end)) = &when.1 {
+                        args.push(start);
+                        args.push(end);
+                    }
+                }
             }
             if let Some(key) = page.boundary() {
                 args.push(&key.start);
@@ -1446,7 +1461,7 @@ impl Archive {
             return Ok(None);
         };
         let identity = file.metadata()?;
-        if !identity.is_file() {
+        if !identity.is_file() || identity.len() == 0 {
             return Ok(None);
         }
         let mut clip = Clip {

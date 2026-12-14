@@ -385,7 +385,14 @@ impl Page {
         } else {
             MAX_EVENTS
         };
-        let mut archive = Archive::camera_event_page(cfg, !sample, camera, budget + 1, page)?;
+        let follow;
+        let lookup = if let (Some(when), Some(target)) = (at, target) {
+            follow = EventPage::Near(when.following(target));
+            &follow
+        } else {
+            page
+        };
+        let mut archive = Archive::camera_event_page(cfg, !sample, camera, budget + 1, lookup)?;
         let mut more = archive.events.len() > budget;
         archive.events.truncate(budget);
         // Rank on the index, then verify in priority order so a dense
@@ -627,7 +634,7 @@ impl Catalog {
         at: f64,
         permit: Lease,
     ) -> Result<Value, StatusCode> {
-        let anchor = Moment::precise(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let anchor = Moment::search(at, sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let found = Self::read_before(deadline, move |active| {
             let _permit = permit;

@@ -545,7 +545,7 @@ async fn events(
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Search {
-    At { at: i64 },
+    At { at: f64 },
     Follow { at: f64, target: String },
     Older { older: EventKey },
     Newer { newer: EventKey },
@@ -585,7 +585,7 @@ async fn list_events(
     let query = match search {
         None => Query::Direct(EventPage::Latest),
         Some(Search::At { at }) => Query::Direct(EventPage::Near(
-            Moment::new(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+            Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         )),
         Some(Search::Follow {
             at,
@@ -598,7 +598,7 @@ async fn list_events(
             // frame. Rounding down can fill the page with earlier events.
             target = Some((expected, at));
             Query::Direct(EventPage::Near(
-                Moment::precise(at).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+                Moment::search(at, app.sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             ))
         }
         Some(Search::Older { older }) => Query::Direct(EventPage::Older(older)),

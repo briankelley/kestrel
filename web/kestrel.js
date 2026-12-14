@@ -1750,7 +1750,7 @@ async function loadEvents({jump = false, turn = null} = {}) {
     // A comparison refresh must rank the same subsecond instant. Never
     // carry its handle to a different camera or a different selection.
     const follow = refresh && followedClip && activeClip?.camera === camera && activeClip.id === followedClip;
-    let data = await read(at === null ? page : follow ? {at, target: followedClip} : {at: Math.floor(at)});
+    let data = await read(at === null ? page : follow ? {at, target: followedClip} : {at});
     if (controller !== eventRequest) return;
     if (turn && !data.events.length) {
       // Retention may have removed every playable clip on this page.
@@ -1769,9 +1769,9 @@ async function loadEvents({jump = false, turn = null} = {}) {
     const hasClip = result => result.events.some(row =>
       matchesSelection(row) && row.clips.some(clip => clip.id === activeClip?.id));
     if (refresh && activeClip && at === null && (data.older || data.newer) && !hasClip(data)) {
-      const when = Math.floor(playbackPosition());
+      const when = playbackPosition();
       // Older imports can be paged even outside the Jump picker's range.
-      const nearby = when >= 0 && when < 253402300800 ? await read({at: when}) : null;
+      const nearby = when >= (session.sample ? -62135596800 : 0) && when < 253402300800 ? await read({at: when}) : null;
       if (controller !== eventRequest) return;
       if (nearby && hasClip(nearby)) {
         data = nearby;
@@ -2407,7 +2407,8 @@ async function loadZones() {
     Object.assign(draft, {etag, zones: value.zones, sensitivity: value.sensitivity,
       ready: true, stale: false, selected: null, exclude: false, history: []});
     $("sensitivity").value = value.sensitivity;
-    $("editor-message").textContent = "";
+    $("editor-message").textContent = draft.retrySync ?
+      "Check the reloaded zones. Save again to confirm them on disk." : "";
   } catch (error) {
     if (editor !== draft) return;
     if (error.message === "423") scheduledZones(draft);
@@ -2464,7 +2465,9 @@ $("editor").onsubmit = async event => {
     draft.saving = false;
     if (result?.durable === false) {
       draft.ready = false;
-      $("editor-message").textContent = "Zones updated. Disk sync failed, so a crash could lose this change.";
+      draft.stale = true;
+      draft.retrySync = true;
+      $("editor-message").textContent = "Disk sync failed. Reload the visible zones, check them and save again to retry.";
       return updateEditor();
     }
     closeEditor();
