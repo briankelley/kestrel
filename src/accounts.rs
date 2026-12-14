@@ -257,9 +257,28 @@ pub fn prepare_sidecar(dir: &Path) -> Result<File> {
     Ok(folder)
 }
 
+// A concurrently spawned process can briefly inherit the open file
+// description before close-on-exec. Closing our own descriptor alone can
+// then leave the lock held past the end of the account operation.
+struct DirectoryLock(File);
+
+impl std::ops::Deref for DirectoryLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 // In particular a writer can already have staged a private key. Give it a
 // chance to roll back instead of holding the desktop open indefinitely.
-fn acquire(dir: &Path, file: &File, shared: bool) -> Result<()> {
+fn acquire(dir: &Path, file: File, shared: bool) -> Result<DirectoryLock> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let attempt = if shared {
@@ -268,7 +287,11 @@ fn acquire(dir: &Path, file: &File, shared: bool) -> Result<()> {
             file.try_lock()
         };
         match attempt {
-            Ok(()) => return verify_directory(dir, file),
+            Ok(()) => {
+                let lock = DirectoryLock(file);
+                verify_directory(dir, &lock)?;
+                return Ok(lock);
+            }
             Err(TryLockError::WouldBlock) => (),
             Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => (),
             Err(TryLockError::Error(e)) => return Err(e.into()),
@@ -281,10 +304,9 @@ fn acquire(dir: &Path, file: &File, shared: bool) -> Result<()> {
     }
 }
 
-fn lock_directory(dir: &Path) -> Result<File> {
+fn lock_directory(dir: &Path) -> Result<DirectoryLock> {
     let file = open_directory(dir)?.context("Missing web access directory")?;
-    acquire(dir, &file, false)?;
-    Ok(file)
+    acquire(dir, file, false)
 }
 
 fn verify_directory(dir: &Path, file: &File) -> Result<()> {
@@ -371,7 +393,7 @@ fn stage_profile(profiles: &File, body: &str) -> Result<tempfile::NamedTempFile>
     Ok(profile)
 }
 
-fn lock_current(dir: &Path, profiles: &File) -> Result<File> {
+fn lock_current(dir: &Path, profiles: &File) -> Result<DirectoryLock> {
     let locked = lock_directory(dir)?;
     let original = profiles.metadata()?;
     let current = locked.metadata()?;
@@ -712,7 +734,7 @@ pub fn credentials(cfg: &Config, dir: &Path) -> Result<Vec<(Account, KeyDigest)>
     let Some(profiles) = open_directory(dir)? else {
         return Ok(Vec::new());
     };
-    acquire(dir, &profiles, true)?;
+    let profiles = acquire(dir, profiles, true)?;
     let mut accounts = Vec::new();
     for (profile, revision) in read_profiles(&profiles)? {
         let valid = profile.binding_sha256.as_ref().is_some_and(|binding| {
@@ -965,7 +987,7 @@ camera = [
             Ok(Change::Durable)
         });
         assert!(result.is_err() && !key.exists());
-        assert!(acquire(&dir, &folder, true).is_err());
+        assert!(acquire(&dir, folder, true).is_err());
         assert!(list(&cfg, &dir)?.is_empty());
         assert_eq!(list(&cfg, &retired)?.len(), 1);
         Ok(())
@@ -1085,6 +1107,25 @@ camera = [
             assert!(ready);
             Ok(())
         })
+    }
+
+    #[test]
+    fn publication_unlock_is_not_delayed_by_a_duplicate_directory_descriptor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, dir) = issue_test_account(root.path())?;
+        for shared in [false, true] {
+            let locked = acquire(&dir, open_directory(&dir)?.unwrap(), shared)?;
+            // Model a concurrent child between fork and close-on-exec. The
+            // duplicate shares the same open file description as the parent.
+            let inherited = locked.try_clone()?;
+            let other = open_directory(&dir)?.unwrap();
+            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+            drop(locked);
+            other.try_lock()?;
+            drop(inherited);
+            other.unlock()?;
+        }
+        Ok(())
     }
 
     #[test]
