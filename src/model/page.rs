@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_CANDIDATES: usize = 1024;
 pub(super) const MAX_IMPORTED_TEXT: usize = 8 * 1024 * 1024;
 const EXHAUSTED: &str = "Too many unavailable recordings in this search";
+// Reject malformed intervals before ranking. Reserve file probes for real
+// candidates, including imported recordings before the Unix epoch.
+pub(super) const VALID_BOUNDS: &str = "typeof(r.start_time) IN ('integer','real')
+    AND typeof(r.end_time) IN ('integer','real') AND r.end_time>r.start_time
+    AND r.start_time>=-62135596800 AND r.end_time<=253402300800";
 
 pub(super) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
@@ -210,8 +215,7 @@ impl Archive {
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera=?1 AND r.start_time<=?2 AND r.end_time>?2 {filter}
-               AND typeof(r.start_time) IN ('integer','real')
-               AND typeof(r.end_time) IN ('integer','real')
+               AND {VALID_BOUNDS}
              ORDER BY r.start_time DESC,r.end_time DESC,r.path {limit}"
         ))?;
         let mut rows = match &self.stream {
@@ -385,7 +389,7 @@ impl Archive {
              SELECT r.path,r.start_time,r.end_time,w.pos
              FROM windows w JOIN recordings r ON r.camera=? {lower}
                 AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
-                AND r.end_time>w.lo {}
+                AND r.end_time>w.lo AND {VALID_BOUNDS} {}
              ORDER BY {priority}{order} LIMIT {}",
             spans.join(","),
             self.clip_filter(journal && self.motion_listing),

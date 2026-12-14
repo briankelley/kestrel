@@ -118,6 +118,9 @@ pub struct Sharing {
     selected: Cell<Option<usize>>,
     mode: Cell<Mode>,
     busy: Cell<bool>,
+    generation: Cell<u64>,
+    checking_program: Cell<bool>,
+    reload: std::sync::Arc<tokio::sync::Semaphore>,
     changing: Cell<bool>,
     pending_since: Cell<Option<std::time::Instant>>,
     quit_warned: Cell<bool>,
@@ -244,6 +247,9 @@ impl Sharing {
             selected: Cell::default(),
             mode: Cell::default(),
             busy: Cell::default(),
+            generation: Cell::default(),
+            checking_program: Cell::default(),
+            reload: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             changing: Cell::default(),
             pending_since: Cell::default(),
             quit_warned: Cell::default(),
@@ -571,8 +577,29 @@ impl Sharing {
         }
     }
 
+    // The optional executable can live on a stalled filesystem. Only
+    // Start needs this check. Launch rechecks the program independently.
+    fn check_program(self: &Rc<Self>) {
+        if self.checking_program.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let installed = gtk::gio::spawn_blocking(|| companion::program().is_some())
+                .await
+                .unwrap_or(false);
+            if let Some(panel) = weak.upgrade() {
+                panel.checking_program.set(false);
+                panel.web.installed.set(installed);
+                panel.sync_web();
+            }
+        });
+    }
+
     fn run(self: &Rc<Self>, action: Action) {
-        if self.busy.replace(true) {
+        if (self.stale.get() && !matches!(action, Action::Refresh | Action::Revoke(_)))
+            || self.busy.replace(true)
+        {
             return;
         }
         self.sync_web();
@@ -586,15 +613,19 @@ impl Sharing {
             Action::Revoke(_) => None,
         };
         let refresh = matches!(action, Action::Refresh);
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
         self.changing.set(!refresh);
         self.quit_warned.set(false);
         self.pending_since
             .set((!refresh).then(std::time::Instant::now));
         self.message("Checking local web access…", false);
         if refresh {
+            self.check_program();
             self.form.set_sensitive(false);
         }
         self.body.set_sensitive(false);
+        let reload = self.reload.clone();
         self.saved.parent().unwrap().hide();
         let mut cfg = (*self.cfg).clone();
         cfg.username.clear();
@@ -605,19 +636,28 @@ impl Sharing {
         let _ = std::thread::Builder::new()
             .name("web-profiles".into())
             .spawn(move || {
-                let installed = companion::program().is_some();
-                let result = operations::run_with_receipt(&path, &cfg, action, |receipt| {
+                let result = operations::perform(&path, &cfg, action, &reload, |receipt| {
                     let _ = done.send(receipt.clone());
                 });
-                let _ = tx.send((installed, result));
+                let _ = tx.send(result);
             });
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(25), move || {
             let Some(panel) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            // A stale reload cannot restore a revoked account or change
+            // which exact revision the user is about to revoke.
+            if generation != panel.generation.get()
+                || (!panel.busy.get() && panel.mode.get() == Mode::Revoke)
+            {
+                return glib::ControlFlow::Break;
+            }
             if let Ok(receipt) = receipts.try_recv() {
                 panel.changing.set(false);
+                panel.busy.set(false);
+                panel.body.set_sensitive(true);
+                panel.unavailable(Some(&receipt), requested.as_deref());
                 panel.unseen_change.set(!panel.window.is_visible());
                 let completed = Outcome {
                     users: Ok(Vec::new()),
@@ -629,10 +669,7 @@ impl Sharing {
                 panel.show_key(completed.receipt);
             }
             let result = match rx.try_recv() {
-                Ok((installed, v)) => {
-                    panel.web.installed.set(installed);
-                    v
-                }
+                Ok(v) => v,
                 Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                 Err(_) => Err("Unable to load local accounts. Try again.".into()),
             };

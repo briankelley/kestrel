@@ -643,7 +643,7 @@ impl Review {
                 let mut point = if original.camera == camera {
                     original
                 } else {
-                    let clips = archive.comparison_clips(&cam, original.at, active)?;
+                    let clips = archive.comparison_clips_for(&cam, original.at, &wanted, active)?;
                     let mut point = Point::other(camera, original.at, &wanted, clips)?;
                     point.offset = original.relative_to(wanted.start);
                     point

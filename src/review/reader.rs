@@ -28,6 +28,18 @@ impl Index {
         }
     }
 
+    pub fn displayed_time(&self, index: usize) -> Option<i64> {
+        let event = self.events.get(index)?;
+        Some(
+            self.overview
+                .seek
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(event.start),
+        )
+    }
+
     pub fn same_archive(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
@@ -85,6 +97,7 @@ impl Reader {
             .private_slots
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
             .clone();
+        let deadline = std::time::Instant::now() + timeout;
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
             let wait = async move {
                 let slot = slots.try_acquire_owned().ok()?;
@@ -94,7 +107,7 @@ impl Reader {
                 std::thread::Builder::new()
                     .name("private-archive".into())
                     .spawn(move || {
-                        let active = || !reply.is_closed();
+                        let active = || !reply.is_closed() && std::time::Instant::now() < deadline;
                         if !active() {
                             return;
                         }
@@ -105,27 +118,27 @@ impl Reader {
                             return;
                         }
                         let value = db.desktop_read(
-                            move || pending.strong_count() == 0,
+                            move || {
+                                pending.strong_count() == 0 || std::time::Instant::now() >= deadline
+                            },
                             |db| read(db, &active),
                         );
                         drop(db);
                         drop(slot);
-                        if active() {
-                            let _ = reply.send(value.ok());
-                        }
+                        // GTK may not poll until both the reply and timer
+                        // are ready. Stamp completion on the worker.
+                        let _ = reply.send((std::time::Instant::now(), value.ok()));
                     })
                     .ok()?;
-                let value = result.await.ok().flatten();
+                let value = result.await.ok();
                 drop(interest);
                 value
             };
-            let started = std::time::Instant::now();
-            let result = glib::future_with_timeout(timeout, wait).await;
-            // A decoder with its own deadline can report failure just
-            // before GTK dispatches the timeout source.
-            done(match result {
-                Ok(None) if started.elapsed() >= timeout => Err(glib::FutureWithTimeoutError),
-                other => other,
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            done(match glib::future_with_timeout(remaining, wait).await {
+                Ok(Some((finished, value))) if finished < deadline => Ok(value),
+                Ok(None) if std::time::Instant::now() < deadline => Ok(None),
+                _ => Err(glib::FutureWithTimeoutError),
             });
         });
         self.pending.replace(Some(task));
@@ -209,6 +222,8 @@ impl Selection {
     ) -> Result<Self> {
         let mut clips = if footage {
             archive.group(cam, &event)
+        } else if native && !refresh && matching_time.is_none() {
+            archive.initial_motion_window(cam, &event)
         } else if native {
             // Motion segments already include pre-roll and tail footage.
             archive.motion_window(
@@ -345,6 +360,47 @@ mod tests {
     }
 
     #[test]
+    fn initial_motion_playback_can_reach_a_later_window() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        cfg.store = cfg.recordings.clone();
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "DELETE FROM recordings;
+             WITH RECURSIVE segment(t) AS (VALUES(100) UNION ALL SELECT t+10 FROM segment WHERE t<690)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',t,t+10 FROM segment;
+             INSERT INTO recordings VALUES ('gate','first.mp4',700,710);
+             CREATE TABLE motion_events(camera,start_time,end_time);
+             INSERT INTO motion_events VALUES('gate',100,710);",
+        )?;
+        let mut archive = Archive::motion(&cfg)?;
+        let cam = &cfg.camera[0];
+        let event = archive.events[0].clone();
+        let open = |db: &Archive, range| {
+            Selection::read(db, cam, event.clone(), false, true, false, range)
+        };
+        let first = open(&archive, None)?;
+        assert!(first.file.is_some());
+        assert_eq!(first.clips[first.index].start, 700.);
+        assert_eq!(
+            (first.event.exact_start, first.event.exact_end),
+            (100., 710.)
+        );
+        assert!(open(&archive, Some(100..700)).is_err());
+        assert!(archive.motion_window(cam, &event, 100.)?.is_empty());
+        assert!(archive.desktop_read(|| true, |db| open(db, None)).is_err());
+        db.execute_batch(
+            "UPDATE recordings SET start_time=701 WHERE path='first.mp4';
+             WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<512)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',700,701 FROM many;",
+        )?;
+        assert!(open(&archive, None)?.file.is_none());
+        db.execute("DELETE FROM recordings WHERE start_time=700", [])?;
+        assert_eq!(open(&archive, None)?.clips[0].start, 701.);
+        Ok(())
+    }
+
+    #[test]
     fn imported_selection_does_not_escape_the_filtered_hour() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cfg = fixture(temp.path())?;
@@ -419,6 +475,8 @@ mod tests {
         assert!(verified.file.is_some());
         assert!(read(18)?.file.is_none());
         assert!(read(25)?.file.is_none());
+        let first = archive.initial_motion_window(&cfg.camera[0], event)?;
+        assert_eq!(first[0].start, 19.);
         let initial = open_at(&archive, &verified.clips, (1, 0.)).unwrap();
         assert_eq!((initial.0, initial.1), (1, 0.));
         Ok(())
@@ -511,6 +569,73 @@ mod tests {
             assert!(ctx.block_on(stale).is_err());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn a_busy_gtk_poll_respects_the_work_completion_deadline() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let index = Index::new(Archive::open(&cfg)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            for late in [false, true] {
+                let reader = Reader::default();
+                let (tx, rx) = oneshot::channel();
+                let (begin, begun) = sync_channel(1);
+                let (release, waiting) = sync_channel(1);
+                let slots = Arc::new(tokio::sync::Semaphore::new(1));
+                reader.private_slots.set(slots.clone()).unwrap();
+                reader.request_private_timed(
+                    &index,
+                    &cfg,
+                    Duration::from_millis(250),
+                    move |_, _| {
+                        begin.send(())?;
+                        waiting.recv_timeout(Duration::from_secs(2))?;
+                        Ok(42)
+                    },
+                    move |result| {
+                        let _ = tx.send(result);
+                    },
+                );
+                ctx.iteration(false);
+                begun.recv_timeout(Duration::from_secs(2))?;
+                if !late {
+                    release.send(())?;
+                }
+                // No GTK poll until both the worker and the timer are ready.
+                std::thread::sleep(Duration::from_millis(275));
+                if late {
+                    release.send(())?;
+                }
+                let start = Instant::now();
+                while slots.available_permits() == 0 {
+                    assert!(start.elapsed() < Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let result = ctx.block_on(rx)?;
+                if late {
+                    assert!(result.is_err())
+                } else {
+                    assert_eq!(result?, Some(42));
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn filtered_time_falls_back_to_the_actual_row_start() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let mut index = Index::new(Archive::open(&cfg)?);
+        index.events[0].start = 86398;
+        index.overview.seek = vec![Some(86400)];
+        assert_eq!(index.displayed_time(0), Some(86400));
+        index.overview.seek.clear();
+        assert_eq!(index.displayed_time(0), Some(86398));
+        assert_eq!(index.displayed_time(1), None);
+        Ok(())
     }
 
     #[test]
