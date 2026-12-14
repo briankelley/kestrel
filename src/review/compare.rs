@@ -44,7 +44,7 @@ impl Point {
             camera: player.camera,
             clips: player.clips.clone(),
             index: player.active,
-            at: clip.start + offset,
+            at: lookup_time(clip.start, offset),
             offset,
             exact: cursor.is_some(),
             marker: review
@@ -102,6 +102,21 @@ impl Point {
             index: index - first,
             zoom: Zoom::default(),
         })
+    }
+}
+
+// Clip boundaries are f64 epoch seconds. For half-open membership the
+// lookup key must be the greatest representable time <= the pinned instant.
+// TwoSum recovers the residual even when adding a sub-microsecond PTS to
+// a large epoch. Actual playback still uses the unrounded local offset.
+fn lookup_time(start: f64, offset: f64) -> f64 {
+    let sum = start + offset;
+    let delta = sum - start;
+    let residual = (start - (sum - delta)) + (offset - delta);
+    if residual < 0. {
+        sum.next_down()
+    } else {
+        sum
     }
 }
 
@@ -511,6 +526,7 @@ impl Review {
             self.frames
                 .restore(original.exact.then_some(original.offset), original.marker);
         }
+        self.event_bar.clear();
         self.timeline.pin(&original.clips, original.at);
         self.compare.show(original, None);
         self.refresh_comparison();
@@ -536,8 +552,10 @@ impl Review {
             .map(lookup_camera)
             .collect::<Vec<_>>();
         let weak = self.weak.clone();
-        self.compare.reader.request_active(
+        self.compare.reader.request_private(
             archive,
+            &self.cfg,
+            std::time::Duration::from_secs(10),
             move |archive, active| {
                 let mut choices = Vec::with_capacity(cameras.len());
                 for (i, camera) in cameras.iter().enumerate() {
@@ -615,12 +633,13 @@ impl Review {
         self.compare.paint(self.player.borrow().camera, None);
         let cam = lookup_camera(cam);
         let weak = self.weak.clone();
-        self.compare.reader.request_then(
+        self.compare.reader.request_private(
             archive,
-            None,
+            &self.cfg,
+            std::time::Duration::from_secs(6),
             move |archive, active| {
                 let match_frame = original.exact && original.camera != camera;
-                let point = if original.camera == camera {
+                let mut point = if original.camera == camera {
                     original
                 } else {
                     let clips = archive.comparison_clips(&cam, original.at, active)?;
@@ -629,10 +648,7 @@ impl Review {
                     point
                 };
                 ensure!(active(), "Comparison canceled");
-                let file = archive.open_clip(&point.clips[point.index])?;
-                Ok((point, file, match_frame))
-            },
-            |(mut point, file, match_frame), active| {
+                let file = archive.open_clip_active(&point.clips[point.index], active)?;
                 let file = PlaybackFile::inspect(file)?;
                 // Only a stepped pin justifies reading timestamps here. A
                 // different camera may have a different frame cadence.
@@ -723,6 +739,7 @@ impl Review {
         }
         self.scale.set_sensitive(true);
         self.scale.set_value(elapsed);
+        self.event_bar.position(point.at);
         self.time.set_text(&format!(
             "{}  /  {}",
             stamp(elapsed),
@@ -816,6 +833,11 @@ mod tests {
 
     #[test]
     fn absolute_playhead_handles_subseconds_and_exclusive_ends() {
+        let epoch = 1_800_000_000.;
+        assert_eq!(epoch + 0.999999900, epoch + 1.);
+        assert!(lookup_time(epoch, 0.999999900) < epoch + 1.);
+        assert_eq!(lookup_time(epoch, 1.), epoch + 1.);
+        assert_eq!(lookup_time(epoch, 1.000000100), epoch + 1.);
         let start = 1_800_000_000.125;
         assert_eq!(bounded_offset(start, start + 2., 0.6), Some(0.6));
         assert_eq!(bounded_offset(start, start + 2., -1.), Some(0.));

@@ -36,7 +36,8 @@ const PREFERRED_BUDGET: Duration = Duration::from_millis(400);
 const MAX_PACKET: usize = 4096;
 const SAMPLE_BYTES: usize = 2 * BYTES;
 const NUMBERED_BYTES: usize = SAMPLE_BYTES + 8;
-const _: () = assert!(NUMBERED_BYTES <= MAX_PACKET);
+const BINDING_BYTES: usize = 16 + 32;
+const _: () = assert!(NUMBERED_BYTES + BINDING_BYTES <= MAX_PACKET);
 const READERS_PER_TICK: usize = 8;
 const FLAGS: SockFlag = SockFlag::SOCK_CLOEXEC.union(SockFlag::SOCK_NONBLOCK);
 
@@ -84,12 +85,14 @@ pub struct Storage {
 
 #[derive(Clone)]
 pub struct Address {
+    login: Login,
     addr: UnixAddr,
     desktop: UnixAddr,
     cameras: usize,
 }
 
 pub struct Server {
+    login: Login,
     listener: OwnedFd,
     desktop: Option<OwnedFd>,
     cameras: usize,
@@ -98,11 +101,13 @@ pub struct Server {
 /// One camera's draft-zone data, independent of the status channel.
 #[derive(Clone)]
 pub struct Probe {
+    login: Login,
     addr: UnixAddr,
     numbered: UnixAddr,
 }
 
 pub struct ProbeServer {
+    login: Login,
     listener: OwnedFd,
     numbered: Option<OwnedFd>,
 }
@@ -195,6 +200,53 @@ fn send_updates(listener: &OwnedFd, encode: impl FnOnce(&mut Vec<u8>) -> Result<
     Ok(())
 }
 
+// Names in the Linux abstract namespace are public. Match the effective
+// login only inside the same-UID connection. A fresh salt keeps a stable
+// password fingerprint out of the packet. Peer credentials remain the access
+// check, this binding only detects stale configuration. Anonymous profiles
+// retain the original addresses and packet format.
+#[derive(Clone, Copy)]
+struct Login(Option<[u8; 32]>);
+
+impl Login {
+    fn send(
+        &self,
+        listener: &OwnedFd,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        send_updates(listener, |packet| {
+            encode(packet)?;
+            if let Some(id) = self.0.filter(|_| !packet.is_empty()) {
+                let mut salt = [0u8; 16];
+                getrandom::fill(&mut salt)
+                    .map_err(|_| anyhow::anyhow!("Recorder nonce unavailable"))?;
+                let proof = Sha256::new().chain_update(salt).chain_update(id).finalize();
+                packet.extend_from_slice(&salt);
+                packet.extend_from_slice(&proof);
+            }
+            Ok(())
+        })
+    }
+
+    fn payload<'a>(&self, packet: &'a [u8]) -> Result<&'a [u8]> {
+        use subtle::ConstantTimeEq;
+        if let Some(id) = self.0 {
+            let (payload, binding) = packet
+                .split_last_chunk::<BINDING_BYTES>()
+                .context("Missing capture identity")?;
+            let (salt, proof) = binding.split_at(16);
+            let expected = Sha256::new().chain_update(salt).chain_update(id).finalize();
+            ensure!(
+                bool::from(proof.ct_eq(&expected)),
+                "Recorder configuration changed"
+            );
+            Ok(payload)
+        } else {
+            Ok(packet)
+        }
+    }
+}
+
 impl Address {
     pub fn new(config_path: &Path, config: &Config) -> Result<Self> {
         Self::from_resolved(&config_path.canonicalize()?, config)
@@ -216,6 +268,9 @@ impl Address {
         };
         field(&Uid::effective().as_raw().to_be_bytes());
         field(config_path.as_os_str().as_bytes());
+        if !config.username.is_empty() {
+            field(b"kestrel-private-login-v1");
+        }
         // Hash configured storage choices without opening or even resolving
         // the recording disk. An absent option differs from an empty value.
         field(&[
@@ -239,7 +294,17 @@ impl Address {
             field(camera.codec.as_bytes());
         }
         let key = format!("{:x}", hash.finalize());
+        let login = Login((!config.username.is_empty()).then(|| {
+            Sha256::new()
+                .chain_update(key.as_bytes())
+                .chain_update((config.username.len() as u64).to_be_bytes())
+                .chain_update(config.username.as_bytes())
+                .chain_update(config.password.as_bytes())
+                .finalize()
+                .into()
+        }));
         Ok(Self {
+            login,
             addr: UnixAddr::new_abstract(format!("kestrel-activity-v1-{key}").as_bytes())?,
             desktop: UnixAddr::new_abstract(format!("kestrel-activity-v2-{key}").as_bytes())?,
             cameras,
@@ -248,6 +313,7 @@ impl Address {
 
     pub fn listen(&self) -> Result<Server> {
         Ok(Server {
+            login: self.login,
             listener: bound(&self.addr)?,
             desktop: bound(&self.desktop).ok(),
             cameras: self.cameras,
@@ -265,6 +331,7 @@ impl Address {
         hash.update((camera as u64).to_be_bytes());
         let key = format!("{:x}", hash.finalize());
         Ok(Probe {
+            login: self.login,
             addr: UnixAddr::new_abstract(format!("kestrel-probe-v1-{key}").as_bytes())?,
             numbered: UnixAddr::new_abstract(format!("kestrel-probe-v2-{key}").as_bytes())?,
         })
@@ -292,7 +359,7 @@ impl Address {
     fn receive_until(&self, client: OwnedFd, deadline: Instant) -> Result<Snapshot> {
         let mut data = [0u8; MAX_PACKET + 1];
         let packet = packet_until(&client, &mut data, deadline)?;
-        let snapshot: Snapshot = serde_json::from_slice(packet)
+        let snapshot: Snapshot = serde_json::from_slice(self.login.payload(packet)?)
             .map_err(|_| anyhow::anyhow!("Invalid recorder status"))?;
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
         Ok(snapshot)
@@ -303,7 +370,7 @@ impl Server {
     /// Called from the capture loop. Encode only on demand for each channel.
     pub fn publish(&self, snapshot: &Snapshot) -> Result<()> {
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
-        send_updates(&self.listener, |packet| {
+        self.login.send(&self.listener, |packet| {
             // Explicit v1 allowlist for old clients and the web companion.
             #[derive(Serialize)]
             struct Basic<'a> {
@@ -320,7 +387,7 @@ impl Server {
             Ok(())
         })?;
         if let Some(desktop) = &self.desktop {
-            send_updates(desktop, |packet| {
+            self.login.send(desktop, |packet| {
                 serde_json::to_writer(packet, snapshot)?;
                 Ok(())
             })?;
@@ -332,6 +399,7 @@ impl Server {
 impl Probe {
     pub fn listen(&self) -> Result<ProbeServer> {
         Ok(ProbeServer {
+            login: self.login,
             listener: bound(&self.addr)?,
             numbered: bound(&self.numbered).ok(),
         })
@@ -339,7 +407,7 @@ impl Probe {
 
     /// Call off the UI thread. The only payload is two packed change masks.
     pub fn read(&self) -> Result<Sample> {
-        Self::receive(connected(&self.addr)?)
+        self.receive(connected(&self.addr)?)
     }
 
     /// A detector can report the same comparison across several polls.
@@ -349,26 +417,31 @@ impl Probe {
         // The recorder can keep serving v1 if v2 is occupied. Reserve
         // part of a single read budget for that independent endpoint.
         match connected(&self.numbered)
-            .and_then(|client| Self::receive_numbered(client, start + PREFERRED_BUDGET))
+            .and_then(|client| self.receive_numbered(client, start + PREFERRED_BUDGET))
         {
             Ok(Some((id, sample))) => Ok((Some(id), sample)),
             // Clean EOF is the recorder's explicit no-sample reply.
             Ok(None) => anyhow::bail!("Recorder data unavailable"),
             Err(_) => {
                 let client = connected(&self.addr)?;
-                let mut data = [0u8; SAMPLE_BYTES + 1];
+                let mut data = [0u8; SAMPLE_BYTES + BINDING_BYTES + 1];
                 let packet = packet_until(&client, &mut data, start + READ_BUDGET)?;
-                Ok((None, Self::decode(packet)?))
+                Ok((None, Self::decode(self.login.payload(packet)?)?))
             }
         }
     }
 
-    fn receive_numbered(client: OwnedFd, deadline: Instant) -> Result<Option<(u64, Sample)>> {
-        let mut data = [0u8; NUMBERED_BYTES + 1];
+    fn receive_numbered(
+        &self,
+        client: OwnedFd,
+        deadline: Instant,
+    ) -> Result<Option<(u64, Sample)>> {
+        let mut data = [0u8; NUMBERED_BYTES + BINDING_BYTES + 1];
         let packet = packet_until(&client, &mut data, deadline)?;
         if packet.is_empty() {
             return Ok(None);
         }
+        let packet = self.login.payload(packet)?;
         ensure!(packet.len() == NUMBERED_BYTES, "Invalid comparison length");
         let (id, sample) = packet.split_at(8);
         Ok(Some((
@@ -377,9 +450,9 @@ impl Probe {
         )))
     }
 
-    fn receive(client: OwnedFd) -> Result<Sample> {
-        let mut data = [0u8; SAMPLE_BYTES + 1];
-        Self::decode(receive_packet(&client, &mut data)?)
+    fn receive(&self, client: OwnedFd) -> Result<Sample> {
+        let mut data = [0u8; SAMPLE_BYTES + BINDING_BYTES + 1];
+        Self::decode(self.login.payload(receive_packet(&client, &mut data)?)?)
     }
 
     fn decode(packet: &[u8]) -> Result<Sample> {
@@ -399,7 +472,7 @@ impl ProbeServer {
         let value = std::cell::LazyCell::new(current);
         self.publish(|| value.as_ref().map(|(_, sample)| *sample))?;
         if let Some(listener) = &self.numbered {
-            send_updates(listener, |packet| {
+            self.login.send(listener, |packet| {
                 if let Some((id, sample)) = value.as_ref() {
                     packet.reserve_exact(NUMBERED_BYTES);
                     packet.extend_from_slice(&id.to_be_bytes());
@@ -414,7 +487,7 @@ impl ProbeServer {
 
     /// Called once per capture poll. Only fetch a sample for an active editor.
     pub fn publish(&self, current: impl FnOnce() -> Option<Sample>) -> Result<()> {
-        send_updates(&self.listener, |packet| {
+        self.login.send(&self.listener, |packet| {
             if let Some(sample) = current() {
                 packet.reserve_exact(SAMPLE_BYTES);
                 packet.extend_from_slice(&sample.previous);
@@ -488,9 +561,9 @@ camera = [
         moving.current[BYTES - 1] = 0x40;
         second.publish(|| Some(moving))?;
         first.publish(|| Some(Sample::default()))?;
-        assert_eq!(Probe::receive(b_reader)?, moving);
-        assert_eq!(Probe::receive(a_reader)?, Sample::default());
-        assert_eq!(Probe::receive(a_another)?, Sample::default());
+        assert_eq!(b.receive(b_reader)?, moving);
+        assert_eq!(a.receive(a_reader)?, Sample::default());
+        assert_eq!(a.receive(a_another)?, Sample::default());
 
         let status = addr.listen()?;
         let status_reader = connected(&addr.addr)?;
@@ -513,16 +586,18 @@ camera = [
         let mut sample = Sample::default();
         sample.current[2] = 17;
         server.publish_numbered(|| Some((0x102030405060708, sample)))?;
-        assert_eq!(Probe::receive(v1)?, sample);
+        assert_eq!(probe.receive(v1)?, sample);
         assert_eq!(
-            Probe::receive_numbered(v2, Instant::now() + PREFERRED_BUDGET)?,
+            probe.receive_numbered(v2, Instant::now() + PREFERRED_BUDGET)?,
             Some((0x102030405060708, sample))
         );
         for len in [SAMPLE_BYTES, NUMBERED_BYTES - 1, NUMBERED_BYTES + 1] {
             let (sender, client) =
                 socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
             send(sender.as_raw_fd(), &vec![0u8; len], MsgFlags::MSG_NOSIGNAL)?;
-            assert!(Probe::receive_numbered(client, Instant::now() + PREFERRED_BUDGET).is_err());
+            assert!(probe
+                .receive_numbered(client, Instant::now() + PREFERRED_BUDGET)
+                .is_err());
         }
         Ok(())
     }
@@ -594,7 +669,7 @@ camera = [
         let two = connected(&probe.addr)?;
         server.publish(|| None)?;
         for client in [one, two] {
-            let error = Probe::receive(client).unwrap_err();
+            let error = probe.receive(client).unwrap_err();
             assert!(error.to_string().contains("unavailable"));
         }
         Ok(())
@@ -602,11 +677,12 @@ camera = [
 
     #[test]
     fn change_masks_require_both_exact_length_planes_in_one_packet() -> Result<()> {
+        let probe = address(&config()?)?.probe(0)?;
         for len in [BYTES, SAMPLE_BYTES - 1, SAMPLE_BYTES + 1, MAX_PACKET + 20] {
             let (sender, client) =
                 socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
             send(sender.as_raw_fd(), &vec![0u8; len], MsgFlags::MSG_NOSIGNAL)?;
-            assert!(Probe::receive(client).is_err());
+            assert!(probe.receive(client).is_err());
         }
         Ok(())
     }
@@ -638,6 +714,47 @@ camera = [
         // Identical concatenation of ID/URL bytes, different field boundaries.
         cfg.camera[1].id.remove(0);
         assert_ne!(initial, Address::new(&alias, &cfg)?.addr);
+        Ok(())
+    }
+
+    #[test]
+    fn status_and_both_probes_reject_stale_logins_privately() -> Result<()> {
+        let path = tempfile::NamedTempFile::new()?;
+        let mut cfg = config()?;
+        let anonymous = Address::new(path.path(), &cfg)?;
+        cfg.username = "synthetic".into();
+        cfg.password = "test-only".into();
+        let running = Address::new(path.path(), &cfg)?;
+        assert_ne!(anonymous.addr, running.addr);
+        let status = running.listen()?;
+        let detector = running.probe(0)?.listen()?;
+        cfg.camera[0].name.push_str(" renamed");
+        for expected in [true, false, false] {
+            let client = Address::new(path.path(), &cfg)?;
+            assert_eq!(client.addr, running.addr);
+            let probe = client.probe(0)?;
+            let web = connected(&client.addr)?;
+            let desktop = connected(&client.desktop)?;
+            let v1 = connected(&probe.addr)?;
+            let v2 = connected(&probe.numbered)?;
+            status.publish(&snapshot(2))?;
+            detector.publish_numbered(|| Some((7, Sample::default())))?;
+            assert_eq!(client.receive(web).is_ok(), expected);
+            assert_eq!(client.receive(desktop).is_ok(), expected);
+            assert_eq!(probe.receive(v1).is_ok(), expected);
+            assert_eq!(
+                probe
+                    .receive_numbered(v2, Instant::now() + PREFERRED_BUDGET)
+                    .is_ok(),
+                expected
+            );
+            if expected {
+                cfg.password.push('x');
+            } else {
+                cfg.password.pop();
+                cfg.username.push('x');
+            }
+        }
         Ok(())
     }
 

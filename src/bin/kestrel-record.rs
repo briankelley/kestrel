@@ -102,7 +102,27 @@ struct Fragment {
     opened: Instant,
 }
 
+fn running_time(s: &gst::StructureRef) -> Option<Duration> {
+    s.get::<u64>("running-time")
+        .ok()
+        .filter(|&ns| ns != u64::MAX)
+        .map(Duration::from_nanos)
+}
+
 impl Fragment {
+    fn open(stamp: Option<Duration>, start: &mut Option<f64>, activity: &InputActivity) -> Self {
+        let timing = stamp.map(|time| {
+            let seconds = time.as_secs_f64();
+            let base = *start.get_or_insert_with(|| {
+                activity.first_wall.get().copied().unwrap_or_else(now) - seconds
+            });
+            (time, base + seconds)
+        });
+        Self {
+            timing,
+            opened: Instant::now(),
+        }
+    }
     fn span(
         &self,
         end: Option<Duration>,
@@ -236,6 +256,7 @@ struct Capture {
     session: Arc<Session>,
     pipeline: gst::Pipeline,
     finalizing: Vec<PendingClose>,
+    handoffs: Option<Arc<continuous::handoff::Handoffs>>,
     waiting: Option<WaitingClose>,
     motion: Option<motion::Motion>,
     start: Option<f64>,
@@ -416,7 +437,20 @@ impl Capture {
                 },
             )
             .context("Cannot monitor incoming video")?;
+        let handoffs = if motion.is_none() {
+            Some(continuous::handoff::Handoffs::attach(
+                &pipe,
+                &writer,
+                cam.id.clone(),
+                session.clone(),
+                activity.clone(),
+                frame_duration_ns.clone(),
+            )?)
+        } else {
+            None
+        };
         let stream = Self {
+            handoffs,
             session,
             pipeline: pipe,
             finalizing: vec![],
@@ -536,31 +570,14 @@ impl Capture {
                         continue;
                     }
                     let path = PathBuf::from(s.get::<String>("location")?);
-                    let stamp = s
-                        .get::<u64>("running-time")
-                        .ok()
-                        .filter(|&ns| ns != u64::MAX)
-                        .map(Duration::from_nanos);
+                    let stamp = running_time(s);
                     if opened {
                         self.completion = None;
-                        let timing = stamp.map(|start| {
-                            let seconds = start.as_secs_f64();
-                            let base = *self.start.get_or_insert_with(|| {
-                                self.activity.first_wall.get().copied().unwrap_or_else(now)
-                                    - seconds
-                            });
-                            (start, base + seconds)
-                        });
-                        if timing.is_none() {
+                        let fragment = Fragment::open(stamp, &mut self.start, &self.activity);
+                        if fragment.timing.is_none() {
                             self.invalid_timing(cam);
                         }
-                        self.fragments.insert(
-                            path,
-                            Fragment {
-                                timing,
-                                opened: Instant::now(),
-                            },
-                        );
+                        self.fragments.insert(path, fragment);
                     } else {
                         let sink = if m.src() == Some(self.writer.upcast_ref::<gst::Object>()) {
                             s.get::<gst::Element>("sink").ok()
@@ -614,12 +631,11 @@ impl Capture {
                                 output,
                                 cam,
                                 WaitingClose {
-                                    closed: Closed {
-                                        path,
-                                        fragment,
-                                        stamp,
-                                        frame_ns,
-                                    },
+                                    closed: self
+                                        .handoffs
+                                        .as_ref()
+                                        .context("Missing continuous writer")?
+                                        .take(&path)?,
                                     before_drain: self.drain_until.is_none(),
                                     since: Instant::now(),
                                 },
@@ -628,8 +644,8 @@ impl Capture {
                         // Forced EOS can close a stalled GOP. It does not
                         // demonstrate that the camera can split unaided.
                         if self.drain_until.is_none() {
-                            // Continuous timing is only known after the storage
-                            // worker checks the movie and indexes the fragment.
+                            // Wait for the writer to confirm that a timed
+                            // continuous clip was successfully indexed.
                             self.mux.closed(Instant::now(), self.motion.is_some());
                         }
                     }
@@ -765,8 +781,8 @@ fn main() -> Result<()> {
     ensure!(limit > 0, "Use a positive limit");
     let store = Arc::new(Store::open(&cfg, false)?);
     // Capture and publication can finish independently. The last writer
-    // out of the store releases both the directory and legacy file locks.
-    let lock = Arc::new(store.lock()?);
+    // out of the store releases the capture lease and both archive locks.
+    let lock = Arc::new(store.lock_profile(&path)?);
     store.verify(&cfg)?;
     let db = store.open_index()?;
     gst::init()?;
@@ -1487,15 +1503,17 @@ mod tests {
         reader.execute_batch("BEGIN IMMEDIATE")?;
         let Admission::Queued(blocked) = output.close(
             "first",
-            Closed {
-                path: first.clone(),
-                fragment: Fragment {
+            Closed::prepare(
+                &lease.store,
+                "first",
+                &first,
+                Fragment {
                     timing: Some((Duration::ZERO, 1.)),
                     opened: Instant::now(),
                 },
-                stamp: Some(Duration::from_secs(1)),
-                frame_ns: 0,
-            },
+                Some(Duration::from_secs(1)),
+                0,
+            )?,
         )?
         else {
             bail!("First job was refused")
@@ -1506,6 +1524,12 @@ mod tests {
         ));
         assert!(first.try_exists()? && !first.with_extension("mp4").try_exists()?);
 
+        let mut movie = [0u8; 116];
+        movie[..8].copy_from_slice(b"\0\0\x00\x74moov");
+        movie[8..16].copy_from_slice(b"\0\0\x00\x6cmvhd");
+        movie[28..32].copy_from_slice(&1000u32.to_be_bytes());
+        movie[32..36].copy_from_slice(&1250u32.to_be_bytes());
+        fs::write(&second, movie)?;
         let pipe = gst::parse_launch(
             "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false",
         )?.downcast::<gst::Pipeline>().unwrap();
@@ -1526,13 +1550,13 @@ mod tests {
                 .build(),
             )?;
         }
-        // The second file does not yet exist. Even opening it on the poller
-        // would fail this step. Both the deadline and status remain usable.
+        // The second close already has a synced receipt despite the blocked
+        // database. Both the poller's deadline and status remain usable.
         capture.eos = true;
         capture.drain_until = Some(Instant::now() + DRAIN_TIMEOUT);
         let slots = (0..35).map(|_| output.occupy_slot()).collect::<Vec<_>>();
         assert_eq!(capture.poll(&output, cam)?, State::Running);
-        assert_eq!(capture.waiting.as_ref().unwrap().closed.path, second);
+        assert!(capture.waiting.as_ref().unwrap().closed.receipt.is_some());
         assert_eq!(output.pending(), 36);
         capture.drain_until = Some(Instant::now());
         assert_eq!(
@@ -1546,12 +1570,6 @@ mod tests {
         assert!(capture.waiting.is_none());
         assert_eq!(output.pending(), 2);
         drop(capture);
-        let mut movie = [0u8; 116];
-        movie[..8].copy_from_slice(b"\0\0\x00\x74moov");
-        movie[8..16].copy_from_slice(b"\0\0\x00\x6cmvhd");
-        movie[28..32].copy_from_slice(&1000u32.to_be_bytes());
-        movie[32..36].copy_from_slice(&1250u32.to_be_bytes());
-        fs::write(second, movie)?;
         reader.execute_batch("ROLLBACK")?;
         assert_eq!(
             blocked.recv_timeout(Duration::from_secs(2))?,
@@ -1680,6 +1698,57 @@ mod tests {
                 "{codec} at {fps} fps, clip {i}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_mux_close_survives_drain_timeout_and_recovers_once() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[1];
+        let pipe = gst::parse_launch(
+            "videotestsrc num-buffers=7 ! video/x-raw,width=160,height=90,framerate=5/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux"
+        )?.downcast::<gst::Pipeline>().unwrap();
+        let lease = session(&cfg, temp.path())?;
+        let (output, db) = continuous(&lease)?;
+        let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
+        let slots = (0..36).map(|_| output.occupy_slot()).collect::<Vec<_>>();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while capture.waiting.is_none() {
+            assert_eq!(capture.poll(&output, cam)?, State::Running);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        capture.drain_until = Some(Instant::now());
+        assert_eq!(
+            capture.poll(&output, cam)?,
+            State::TimedOut { unfinished: true }
+        );
+        drop(capture);
+        drop(slots);
+        output.finish()?;
+        assert_eq!(
+            db.query_one("SELECT COUNT(*) FROM recordings", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        drop(db);
+        let db = lease.store.open_index()?;
+        continuous::recover(&db, &lease.store)?;
+        continuous::recover(&db, &lease.store)?;
+        let (path, duration): (String, f64) = db.query_one(
+            "SELECT path,end_time-start_time FROM recordings WHERE camera=?1",
+            [&cam.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!((duration - 1.4).abs() < 0.001);
+        assert_eq!(
+            mp4::duration(&fs::File::open(path)?)?,
+            Some(Duration::from_millis(1400))
+        );
         Ok(())
     }
 

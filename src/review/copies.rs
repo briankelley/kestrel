@@ -1,7 +1,7 @@
 //! One explicit, local copy job shared by both archive views. The progress
 //! strip lives outside the video so returning to the wall never hides a job.
 mod range;
-use super::export::{Job, Selection, Status};
+use super::export::{Bundle, Job, Selection, Status};
 use crate::{
     model::{Clip, Config},
     widgets::*,
@@ -28,7 +28,7 @@ pub struct Copies {
     parent: glib::WeakRef<Window>,
     config: PathBuf,
     job: RefCell<Option<Job>>,
-    saved: RefCell<Option<PathBuf>>,
+    saved: RefCell<Option<Bundle>>,
 }
 
 fn description(count: usize, bytes: u64) -> String {
@@ -159,18 +159,45 @@ impl Copies {
         let weak = Rc::downgrade(&copies);
         copies.open.connect_clicked(move |_| {
             let Some(copies) = weak.upgrade() else { return };
-            let Some(parent) = copies.parent.upgrade() else {
+            let Some(bundle) = copies.saved.borrow().clone() else {
                 return;
             };
-            if let Some(path) = copies.saved.borrow().as_ref() {
-                let uri = gtk::gio::File::for_path(path).uri();
-                if gtk::show_uri_on_window(Some(&parent), &uri, gtk::current_event_time()).is_err()
-                {
+            if !copies.open.is_sensitive() {
+                return;
+            }
+            copies.open.set_sensitive(false);
+            let weak = weak.clone();
+            let check = bundle.clone();
+            let time = gtk::current_event_time();
+            glib::MainContext::ref_thread_default().spawn_local(async move {
+                let ok = glib::future_with_timeout(
+                    Duration::from_secs(4),
+                    gtk::gio::spawn_blocking(move || check.verified()),
+                )
+                .await;
+                let Some(copies) = weak.upgrade() else {
+                    return;
+                };
+                if copies.saved.borrow().as_ref() != Some(&bundle) {
+                    return;
+                }
+                let Some(parent) = copies.parent.upgrade() else {
+                    return;
+                };
+                copies.open.set_sensitive(true);
+                if !matches!(ok, Ok(Ok(true))) {
                     copies
                         .message
-                        .set_text(&format!("Open this folder manually   {}", path.display()));
+                        .set_text("Could not verify the saved folder. Check the destination.");
+                    return;
                 }
-            };
+                let uri = gtk::gio::File::for_path(&*bundle).uri();
+                if gtk::show_uri_on_window(Some(&parent), &uri, time).is_err() {
+                    copies
+                        .message
+                        .set_text(&format!("Open this folder manually   {}", bundle.display()));
+                }
+            });
         });
         copies
     }
@@ -275,6 +302,7 @@ impl Copies {
         self.message.set_text(message);
         self.message.set_tooltip_text(Some(message));
         self.progress.hide();
+        self.open.set_sensitive(true);
         self.open.set_visible(self.saved.borrow().is_some());
         self.action.set_sensitive(true);
         self.action.set_label("Dismiss");
@@ -398,7 +426,7 @@ mod tests {
     use super::*;
     #[test]
     fn published_sync_errors_are_reported_even_during_exit() {
-        let path = PathBuf::from("/test/saved");
+        let path = Bundle::fixture(PathBuf::from("/test/saved"));
         let (_, text) = exit_warning(Status::SavedUnsynced(path.clone())).unwrap();
         assert_eq!(text, unsynced(&path));
         assert!(text.contains("/test/saved") && text.contains("sync failed"));

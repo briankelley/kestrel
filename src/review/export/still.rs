@@ -79,6 +79,7 @@ impl Still {
         let image = buffer.map_readable().map_err(|_| DECODE)?;
         let jpeg = image.as_slice();
         control.check()?;
+        control.space(&stage.dir, jpeg.len() as u64, 1, reserve)?;
         let mut out = stage.create("frame.jpg")?;
         let mut left = jpeg.len();
         for chunk in jpeg.chunks(256 << 10) {

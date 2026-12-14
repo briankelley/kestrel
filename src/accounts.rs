@@ -368,7 +368,7 @@ fn profile_body(
     name: &str,
     key_sha256: String,
     rights: &[String; 3],
-) -> Result<String> {
+) -> Result<(String, Profile)> {
     let mut user = Profile {
         username: name.into(),
         key_sha256,
@@ -381,7 +381,31 @@ fn profile_body(
     user.binding_sha256 = Some(user.binding(cfg)?);
     let body = toml::to_string(&user)?;
     ensure!(body.len() <= MAX_BYTES, "Access profile too large");
-    Ok(body)
+    Ok((body, user))
+}
+
+impl Profile {
+    fn into_account(self, revision: [u8; 32], valid: bool) -> (Account, KeyDigest) {
+        (
+            Account {
+                username: self.username,
+                live: self.live,
+                events: self.events,
+                zones: self.zones,
+                valid,
+                revision,
+            },
+            KeyDigest(self.key_sha256),
+        )
+    }
+
+    // Rename changes ctime. Pin the revision of our own file after publication,
+    // never a replacement read by name. If stat fails the key is still issued,
+    // but we cannot offer checked revocation until a fresh listing succeeds.
+    fn published(self, file: &File, text: &str) -> Option<Account> {
+        let info = file.metadata().ok()?;
+        Some(self.into_account(profile_revision(&info, text), false).0)
+    }
 }
 
 fn stage_profile(profiles: &File, body: &str) -> Result<tempfile::NamedTempFile> {
@@ -409,7 +433,7 @@ pub fn issue(
     output: &Path,
     rights: &[String; 3],
 ) -> Result<Change> {
-    issue_if_current(cfg, dir, name, output, rights, || true)
+    issue_if_current(cfg, dir, name, output, rights, || true).map(|(change, _)| change)
 }
 
 pub fn issue_if_current(
@@ -419,20 +443,21 @@ pub fn issue_if_current(
     output: &Path,
     rights: &[String; 3],
     current: impl FnOnce() -> bool,
-) -> Result<Change> {
+) -> Result<(Change, Option<Account>)> {
     ensure!(
         valid_name(name),
         "Use a short alphanumeric account name with optional dashes or underscores"
     );
     let key = token()?;
-    let body = profile_body(cfg, name, KeyDigest::hash(&key).0, rights)?;
+    let (body, grant) = profile_body(cfg, name, KeyDigest::hash(&key).0, rights)?;
     let profiles = prepare_sidecar(dir)?;
     let target = pinned(&profiles).join(format!("{name}.toml"));
     let profile = stage_profile(&profiles, &body)?;
 
     // Neither key output nor staging holds up account listing or revocation.
     // Serialize the capacity check, bounded key recheck and publication.
-    install_key(&profiles, output, &key, |check_key| {
+    let mut published = None;
+    let change = install_key(&profiles, output, &key, |check_key| {
         let locked = lock_current(dir, &profiles)?;
         let accounts = read_profiles(&locked)?;
         ensure!(
@@ -447,7 +472,7 @@ pub fn issue_if_current(
         verify_directory(dir, &locked)?;
         // The tempfile fallback may publish a second link that the reader
         // refuses. Use the same no-replace rename as the recording store.
-        let (_, stage) = profile.into_parts();
+        let (file, stage) = profile.into_parts();
         nix::fcntl::renameat2(
             nix::fcntl::AT_FDCWD,
             stage.as_ref() as &Path,
@@ -456,9 +481,11 @@ pub fn issue_if_current(
             nix::fcntl::RenameFlags::RENAME_NOREPLACE,
         )?;
         let _ = stage.keep();
+        published = grant.published(&file, &body);
         drop(locked);
         Ok(outcome(profiles.sync_all()))
-    })
+    })?;
+    Ok((change, published))
 }
 
 /// Replace exactly the profile the owner reviewed. A different grant needs
@@ -471,7 +498,7 @@ pub fn update_checked(
     output: &Path,
     rights: &[String; 3],
 ) -> Result<Change> {
-    update_checked_if_current(cfg, dir, expected, output, rights, || true)
+    update_checked_if_current(cfg, dir, expected, output, rights, || true).map(|(change, _)| change)
 }
 
 pub fn update_checked_if_current(
@@ -481,7 +508,7 @@ pub fn update_checked_if_current(
     output: &Path,
     rights: &[String; 3],
     current: impl FnOnce() -> bool,
-) -> Result<Change> {
+) -> Result<(Change, Option<Account>)> {
     const STALE: &str = "Web account changed. Refresh and select it again";
     ensure!(expected.valid && valid_name(&expected.username), STALE);
     let profiles = open_directory(dir)?.context(STALE)?;
@@ -490,23 +517,26 @@ pub fn update_checked_if_current(
     ensure!(revision == expected.revision, STALE);
     ensure!(user.binding_sha256 == Some(user.binding(cfg)?), STALE);
     let key = token()?;
-    let body = profile_body(cfg, &user.username, KeyDigest::hash(&key).0, rights)?;
+    let (body, grant) = profile_body(cfg, &user.username, KeyDigest::hash(&key).0, rights)?;
     let profile = stage_profile(&profiles, &body)?;
 
     // A failed key write must leave the old account usable. After staging,
     // take the publication lock and recheck both the directory and revision
     // so an intervening revoke or change always wins.
-    install_key(&profiles, output, &key, |check_key| {
+    let mut published = None;
+    let change = install_key(&profiles, output, &key, |check_key| {
         let locked = lock_current(dir, &profiles)?;
         scan_profiles(&locked, profile.path().file_name())?;
         ensure!(read(&path)?.1 == revision, STALE);
         check_key()?;
         ensure!(current(), "Camera configuration or key folder changed");
         verify_directory(dir, &locked)?;
-        profile.persist(&path)?;
+        let file = profile.persist(&path)?;
+        published = grant.published(&file, &body);
         drop(locked);
         Ok(outcome(profiles.sync_all()))
-    })
+    })?;
+    Ok((change, published))
 }
 
 fn install_key(
@@ -671,6 +701,10 @@ fn read(path: &Path) -> Result<(Profile, [u8; 32])> {
             && now.ctime_nsec() == info.ctime_nsec(),
         "Web access profile changed while reading"
     );
+    Ok((user, profile_revision(&info, &text)))
+}
+
+fn profile_revision(info: &fs::Metadata, text: &str) -> [u8; 32] {
     // Bind the management selection to the exact file, including replacements
     // containing the same bytes. A plain username is not a safe revoke handle.
     let mut revision = Sha256::new();
@@ -679,7 +713,7 @@ fn read(path: &Path) -> Result<(Profile, [u8; 32])> {
     revision.update(info.ctime().to_be_bytes());
     revision.update(info.ctime_nsec().to_be_bytes());
     revision.update(text.as_bytes());
-    Ok((user, revision.finalize().into()))
+    revision.finalize().into()
 }
 
 fn read_profiles(profiles: &File) -> Result<Vec<(Profile, [u8; 32])>> {
@@ -740,17 +774,7 @@ pub fn credentials(cfg: &Config, dir: &Path) -> Result<Vec<(Account, KeyDigest)>
                 .binding(cfg)
                 .is_ok_and(|current| &current == binding)
         });
-        accounts.push((
-            Account {
-                username: profile.username,
-                live: profile.live,
-                events: profile.events,
-                zones: profile.zones,
-                valid,
-                revision,
-            },
-            KeyDigest(profile.key_sha256),
-        ));
+        accounts.push(profile.into_account(revision, valid));
     }
     verify_directory(dir, &profiles)?;
     Ok(accounts)
@@ -791,11 +815,8 @@ fn remove(
 ) -> Result<Change> {
     ensure!(valid_name(name), "Invalid account name");
     let profiles = lock_directory(dir)?;
-    if expected.is_some() {
-        // The desktop started from a verified listing. Refuse an ambiguous
-        // directory if a duplicate or malformed profile appeared since then.
-        read_profiles(&profiles)?;
-    }
+    // Listing and granting need the full directory. Revocation only needs
+    // this exact, private, uniquely linked profile at its verified filename.
     let path = pinned(&profiles).join(format!("{name}.toml"));
     let (_, revision) = read(&path)?;
     if let Some(expected) = expected {
@@ -1418,6 +1439,19 @@ camera = [
     }
 
     #[test]
+    fn revoke_checks_only_the_selected_revision_when_listing_is_broken() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let account = list(&cfg, &dir)?.remove(0);
+        let other = dir.join("other.toml");
+        fs::write(&other, "")?;
+        assert!(list(&cfg, &dir).is_err());
+        revoke_checked(&dir, &account)?;
+        assert!(!dir.join("reader.toml").exists() && other.exists());
+        Ok(())
+    }
+
+    #[test]
     fn unsafe_or_ambiguous_profiles_fail_closed() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, dir) = issue_test_account(root.path())?;
@@ -1434,8 +1468,8 @@ camera = [
         let other = dir.join("other.toml");
         fs::copy(&path, &other)?;
         assert!(list(&cfg, &dir).is_err());
-        assert!(revoke_checked(&dir, &account).is_err());
         assert!(revoke(&dir, "other").is_err());
+        assert!(current(&dir, &account)?.is_some());
         fs::remove_file(&other)?;
         fs::hard_link(&path, &other)?;
         assert!(list(&cfg, &dir).is_err());
