@@ -706,7 +706,7 @@ camera = [
         let location = crate::Location {
             launch: path.clone(),
             resolved: path.clone(),
-            terminal_file: Some(crate::ConfigStamp::read(&path)?),
+            terminal_file: Some(path.symlink_metadata()?),
             changed: Default::default(),
         };
         assert!(location.check(&access).is_ok());

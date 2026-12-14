@@ -136,27 +136,8 @@ impl Args {
 struct Location {
     launch: PathBuf,
     resolved: PathBuf,
-    terminal_file: Option<ConfigStamp>,
+    terminal_file: Option<std::fs::Metadata>,
     changed: AtomicBool,
-}
-
-/// A terminal grant has no account directory to watch. Retire it when
-/// the operator replaces or edits the configuration used to grant access.
-#[derive(PartialEq)]
-struct ConfigStamp(u64, u64, i64, i64);
-
-impl ConfigStamp {
-    fn read(path: &std::path::Path) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let info = path.symlink_metadata()?;
-        ensure!(info.is_file(), "Choose a configuration file");
-        Ok(Self(
-            info.dev(),
-            info.ino(),
-            info.ctime(),
-            info.ctime_nsec(),
-        ))
-    }
 }
 
 impl Location {
@@ -167,7 +148,9 @@ impl Location {
                 .canonicalize()
                 .is_ok_and(|path| path == self.resolved)
                 || self.terminal_file.as_ref().is_some_and(|stamp| {
-                    !ConfigStamp::read(&self.resolved).is_ok_and(|current| current == *stamp)
+                    !self.resolved.symlink_metadata().is_ok_and(|current| {
+                        current.is_file() && kestrel_wall::seal::unchanged(stamp, &current)
+                    })
                 }))
         {
             // Retire pending frames and in-progress reads before publishing
@@ -1008,14 +991,9 @@ async fn main() -> Result<()> {
         "The desktop configuration moved"
     );
     let dir = accounts::resolved_directory(&path);
-    let terminal_file = args.away.then(|| ConfigStamp::read(&path)).transpose()?;
-    let cfg = Arc::new(accounts::load_resolved(&path)?);
-    if let Some(stamp) = &terminal_file {
-        ensure!(
-            ConfigStamp::read(&path)? == *stamp,
-            "Configuration changed during startup"
-        );
-    }
+    let (cfg, version) = accounts::load_resolved_versioned(&path)?;
+    let cfg = Arc::new(cfg);
+    let terminal_file = args.away.then_some(version);
     if let (Some(name), Some(output)) = (args.issue, args.output) {
         let change = accounts::issue(&cfg, &dir, &name, &output, &args.rights)?;
         println!("Web account created. The new private key file is needed to sign in.");
@@ -1095,6 +1073,14 @@ async fn main() -> Result<()> {
         sample: args.sample,
         conversions: media::Conversions::default(),
     });
+    // Archive and preview setup can take time. Recheck the launch alias
+    // and the descriptor version before serving or printing a pairing key.
+    if args.away {
+        ensure!(
+            app.location.check(&app.access).is_ok(),
+            "Configuration changed during startup"
+        );
+    }
     let cache = Arc::downgrade(&app);
     tokio::spawn(async move {
         loop {
@@ -1173,6 +1159,48 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_parent_cannot_validate_a_different_loaded_camera_profile() -> Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let current = root.join("current");
+        let other = root.join("other");
+        let moved = root.join("moved");
+        let path = current.join("cameras.toml");
+        for (directory, id) in [(&current, "gate"), (&other, "yard")] {
+            fs::create_dir(directory)?;
+            fs::write(
+                directory.join("cameras.toml"),
+                format!("[[camera]]\nid='{id}'\nname='test'\ncodec='h264'\nurl='rtsps://127.0.0.1/{id}'"),
+            )?;
+        }
+        let launch = root.join("alias");
+        std::os::unix::fs::symlink(&path, &launch)?;
+        let resolved = Config::resolve(&launch)?;
+        let before = resolved.symlink_metadata()?;
+        fs::rename(&current, &moved)?;
+        fs::rename(&other, &current)?;
+        let (cfg, version) = accounts::load_resolved_versioned(&resolved)?;
+        assert_eq!(cfg.camera[0].id, "yard");
+        fs::rename(&current, &other)?;
+        fs::rename(&moved, &current)?;
+        assert!(kestrel_wall::seal::unchanged(
+            &before,
+            &resolved.symlink_metadata()?
+        ));
+        let (access, _) = access::Access::terminal(&cfg, "*", "")?;
+        let location = Location {
+            launch,
+            resolved,
+            terminal_file: Some(version),
+            changed: AtomicBool::new(false),
+        };
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
+        assert!(access.terminal_done());
+        Ok(())
+    }
+
+    #[test]
     fn terminal_permissions_expire_if_the_profile_is_replaced() -> Result<()> {
         let cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
         let (access, _) = access::Access::terminal(&cfg, "*", "")?;
@@ -1182,7 +1210,7 @@ mod tests {
         let location = Location {
             launch: path.clone(),
             resolved: path.clone(),
-            terminal_file: Some(ConfigStamp::read(&path)?),
+            terminal_file: Some(path.symlink_metadata()?),
             changed: AtomicBool::new(false),
         };
         assert!(location.check(&access).is_ok());
