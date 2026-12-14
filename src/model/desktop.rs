@@ -118,6 +118,7 @@ impl Archive {
             scan.overview.seek.push((target > start).then_some(target));
             self.events.push(Event {
                 id: None,
+                row: None,
                 camera,
                 label: "motion".to_owned(),
                 exact_start: span.start,
