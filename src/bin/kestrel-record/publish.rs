@@ -693,14 +693,16 @@ impl Publisher {
         // Keep the same authenticated listener through recovery and normal
         // operation. No camera can start until recovery and accounting finish.
         if !stop.load(Ordering::Relaxed) {
-            budget.reserved_bytes = events::replay(&db, &store, || {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(false);
-                }
-                store.verify_catalog(&cfg, &db)?;
-                control.tick(&db, &store, &cfg);
-                Ok(true)
-            })?;
+            budget.reserved_bytes = events::replay(
+                &db,
+                &store,
+                || stop.load(Ordering::Relaxed),
+                || {
+                    store.verify_catalog(&cfg, &db)?;
+                    control.tick(&db, &store, &cfg);
+                    Ok(())
+                },
+            )?;
             // Never compete with journal recovery for index build space.
             if !stop.load(Ordering::Relaxed) {
                 super::store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
@@ -1658,32 +1660,37 @@ mod tests {
         )?);
         let mut control = super::super::desk::Control::new(&db, &cfg);
         let mut turns = 0;
-        events::replay(&db, &store, || {
-            turns += 1;
-            if turns == 2 {
-                // Deliver a real authenticated request after the first page
-                // and before the last, while the recording is still pinned.
-                assert!(file.exists());
-                let client = cfg.clone();
-                let reply = thread::spawn(move || {
-                    change(
-                        &client,
-                        &Action::Protect {
-                            id: 1,
-                            protect: false,
-                        },
-                    )
-                });
-                let until = Instant::now() + Duration::from_secs(3);
-                while !reply.is_finished() {
-                    assert!(Instant::now() < until);
-                    control.tick(&db, &store, &cfg);
-                    thread::sleep(Duration::from_millis(1));
+        events::replay(
+            &db,
+            &store,
+            || false,
+            || {
+                turns += 1;
+                if turns == 2 {
+                    // Deliver a real authenticated request after the first page
+                    // and before the last, while the recording is still pinned.
+                    assert!(file.exists());
+                    let client = cfg.clone();
+                    let reply = thread::spawn(move || {
+                        change(
+                            &client,
+                            &Action::Protect {
+                                id: 1,
+                                protect: false,
+                            },
+                        )
+                    });
+                    let until = Instant::now() + Duration::from_secs(3);
+                    while !reply.is_finished() {
+                        assert!(Instant::now() < until);
+                        control.tick(&db, &store, &cfg);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(reply.join().unwrap()?, Answer::Saved);
                 }
-                assert_eq!(reply.join().unwrap()?, Answer::Saved);
-            }
-            Ok(true)
-        })?;
+                Ok(())
+            },
+        )?;
         assert!(turns >= 6);
         assert!(!file.exists());
         assert_eq!(
@@ -1825,7 +1832,7 @@ mod tests {
         let pages: u64 = db.query_one("PRAGMA page_count", [], |r| r.get(0))?;
         db.execute_batch(&format!("PRAGMA max_page_count={}", pages + 2))?;
         events::prepare_index(&db, &cfg, &store)?;
-        events::replay(&db, &store, || Ok(true))?;
+        events::replay(&db, &store, || false, || Ok(()))?;
         super::super::store::prepare_camera_time(&db, u64::MAX)?;
         let installed = || {
             db.query_one(

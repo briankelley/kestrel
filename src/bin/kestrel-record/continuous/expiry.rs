@@ -509,15 +509,17 @@ impl Sweep {
 pub(crate) fn recover_expiry(
     db: &Connection,
     store: &Store,
-    mut service: impl FnMut() -> Result<bool>,
+    stopped: impl Fn() -> bool,
+    mut service: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     init(db)?;
     let mut sweep = Sweep::default();
     loop {
-        if !service()? {
+        if stopped() {
             return Ok(());
         }
-        sweep.retry(db, store, |_| false)?;
+        service()?;
+        sweep.retry(db, store, |_| stopped())?;
         if sweep.pending.is_none() {
             break;
         }
