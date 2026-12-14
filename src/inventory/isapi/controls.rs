@@ -243,13 +243,15 @@ impl Target {
         Ok(page)
     }
 
-    /// Call only after explicit confirmation. Require a stable device and
-    /// a single administrator. No ISAPI serial precondition is available
-    /// and firmware can ignore HTTP revision checks.
-    pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Confirmation)> {
+    #[cfg(test)]
+    fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Confirmation)> {
         self.apply_if(page, draft, || true)
     }
 
+    /// Call only after explicit confirmation. Require a stable device and
+    /// a single administrator. No ISAPI serial precondition is available
+    /// and firmware can ignore HTTP revision checks.
+    ///
     /// Check that the operator still permits the write after the potentially
     /// slow device checks. Once authorized, finish readback even on shutdown.
     pub fn apply_if(
