@@ -148,12 +148,15 @@ impl Claim {
     // a stale scan, a newly protected clip nor an SQL trigger may grant
     // deletion of a different file.
     fn intact(&self, tx: &Transaction<'_>, state: u8) -> Result<bool> {
+        Ok(self.matches(tx, state)? && !events::protected(tx, &self.path)?)
+    }
+
+    fn matches(&self, tx: &Transaction<'_>, state: u8) -> Result<bool> {
         Ok(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips c
             JOIN main.recordings USING(path,camera,start_time,end_time,bytes)
             WHERE c.path=?1 AND c.camera=?2 AND c.start_time=?3 AND c.end_time=?4 AND c.bytes=?5
-            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=?9)
-            AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE path=?1)",
+            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=?9)",
             (
                 &self.path,
                 &self.camera,
@@ -195,7 +198,11 @@ impl Claim {
         let Some(file) = target(store, &self.path, &self.camera) else {
             return Ok(false);
         };
-        if !self.intact(&tx, 2)? || !self.eligible(store)? {
+        if !self.matches(&tx, 2)? || !self.eligible(store)? {
+            return Ok(false);
+        }
+        let protected = events::protected(&tx, &self.path)?;
+        if protected && (inspect(&file)?.is_some() || !events::active_hold(&tx, &self.path)?) {
             return Ok(false);
         }
         let parent = store.media.metadata()?;
@@ -223,6 +230,12 @@ impl Claim {
                 Err(error) => Err(error),
             }
         };
+        if protected {
+            // Continuous playback uses the existing recording row. Keep
+            // the interrupted claim available for retry after release.
+            events::restore_held(&file, identify, verify)?;
+            return Ok(false);
+        }
         if !events::retire(&file, identify(&file)?, true, identify, verify)? {
             if inaccessible.get() {
                 return Ok(false);

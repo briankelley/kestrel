@@ -1224,6 +1224,98 @@ mod tests {
     }
 
     #[test]
+    fn startup_restores_only_verified_interrupted_holds_to_free_names() -> Result<()> {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let (_temp, cfg, store, db) = accounting_store()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let dir = store.media.join(".kestrel-expiring");
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut budget = Budget::default();
+        let mut clips = Vec::new();
+        for n in 5..=7 {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+            let staged = store.media.join(format!("continuous-garage-1-{n:08}.part"));
+            fs::write(&staged, b"video")?;
+            continuous::Stage::open(&store, "garage", &staged)?.publish(
+                &db,
+                &store,
+                f64::from(n),
+                f64::from(n) + 1.,
+            )?;
+            for file in [
+                store.media.join(format!("motion-segment-{n}.mp4")),
+                staged.with_extension("mp4"),
+            ] {
+                let retired = dir.join(file.file_name().unwrap());
+                let original = fs::read(&file)?;
+                fs::rename(&file, &retired)?;
+                if n == 6 {
+                    fs::write(&file, b"replacement")?;
+                }
+                if n == 7 {
+                    let mtime = retired.metadata()?.modified()?;
+                    fs::write(&retired, vec![2; original.len()])?;
+                    File::open(&retired)?.set_modified(mtime)?;
+                }
+                clips.push((n, file, retired, original));
+            }
+        }
+        db.execute_batch("UPDATE motion_clips SET state=2 WHERE camera='gate';
+             INSERT INTO kestrel_motion_expiry
+             SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+             FROM motion_clips WHERE state=2;
+             UPDATE kestrel_continuous_clips SET state=2;
+             INSERT INTO kestrel_bookmarks VALUES(1,'gate','Hold',5,9,1),(2,'garage','Hold',5,9,1);")?;
+        drop(db);
+        for _ in 0..2 {
+            let db = store.open_index()?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            let reader = kestrel_wall::model::Archive::motion_reader(&cfg)?;
+            for camera in &cfg.camera {
+                let clip = reader
+                    .verified_clip_at(camera, 5.5, || true)?
+                    .context("Restored hold cannot play")?;
+                assert_eq!(reader.open_clip(&clip)?.metadata()?.len(), 5);
+            }
+            for (n, file, retired, original) in &clips {
+                match n {
+                    5 => {
+                        assert_eq!(&fs::read(file)?, original);
+                        assert!(!retired.exists());
+                    }
+                    6 => {
+                        assert_eq!(fs::read(file)?, b"replacement");
+                        assert_eq!(&fs::read(retired)?, original);
+                    }
+                    _ => {
+                        assert!(!file.exists());
+                        assert_eq!(fs::read(retired)?, vec![2; original.len()]);
+                    }
+                }
+            }
+            assert_eq!(
+                db.query_one("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
+                    .get::<_, usize>(0))?,
+                6
+            );
+            assert_eq!(
+                db.query_one(
+                    "SELECT state FROM motion_clips WHERE camera='gate' AND start_time=5",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                1
+            );
+            assert_eq!(
+                db.query_one("SELECT COUNT(*) FROM kestrel_motion_expiry", [], |r| r
+                    .get::<_, usize>(0))?,
+                2
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn motion_and_continuous_publication_join_each_active_hold() -> Result<()> {
         let (_temp, cfg, store, db) = accounting_store()?;
         super::super::desk::tables(&db)?;

@@ -327,6 +327,77 @@ pub(super) fn move_exclusive(from: &Path, to: &Path) -> Result<bool> {
     }
 }
 
+// Keep the private directory pinned while scanning or retiring a receipt.
+// Never follow a replacement symlink or look inside a foreign directory.
+pub(super) fn retiring_directory(parent: &Path) -> Result<Option<fs::File>> {
+    let dir = match fs::File::options()
+        .read(true)
+        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
+        .open(parent.join(RETIRING))
+    {
+        Ok(dir) => dir,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) || e.raw_os_error() == Some(nix::libc::ELOOP) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let m = dir.metadata()?;
+    Ok((m.uid() == Uid::effective().as_raw()
+        && m.mode() & 0o777 == 0o700
+        && m.dev() == parent.metadata()?.dev())
+    .then_some(dir))
+}
+
+// A standalone pin prevents deletion but cannot authorize a restoration.
+// Check the actual protected bookmark against the indexed recording.
+pub(super) fn active_hold(tx: &Transaction<'_>, path: &str) -> Result<bool> {
+    Ok(tx.table_exists(Some("main"), "kestrel_bookmarks")? && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.kestrel_protected p
+           JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
+           JOIN main.recordings r ON r.path=p.path AND r.camera=b.camera
+           WHERE p.path=?1 AND b.protected=1 AND b.start_time<b.end_time
+             AND typeof(b.start_time) IN ('integer','real') AND typeof(b.end_time) IN ('integer','real')
+             AND b.start_time<r.end_time AND b.end_time>r.start_time)",
+           [path], |r| r.get(0))?)
+}
+
+// Restore only a proven original and never overwrite an occupied name.
+// A crash between rename and journal commit leaves the public copy intact.
+pub(super) fn restore_held(
+    path: &Path,
+    identify: impl Fn(&Path) -> Result<Identity>,
+    verify: impl Fn() -> Result<()>,
+) -> Result<bool> {
+    let parent = path.parent().context("Missing recording directory")?;
+    let public = identify(path)?;
+    let Some(dir) = retiring_directory(parent)? else {
+        return Ok(public == Identity::Owned
+            && fs::symlink_metadata(parent.join(RETIRING))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+    };
+    let held = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .join(path.file_name().context("Missing recording filename")?);
+    match (public, identify(&held)?) {
+        (Identity::Missing, Identity::Owned) => {
+            verify()?;
+            if !move_exclusive(&held, path)? {
+                return Ok(false);
+            }
+        }
+        (Identity::Owned, Identity::Missing) => (),
+        _ => return Ok(false),
+    }
+    dir.sync_all()?;
+    fs::File::open(parent)?.sync_all()?;
+    verify()?;
+    Ok(identify(path)? == Identity::Owned)
+}
+
 /// Move a candidate out of the public store namespace before the decisive
 /// identity check. On restart the journal and basename identify either side
 /// of the move. Never unlink a path in the public directory.
@@ -345,17 +416,7 @@ pub(super) fn retire(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e.into()),
     }
-    let dir = fs::File::options()
-        .read(true)
-        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
-        .open(&private)?;
-    let m = dir.metadata()?;
-    ensure!(
-        m.uid() == Uid::effective().as_raw()
-            && m.mode() & 0o777 == 0o700
-            && m.dev() == root.metadata()?.dev(),
-        "Invalid private motion expiry directory"
-    );
+    let dir = retiring_directory(parent)?.context("Invalid private motion expiry directory")?;
     let held = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd()))
         .join(path.file_name().context("Missing motion filename")?);
     let moved = match (observed, identify(&held)?) {
@@ -731,10 +792,10 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
         state,
         bytes,
         inode,
-        stamp,
+        ref stamp,
         ..
     } = version;
-    let stamp = content_stamp(state, &stamp);
+    let stamp = content_stamp(state, stamp);
     let indexed: Option<bool> = tx.query_row(
         "SELECT (SELECT r.camera IS m.camera AND r.start_time IS m.start_time
                         AND r.end_time IS m.end_time AND r.bytes IS m.bytes
@@ -747,11 +808,9 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
         live.is_none() || state == 0,
         "Unexpected motion publication state"
     );
-    if state == 2 {
-        ensure!(
-            !protected(&tx, path)?,
-            "Protected clip has an interrupted expiry. Preserving file."
-        );
+    let restoring = state == 2 && protected(&tx, path)?;
+    if restoring && (indexed != Some(true) || !active_hold(&tx, path)?) {
+        return Ok(Outcome::Held);
     }
     let target = output.join(name);
     let inaccessible = Cell::new(false);
@@ -760,7 +819,15 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
             result => result?,
         };
-        if !m.is_file() || m.len() != bytes || m.ino() != inode || !seal::same_time(&m, stamp) {
+        if !m.is_file()
+            || m.len() != bytes
+            || m.ino() != inode
+            || !seal::same_time(&m, stamp)
+            || (restoring
+                && (m.nlink() != 1
+                    || m.uid() != Uid::effective().as_raw()
+                    || m.dev() != output.metadata()?.dev()))
+        {
             return Ok(Identity::Changed);
         }
         match seal::verify(p, &m, stamp) {
@@ -780,6 +847,41 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
             Err(error) => Err(error),
         }
     };
+    if restoring {
+        if !restore_held(&target, identify, verify)? {
+            return Ok(Outcome::Held);
+        }
+        // Motion playback requires state 1. Cancel only this exact, still
+        // protected retirement. A future release follows current retention.
+        verify()?;
+        let changed = tx.execute(
+            "UPDATE motion_clips SET state=1 WHERE path=?1 AND state=2",
+            [path],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM main.kestrel_motion_expiry WHERE path=?1",
+            [path],
+        )?;
+        let matches:bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM motion_clips JOIN recordings USING(path,camera,start_time,end_time,bytes) WHERE path=?1)",
+            [path], |r| r.get(0))?;
+        ensure!(
+            changed == 1
+                && removed == 1
+                && matches
+                && active_hold(&tx, path)?
+                && !Version::pending(&tx, path)?
+                && Version::load(&tx, "motion_clips", path)?
+                    == Some(Version {
+                        state: 1,
+                        ..version
+                    }),
+            "Protected motion recording changed during recovery"
+        );
+        verify()?;
+        tx.commit()?;
+        return Ok(Outcome::Published(0));
+    }
     let identity = identify(&target)?;
     if inaccessible.get() {
         return Ok(Outcome::Held);
@@ -889,9 +991,8 @@ fn recover_serviced(
         let mut paths = Vec::new();
         {
             let mut query = db.prepare_cached(
-                "SELECT path,state,modified,rowid,
-                        EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)
-                 FROM motion_clips m WHERE rowid>=?1 ORDER BY rowid LIMIT ?2",
+                "SELECT path,state,modified,rowid
+                 FROM motion_clips WHERE rowid>=?1 ORDER BY rowid LIMIT ?2",
             )?;
             let mut rows = query.query((first, PAGE))?;
             let mut visited = 0;
@@ -904,9 +1005,6 @@ fn recover_serviced(
                     unverified += 1;
                     continue;
                 };
-                if state == 2 && row.get::<_, bool>(4)? {
-                    continue;
-                }
                 let Ok(path) = row.get_ref(0)?.as_str() else {
                     unverified += 1;
                     continue;
