@@ -152,7 +152,7 @@ Kestrel checks the same archive even if the other camera had no event of its own
 
 ### Keep a recording
 
-Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local folder you own outside the recording and configuration directories. Other users must not be able to rename your files there. When saving on the recording disk, Kestrel checks the 10 GiB reserve between writes. Other writers can still use that space. Export to a separate disk to isolate recording capacity.
+Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local folder you own outside the recording and configuration directories. Other users must not be able to rename your files there. With a recording folder configured, Kestrel checks the 10 GiB reserve between writes unless the running recorder confirms a separate checked disk. An offline recorder or a legacy profile can therefore require extra free space on an export drive. Other writers can still use that space. Export to a separate disk to isolate recording capacity.
 
 By default Kestrel saves the entire selection in a new private folder. For long events you can narrow the copy to 30 seconds or two minutes on either side of the moment you chose **Save a copy**. Shorter options appear when they reduce the number of clips. Kestrel copies whole original MP4s, so the first and last clips can include extra footage. Zoom has no effect on the copy. The accompanying `index.txt` lists the camera ID, UTC times, gaps, overlaps and SHA-256 checksums.
 
