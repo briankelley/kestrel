@@ -28,7 +28,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -735,9 +735,64 @@ impl Capture {
     }
 }
 
+// One worker and at most one outstanding read per motion input. A stalled
+// filesystem must not block another camera's initial load, mux or shutdown.
+// The worker owns only its sidecar path and channels, never the store lease.
+struct ZoneReader {
+    request: mpsc::SyncSender<()>,
+    results: mpsc::Receiver<Result<Settings>>,
+    pending: bool,
+    ready: bool,
+}
+
+impl ZoneReader {
+    fn spawn(mut load: impl FnMut() -> Result<Settings> + Send + 'static) -> Result<Self> {
+        let (request, requests) = mpsc::sync_channel(1);
+        let (send, results) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("motion-zones".into())
+            .spawn(move || {
+                while requests.recv().is_ok() {
+                    if send.send(load()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            request,
+            results,
+            pending: false,
+            ready: false,
+        })
+    }
+
+    fn poll(&mut self, refresh: bool) -> Option<Result<Settings>> {
+        if self.pending {
+            let result = match self.results.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("Motion settings worker stopped"))
+                }
+            };
+            self.pending = false;
+            self.ready = true;
+            return Some(result);
+        }
+        if refresh {
+            if self.request.try_send(()).is_err() {
+                self.ready = true;
+                return Some(Err(anyhow::anyhow!("Motion settings worker stopped")));
+            }
+            self.pending = true;
+        }
+        None
+    }
+}
+
 struct Source {
     cam: Camera,
-    zone_path: PathBuf,
+    reader: Option<ZoneReader>,
     feed: Option<Capture>,
     session: Option<Arc<Session>>,
     deferred: VecDeque<continuous::handoff::Deferred>,
@@ -751,10 +806,10 @@ struct Source {
 }
 
 impl Source {
-    fn new(c: &Camera, zone_path: PathBuf) -> Self {
+    fn new(c: &Camera, reader: Option<ZoneReader>) -> Self {
         Self {
             cam: c.clone(),
-            zone_path,
+            reader,
             feed: None,
             session: None,
             deferred: VecDeque::new(),
@@ -818,8 +873,16 @@ impl Source {
         }
     }
 
-    fn reload(&mut self) {
-        match zones::load(&self.zone_path) {
+    fn reload(&mut self, refresh: bool) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return true;
+        };
+        // Wait for this camera's initial settings before first capture.
+        // Reconnects keep using its last known mask while a refresh runs.
+        let Some(result) = reader.poll(refresh) else {
+            return reader.ready;
+        };
+        match result {
             Ok(settings) => {
                 if let Some(m) = self.feed.as_ref().and_then(|f| f.motion.as_ref()) {
                     m.configure(&settings);
@@ -837,6 +900,7 @@ impl Source {
                 self.invalid_settings = true;
             }
         }
+        true
     }
 }
 
@@ -883,8 +947,16 @@ fn main() -> Result<()> {
     let mut sources = cfg
         .camera
         .iter()
-        .map(|c| Source::new(c, zones::camera_path_resolved(&path, c)))
-        .collect::<Vec<_>>();
+        .map(|c| {
+            let reader = if cfg.motion_only {
+                let sidecar = zones::camera_path_resolved(&path, c);
+                Some(ZoneReader::spawn(move || zones::load(&sidecar))?)
+            } else {
+                None
+            };
+            Ok(Source::new(c, reader))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let stop = Arc::new(AtomicBool::new(false));
     let sig = stop.clone();
     ctrlc::set_handler(move || sig.store(true, Ordering::Relaxed))?;
@@ -947,8 +1019,8 @@ fn main() -> Result<()> {
             }
             let connecting =
                 s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
-            if cfg.motion_only && (refresh || connecting) {
-                s.reload();
+            if !s.reload(refresh || connecting) {
+                continue;
             }
             if connecting {
                 let session = Session::new(&store, &lock);
@@ -1105,6 +1177,65 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
         )?;
         Ok((output, Connection::open(lease.store.root.join("index.db"))?))
+    }
+
+    #[test]
+    fn sidecar_refresh_is_bounded_and_keeps_each_cameras_last_mask() -> Result<()> {
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let (release, blocked) = mpsc::channel();
+        let (attempt, attempts) = mpsc::channel();
+        let reader = ZoneReader::spawn(move || {
+            attempt.send(())?;
+            let sensitivity = blocked.recv_timeout(Duration::from_secs(5))?;
+            ensure!(sensitivity != 0, "Malformed sidecar");
+            Ok(Settings {
+                sensitivity,
+                ..Settings::default()
+            })
+        })?;
+        let mut slow = Source::new(&cfg.camera[0], Some(reader));
+        let mut peer = Source::new(
+            &cfg.camera[1],
+            Some(ZoneReader::spawn(|| {
+                Ok(Settings {
+                    sensitivity: 78,
+                    ..Settings::default()
+                })
+            })?),
+        );
+        let finish = |source: &mut Source| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while source.reader.as_ref().unwrap().pending {
+                source.reload(false);
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(!slow.reload(true));
+        attempts.recv_timeout(Duration::from_secs(2))?;
+        assert!(!peer.reload(true));
+        finish(&mut peer);
+        assert_eq!(peer.settings.sensitivity, 78);
+        assert!(!slow.reload(true));
+        release.send(21)?;
+        finish(&mut slow);
+        assert!(slow.reload(true));
+        attempts.recv_timeout(Duration::from_secs(2))?;
+        for _ in 0..100 {
+            assert!(slow.reload(true));
+            assert_eq!(slow.settings.sensitivity, 21);
+        }
+        release.send(0)?;
+        finish(&mut slow);
+        assert!(slow.invalid_settings && attempts.try_recv().is_err());
+        assert_eq!(slow.settings.sensitivity, 21);
+        assert!(slow.reload(true));
+        release.send(37)?;
+        finish(&mut slow);
+        assert!(!slow.invalid_settings);
+        assert_eq!(slow.settings.sensitivity, 37);
+        assert_eq!(peer.settings.sensitivity, 78);
+        Ok(())
     }
 
     #[test]
@@ -1798,7 +1929,7 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let lease = session(&cfg, temp.path())?;
         let (output, db) = continuous(&lease)?;
-        let mut source = Source::new(cam, temp.path().join("unused"));
+        let mut source = Source::new(cam, None);
         let session = Session::new(&lease.store, &lease._lock);
         source.session = Some(session.clone());
         let mut capture = Capture::start(pipe, cam, session.clone(), &Settings::default())?;
