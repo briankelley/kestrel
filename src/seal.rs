@@ -180,6 +180,17 @@ fn create_while(file: &File, info: &Metadata, active: impl Fn() -> bool) -> Resu
 }
 
 pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
+    verify_while(path, info, stamp, || true)
+}
+
+/// As with playback, check for cancellation between bounded reads. A caller
+/// must defer its operation on cancellation, never treat it as a bad seal.
+pub fn verify_while(
+    path: &Path,
+    info: &Metadata,
+    stamp: &str,
+    active: impl Fn() -> bool,
+) -> Result<bool> {
     if !info.is_file() || !present(stamp) || !same_time(info, stamp) {
         return Ok(false);
     }
@@ -195,7 +206,9 @@ pub fn verify(path: &Path, info: &Metadata, stamp: &str) -> Result<bool> {
     if !unchanged(info, &file.metadata()?) {
         return Ok(false);
     }
-    if !matches_content(&file, info, stamp, create(&file, info))? {
+    let hash = create_while(&file, info, &active);
+    ensure!(active(), "Recording check canceled");
+    if !matches_content(&file, info, stamp, hash)? {
         return Ok(false);
     }
     still_at_path(path, info)

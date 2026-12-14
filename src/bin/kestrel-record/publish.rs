@@ -112,6 +112,9 @@ struct Budget {
     clips: Arc<AtomicUsize>,
     total: Option<Total>,
     retention: events::Retention,
+    // prepare() already deducted files held at startup. Carry new disputes
+    // outside the index cache so rescans cannot lose their reservation.
+    reserved_bytes: u64,
 }
 
 impl Budget {
@@ -170,6 +173,7 @@ impl Budget {
                 stop.load(Ordering::Relaxed)
                     || (processed > 0 && self.clips.load(Ordering::Relaxed) > 0)
             })?;
+        self.reserved_bytes = self.reserved_bytes.saturating_add(batch.reserved_bytes);
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
             total.local_changes = db.total_changes();
@@ -404,6 +408,7 @@ fn maintain_batch(
         if stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        let limit = limit.saturating_sub(budget.reserved_bytes);
         let mut used = budget.used(db)?;
         if expired == 0 && used >= limit {
             // Confirm the full index before reporting a budget stop. Avoid
@@ -418,13 +423,16 @@ fn maintain_batch(
     let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
         return Ok(false);
     };
-    if expired > 0 && budget.clips.load(Ordering::Relaxed) > 0 {
-        return Ok(true);
-    }
+    more_maintenance(sample, expired, budget.clips.load(Ordering::Relaxed) > 0)
+}
+
+fn more_maintenance(sample: Storage, expired: usize, queued: bool) -> Result<bool> {
     let Some(reason) = storage_limit(sample) else {
-        return Ok(false);
+        return Ok(expired > 0 && queued);
     };
-    if expired == 0 {
+    // An absent file clears an index row without freeing any space.
+    // With live saves waiting, stop capture and drain accepted work.
+    if expired == 0 || queued {
         bail!(reason);
     }
     Ok(true)
@@ -494,7 +502,16 @@ impl Publisher {
                             maintain_batch(&index, &cfg, &store, limit, &stop, &checks, &mut budget)
                                 .map(|more| {
                                     if more {
-                                        resume_after_saves(&mut ready, &jobs, slot);
+                                        // A save may arrive after the pressure check. Only
+                                        // yield to it on a verified, in-budget observation.
+                                        if checks
+                                            .snapshot()
+                                            .is_some_and(|s| !s.stale && storage_limit(s).is_none())
+                                        {
+                                            resume_after_saves(&mut ready, &jobs, slot);
+                                        } else {
+                                            ready.push_front(Job::Maintain(slot));
+                                        }
                                     }
                                 })
                         }
@@ -677,7 +694,10 @@ mod tests {
             stale: false,
         };
         assert!(storage_limit(sample).is_none());
+        assert!(more_maintenance(sample, 1, true).unwrap());
         sample.available_bytes -= 1;
+        assert!(more_maintenance(sample, 1, false).unwrap());
+        assert!(more_maintenance(sample, 1, true).is_err());
         let low = storage_limit(sample).unwrap();
         assert!(
             low.contains("free-space reserve") && low.contains(&sample.available_bytes.to_string())
@@ -867,6 +887,27 @@ mod tests {
                 .get::<_, u64>(0))?,
             3
         );
+        Ok(())
+    }
+
+    #[test]
+    fn disputed_files_still_reduce_the_effective_runtime_limit() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        let mut budget = Budget::default();
+        cfg.retention_hours = Some(1);
+        insert(&mut budget, &db, &cfg, &store, 1)?;
+        std::fs::write(store.media.join("motion-segment-1.mp4"), b"edited")?;
+        let cache = StorageCache::default();
+        let stop = AtomicBool::new(false);
+        maintain_batch(&db, &cfg, &store, 100, &stop, &cache, &mut budget)?;
+        assert_eq!(cache.snapshot().unwrap().budget_bytes, 94);
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
+        budget.total = None;
+        let result = maintain_batch(&db, &cfg, &store, 100, &stop, &cache, &mut budget);
+        let sample = cache.snapshot().unwrap();
+        assert_eq!(result.is_ok(), sample.available_bytes >= RESERVE);
+        assert_eq!(sample.budget_bytes, 94);
+        assert_eq!(events::prepare(&db, &cfg, &store, 100)?, 94);
         Ok(())
     }
 
