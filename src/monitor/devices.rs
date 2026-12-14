@@ -153,6 +153,33 @@ impl Card {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Idle,
+    Reading,
+    Queued,
+}
+
+impl Refresh {
+    // A burst of map events while a worker is reading needs one more
+    // complete pass. Never display the superseded batch in between.
+    fn request(state: &Cell<Self>) -> bool {
+        if state.get() == Self::Idle {
+            state.set(Self::Reading);
+            true
+        } else {
+            state.set(Self::Queued);
+            false
+        }
+    }
+
+    fn repeat(state: &Cell<Self>) -> bool {
+        let again = state.get() == Self::Queued;
+        state.set(if again { Self::Reading } else { Self::Idle });
+        again
+    }
+}
+
 /// Only the video format can be checked against the active stream.
 pub(super) fn attach(
     path: &Path,
@@ -256,9 +283,9 @@ pub(super) fn attach(
     // No concurrent refreshes or unbounded work on repeated open/close.
     let path = path.to_owned();
     let cameras = cfg.camera.clone();
-    let pending = Rc::new(Cell::new(false));
+    let pending = Rc::new(Cell::new(Refresh::Idle));
     stack.connect_map(move |_| {
-        if pending.replace(true) {
+        if !Refresh::request(&pending) {
             return;
         }
         let path = path.clone();
@@ -270,14 +297,20 @@ pub(super) fn attach(
             link.hide();
         }
         glib::MainContext::ref_thread_default().spawn_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                cameras
-                    .iter()
-                    .map(|cam| inventory::load(&path, cam).ok().flatten())
-                    .collect::<Vec<_>>()
-            })
-            .await;
-            pending.set(false);
+            let result = loop {
+                let cameras = cameras.clone();
+                let path = path.clone();
+                let batch = gtk::gio::spawn_blocking(move || {
+                    cameras
+                        .iter()
+                        .map(|cam| inventory::load(&path, cam).ok().flatten())
+                        .collect::<Vec<_>>()
+                })
+                .await;
+                if !Refresh::repeat(&pending) {
+                    break batch;
+                }
+            };
             if let Ok(data) = result {
                 for (link, entry) in links.iter().zip(&data) {
                     link.set_visible(entry.is_some());
@@ -292,6 +325,20 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_reopens_coalesce_without_losing_the_last_refresh() {
+        let state = Cell::new(Refresh::Idle);
+        assert!(Refresh::request(&state));
+        for _ in 0..10 {
+            assert!(!Refresh::request(&state));
+        }
+        assert!(Refresh::repeat(&state));
+        assert!(!Refresh::request(&state));
+        assert!(Refresh::repeat(&state));
+        assert!(!Refresh::repeat(&state));
+        assert!(Refresh::request(&state));
+    }
 
     #[test]
     fn unavailable_video_never_confirms_or_contradicts_a_survey() {

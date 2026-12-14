@@ -23,11 +23,19 @@ pub enum Health {
     Unauthorized,
 }
 
+// A replacement pipeline or flushing seek starts a distinct sink counter,
+// even when the next sample has already exceeded the previous total.
+fn next_counter() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct Observation {
     pub width: i32,
     pub height: i32,
     pub hw: bool,
     pub rendered: u64,
+    pub counter: u64,
     pub dropped: Option<u64>,
 }
 
@@ -47,6 +55,7 @@ pub struct Feed {
     watch: Option<gst::bus::BusWatchGuard>,
     live: bool,
     frames: u64,
+    counter: u64,
     last: Instant,
     state: Health,
 }
@@ -323,6 +332,7 @@ impl Feed {
         self.pipeline.bus().unwrap().set_flushing(false);
         self.state = Health::Waiting;
         self.frames = 0;
+        self.counter = next_counter();
     }
 
     fn new(
@@ -425,6 +435,7 @@ impl Feed {
             watch: None,
             live: file.is_none(),
             frames: 0,
+            counter: next_counter(),
             last: Instant::now(),
             state: Health::Waiting,
         })
@@ -448,7 +459,8 @@ impl Feed {
             width,
             height,
             hw: self.hw,
-            rendered: self.frames,
+            rendered: stats.get("rendered").ok()?,
+            counter: self.counter,
             dropped: stats.get("dropped").ok(),
         })
     }
@@ -543,6 +555,7 @@ impl Feed {
             )
             .is_ok();
         if accepted {
+            self.counter = next_counter();
             self.state = Health::Running;
         }
         accepted

@@ -14,7 +14,7 @@ struct CameraRow {
     fps: Label,
     dropped: Label,
     open: Button,
-    previous: Option<u64>,
+    previous: Option<(u64, u64)>,
 }
 
 pub(super) struct Streams {
@@ -27,9 +27,11 @@ pub(super) struct Streams {
     device: Option<Rc<devices::Card>>,
 }
 
-fn rate(previous: Option<u64>, frames: u64, elapsed: Duration) -> String {
+fn rate(previous: Option<(u64, u64)>, (counter, frames): (u64, u64), elapsed: Duration) -> String {
     // A new pipeline, seek or sample loop can reset the sink counters.
-    let count = previous.and_then(|prev| frames.checked_sub(prev));
+    let count = previous
+        .filter(|(id, _)| *id == counter)
+        .and_then(|(_, prev)| frames.checked_sub(prev));
     match count {
         Some(n) if elapsed >= Duration::from_millis(500) && elapsed <= Duration::from_secs(3) => {
             format!("{:.1}", n as f64 / elapsed.as_secs_f64())
@@ -185,6 +187,7 @@ impl Streams {
                 height,
                 hw,
                 rendered,
+                counter,
                 dropped,
             }) = input
             {
@@ -193,8 +196,9 @@ impl Streams {
                 accelerated = hw;
                 row.size.set_text(&format!("{width} × {height}"));
                 row.decoder.set_text(if hw { "NVDEC" } else { "Software" });
-                row.fps.set_text(&rate(row.previous, rendered, elapsed));
-                row.previous = Some(rendered);
+                let reading = (counter, rendered);
+                row.fps.set_text(&rate(row.previous, reading, elapsed));
+                row.previous = Some(reading);
                 if let Some(count) = dropped {
                     row.dropped.set_text(&count.to_string());
                 }
@@ -223,10 +227,15 @@ mod tests {
     #[test]
     fn displayed_rate_requires_two_recent_observations_and_handles_reconnects() {
         let second = Duration::from_secs(1);
-        assert_eq!(rate(None, 900, second), "—");
-        assert_eq!(rate(Some(900), 917, Duration::from_millis(1100)), "15.5");
-        assert_eq!(rate(Some(900), 900, second), "0.0");
-        assert_eq!(rate(Some(900), 1, second), "—");
-        assert_eq!(rate(Some(900), 1700, second * 8), "—");
+        assert_eq!(rate(Some((1, 5)), (2, 10), second), "—");
+        assert_eq!(rate(Some((2, 10)), (2, 25), second), "15.0");
+        assert_eq!(rate(None, (1, 900), second), "—");
+        assert_eq!(
+            rate(Some((1, 900)), (1, 917), Duration::from_millis(1100)),
+            "15.5"
+        );
+        assert_eq!(rate(Some((1, 900)), (1, 900), second), "0.0");
+        assert_eq!(rate(Some((1, 900)), (1, 1), second), "—");
+        assert_eq!(rate(Some((1, 900)), (1, 1700), second * 8), "—");
     }
 }

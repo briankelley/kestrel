@@ -131,7 +131,7 @@ pub(super) fn run(config: &Path, cfg: &Config, action: Action) -> Result<Outcome
             if users.iter().any(|u| u.username == name) {
                 return Err("This account name is in use. Choose a different name.");
             }
-            let output = key_path(&config, &disk, &name)?;
+            let output = key_path(config, &disk, &name)?;
             let change = accounts::issue(&disk, &dir, &name, &output, &rights).map_err(|_| {
                 "Could not create the account. Refresh and check the key folder before retrying."
             })?;
@@ -139,7 +139,7 @@ pub(super) fn run(config: &Path, cfg: &Config, action: Action) -> Result<Outcome
         }
         Action::Update { account, rights } => {
             let disk = disk()?;
-            let output = key_path(&config, &disk, &account.username)?;
+            let output = key_path(config, &disk, &account.username)?;
             let change = accounts::update_checked(&disk, &dir, &account, &output, &rights)
                 .map_err(|_| "Could not save permissions. Refresh and check the account and key folder before retrying.")?;
             (disk, Some(Receipt::Updated(output, change)))
