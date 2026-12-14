@@ -5,6 +5,8 @@ unused_lifetimes = "deny"
 unused_macro_rules = "deny"
 
 [lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
 allow_attributes_without_reason = "deny"
 ignore_without_reason = "deny"
 should_panic_without_expect = "deny"

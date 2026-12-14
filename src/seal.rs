@@ -16,6 +16,28 @@ use std::{
 
 const SEPARATOR: &str = ":sha256:";
 
+const CLAIM: &str = ":claim-v1:";
+
+/// Bind pending publication metadata to a file seal. Keep the published
+/// stamp unchanged for desktop readers and existing retention journals.
+pub fn pending_stamp(content: &str, names: &[&str], values: &[u64]) -> String {
+    let mut hash = Sha256::new();
+    for text in names.iter().copied().chain([content]) {
+        hash.update((text.len() as u64).to_be_bytes());
+        hash.update(text.as_bytes());
+    }
+    for number in values {
+        hash.update(number.to_be_bytes());
+    }
+    format!("{content}{CLAIM}{:x}", hash.finalize())
+}
+
+/// Return the underlying seal only for a pending stamp. Callers must still
+/// rederive and compare the entire stamp before accepting the claim.
+pub fn pending_content(stamp: &str) -> Option<&str> {
+    stamp.split_once(CLAIM).map(|(content, _)| content)
+}
+
 pub fn present(stamp: &str) -> bool {
     let Some((time, hex)) = stamp.split_once(SEPARATOR) else {
         return false;
