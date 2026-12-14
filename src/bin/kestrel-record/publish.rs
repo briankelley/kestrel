@@ -640,7 +640,7 @@ fn maintain_batch(
             )?;
         if storage.pause().is_some()
             || holds
-            || budget.reserved_bytes != 0
+            || (budget.reserved_bytes != 0 && sample.used_bytes < limit)
             || events::Interrupted::unfinished(db)?
             || budget.continuous.unfinished(db)?
         {
@@ -1720,7 +1720,6 @@ mod tests {
         };
         let storage = StorageCache::default();
         let stop = AtomicBool::new(false);
-        storage.paused.store(true, Ordering::Release);
         maintain(&db, &cfg, &store, 52, &stop, &storage, &mut budget)?;
         assert!(storage.paused.load(Ordering::Acquire));
         assert_eq!(storage.snapshot().unwrap().budget_bytes, 49);
