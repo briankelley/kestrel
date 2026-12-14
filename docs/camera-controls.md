@@ -34,9 +34,17 @@ Kestrel checks the serial number just before sending the page and includes an HT
 
 Before writing, Kestrel checks the local camera entry, the device identity and the current settings and capabilities. If they have changed, reload and review the new values. Kestrel preserves unknown XML fields, submits only the selected page, then reads the camera again to check the requested changes. Kestrel can verify a value even if the camera no longer offers it for editing. For example, a camera may report H265 after you select H.265.
 
-**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. If the reply is stale, missing, truncated or unreadable, Kestrel tries to read the same camera again. A refreshed page shows what the camera now reports, and the save stays unconfirmed. Check those settings and any recording warning before trying again. If the page is unavailable, choose **Reload**. Kestrel does not roll back camera changes.
+**One Apply can reach the camera twice.** If the camera keeps its Digest login connection open and then closes it without replying to the settings request, curl can resend the entire page, including any `If-Match` condition. The first write may have taken effect even if the second reports a stale revision. If the reply is stale, missing, truncated or unreadable, or the camera returns an ambiguous HTTP error, Kestrel tries to read the same camera again. A refreshed page shows what the camera now reports, and the save stays unconfirmed. Check those settings and any recording warning before trying again. If the page is unavailable, choose **Reload**. Kestrel does not roll back camera changes.
+
+If the camera accepts a change but reports different values, Kestrel shows the settings it read back and flags the mismatch. Check the actual codec, keyframe interval and motion grid before applying more changes.
 
 **Refresh details** updates the separate [device survey](devices.md) when you want a new snapshot.
+
+### Closing while a save is pending
+
+**Close** or **Esc** returns to the wall while the save continues. Use **Ctrl+Q** to quit Kestrel. If the save is still pending after five seconds, **Exit viewer** cancels a change that is still being checked. If sending has already started, Kestrel closes the window and allows up to 20 seconds in the background for the request and readback to finish.
+
+A camera can still process an earlier request after a timeout or forced exit. A quick reload can show the old settings before the change takes effect. Keep the device at the same address, wait for it to finish processing and verify its settings before editing again.
 
 ## Changing video settings
 
@@ -48,7 +56,9 @@ Before writing, Kestrel checks the local camera entry, the device identity and t
 
 The keyframe interval is a frame count. Divide it by the frame rate to get seconds between keyframes. At 15 fps, 30 frames gives two seconds. Kestrel warns when an edited pair exceeds the ten-second recording target or timing information is unavailable. It rejects edits to these fields that would put keyframes 30 seconds or more apart, allowing two groups of frames within the recorder’s 60-second timeout. Kestrel checks the reported timing after any Video edit and on each **Reload**, including when the page is read-only. Firmware may change the timing along with another setting. Actual frame rates can fall below the configured maximum. If live video works but clips stop finishing, restore a shorter interval and verify a fresh clip. Restarting alone leaves the camera setting unchanged.
 
-When the camera reports an unsafe interval after a save, check the refreshed Video page. If the current interval falls outside the advertised choices, Kestrel shows the camera’s value beside an empty replacement field. Enter or select an allowed interval, then choose **Apply…**. Clearing the entry keeps the reported value.
+When the camera reports an unsafe interval after a save, check the refreshed Video page. Kestrel offers a replacement field only when the camera advertises a usable range or list of choices. If the current interval falls outside those limits, the field starts empty beside the reported value. Enter or select an allowed interval, then choose **Apply…**. Clearing the entry keeps the reported value.
+
+If there is no replacement field, choose **Reload** when the camera can report its capabilities again, or change the interval in the camera’s own settings. Verify that a new clip finishes and plays back.
 
 ## Compatibility and privacy
 

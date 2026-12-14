@@ -32,7 +32,11 @@ impl Grid {
         let dimensions = at(root, "Grid")?;
         let cols = usize::from(number(dimensions, "columnGranularity").ok()?);
         let rows = usize::from(number(dimensions, "rowGranularity").ok()?);
-        let data = scalar(root, MASK)?;
+        Self::from_hex(cols, rows, scalar(root, MASK)?)
+    }
+
+    /// Decode the camera's byte-aligned rows, including firmware padding.
+    pub fn from_hex(cols: usize, rows: usize, data: &str) -> Option<Self> {
         if !(1..=128).contains(&cols)
             || !(1..=128).contains(&rows)
             || data.len() != rows * cols.div_ceil(8) * 2

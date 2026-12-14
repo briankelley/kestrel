@@ -832,6 +832,7 @@ fn main() -> anyhow::Result<()> {
     wall.stop();
     review::incident_ui::shutdown();
     copies.shutdown();
+    desktop_io::finish_camera();
     Ok(())
 }
 

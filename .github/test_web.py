@@ -821,7 +821,7 @@ class WebInteractions(unittest.TestCase):
         page.route("**/api/activity", lambda r: r.fulfill(json=dict(cameras=statuses)))
         page.reload()
         page.click("#show-activity")
-        page.wait_for_function("document.querySelector('#motion-count').textContent === 'Waiting for motion'")
+        page.locator('#motion-count:text-is("Waiting for motion")').wait_for()
         page.click("#activity-options")
         self.assertEqual(page.locator("#activity-list input:visible").count(), 1)
         page.uncheck("#activity-list input:visible")
@@ -904,7 +904,7 @@ class WebInteractions(unittest.TestCase):
         page.clock.install()
         page.reload()
         page.click("#show-activity")
-        page.wait_for_function("() => document.querySelector('#motion-count').textContent === 'Waiting for motion'")
+        page.locator('#motion-count:text-is("Waiting for motion")').wait_for()
 
         def update(active, ms=2200):
             for index, status in enumerate(statuses):

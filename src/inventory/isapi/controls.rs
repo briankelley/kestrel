@@ -21,8 +21,9 @@ mod tests;
 pub use fields::{Field, Limits};
 pub use grid::Grid;
 
-/// The reservation failed before any camera request. The draft is safe to retry.
 pub const MISSING_LOGIN: &str = "Add the top-level username and password fields to your private camera profile, then restart Kestrel.";
+
+/// The reservation failed before any camera request. The draft is safe to retry.
 pub const BUSY: &str =
     "Camera controls are busy. Your edits are still here. Try Apply again shortly.";
 const CHANGED: &str = "Camera or settings changed. Reload before editing again.";
@@ -257,10 +258,23 @@ impl Target {
         Ok(page)
     }
 
+    #[cfg(test)]
+    fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Confirmation)> {
+        self.apply_if(page, draft, || true)
+    }
+
     /// Call only after explicit confirmation. Require a stable device and
     /// a single administrator. No ISAPI serial precondition is available
     /// and firmware can ignore HTTP revision checks.
-    pub fn apply(&self, page: &Page, draft: &Draft) -> Result<(Page, Confirmation)> {
+    ///
+    /// Check that the operator still permits the write after the potentially
+    /// slow device checks. Once authorized, finish readback even on shutdown.
+    pub fn apply_if(
+        &self,
+        page: &Page,
+        draft: &Draft,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<(Page, Confirmation)> {
         let body = page.edit(draft)?;
         let _reservation = self.reserve()?;
         let latest = self.reported(page.section)?.editable()?;
@@ -277,6 +291,9 @@ impl Target {
         if self.fingerprint()? != page.fingerprint {
             return Err(CHANGED);
         }
+        if !allowed() {
+            return Err("Save canceled before sending changes.");
+        }
         let uncertain = match transport::put(
             &url,
             &self.user,
@@ -286,13 +303,12 @@ impl Target {
             self.mode,
         ) {
             Ok(()) => false,
-            // A lost reply can lead curl to resend a completed PUT. The
-            // first write may have changed the revision before the 412.
-            // A truncated transfer or malformed status XML (INVALID)
-            // can also follow a committed write. Recheck the same device
-            // without resubmitting or offering a transport downgrade.
-            Err(transport::STALE | transport::FAILED | INVALID) => true,
-            Err(_) => return Err(UNCONFIRMED),
+            // A committed write can precede an HTTP error, a lost reply,
+            // or a 412 after curl internally replayed the request. Read the
+            // same endpoint without retrying the PUT or changing transport.
+            Err(transport::Failure::Ambiguous(_)) => true,
+            Err(transport::Failure::NotSent(message)) => return Err(message),
+            Err(transport::Failure::Rejected(_)) => return Err(UNCONFIRMED),
         };
         let after = self.reported(page.section).map_err(|_| UNCONFIRMED)?;
         if page.fingerprint != after.fingerprint {
@@ -318,8 +334,7 @@ pub enum Readback {
     GridChanged,
     /// Current settings were read back but the write was not acknowledged.
     Unconfirmed,
-    /// Keep the effective recorder timing visible even if an edited
-    /// setting did not take effect.
+    /// The camera acknowledged the write but reported different settings.
     Mismatch,
 }
 
@@ -523,20 +538,17 @@ impl Page {
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
                 if old.current() != new {
-                    if timing_warning.is_some() {
-                        return Ok(Confirmation {
-                            status: Readback::Mismatch,
-                            timing_warning,
-                        });
-                    }
-                    return Err(UNCONFIRMED);
+                    return Ok(Confirmation {
+                        status: Readback::Mismatch,
+                        timing_warning,
+                    });
                 }
                 feedback = Readback::Adjusted;
             }
         }
         if self.editable_grid && self.grid != draft.grid {
             if draft.grid != after.grid {
-                return Err(UNCONFIRMED);
+                feedback = Readback::Mismatch;
             }
         } else if self.grid.is_some() && self.grid != after.grid {
             feedback = Readback::GridChanged;
