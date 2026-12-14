@@ -23,12 +23,16 @@ impl Archive {
     /// desktop read only. Stream readers already have their own deadline.
     pub fn desktop_read<T>(
         &mut self,
-        canceled: impl FnMut() -> bool + Send + 'static,
+        canceled: impl Fn() -> bool + Send + Sync + 'static,
         read: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
         ensure!(self.stream.is_none(), "Desktop archive required");
-        self.db.progress_handler(4096, Some(canceled))?;
+        let canceled = std::sync::Arc::new(canceled);
+        let check = canceled.clone();
+        self.db.progress_handler(4096, Some(move || check()))?;
+        self.canceled = Some(canceled);
         let result = read(self);
+        self.canceled = None;
         self.db.progress_handler(0, None::<fn() -> bool>)?;
         result
     }
