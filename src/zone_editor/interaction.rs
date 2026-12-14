@@ -124,7 +124,7 @@ fn transform(z: &Zone, (dx, dy): Point, corner: Option<Corner>) -> Zone {
 }
 
 impl Draft {
-    pub fn tool(&self) -> Tool {
+    pub(super) fn tool(&self) -> Tool {
         if self.selected.is_some() {
             Tool::Edit
         } else if self.exclude {
@@ -134,7 +134,7 @@ impl Draft {
         }
     }
 
-    pub fn choose(&mut self, tool: Tool) {
+    pub(super) fn choose(&mut self, tool: Tool) {
         self.drag = None;
         if tool == Tool::Edit {
             self.selected = self
@@ -146,7 +146,7 @@ impl Draft {
         }
     }
 
-    pub fn add_centered(&mut self) -> bool {
+    pub(super) fn add_centered(&mut self) -> bool {
         if self.selected.is_some()
             || self.drag.is_some()
             || !matches!(self.slider, super::Slider::Idle)
@@ -161,7 +161,7 @@ impl Draft {
         true
     }
 
-    pub fn cycle(&mut self, next: bool) {
+    pub(super) fn cycle(&mut self, next: bool) {
         let n = self.settings.zones.len();
         if n > 0 {
             self.drag = None;
@@ -173,11 +173,11 @@ impl Draft {
         }
     }
 
-    pub fn cancel_interaction(&mut self) -> bool {
+    pub(super) fn cancel_interaction(&mut self) -> bool {
         self.drag.take().is_some() || self.selected.take().is_some()
     }
 
-    pub fn cancel_resized(&mut self, frame: Option<Frame>) -> bool {
+    pub(super) fn cancel_resized(&mut self, frame: Option<Frame>) -> bool {
         // The pointer positions must be measured against the same picture,
         // including its letterbox offsets, for the entire gesture.
         if self.drag.is_some_and(|d| Some(d.frame) != frame) {
@@ -187,7 +187,7 @@ impl Draft {
         false
     }
 
-    pub fn remove(&mut self, index: usize) {
+    pub(super) fn remove(&mut self, index: usize) {
         if self.drag.is_none() && index < self.settings.zones.len() {
             self.remember();
             self.settings.zones.remove(index);
@@ -195,7 +195,7 @@ impl Draft {
         }
     }
 
-    pub fn nudge(&mut self, x: i32, y: i32, resize: bool) {
+    pub(super) fn nudge(&mut self, x: i32, y: i32, resize: bool) {
         let Some(i) = self.selected else { return };
         if self.drag.is_some() {
             return;
@@ -231,7 +231,7 @@ impl Draft {
         self.hit(point).map(Action::Move)
     }
 
-    pub fn cursor(&self, f: Frame, point: Point) -> Option<&'static str> {
+    pub(super) fn cursor(&self, f: Frame, point: Point) -> Option<&'static str> {
         let action = self
             .drag
             .map(|d| d.action)
@@ -244,7 +244,7 @@ impl Draft {
         })
     }
 
-    pub fn press(&mut self, f: Frame, point: Point, button: u32) {
+    pub(super) fn press(&mut self, f: Frame, point: Point, button: u32) {
         if self.drag.is_some() {
             return;
         }
@@ -270,7 +270,7 @@ impl Draft {
         }
     }
 
-    pub fn drag_to(&mut self, f: Frame, point: Point, finish: bool) {
+    pub(super) fn drag_to(&mut self, f: Frame, point: Point, finish: bool) {
         let Some(drag) = &mut self.drag else { return };
         drag.end = point;
         let dx = (point.0 - drag.start.0) * f.w;
@@ -291,7 +291,7 @@ impl Draft {
         self.drag = None;
     }
 
-    pub fn preview(&self) -> Cow<'_, Settings> {
+    pub(super) fn preview(&self) -> Cow<'_, Settings> {
         let mut settings = Cow::Borrowed(&self.settings);
         let Some(drag) = self.drag.filter(|d| d.moved) else {
             return settings;

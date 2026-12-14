@@ -100,10 +100,12 @@ impl Settings {
 }
 
 pub fn settings_path(config: &Path, camera_id: &str) -> PathBuf {
-    let mut dir = config
-        .canonicalize()
-        .unwrap_or_else(|_| config.to_owned())
-        .into_os_string();
+    let resolved = config.canonicalize();
+    resolved_path(resolved.as_deref().unwrap_or(config), camera_id)
+}
+
+fn resolved_path(config: &Path, camera_id: &str) -> PathBuf {
+    let mut dir = config.as_os_str().to_owned();
     dir.push(".motion-zones");
     // Valid camera IDs are already plain filenames. Keep even arbitrary input
     // within the sidecar directory and separate from valid IDs.
@@ -119,8 +121,15 @@ pub fn settings_path(config: &Path, camera_id: &str) -> PathBuf {
 /// Reusing an ID for a different stream must not apply the old camera's mask.
 /// Keep the address and any query parameters out of both the path and file.
 pub fn camera_path(config: &Path, cam: &Camera) -> PathBuf {
+    let resolved = config.canonicalize();
+    camera_path_resolved(resolved.as_deref().unwrap_or(config), cam)
+}
+
+/// Use the profile path already resolved at launch. Constructing each
+/// camera's sidecar name on the desktop must not touch the filesystem.
+pub fn camera_path_resolved(config: &Path, cam: &Camera) -> PathBuf {
     let digest = format!("{:x}", Sha256::digest(cam.url.as_bytes()));
-    settings_path(config, &format!("{}-{}", cam.id, &digest[..32]))
+    resolved_path(config, &format!("{}-{}", cam.id, &digest[..32]))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -422,6 +431,8 @@ mod tests {
         };
         let original = camera_path(&config, &cam);
         assert_eq!(camera_path(&alias, &cam), original);
+        assert_eq!(camera_path_resolved(&alias.canonicalize()?, &cam), original);
+        assert_ne!(camera_path_resolved(&alias, &cam), original);
         assert!(original
             .ends_with("cameras.toml.motion-zones/gate-884b0359368f0ae59135b9ec65d1f706.toml"));
         let saved = Settings {

@@ -1,6 +1,9 @@
 //! An editor on top of the existing wall feed. The camera continues to play at
 //! its original framing and the recorder only sees a new mask after Save.
-use crate::widgets::*;
+use crate::{
+    desktop_io::{self, Outcome},
+    widgets::*,
+};
 mod history;
 mod interaction;
 mod labels;
@@ -96,7 +99,7 @@ fn usable(z: &Zone) -> bool {
 }
 
 #[derive(Default)]
-struct Draft {
+pub(crate) struct Draft {
     path: PathBuf,
     original: Settings,
     settings: Settings,
@@ -110,7 +113,7 @@ struct Draft {
 }
 
 impl Draft {
-    fn load(path: PathBuf) -> Self {
+    pub(crate) fn load(path: PathBuf) -> Self {
         let loaded = zones::load(&path);
         let invalid_file = loaded.is_err();
         let settings = loaded.unwrap_or_default();
@@ -123,17 +126,36 @@ impl Draft {
         }
     }
 
-    fn save(&mut self) -> anyhow::Result<SaveOutcome> {
+    fn snapshot(&self) -> anyhow::Result<Publication> {
         anyhow::ensure!(!self.invalid_file, "Invalid motion settings file");
         anyhow::ensure!(self.drag.is_none(), "Finish drawing the zone first");
-        let outcome = zones::save_checked(&self.path, &self.original, &self.settings)?;
+        self.settings.validate()?;
+        Ok(Publication {
+            path: self.path.clone(),
+            original: self.original.clone(),
+            settings: self.settings.clone(),
+        })
+    }
+
+    fn published(&mut self, outcome: SaveOutcome) {
         self.outcome = Some(outcome);
         if outcome == SaveOutcome::VisibleNotSynced {
             // The rename already succeeded. A retry must compare against the
             // newly visible settings and still detect another writer.
             self.original.clone_from(&self.settings);
         }
-        Ok(outcome)
+    }
+}
+
+struct Publication {
+    path: PathBuf,
+    original: Settings,
+    settings: Settings,
+}
+
+impl Publication {
+    fn save(self) -> anyhow::Result<SaveOutcome> {
+        zones::save_checked(&self.path, &self.original, &self.settings)
     }
 }
 
@@ -155,6 +177,9 @@ pub struct Editor {
     controls: gtk::ScrolledWindow,
     test: Preview,
     draft: RefCell<Draft>,
+    loading: RefCell<Option<glib::JoinHandle<()>>>,
+    queued_enter: Cell<bool>,
+    saving: RefCell<Option<Rc<()>>>,
     cursor: Cell<Option<&'static str>>,
     aspect: Cell<Option<f64>>,
     sample: bool,
@@ -339,6 +364,9 @@ impl Editor {
             controls,
             test,
             draft: RefCell::new(Draft::default()),
+            loading: RefCell::default(),
+            queued_enter: Cell::new(false),
+            saving: RefCell::default(),
             cursor: Cell::new(None),
             aspect: Cell::new(None),
             sample,
@@ -465,19 +493,56 @@ impl Editor {
         e
     }
 
-    pub fn open(&self, name: &str, path: PathBuf, probe: Option<Probe>, aspect: Option<f64>) {
-        let draft = Draft::load(path);
-        self.test.start(probe, &draft.original);
-        self.begin(name, draft, aspect);
+    pub fn open(
+        self: &Rc<Self>,
+        name: &str,
+        path: PathBuf,
+        probe: Option<Probe>,
+        aspect: Option<f64>,
+    ) {
+        self.title.set_text(name);
+        self.aspect.set(aspect);
+        self.controls.hide();
+        if !self.sample {
+            self.cancel.set_label("Cancel");
+            self.cancel
+                .set_tooltip_text(Some("Close without saving  (Esc)"));
+        }
+        self.feedback.set_text("Loading motion settings…");
+        self.feedback.show();
+        self.save.set_sensitive(false);
+        self.panel.show();
+        self.surface.show();
+        self.surface.grab_focus();
+
+        let name = name.to_owned();
+        let weak = Rc::downgrade(self);
+        let task = desktop_io::read(
+            move || Ok(Draft::load(path)),
+            move |result| {
+                let Some(editor) = weak.upgrade() else { return };
+                editor.loading.take();
+                let mut draft = result.unwrap_or_else(|_| Draft {
+                    invalid_file: true,
+                    ..Draft::default()
+                });
+                if editor.queued_enter.take() && editor.aspect.get().is_some() {
+                    draft.add_centered();
+                }
+                editor.test.start(probe, &draft.original);
+                // A reconnect or resize may have changed the aspect while loading.
+                editor.begin(&name, draft, editor.aspect.get());
+            },
+        );
+        self.loading.replace(Some(task));
     }
 
     pub fn recorded<'a>(
         &self,
         name: &str,
-        path: Option<PathBuf>,
+        draft: Draft,
         samples: impl Iterator<Item = &'a kestrel_wall::changes::Sample>,
     ) {
-        let draft = path.map(Draft::load).unwrap_or_default();
         self.test.recorded(samples, &draft.original);
         self.begin(name, draft, None);
     }
@@ -517,6 +582,7 @@ impl Editor {
         }
         self.sensitivity.set_value(sensitivity as f64);
         self.aspect.set(aspect);
+        self.controls.show();
         self.controls.vadjustment().set_value(0.);
         self.panel.show();
         self.surface.show();
@@ -526,6 +592,15 @@ impl Editor {
     }
 
     pub fn close(&self) {
+        // Even a read that has already produced a reply cannot replace a
+        // later camera's draft after the GTK task is aborted.
+        if let Some(task) = self.loading.take() {
+            task.abort();
+        }
+        self.queued_enter.set(false);
+        self.saving.take();
+        self.controls.set_sensitive(true);
+        self.surface.set_sensitive(true);
         self.test.stop();
         self.panel.hide();
         self.surface.hide();
@@ -534,6 +609,9 @@ impl Editor {
     }
 
     pub fn escape(&self) -> bool {
+        if self.busy() {
+            return false;
+        }
         if self.cancel_slider() {
             return true;
         }
@@ -544,37 +622,88 @@ impl Editor {
         handled
     }
 
-    pub fn commit(&self) -> bool {
-        let mut d = self.draft.borrow_mut();
-        if self.sample || d.invalid_file || d.drag.is_some() {
-            return false;
+    fn busy(&self) -> bool {
+        self.loading.borrow().is_some() || self.saving.borrow().is_some()
+    }
+
+    pub fn commit(self: &Rc<Self>, saved: impl FnOnce() + 'static) {
+        if self.sample || self.busy() || !self.save.is_sensitive() {
+            return;
         }
-        if let Err(error) = d.settings.validate() {
-            self.feedback.set_text(&error.to_string());
+        if desktop_io::saving() {
+            self.feedback
+                .set_text("Another save is in progress. Try again shortly.");
             self.feedback.show();
-            return false;
+            return;
         }
-        let result = d.save();
-        drop(d);
-        match result {
-            Ok(SaveOutcome::Saved) => true,
-            Ok(outcome) => {
-                if outcome == SaveOutcome::VisibleNotSynced {
-                    self.test.published(&self.draft.borrow().original);
-                    self.cancel.set_label("Close");
-                    self.cancel
-                        .set_tooltip_text(Some("Close this editor  (Esc)"));
-                }
-                self.refresh();
-                false
-            }
-            Err(_) => {
-                self.feedback
-                    .set_text("Could not save zones. Check the settings directory.");
+        let snapshot = match self.draft.borrow().snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.feedback.set_text(&error.to_string());
                 self.feedback.show();
-                false
+                return;
             }
-        }
+        };
+        // Freeze only the draft, not the wall or the replay clock. A save
+        // result belongs to this invocation, even if the editor is reused.
+        let token = Rc::new(());
+        let current = Rc::downgrade(&token);
+        self.saving.replace(Some(token));
+        self.controls.set_sensitive(false);
+        self.surface.set_sensitive(false);
+        self.save.set_sensitive(false);
+        self.cancel.set_label("Close");
+        self.cancel
+            .set_tooltip_text(Some("Close and finish saving in the background  (Esc)"));
+        self.feedback
+            .set_text("Saving… Closing won’t cancel this save.");
+        self.feedback.show();
+        let weak = Rc::downgrade(self);
+        desktop_io::save(
+            move || snapshot.save(),
+            move |result| {
+                let Some(editor) = weak.upgrade().filter(|_| current.upgrade().is_some()) else {
+                    return if matches!(result, Ok(SaveOutcome::Saved)) {
+                        Outcome::Saved
+                    } else {
+                        Outcome::WarningUnseen
+                    };
+                };
+                editor.saving.take();
+                editor.controls.set_sensitive(true);
+                editor.surface.set_sensitive(true);
+                editor.cancel.set_label("Cancel");
+                editor
+                    .cancel
+                    .set_tooltip_text(Some("Close without saving  (Esc)"));
+                match result {
+                    Ok(SaveOutcome::Saved) => {
+                        saved();
+                        return Outcome::Saved;
+                    }
+                    Ok(outcome) => {
+                        editor.draft.borrow_mut().published(outcome);
+                        if outcome == SaveOutcome::VisibleNotSynced {
+                            editor.test.published(&editor.draft.borrow().original);
+                            editor.cancel.set_label("Close");
+                            editor
+                                .cancel
+                                .set_tooltip_text(Some("Close this editor  (Esc)"));
+                        }
+                        editor.refresh();
+                    }
+                    Err(_) => {
+                        editor.refresh();
+                        editor
+                            .feedback
+                            .set_text("Could not save zones. Check the settings directory.");
+                        editor.feedback.show();
+                    }
+                }
+                editor.surface.grab_focus();
+                Outcome::WarningShown
+            },
+        );
     }
 
     pub fn set_aspect(&self, aspect: Option<f64>) {
@@ -647,6 +776,20 @@ impl Editor {
             return false;
         }
         let k = event.keyval();
+        if self.loading.borrow().is_some() {
+            // Z then Enter can arrive before either the read or the first
+            // size allocation. Queue one action for this camera only.
+            if matches!(k, key::Return | key::KP_Enter)
+                && !event
+                    .state()
+                    .intersects(gtk::accelerator_get_default_mod_mask())
+                && self.aspect.get().is_some()
+            {
+                self.queued_enter.set(true);
+                return true;
+            }
+            return false;
+        }
         let mut d = self.draft.borrow_mut();
         match k {
             key::Return | key::KP_Enter => {
@@ -656,7 +799,7 @@ impl Editor {
                 {
                     return false;
                 }
-                if self.frame().is_none() || !d.add_centered() {
+                if self.aspect.get().is_none() || !d.add_centered() {
                     return true;
                 }
             }
@@ -688,6 +831,9 @@ impl Editor {
     }
 
     fn refresh(&self) {
+        if self.busy() {
+            return;
+        }
         let d = self.draft.borrow();
         let zones = &d.settings.zones;
         let tool = d.tool();
@@ -759,6 +905,9 @@ impl Editor {
     }
 
     fn press(&self, pos: Point, button: u32) {
+        if self.busy() {
+            return;
+        }
         let Some(f) = self.frame() else { return };
         let Some(point) = f.point(pos, false) else {
             return;
@@ -769,6 +918,9 @@ impl Editor {
     }
 
     fn drag(&self, pos: Point, finish: bool) {
+        if self.busy() {
+            return;
+        }
         let Some(f) = self.frame() else { return };
         let Some(point) = f.point(pos, true) else {
             return;
@@ -850,21 +1002,74 @@ mod tests {
         assert!(draft.preview().zones.is_empty());
     }
     #[test]
+    fn delayed_save_yields_to_ui_and_publishes_only_the_submitted_snapshot() -> anyhow::Result<()> {
+        use std::{sync::mpsc::sync_channel, time::Duration};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("zones/test.toml");
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| -> anyhow::Result<()> {
+            let mut draft = Draft::load(path.clone());
+            draft.settings.sensitivity = 77;
+            let snapshot = draft.snapshot()?;
+            let (start, started) = sync_channel(1);
+            let (release, wait) = sync_channel(1);
+            let (done, result) = tokio::sync::oneshot::channel();
+            desktop_io::save(
+                move || {
+                    start.send(())?;
+                    wait.recv_timeout(Duration::from_secs(3))?;
+                    snapshot.save()
+                },
+                move |saved| {
+                    let _ = done.send(saved);
+                    Outcome::Saved
+                },
+            );
+            context.iteration(false);
+            started.recv_timeout(Duration::from_secs(2))?;
+            draft.settings.sensitivity = 10;
+            context.spawn_local(async move {
+                let _ = release.send(());
+            });
+            assert_eq!(context.block_on(result)??, SaveOutcome::Saved);
+            assert_eq!(zones::load(&path)?.sensitivity, 77);
+            assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn visible_unsynced_publication_rebases_only_its_retry() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("zones/test.toml");
+        let mut draft = Draft::load(path.clone());
+        draft.settings.sensitivity = 87;
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        draft.published(SaveOutcome::VisibleNotSynced);
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        let mut newer = Draft::load(path);
+        newer.settings.sensitivity = 54;
+        assert_eq!(newer.snapshot()?.save()?, SaveOutcome::Saved);
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
+        Ok(())
+    }
+
+    #[test]
     fn a_busy_save_preserves_the_draft_and_can_be_retried() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("zones/gate.toml");
         let mut draft = Draft::load(path.clone());
-        assert_eq!(draft.save()?, SaveOutcome::Saved);
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         draft.settings.sensitivity = 79;
         draft.press(Frame::fit((800, 450), 16. / 9.).unwrap(), (0., 0.), 1);
-        assert!(draft.save().is_err());
+        assert!(draft.snapshot().is_err());
         draft.drag = None;
         let lock = std::fs::File::open(path.parent().unwrap())?;
         lock.lock()?;
-        assert_eq!(draft.save()?, SaveOutcome::Conflict);
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
         assert_eq!(zones::load(&path)?, draft.original);
         drop(lock);
-        assert_eq!(draft.save()?, SaveOutcome::Saved);
+        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(zones::load(&path)?.sensitivity, 79);
         Ok(())
     }
@@ -877,14 +1082,14 @@ mod tests {
         let mut other = Draft::load(path.clone());
         first.settings.sensitivity = 24;
         other.settings.sensitivity = 75;
-        assert_eq!(other.save()?, SaveOutcome::Saved);
-        assert_eq!(first.save()?, SaveOutcome::Conflict);
+        assert_eq!(other.snapshot()?.save()?, SaveOutcome::Saved);
+        assert_eq!(first.snapshot()?.save()?, SaveOutcome::Conflict);
         assert_eq!(zones::load(&path)?, other.settings);
         let mut reopened = Draft::load(path.clone());
         assert_eq!(reopened.original, other.settings);
         reopened.settings.sensitivity = 60;
-        assert_eq!(reopened.save()?, SaveOutcome::Saved);
-        assert_eq!(first.save()?, SaveOutcome::Conflict);
+        assert_eq!(reopened.snapshot()?.save()?, SaveOutcome::Saved);
+        assert_eq!(first.snapshot()?.save()?, SaveOutcome::Conflict);
         assert_eq!(zones::load(&path)?, reopened.settings);
         Ok(())
     }

@@ -211,7 +211,7 @@ impl Wall {
             zone_paths: cfg
                 .camera
                 .iter()
-                .map(|cam| kestrel_wall::zones::camera_path(&config_path, cam))
+                .map(|cam| kestrel_wall::zones::camera_path_resolved(&config_path, cam))
                 .collect(),
             activity: kestrel_wall::activity::Address::from_resolved(&config_path, &cfg).ok(),
             previous: Cell::new(None),
@@ -331,9 +331,17 @@ impl Wall {
             .open(&cam.name, self.zone_paths[i].clone(), probe, aspect);
     }
 
-    pub fn finish_edit(&self, save: bool) {
-        if !self.editing() || (save && (!self.editor.save.is_sensitive() || !self.editor.commit()))
-        {
+    pub fn finish_edit(self: &Rc<Self>, save: bool) {
+        if !self.editing() {
+            return;
+        }
+        if save {
+            let weak = Rc::downgrade(self);
+            self.editor.commit(move || {
+                if let Some(wall) = weak.upgrade() {
+                    wall.finish_edit(false);
+                }
+            });
             return;
         }
         if let Some(i) = self.focus.get() {
