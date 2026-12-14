@@ -280,7 +280,7 @@ pub struct Review {
     footage: bool,
     cfg: Rc<Config>,
     holder: BoxUi,
-    parked: RefCell<Option<Feed>>,
+    parked: RefCell<Option<tokio::sync::oneshot::Receiver<Feed>>>,
     play: Button,
     speed: ComboBoxText,
     reset: Button,
@@ -1351,12 +1351,9 @@ impl Review {
     fn show_clip(&self, i: usize, offset: f64) {
         self.frames.clear();
         let old = self.player.borrow_mut().feed.take();
-        if let Some(mut feed) = old {
-            if feed.park() {
-                self.parked.replace(Some(feed));
-            } else {
-                self.holder.remove(&feed.widget);
-            }
+        if let Some(feed) = old {
+            self.holder.remove(&feed.widget);
+            self.parked.replace(Some(feed.park()));
         }
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
@@ -1388,7 +1385,13 @@ impl Review {
     fn start_clip(&self, i: usize, offset: f64, file: Option<std::fs::File>) {
         let mut p = self.player.borrow_mut();
         let Some(mut f) = file.and_then(|file| {
-            if let Some(mut feed) = self.parked.take() {
+            // Reuse only if READY completed before the new file opened.
+            // A still-stopping decoder keeps its own bounded permit.
+            if let Some(mut feed) = self
+                .parked
+                .take()
+                .and_then(|mut ready| ready.try_recv().ok())
+            {
                 feed.reopen(file);
                 return Some(feed);
             }
