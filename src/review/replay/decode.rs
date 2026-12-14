@@ -207,7 +207,7 @@ pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> R
         Ok(())
     };
     check()?;
-    let codec = match cam.codec.as_str() {
+    let fallback = match cam.codec.as_str() {
         "h264" => "h264",
         "h265" => "h265",
         _ => bail!("Unsupported camera codec"),
@@ -223,6 +223,9 @@ pub(super) fn analyze(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> R
         length <= Duration::from_secs(MAX_SECONDS),
         "Clip exceeds 30 seconds"
     );
+    // The camera may have changed its encoder since this clip was recorded.
+    let codec = mp4::video_codec(file)?.unwrap_or(fallback);
+    check()?;
     // Follow the recorder's scaling and grayscale order exactly. Stretch
     // the image branch without borders, then let GTK apply the native PAR.
     let caps = stream::motion_caps(false);
@@ -440,7 +443,19 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_codec_mismatch_and_damage_never_return_a_partial_batch() -> Result<()> {
+    fn replay_follows_the_clip_after_a_profile_codec_change() -> Result<()> {
+        for (recorded, live) in [("h264", "h265"), ("h265", "h264")] {
+            let input = fixture(recorded, "ball", 18, 6)?;
+            assert_eq!(mp4::video_codec(&input)?, Some(recorded));
+            let frames = analyze(&input, &camera(live), &|| true)?;
+            assert_eq!(frames.len(), 9);
+            assert!((frames[8].offset - 8. / 3.).abs() < 0.002);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_damage_never_return_a_partial_batch() -> Result<()> {
         let input = fixture("h264", "ball", 30, 6)?;
         let cam = camera("h264");
         for allowed in [0, 2] {
@@ -451,7 +466,7 @@ mod tests {
             });
             assert!(result.err().unwrap().to_string().contains("cancelled"));
         }
-        assert!(analyze(&input, &camera("h265"), &|| true).is_err());
+        assert!(analyze(&input, &camera("invalid"), &|| true).is_err());
         assert_eq!(analyze(&input, &cam, &|| true)?.len(), 15);
         input.set_len(input.metadata()?.len() / 2)?;
         assert!(analyze(&input, &cam, &|| true).is_err());
