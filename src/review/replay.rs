@@ -395,10 +395,10 @@ impl Session {
         if valid {
             self.editor.replay_frame(frame.aspect, frame.sample);
             let time = self.start + frame.offset;
-            self.clock.set_text(&format!(
-                "{}.{:03}",
-                local(time.floor() as i64, "%H:%M:%S"),
-                (time.fract() * 1000.) as u32
+            self.clock.set_text(&timeline::format_timestamp(
+                time,
+                "%H:%M:%S",
+                &glib::TimeZone::local(),
             ));
         } else {
             self.editor.set_aspect(None);
@@ -483,4 +483,12 @@ fn sampled_playback_follows_clip_time_after_seeking_and_slow_redraws() {
     assert_eq!(sample_delay(4., 4.5, ms(0)), ms(500));
     assert_eq!(sample_delay(4., 5.5, ms(521)), ms(979));
     assert_eq!(sample_delay(4., 5.5, ms(1510)), ms(0));
+}
+
+#[test]
+fn replay_clock_rounds_before_splitting_at_second_boundaries() {
+    let zone = glib::TimeZone::utc();
+    let clock = |offset| timeline::format_timestamp(1_800_000_000. + offset, "%H:%M:%S", &zone);
+    assert_eq!(clock(0.6), "08:00:00.600");
+    assert_eq!(clock(0.999_9), "08:00:01.000");
 }

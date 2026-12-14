@@ -50,8 +50,12 @@ impl Track {
 }
 
 pub(super) fn timestamp(when: f64, zone: &glib::TimeZone) -> String {
+    format_timestamp(when, "%Y-%m-%d  %H:%M:%S", zone)
+}
+
+pub(super) fn format_timestamp(when: f64, format: &str, zone: &glib::TimeZone) -> String {
     let ms = (when * 1000.).round() as i64;
-    let stamp = super::in_zone(ms.div_euclid(1000), "%Y-%m-%d  %H:%M:%S", zone);
+    let stamp = super::in_zone(ms.div_euclid(1000), format, zone);
     if stamp.is_empty() {
         return String::new();
     }
