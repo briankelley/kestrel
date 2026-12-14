@@ -41,10 +41,14 @@ fn anonymous_file() -> Result<File> {
 // reader quota before taking the sole hardware converter. Stop between
 // blocks when the client leaves, including after a delayed read returns.
 pub(super) fn snapshot(input: &File, active: impl Fn() -> bool) -> Result<File> {
+    snapshot_up_to(input, MAX_INPUT, active)
+}
+
+pub(super) fn snapshot_up_to(input: &File, limit: u64, active: impl Fn() -> bool) -> Result<File> {
     use std::{io::Write, os::unix::fs::FileExt};
     let meta = input.metadata()?;
     ensure!(
-        meta.is_file() && (1..=MAX_INPUT).contains(&meta.len()),
+        meta.is_file() && (1..=MAX_INPUT.min(limit)).contains(&meta.len()),
         "Invalid clip size"
     );
     let mut output = anonymous_file()?;
@@ -138,6 +142,8 @@ fn attempts<T>(
         for encoder in hardware_encode.into_iter().chain([SOFTWARE]) {
             ensure!(Instant::now() < deadline && active(), "Conversion expired");
             if let Some(result) = run(decode, encoder) {
+                // Output validation can outlive the request too.
+                ensure!(active() && Instant::now() < deadline, "Conversion expired");
                 return Ok(result);
             }
         }
@@ -264,7 +270,10 @@ fn play(pipeline: &gst::Pipeline, deadline: Instant, active: impl Fn() -> bool) 
         }
     })();
     pipeline.set_state(gst::State::Null)?;
-    result
+    result?;
+    // EOS does not finish a conversion until synchronous teardown returns.
+    ensure!(active() && Instant::now() < deadline, "Conversion expired");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -335,6 +344,37 @@ mod tests {
         })();
         play.set_state(gst::State::Null)?;
         result
+    }
+
+    #[test]
+    fn conversion_rechecks_demand_after_the_pipeline_reaches_null() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch("fakesrc num-buffers=1 ! fakesink sync=false")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let started = std::cell::Cell::new(false);
+        let result = play(&pipeline, Instant::now() + TIMEOUT, || {
+            !started.replace(true) || pipeline.current_state() != gst::State::Null
+        });
+        assert_eq!(pipeline.current_state(), gst::State::Null);
+        assert_eq!(result.unwrap_err().to_string(), "Conversion expired");
+        Ok(())
+    }
+
+    #[test]
+    fn a_completed_attempt_cannot_ignore_cancellation_during_validation() {
+        let active = std::cell::Cell::new(true);
+        let result = attempts(
+            false,
+            None,
+            Instant::now() + TIMEOUT,
+            || active.get(),
+            |_, _| {
+                active.set(false);
+                Some(())
+            },
+        );
+        assert!(result.is_err());
     }
 
     #[test]

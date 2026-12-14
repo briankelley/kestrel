@@ -9,6 +9,7 @@ use nix::{
 };
 use std::{
     fs::{File, Metadata},
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
@@ -17,12 +18,14 @@ use std::{
 
 const TICK: Duration = Duration::from_secs(1);
 
-fn subscribe(dir: &Path) -> Result<Inotify> {
+fn subscribe(dir: &File) -> Result<Inotify> {
     let monitor = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
+    // Follow the process's descriptor link, never a second lookup of the
+    // mutable account path. The original open already rejected symlinks.
+    let pinned = format!("/proc/self/fd/{}", dir.as_raw_fd());
     monitor.add_watch(
-        dir,
+        pinned.as_str(),
         Event::IN_ONLYDIR
-            | Event::IN_DONT_FOLLOW
             | Event::IN_MOVE
             | Event::IN_CREATE
             | Event::IN_DELETE
@@ -112,7 +115,7 @@ impl Watch {
         let start = Self {
             config: config.to_owned(),
             running: cfg.clone(),
-            changes: subscribe(&dir).ok(),
+            changes: subscribe(&original).ok(),
             dir,
             last: Stamp::new(original.metadata()?),
             retry_at: None,
@@ -253,6 +256,28 @@ impl Watch {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn subscription_follows_the_open_directory_during_a_parent_swap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("profile");
+        let dir = parent.join("accounts");
+        fs::create_dir_all(&dir)?;
+        let opened = File::open(&dir)?;
+        let original = root.path().join("original");
+        fs::rename(&parent, &original)?;
+        fs::create_dir_all(&dir)?;
+        let monitor = subscribe(&opened)?;
+        let replacement = root.path().join("replacement");
+        fs::rename(&parent, &replacement)?;
+        fs::rename(&original, &parent)?;
+        assert!(Stamp::new(opened.metadata()?) == Stamp::new(dir.symlink_metadata()?));
+        fs::write(dir.join("first"), "dummy")?;
+        assert!(changed(&monitor)?);
+        fs::write(replacement.join("accounts/other"), "dummy")?;
+        assert!(!changed(&monitor)?);
+        Ok(())
+    }
 
     #[test]
     fn unchanged_directories_skip_scans_and_failed_snapshots_never_publish() -> Result<()> {

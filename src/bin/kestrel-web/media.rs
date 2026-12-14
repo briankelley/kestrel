@@ -320,11 +320,12 @@ impl Conversions {
         }
         let input = super::compat::snapshot(file, &active)?;
         source.checked_parts()?;
-        self.cached_or_convert(key, || {
+        let waiting = || active() && Instant::now() < deadline;
+        self.cached_or_convert(key, waiting, || {
             // The final metadata check can block past cancellation. Only
             // this closure runs under the converter lock on a cache miss.
-            anyhow::ensure!(active(), "Conversion expired");
-            super::compat::convert(&input, cam, deadline, active)
+            anyhow::ensure!(waiting(), "Conversion expired");
+            super::compat::convert(&input, cam, deadline, &active)
         })
     }
 
@@ -356,6 +357,7 @@ impl Conversions {
     fn cached_or_convert(
         &self,
         key: String,
+        waiting: impl FnOnce() -> bool,
         convert: impl FnOnce() -> Result<File>,
     ) -> Result<Option<File>> {
         if let Some(hit) = self.lookup(&key)? {
@@ -374,6 +376,9 @@ impl Conversions {
             .compatible
             .lock()
             .map_err(|_| anyhow::anyhow!("Unavailable"))?;
+        // Even reopening the result or waiting for the cache lock may
+        // outlast the request. Do not evict another viewer's useful hit.
+        anyhow::ensure!(waiting(), "Conversion expired");
         cache.push_front(Conversion {
             key,
             file,
@@ -1223,11 +1228,15 @@ mod tests {
         let (release, resume) = std::sync::mpsc::channel();
         let (finished, done) = tokio::sync::oneshot::channel();
         let result = crate::open_before(Instant::now() + Duration::from_millis(20), move || {
-            let result = worker.cached_or_convert("slow".into(), || {
-                let _ = started.send(());
-                resume.recv_timeout(Duration::from_secs(5))?;
-                Ok(tempfile::tempfile()?)
-            });
+            let result = worker.cached_or_convert(
+                "slow".into(),
+                || true,
+                || {
+                    let _ = started.send(());
+                    resume.recv_timeout(Duration::from_secs(5))?;
+                    Ok(tempfile::tempfile()?)
+                },
+            );
             let _ = finished.send(());
             result.map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)
         })
@@ -1235,12 +1244,16 @@ mod tests {
         assert_eq!(result.unwrap_err(), StatusCode::GATEWAY_TIMEOUT);
         start.await?;
         assert!(catalog
-            .cached_or_convert("other".into(), || panic!("converter over capacity"))?
+            .cached_or_convert(
+                "other".into(),
+                || true,
+                || panic!("converter over capacity")
+            )?
             .is_none());
         release.send(())?;
         done.await?;
         assert!(catalog
-            .cached_or_convert("other".into(), || Ok(tempfile::tempfile()?))?
+            .cached_or_convert("other".into(), || true, || Ok(tempfile::tempfile()?))?
             .is_some());
         Ok(())
     }
@@ -1285,6 +1298,29 @@ mod tests {
     }
 
     #[test]
+    fn canceled_output_cannot_displace_a_cached_conversion() -> Result<()> {
+        let conversions = Conversions::default();
+        let make = || Ok(tempfile::tempfile()?);
+        for key in ["a", "b", "c"] {
+            conversions.cached_or_convert(key.into(), || true, make)?;
+        }
+        let pending = std::cell::Cell::new(true);
+        let converted = conversions.cached_or_convert(
+            "late".into(),
+            || pending.get(),
+            || {
+                assert!(conversions.converter.try_lock().is_err());
+                pending.set(false);
+                make()
+            },
+        );
+        assert!(converted.is_err());
+        assert!(conversions.lookup("late")?.is_none());
+        assert!(conversions.lookup("a")?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn busy_converter_skips_uncached_reads_and_still_serves_cached_clips() -> Result<()> {
         let (_root, cfg) = playback_fixture()?;
         let catalog = Catalog::default();
@@ -1302,7 +1338,7 @@ mod tests {
             .is_none());
         drop(held);
         conversions
-            .cached_or_convert(key, || Ok(tempfile::tempfile()?))?
+            .cached_or_convert(key, || true, || Ok(tempfile::tempfile()?))?
             .unwrap();
         let _held = conversions.converter.lock().unwrap();
         assert!(conversions
@@ -1351,21 +1387,31 @@ mod tests {
             f.write_all(b"fixture")?;
             Ok(f)
         };
-        let mut first = catalog.cached_or_convert("first".into(), make)?.unwrap();
+        let mut first = catalog
+            .cached_or_convert("first".into(), || true, make)?
+            .unwrap();
         let mut b = [0; 1];
         first.read_exact(&mut b)?;
         assert_eq!(&b, b"f");
-        let result = catalog.cached_or_convert("second".into(), || {
-            assert!(catalog
-                .cached_or_convert("third".into(), || panic!("two concurrent conversions"))?
-                .is_none());
-            let mut seek = catalog
-                .cached_or_convert("first".into(), || panic!("lost cache"))?
-                .unwrap();
-            seek.read_exact(&mut b)?;
-            assert_eq!(&b, b"f");
-            make()
-        })?;
+        let result = catalog.cached_or_convert(
+            "second".into(),
+            || true,
+            || {
+                assert!(catalog
+                    .cached_or_convert(
+                        "third".into(),
+                        || true,
+                        || panic!("two concurrent conversions")
+                    )?
+                    .is_none());
+                let mut seek = catalog
+                    .cached_or_convert("first".into(), || true, || panic!("lost cache"))?
+                    .unwrap();
+                seek.read_exact(&mut b)?;
+                assert_eq!(&b, b"f");
+                make()
+            },
+        )?;
         assert!(result.is_some());
         first.read_exact(&mut b)?;
         assert_eq!(&b, b"i");
@@ -2125,7 +2171,7 @@ mod tests {
         let cache = || -> Result<()> {
             let key = Conversions::key(cam, &writer.metadata()?);
             conversions
-                .cached_or_convert(key, || Ok(tempfile::tempfile()?))?
+                .cached_or_convert(key, || true, || Ok(tempfile::tempfile()?))?
                 .unwrap();
             Ok(())
         };

@@ -1108,12 +1108,7 @@ async fn main() -> Result<()> {
     }
     let samples = if args.sample {
         let archive = Archive::imported_reader(&cfg)?;
-        Some(
-            cfg.camera
-                .iter()
-                .map(|cam| archive.sample_file(cam).ok())
-                .collect(),
-        )
+        Some(preview::samples(&archive, &cfg))
     } else {
         cfg.check_transport()?;
         None
