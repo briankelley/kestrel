@@ -26,6 +26,7 @@ rc_mutex = "deny"
 large_stack_arrays = "deny"
 large_stack_frames = "deny"
 panic = "deny"
+unreachable = "deny"
 
 [package]
 name = "kestrel-wall"

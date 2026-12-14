@@ -18,8 +18,8 @@ every push and after changes to the base branch.
 
 The **test** job checks formatting, Clippy on all targets and features, Rustdoc,
 tests, builds and synthetic recording on loopback. The manifest rejects
-unfinished implementations, explicit production panic macros, ignored tests
-without reasons and certain unsafe or error-prone operations. Prefer
+`todo!`, `unimplemented!`, `unreachable!`, production `panic!`, ignored
+tests without reasons and certain unsafe or error-prone operations. Prefer
 `#[expect(specific_lint, reason = "...")]` at the smallest scope. An obsolete
 expectation is an error. Avoid broad suppressions. A direct panic check does
 not cover all possible runtime panics.
@@ -32,6 +32,21 @@ direction require attention. Remove retired entries from
 [the list](verify_audit.py) as part of an upgrade. Never regenerate the list
 blindly. A proposed exception needs a concrete impact assessment and removal
 plan. Dependabot proposes weekly Cargo updates.
+
+The required quality result is feedback from the proposed revision. The PR
+can change the workflow itself. Before giving a go-ahead, independently check
+the exact head with a trusted installation of the policy outside the PR.
+Run the following from a reviewed copy with Git, Python 3 and cargo-audit
+0.23.0 on PATH. Substitute the public repository, PR number and full head SHA.
+
+```sh
+python3 -I .github/verify_revision.py OWNER/REPO NUMBER HEAD_SHA
+```
+
+This fetches Git objects into an empty bare repository. It checks the head
+against the requested SHA, scans tracked blobs and audits the lockfile. It
+never checks out or runs the proposed code. Hold the PR if either scan fails.
+A change to policy requires a separate review before updating the trusted copy.
 
 GitHub runs CodeQL separately. Review its findings along with the dependency
 report. If a check changes, verify both a passing case and a case that should
