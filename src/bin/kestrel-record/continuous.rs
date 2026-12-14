@@ -1,8 +1,11 @@
 //! Close a continuous fragment on the storage worker. Only an explicit,
 //! synced intent allows restart to finish a rename or publish a recording.
 //! Unknown .part and .mp4 files are never discovered by scanning filenames.
+#[path = "continuous/expiry.rs"]
+mod expiry;
 use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
+pub(super) use expiry::{expire, recover_expiry};
 use kestrel_wall::mp4;
 use nix::{fcntl::OFlag, unistd::Uid};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -316,6 +319,7 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Identity>) -
         [path],
     )?;
     ensure!(deleted == 1, "Continuous journal deletion suppressed");
+    expiry::register(&tx, path, &camera, start, end, &identity)?;
     // A trigger can silently change the row after a successful INSERT.
     let published: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1 AND camera=?2
@@ -460,6 +464,73 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_retention_replays_only_claimed_files_even_after_a_mode_change() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let (_temp, mut cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, first) = claim(&db, &store, 0)?;
+        let (_, second) = claim(&db, &store, 1)?;
+        recover(&db, &store)?;
+        let retired = store.media.join(".kestrel-expiring");
+        fs::DirBuilder::new().mode(0o700).create(&retired)?;
+        let held = retired.join(first.file_name().unwrap());
+        db.execute(
+            "UPDATE kestrel_continuous_clips SET state=2 WHERE start_time <20",
+            [],
+        )?;
+        fs::rename(&first, &held)?;
+        cfg.motion_only = true;
+        events::prepare(&db, &cfg, &store, 100)?;
+        assert!(!held.exists() && !first.exists());
+        assert_eq!(fs::read(second)?, b"clip");
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_retention_preserves_replacements_and_unregistered_media() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, first) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        let mtime = first.metadata()?.modified()?;
+        fs::write(&first, b"swap")?;
+        File::open(&first)?.set_modified(mtime)?;
+        let legacy = part(&store, 4).with_extension("mp4");
+        fs::write(&legacy, b"keep")?;
+        db.execute(
+            "INSERT INTO recordings VALUES(?1,?2,1.,3.,4)",
+            (CAMERA, legacy.canonicalize()?.to_str().unwrap()),
+        )?;
+        let result = expire(&db, &store, CAMERA, 60.)?;
+        assert_eq!((result.processed, result.removed_bytes), (1, 0));
+        assert_eq!(expire(&db, &store, CAMERA, 60.)?.processed, 0);
+        assert_eq!(fs::read(&first)?, b"swap");
+        assert_eq!(fs::read(legacy)?, b"keep");
+        assert_eq!(counts(&db)?, (2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_claim_rechecks_camera_and_protection_after_sql_triggers() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, first) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        for sql in [
+            "INSERT INTO kestrel_protected VALUES(NEW.path,1)",
+            "UPDATE kestrel_continuous_clips SET camera='different'",
+        ] {
+            db.execute_batch(&format!("CREATE TEMP TRIGGER change AFTER UPDATE OF state ON kestrel_continuous_clips BEGIN {sql}; END;"))?;
+            assert!(expire(&db, &store, CAMERA, 60.).is_err());
+            db.execute_batch("DROP TRIGGER temp.change")?;
+            assert_eq!(fs::read(&first)?, b"clip");
+            assert_eq!(counts(&db)?, (1, 0));
         }
         Ok(())
     }

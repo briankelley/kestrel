@@ -24,13 +24,15 @@ use std::{
 /// Only the motion writer can select new rows for expiry.
 pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
     store.verify_catalog(cfg, db)?;
+    init_protection(db)?;
     super::continuous::recover(db, store)?;
+    super::continuous::recover_expiry(db, store)?;
     let has_journal: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='motion_clips')",
         [],
         |row| row.get(0),
     )?;
-    let reserved = if cfg.motion_only || has_journal {
+    let reserved = if cfg.any_motion() || has_journal {
         init(db)?;
         recover(db, store)?
     } else {
@@ -80,7 +82,23 @@ fn origins_schema(db: &Connection) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
+fn init_protection(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS kestrel_protected(
+        path TEXT NOT NULL, bookmark_id INTEGER NOT NULL,
+        PRIMARY KEY(path,bookmark_id)) WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+
+pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE path=?1)")?
+        .query_row([path], |r| r.get(0))?)
+}
+
 pub(super) fn init(db: &Connection) -> Result<()> {
+    init_protection(db)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS motion_clips(
@@ -88,6 +106,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
             modified TEXT NOT NULL, state INTEGER NOT NULL CHECK(state IN (0,1,2)));
          CREATE INDEX IF NOT EXISTS motion_expiry ON motion_clips(state,end_time);
+         CREATE INDEX IF NOT EXISTS motion_camera_expiry ON motion_clips(camera,state,end_time);
          CREATE TABLE IF NOT EXISTS motion_disputes(
             path TEXT PRIMARY KEY, camera TEXT NOT NULL, start_time REAL NOT NULL,
             end_time REAL NOT NULL, bytes INTEGER NOT NULL, inode INTEGER NOT NULL,
@@ -265,7 +284,7 @@ enum Outcome {
 }
 
 #[derive(PartialEq)]
-enum Identity {
+pub(super) enum Identity {
     Missing,
     Owned,
     Changed,
@@ -284,7 +303,7 @@ pub(super) fn move_exclusive(from: &Path, to: &Path) -> Result<bool> {
 /// Move a candidate out of the public store namespace before the decisive
 /// identity check. On restart the journal and basename identify either side
 /// of the move. Never unlink a path in the public directory.
-fn retire(
+pub(super) fn retire(
     path: &Path,
     observed: Identity,
     authorized: bool,
@@ -508,6 +527,12 @@ fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> 
         live.is_none() || state == 0,
         "Unexpected motion publication state"
     );
+    if state == 2 {
+        ensure!(
+            !protected(&tx, path)?,
+            "Protected clip has an interrupted expiry. Preserving file."
+        );
+    }
     let target = output.join(name);
     let inspect = |p: &Path, check_bytes: bool| -> Result<Identity> {
         let m = match fs::symlink_metadata(p) {
@@ -699,6 +724,16 @@ impl Retention {
     /// Count only processed entries, including disputes and missing files.
     /// Held rows are never progress towards the free-space requirement.
     pub fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<Batch> {
+        self.expire_for(db, store, cutoff, None)
+    }
+
+    pub fn expire_for(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        cutoff: f64,
+        camera: Option<&str>,
+    ) -> Result<Batch> {
         const BATCH: usize = 32;
         let version = db.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))?;
         let from = self
@@ -708,11 +743,20 @@ impl Retention {
         let mut batch = Vec::new();
         let mut held = false;
         {
-            let mut query = db.prepare_cached(
-                "SELECT path,end_time,modified FROM motion_clips WHERE state=1 AND end_time>=?1
-                 AND end_time<?2 ORDER BY end_time",
-            )?;
-            let mut rows = query.query((from, cutoff))?;
+            // Two statement shapes keep both the global and per-camera
+            // scans indexed. Pins are checked again under the claim lock.
+            let condition = if camera.is_some() {
+                "camera=?3"
+            } else {
+                "?3 IS NULL"
+            };
+            let mut query = db.prepare_cached(&format!(
+                "SELECT path,end_time,modified,camera FROM motion_clips m WHERE state=1 AND end_time>=?1
+                 AND end_time<?2 AND {condition}
+                 AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)
+                 ORDER BY end_time",
+            ))?;
+            let mut rows = query.query((from, cutoff, camera))?;
             while batch.len() < BATCH {
                 let Some(row) = rows.next()? else { break };
                 let path = row.get_ref(0)?.as_str()?;
@@ -721,28 +765,37 @@ impl Retention {
                     held = true;
                     continue;
                 }
-                batch.push((path.to_owned(), row.get::<_, f64>(1)?, stamp.to_owned()));
+                batch.push((
+                    path.to_owned(),
+                    row.get::<_, f64>(1)?,
+                    stamp.to_owned(),
+                    row.get::<_, String>(3)?,
+                ));
             }
         }
         let mut removed_bytes = 0_u64;
-        for (path, end, stamp) in &batch {
+        let mut processed = 0;
+        for (path, end, stamp, owner) in &batch {
             // The claim must be durable for crash recovery, but a trigger
             // can make both rows agree on a newer, ineligible clip. Check
             // eligibility after the update, before committing any authority.
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
             store.check_catalog(&tx)?;
+            if protected(&tx, path)? {
+                continue;
+            }
             let changed = tx.execute(
-                "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
-                (path, end, stamp),
+                "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3 AND camera=?4",
+                (path, end, stamp, owner),
             )?;
             let eligible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM motion_clips
-                    WHERE path=?1 AND state=2 AND end_time=?2 AND end_time<?3 AND modified=?4)",
-                (path, end, cutoff, stamp),
+                    WHERE path=?1 AND state=2 AND end_time=?2 AND end_time<?3 AND modified=?4 AND camera=?5)",
+                (path, end, cutoff, stamp, owner),
                 |row| row.get(0),
             )?;
             ensure!(
-                changed == 1 && eligible,
+                changed == 1 && eligible && !protected(&tx, path)?,
                 "Motion journal changed during expiry"
             );
             tx.commit()?;
@@ -750,6 +803,7 @@ impl Retention {
                 Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
                 Outcome::Published(_) => anyhow::bail!("Unexpected publication during retention"),
             };
+            processed += 1;
             removed_bytes = removed_bytes
                 .checked_add(removed)
                 .context("Invalid expiry byte count")?;
@@ -764,7 +818,7 @@ impl Retention {
             self.skipped = Some((version, next));
         }
         Ok(Batch {
-            processed: batch.len(),
+            processed,
             removed_bytes,
         })
     }

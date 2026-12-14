@@ -77,7 +77,7 @@ impl Wall {
         view.add(&arrange.bar);
         let content = row(0);
         view.pack_start(&content, true, true, 0);
-        let editor = Editor::new(!samples.is_empty(), cfg.motion_only);
+        let editor = Editor::new(!samples.is_empty(), !cfg.any_continuous());
         let preview = gtk::Overlay::new();
         let grid = gtk::Grid::new();
         grid.set_column_homogeneous(true);
@@ -322,7 +322,9 @@ impl Wall {
             feed.editing(true);
             feed.editing_aspect()
         });
-        let probe = if self.cfg.motion_only && !self.sample {
+        let motion = self.cfg.is_motion(&cam.id);
+        self.editor.live_mode(motion);
+        let probe = if motion && !self.sample {
             self.activity.as_ref().and_then(|a| a.probe(i).ok())
         } else {
             None

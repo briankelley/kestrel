@@ -105,15 +105,21 @@ struct Total {
 struct Budget {
     total: Option<Total>,
     retention: events::Retention,
+    camera_retention: std::collections::HashMap<String, events::Retention>,
 }
 
 impl Budget {
     // Take the previous observation before a fallible operation. Even a
     // partly committed expiry batch then forces a fresh count on failure.
     fn take(&mut self, db: &Connection) -> Option<Total> {
-        self.total
-            .take()
-            .filter(|t| t.local_changes == db.total_changes())
+        if self
+            .total
+            .as_ref()
+            .is_some_and(|t| t.local_changes != db.total_changes())
+        {
+            self.invalidate_pins();
+        }
+        self.total.take()
     }
 
     fn publish(
@@ -127,6 +133,9 @@ impl Budget {
         let previous = self.take(db);
         let added = events::save_from(db, store, camera, segment, file)?;
         self.retention.published(segment.end);
+        if let Some(cursor) = self.camera_retention.get_mut(&camera.id) {
+            cursor.published(segment.end);
+        }
         self.added(db, previous, added);
         Ok(())
     }
@@ -145,12 +154,62 @@ impl Budget {
     fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<usize> {
         let previous = self.take(db);
         let batch = self.retention.expire(db, store, cutoff)?;
+        Ok(self.removed(db, previous, batch))
+    }
+
+    // An unpinned clip can predate the watermark of every camera.
+    fn invalidate_pins(&mut self) {
+        self.retention = events::Retention::default();
+        self.camera_retention.clear();
+        self.total = None;
+    }
+
+    fn expire_cameras(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        cfg: &Config,
+        now: f64,
+    ) -> Result<usize> {
+        if cfg.recording.is_empty() {
+            // Preserve expiry across cameras removed from older profiles.
+            return match cfg.recording_default().retention_hours {
+                Some(hours) => self.expire(db, store, now - f64::from(hours) * 3600.),
+                None => Ok(0),
+            };
+        }
+        // With overrides, retired camera IDs are held. Never use another
+        // camera's shorter cutoff. Stop after one productive batch per tick.
+        for cam in &cfg.camera {
+            let rule = cfg.policy(&cam.id);
+            let Some(hours) = rule.retention_hours else {
+                continue;
+            };
+            let cutoff = now - f64::from(hours) * 3600.;
+            let previous = self.take(db);
+            let batch = if rule.motion() {
+                self.camera_retention
+                    .entry(cam.id.clone())
+                    .or_default()
+                    .expire_for(db, store, cutoff, Some(&cam.id))?
+            } else {
+                continuous::expire(db, store, &cam.id, cutoff)?
+            };
+            let count = self.removed(db, previous, batch);
+            if count != 0 {
+                return Ok(count);
+            }
+        }
+        Ok(0)
+    }
+
+    fn removed(&mut self, db: &Connection, previous: Option<Total>, batch: events::Batch) -> usize {
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
             total.local_changes = db.total_changes();
             Some(total)
         });
-        Ok(batch.processed)
+        batch.processed
     }
 
     fn used(&mut self, db: &Connection) -> Result<u64> {
@@ -307,6 +366,7 @@ impl Failures {
 pub(super) enum Output {
     Continuous(Publisher),
     Motion(Publisher),
+    Mixed(Publisher),
 }
 
 // Run bounded batches. At startup a backlog can exceed the entire budget.
@@ -320,19 +380,11 @@ fn maintain(
     storage: &StorageCache,
     budget: &mut Budget,
 ) -> Result<()> {
-    // A continuous-mode restart replays the journal once, but can never
-    // claim a new expiry, even if the profile still has a retention value.
-    let cutoff = cfg
-        .retention_hours
-        .filter(|_| cfg.motion_only)
-        .map(|hours| now() - hours as f64 * 3600.);
+    let as_of = now();
     while !stop.load(Ordering::Relaxed) {
         let mut measure = || -> Result<_> {
             store.verify_catalog(cfg, db)?;
-            let expired = match cutoff {
-                Some(t) => budget.expire(db, store, t)?,
-                None => 0,
-            };
+            let expired = budget.expire_cameras(db, store, cfg, as_of)?;
             let mut used = budget.used(db)?;
             if expired == 0 && used >= limit {
                 // Confirm the full index before reporting a budget stop. Avoid
@@ -505,15 +557,15 @@ impl Output {
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         let writer = Publisher::spawn(db, cfg.clone(), store, lock, limit, stop)?;
-        if cfg.motion_only {
-            Ok(Self::Motion(writer))
-        } else {
-            Ok(Self::Continuous(writer))
-        }
+        Ok(match (cfg.any_motion(), cfg.any_continuous()) {
+            (true, true) => Self::Mixed(writer),
+            (true, false) => Self::Motion(writer),
+            _ => Self::Continuous(writer),
+        })
     }
 
     pub fn close(&self, camera: &str, closed: Closed) -> Result<mpsc::Receiver<Finalized>> {
-        let Self::Continuous(writer) = self else {
+        let (Self::Continuous(writer) | Self::Mixed(writer)) = self else {
             bail!("Unexpected continuous recording");
         };
         let slot = Slot::reserve(&writer.clips, MAX_CLIPS)
@@ -535,7 +587,7 @@ impl Output {
 
     pub fn motion(&self) -> Result<&Publisher> {
         match self {
-            Self::Motion(p) => Ok(p),
+            Self::Motion(p) | Self::Mixed(p) => Ok(p),
             _ => bail!("Unexpected motion recording"),
         }
     }
@@ -546,7 +598,7 @@ impl Output {
         store
             .check_mount(cfg)
             .inspect_err(|_| self.writer().storage.mark_stale())?;
-        if let Self::Motion(_) = self {
+        if let Self::Motion(_) | Self::Mixed(_) = self {
             ensure!(
                 fs2::available_space(glib::user_runtime_dir())? > super::buffer::RESERVE,
                 "Low motion buffer space"
@@ -557,7 +609,7 @@ impl Output {
 
     fn writer(&self) -> &Publisher {
         match self {
-            Self::Continuous(p) | Self::Motion(p) => p,
+            Self::Continuous(p) | Self::Motion(p) | Self::Mixed(p) => p,
         }
     }
 
@@ -575,7 +627,7 @@ impl Output {
 
     pub fn finish(self) -> Result<()> {
         // The last selected clip may arrive at the capture deadline.
-        let (Self::Continuous(p) | Self::Motion(p)) = self;
+        let (Self::Continuous(p) | Self::Motion(p) | Self::Mixed(p)) = self;
         p.finish(Instant::now() + WRITER_DRAIN)
     }
 }
@@ -751,6 +803,65 @@ mod tests {
             triggers: Some(TriggerWindow::fixture()),
         };
         budget.publish(db, store, &cfg.camera[0], &segment, &mut file)
+    }
+
+    #[test]
+    fn mixed_policy_checks_the_camera_cutoff_and_all_pins_in_both_modes() -> Result<()> {
+        use kestrel_wall::model::RecordingMode;
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        let mut budget = Budget::default();
+        let mut gate = cfg.recording_default();
+        gate.retention_hours = Some(1);
+        cfg.recording.insert("gate".into(), gate);
+        let mut garage = gate;
+        garage.mode = RecordingMode::Continuous;
+        garage.retention_hours = Some(4);
+        cfg.recording.insert("garage".into(), garage);
+        insert(&mut budget, &db, &cfg, &store, 4)?;
+        let staged = store.media.join("continuous-garage-1-00000001.part");
+        std::fs::write(&staged, b"video")?;
+        let continuous = staged.with_extension("mp4");
+        continuous::Stage::open(&store, "garage", &staged)?.publish(&db, &store, 3., 5.)?;
+        let motion = store.media.join("motion-segment-4.mp4");
+        let mut sweep = |time| -> Result<(usize, u64)> {
+            let count = budget.expire_cameras(&db, &store, &cfg, time)?;
+            Ok((count, budget.used(&db)?))
+        };
+        assert_eq!(sweep(3605.)?, (0, 59));
+        db.execute_batch("INSERT INTO kestrel_protected SELECT path,1 FROM recordings;
+                          INSERT INTO kestrel_protected SELECT path,2 FROM recordings WHERE camera='gate';")?;
+        assert_eq!(sweep(20000.)?, (0, 59));
+        db.execute("DELETE FROM kestrel_protected WHERE bookmark_id=1", [])?;
+        assert_eq!(sweep(7200.)?, (0, 59));
+        assert!(motion.exists() && continuous.exists());
+        db.execute("DELETE FROM kestrel_protected WHERE bookmark_id=2", [])?;
+        assert_eq!(sweep(7200.)?, (1, 55));
+        assert!(!motion.exists() && continuous.exists());
+        assert_eq!(sweep(14405.)?, (0, 55));
+        assert_eq!(sweep(14406.)?, (1, 50));
+        assert!(!continuous.exists());
+        // Neither the held legacy entry nor the old continuous row is enrolled.
+        assert_eq!(sweep(1e10)?, (0, 50));
+        Ok(())
+    }
+
+    #[test]
+    fn per_camera_motion_expiry_never_uses_a_neighbors_deadline() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        let mut budget = Budget::default();
+        cfg.retention_hours = Some(1);
+        let mut garage = cfg.recording_default();
+        garage.retention_hours = Some(24);
+        cfg.recording.insert("garage".into(), garage);
+        insert(&mut budget, &db, &cfg, &store, 1)?;
+        cfg.camera.swap(0, 1);
+        insert(&mut budget, &db, &cfg, &store, 2)?;
+        assert_eq!(budget.expire_cameras(&db, &store, &cfg, 7200.)?, 1);
+        assert!(!store.media.join("motion-segment-1.mp4").exists());
+        assert!(store.media.join("motion-segment-2.mp4").exists());
+        assert_eq!(budget.expire_cameras(&db, &store, &cfg, 90000.)?, 1);
+        assert!(!store.media.join("motion-segment-2.mp4").exists());
+        Ok(())
     }
 
     #[test]

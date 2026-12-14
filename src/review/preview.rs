@@ -180,7 +180,7 @@ impl Scan {
                 // A switch to continuous recording can leave an empty motion
                 // index. Prefer existing imported events on first entry only.
                 if !footage
-                    && !cfg.motion_only
+                    && !cfg.any_motion()
                     && selected.is_none()
                     && use_native
                     && imported

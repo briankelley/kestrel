@@ -5,7 +5,10 @@ use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{
     changes::{CompiledMask, Sample},
-    model::MAX_MARKS,
+    model::{
+        recording::{DEFAULT_POST, DEFAULT_PRE},
+        RecordingPolicy, MAX_MARKS,
+    },
     stream,
     zones::{self, Settings},
 };
@@ -22,8 +25,7 @@ use std::{
 };
 
 const MAX_INTERVAL: Duration = Duration::from_secs(30);
-const BEFORE: Duration = Duration::from_secs(5);
-const AFTER: Duration = Duration::from_secs(10);
+
 const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
 const SAMPLE_LIFETIME: Duration = Duration::from_secs(2);
 // Two B pictures and their reference may leave the decoder together.
@@ -90,6 +92,8 @@ struct Detector {
     comparison_id: u64,
     interval: Option<Duration>,
     hits: VecDeque<Duration>,
+    before: Duration,
+    after: Duration,
     last_frame: Option<Instant>,
     analyzed_through: Option<Duration>,
     last_motion: Option<u64>,
@@ -107,6 +111,8 @@ impl Default for Detector {
             comparison_id: 0,
             interval: None,
             hits: VecDeque::new(),
+            before: Duration::from_secs(u64::from(DEFAULT_PRE)),
+            after: Duration::from_secs(u64::from(DEFAULT_POST)),
             last_frame: None,
             analyzed_through: None,
             last_motion: None,
@@ -294,8 +300,8 @@ impl Detector {
     }
 
     fn overlaps(&self, start: Duration, end: Duration) -> bool {
-        let earliest = start.saturating_sub(AFTER);
-        let latest = end + BEFORE;
+        let earliest = start.saturating_sub(self.after);
+        let latest = end.saturating_add(self.before);
         self.hits.iter().any(|&t| t >= earliest && t <= latest)
     }
 }
@@ -395,6 +401,15 @@ impl Motion {
         })
     }
 
+    // Set once when this stream starts. Stored alongside the observations
+    // so selection and the decoder watermark use the exact same interval.
+    pub(super) fn configure_buffer(&mut self, policy: RecordingPolicy) {
+        if let Ok(mut detector) = self.detector.lock() {
+            detector.before = Duration::from_secs(policy.pre_trigger_seconds.into());
+            detector.after = Duration::from_secs(policy.post_trigger_seconds.into());
+        }
+    }
+
     fn configure(&self, settings: &Settings, clock_only: bool) {
         if let Ok(mut d) = self.detector.lock() {
             d.configure(settings, clock_only);
@@ -429,6 +444,17 @@ impl Motion {
         self.take_closed(path).map(drop)
     }
 
+    fn waiting_limit(&self) -> Result<usize> {
+        let detector = self
+            .detector
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
+        // Keep the normal backlog bound, allowing one extra buffer per
+        // five seconds of requested pre-roll. Tmpfs reservation still applies.
+        let extra = detector.before.as_secs().saturating_sub(DEFAULT_PRE.into());
+        Ok(MAX_WAITING + usize::try_from(extra.div_ceil(5))?)
+    }
+
     pub fn push(
         &mut self,
         start: Duration,
@@ -436,7 +462,7 @@ impl Motion {
         mut segment: Segment,
     ) -> Result<()> {
         ensure!(
-            self.waiting.len() < MAX_WAITING,
+            self.waiting.len() < self.waiting_limit()?,
             "Motion buffer full. Pre-roll may be lost. Check decoder and storage performance."
         );
         let (file, name) = self.take_closed(&segment.path)?;
@@ -495,7 +521,9 @@ impl Motion {
                     .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
                 (
                     front.retry_since.is_some() || detector.overlaps(front.start, end),
-                    detector.analyzed_through.is_some_and(|t| t > end + BEFORE),
+                    detector
+                        .analyzed_through
+                        .is_some_and(|t| t > end.saturating_add(detector.before)),
                 )
             };
             // Don't let a clip awaiting analysis block later confirmed hits.
@@ -1452,6 +1480,43 @@ mod tests {
         assert_eq!(motion.waiting.len(), 1);
         motion.flush_to(false, |_, _| panic!("Still image"))?;
         assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
+    fn a_camera_uses_its_configured_roll_for_selection_and_waiting() -> Result<()> {
+        let mut m = synthetic();
+        let mut policy =
+            super::super::Config::load(Path::new("cameras.example.toml"))?.recording_default();
+        policy.pre_trigger_seconds = 30;
+        policy.post_trigger_seconds = 60;
+        m.configure_buffer(policy);
+        assert_eq!(m.waiting_limit()?, MAX_WAITING + 5);
+        for n in 0..=4 {
+            m.waiting.push_back(pending(n as f64 * 10.)?);
+        }
+        m.detector.lock().unwrap().analyzed_through = Some(secs(40.));
+        m.flush_to(false, |_, _| anyhow::bail!("No motion yet"))?;
+        assert_eq!(m.waiting.len(), 5);
+        m.detector.lock().unwrap().hits.push_back(secs(40.));
+        let mut saves = Vec::new();
+        m.flush_to(false, |clip, _| {
+            saves.push(clip.start);
+            Ok(None)
+        })?;
+        assert_eq!(saves, [100., 110., 120., 130., 140.]);
+        {
+            let d = m.detector.lock().unwrap();
+            assert!(d.overlaps(secs(100.), secs(110.)));
+            assert!(!d.overlaps(secs(100.1), secs(110.)));
+        }
+        policy.pre_trigger_seconds = 0;
+        policy.post_trigger_seconds = 0;
+        m.configure_buffer(policy);
+        let d = m.detector.lock().unwrap();
+        assert!(!d.overlaps(secs(25.), secs(39.99)));
+        assert!(d.overlaps(secs(35.), secs(45.)));
+        assert!(!d.overlaps(secs(40.01), secs(55.)));
         Ok(())
     }
 

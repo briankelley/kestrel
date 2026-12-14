@@ -193,6 +193,7 @@ fn storage_text(storage: Option<Storage>) -> String {
 impl Monitor {
     pub fn new(path: &Path, cfg: &Config, samples: bool) -> Self {
         let recording = !samples && cfg.store.is_some();
+        let has_motion = cfg.any_motion();
         let button = if recording {
             button("bell", "", "Recorder and alerts  (A)    /    Cameras  (I)")
         } else {
@@ -218,7 +219,7 @@ impl Monitor {
         let stack = gtk::Stack::new();
         let content = col(9);
         let streams = streams::Streams::new(path, cfg, samples, &panel);
-        let alerts = (recording && cfg.motion_only).then(|| alerts::Alerts::new(cfg));
+        let alerts = (recording && has_motion).then(|| alerts::Alerts::new(cfg));
         if recording {
             stack.add_named(&content, "recorder");
             if let Some(a) = &alerts {
@@ -293,7 +294,7 @@ impl Monitor {
         let columns = row(12);
         columns.pack_start(&field("Camera", 17), true, true, 0);
         columns.add(&field("Status", 14));
-        if cfg.motion_only {
+        if has_motion {
             columns.add(&field("Last motion", 12));
             columns.add(&field("Alert", 5));
         }
@@ -301,7 +302,7 @@ impl Monitor {
         class(&columns, "status-head");
         content.add(&columns);
         let list = col(0);
-        let scroll = panel_scroll(&panel, if cfg.motion_only { 320 } else { 390 });
+        let scroll = panel_scroll(&panel, if has_motion { 320 } else { 390 });
         scroll.add(&list);
         content.pack_start(&scroll, true, true, 0);
         let mut rows = Vec::new();
@@ -315,13 +316,21 @@ impl Monitor {
             line.add(&status);
             let last = field("—", 12);
             let alert = CheckButton::new();
-            if cfg.motion_only {
+            if has_motion {
                 line.add(&last);
                 alert.set_tooltip_text(Some(&format!("Highlight motion on {}", cam.name)));
                 alert.set_halign(Align::Center);
                 let cell = col(0);
                 cell.set_width_request(42);
-                cell.add(&alert);
+                if cfg.is_motion(&cam.id) {
+                    cell.add(&alert);
+                } else {
+                    // Keep the hidden preference so switching back to motion
+                    // restores the operator's previous alert selection.
+                    let inactive = label("—", "dim");
+                    inactive.set_tooltip_text(Some("Continuous recording has no motion alerts."));
+                    cell.add(&inactive);
+                }
                 line.add(&cell);
             }
             let history = crate::widgets::button("events", "", &format!("Review {}", cam.name));
@@ -343,7 +352,7 @@ impl Monitor {
                 history,
             });
         }
-        let schedule = (recording && cfg.motion_only).then(|| schedule::Controls::new(&content));
+        let schedule = (recording && has_motion).then(|| schedule::Controls::new(&content));
         body.show_all();
         let weak = panel.downgrade();
         let tabs = stack.downgrade();
