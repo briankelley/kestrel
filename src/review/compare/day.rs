@@ -1,5 +1,5 @@
 //! A compact day across all cameras. Choosing an hour opens the first
-//! indexed moment in the same comparison player used by Jump to time.
+//! verified moment in the same comparison player used by Jump to time.
 use super::*;
 use glib::DateTime;
 use gtk::{PolicyType, ScrolledWindow, Window};
@@ -51,6 +51,8 @@ pub(super) struct Day {
     hours: BoxUi,
     body: BoxUi,
     detail: Label,
+    alternate: Button,
+    offered: Cell<Option<(usize, f64, f64)>>,
     reader: Reader,
     resume: Cell<bool>,
     checking: Cell<bool>,
@@ -128,7 +130,13 @@ impl Day {
         detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
         detail.set_max_width_chars(1);
         detail.set_single_line_mode(true);
-        root.add(&detail);
+        let footer = row(8);
+        footer.pack_start(&detail, true, true, 0);
+        let alternate = Button::new();
+        class(&alternate, "primary");
+        alternate.set_no_show_all(true);
+        footer.add(&alternate);
+        root.add(&footer);
         window.add(&root);
         root.show_all();
         let s = Rc::new(Self {
@@ -139,10 +147,18 @@ impl Day {
             hours,
             body,
             detail,
+            alternate,
+            offered: Cell::default(),
             reader: Reader::default(),
             resume: Cell::new(false),
             checking: Cell::new(false),
         });
+        s.alternate
+            .connect_clicked(glib::clone!(@weak s => move |_| {
+                if let Some((camera, at, until)) = s.offered.take() {
+                    s.choose(camera, at, until);
+                }
+            }));
         earlier.connect_clicked(glib::clone!(@weak s => move |_| s.step(-1)));
         later.connect_clicked(glib::clone!(@weak s => move |_| s.step(1)));
         refresh.connect_clicked(glib::clone!(@weak s => move |_| s.step(0)));
@@ -216,6 +232,8 @@ impl Day {
                 .unwrap_or_else(|_| day.clone()),
         );
         self.date.replace(date);
+        self.offered.take();
+        self.alternate.hide();
         self.checking.set(false);
         for group in [&self.hours, &self.body] {
             for widget in group.children() {
@@ -302,8 +320,9 @@ impl Day {
                         if !s.checking.get() {s.detail.set_text(&message);}
                         glib::Propagation::Proceed
                     }));
+                    let until = hour.end as f64;
                     b.connect_clicked(
-                        glib::clone!(@weak self as s => move |_| s.choose(camera,at)),
+                        glib::clone!(@weak self as s => move |_| s.choose(camera,at,until)),
                     );
                 } else {
                     b.set_sensitive(false);
@@ -325,7 +344,7 @@ impl Day {
         self.body.show_all();
     }
 
-    fn choose(self: &Rc<Self>, camera: usize, at: f64) {
+    fn choose(self: &Rc<Self>, camera: usize, at: f64, until: f64) {
         let Some(review) = self.review.upgrade() else {
             return;
         };
@@ -334,19 +353,38 @@ impl Day {
             return;
         };
         let cam = lookup_camera(&review.cfg.camera[camera]);
+        let name = review.cfg.camera[camera].name.clone();
+        self.offered.take();
+        self.alternate.hide();
         self.checking.set(true);
         self.detail.set_text("Checking the recording…");
         let weak = Rc::downgrade(self);
         self.reader.request_active(
             index,
             move |db, active| {
-                let clip = db.clip_at(&cam, at, active)?.context("Recording expired")?;
-                jump::checked_moment(db, &cam, camera, at, &clip, active)
+                let clip = db.first_in_hour(&cam, at, until, active)?.context("Recording expired")?;
+                jump::checked_moment(db, &cam, camera, at.max(clip.start), &clip, active)
             },
             move |result| {
                 let Some(s) = weak.upgrade() else { return };
                 s.checking.set(false);
                 if let Some((point, file)) = result {
+                    if point.at > at {
+                        // Make the changed target explicit. Reverify it on
+                        // activation instead of holding a stale file open.
+                        s.offered.set(Some((camera, point.at, until)));
+                        s.checking.set(true);
+                        s.detail.set_text(&format!(
+                            "{name}    ·    First recording unavailable. Open the next one in this hour."
+                        ));
+                        let time = timeline::format_timestamp(
+                            point.at, "%H:%M:%S", &glib::TimeZone::local(),
+                        );
+                        s.alternate.set_label(&format!("Open {time}"));
+                        s.alternate.show();
+                        s.alternate.grab_focus();
+                        return;
+                    }
                     s.hide();
                     if let Some(review) = s.review.upgrade() {
                         review.open_moment(point, file);

@@ -423,15 +423,15 @@ impl Archive {
     }
 
     /// A store may retain playable motion events after switching to continuous recording.
-    pub fn has_motion_index(cfg: &Config) -> bool {
-        Self::motion_reader(cfg).is_ok_and(|reader| {
-            reader.db.query_row(
+    pub fn has_motion_index(cfg: &Config) -> Result<bool> {
+        if cfg.store.is_none() || !cfg.native_store()?.join("index.db").try_exists()? {
+            return Ok(false);
+        }
+        Ok(Self::motion_reader(cfg)?.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='motion_events' AND type IN ('view','table'))",
                 [],
                 |row| row.get::<_, bool>(0),
-            )
-            .unwrap_or(false)
-        })
+            )?)
     }
 
     pub fn motion(cfg: &Config) -> Result<Self> {
@@ -1556,18 +1556,18 @@ mod tests {
         cfg.store = Some(root.clone());
         cfg.motion_only = false;
         let index = root.join("index.db");
-        assert!(!Archive::has_motion_index(&cfg));
+        assert!(!Archive::has_motion_index(&cfg)?);
         assert!(!index.exists());
         let db = Connection::open(&index)?;
         db.execute_batch("CREATE TABLE recordings(camera,path,start_time,end_time)")?;
-        assert!(!Archive::has_motion_index(&cfg));
+        assert!(!Archive::has_motion_index(&cfg)?);
         db.execute_batch(
             "CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM recordings;
              INSERT INTO recordings VALUES ('gate','motion-a.mp4',100,110);",
         )?;
         drop(db);
         fs::write(root.join("motion-a.mp4"), "first")?;
-        assert!(Archive::has_motion_index(&cfg));
+        assert!(Archive::has_motion_index(&cfg)?);
         let archive = Archive::motion(&cfg)?;
         assert_eq!(archive.events.len(), 1);
         let clip = &archive.clips(&cfg.camera[0], 100, 110)?[0];

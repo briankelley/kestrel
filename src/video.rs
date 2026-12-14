@@ -39,6 +39,11 @@ pub struct Observation {
     pub dropped: Option<u64>,
 }
 
+// Leave room for rapid switches, but never accumulate an unbounded
+// number of decoders if file reads are stuck during teardown.
+static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
+
 pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
@@ -50,6 +55,7 @@ pub struct Feed {
     square_pixels: bool,
     // filesrc can open or reopen its location after the initial state change.
     clip: Option<File>,
+    playback_slot: Option<PlaybackSlot>,
     trim: Option<(gst::Pad, gst::PadProbeId)>,
     pub hw: bool,
     watch: Option<gst::bus::BusWatchGuard>,
@@ -288,9 +294,13 @@ impl Feed {
     }
 
     pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+        let slot = PLAYBACK_SLOTS
+            .try_acquire()
+            .context("Playback decoders busy")?;
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         let mut feed = Self::new(config, cam, Some(Path::new(&path)), zoom, true)?;
         feed.clip = Some(file);
+        feed.playback_slot = Some(slot);
         // Keep a single sample for the review player only. A paused sink may
         // be showing a preroll frame ahead of the pipeline's clock.
         feed.sink.set_property("enable-last-sample", true);
@@ -427,6 +437,7 @@ impl Feed {
             zoom,
             square_pixels: cam.force_square_pixels,
             clip: None,
+            playback_slot: None,
             trim: None,
             pipeline,
             widget,
@@ -663,16 +674,81 @@ impl Feed {
         self.state
     }
 }
+// Wait for streaming threads away from GTK. Pin the descriptor until
+// filesrc is stopped and return the pipeline for final release on GTK.
+fn stop_playback(
+    pipeline: gst::Pipeline,
+    clip: Option<File>,
+    slot: PlaybackSlot,
+) -> gtk::gio::JoinHandle<gst::Pipeline> {
+    gtk::gio::spawn_blocking(move || {
+        let _ = pipeline.set_state(gst::State::Null);
+        drop(clip);
+        drop(slot);
+        pipeline
+    })
+}
+
 impl Drop for Feed {
     fn drop(&mut self) {
         self.watch.take();
-        let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(slot) = self.playback_slot.take() {
+            let widget = self.widget.clone();
+            let stopped = stop_playback(self.pipeline.clone(), self.clip.take(), slot);
+            glib::MainContext::ref_thread_default().spawn_local(async move {
+                drop(stopped.await);
+                drop(widget);
+            });
+        } else {
+            let _ = self.pipeline.set_state(gst::State::Null);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_playback_teardown_keeps_its_file_and_does_not_block_the_caller() -> Result<()> {
+        use std::sync::{mpsc, Mutex};
+        gst::init()?;
+        let pipeline =
+            gst::parse_launch("videotestsrc num-buffers=1 ! fakesink name=output sync=false")?
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+        let (entered, blocked) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        pipeline
+            .by_name("output")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let _ = entered.send(());
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                gst::PadProbeReturn::Remove
+            })
+            .context("Missing output probe")?;
+        let file = tempfile::tempfile()?;
+        let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let slot = PLAYBACK_SLOTS.try_acquire()?;
+        pipeline.set_state(gst::State::Playing)?;
+        blocked.recv_timeout(Duration::from_secs(2))?;
+        let stopped = stop_playback(pipeline, Some(file), slot);
+        // If shutdown was synchronous the probe timed out, dropping wait.
+        assert!(Path::new(&descriptor).exists());
+        release.send(())?;
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let pipeline = ctx
+                .block_on(glib::future_with_timeout(Duration::from_secs(3), stopped))?
+                .unwrap();
+            assert_eq!(pipeline.current_state(), gst::State::Null);
+            Ok(())
+        })?
+    }
 
     #[test]
     fn viewer_bounds_teardown_without_changing_the_connection_deadline() -> Result<()> {

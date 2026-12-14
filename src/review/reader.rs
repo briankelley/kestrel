@@ -28,6 +28,18 @@ impl Index {
         }
     }
 
+    /// Frame stepping may discover another candidate only after inspecting
+    /// the previous file. Hold the archive solely for each verification.
+    pub fn opener(&self) -> impl Fn(&Clip) -> Result<File> + Send + 'static {
+        let archive = self.archive.clone();
+        move |clip| {
+            archive
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Archive unavailable"))?
+                .open_clip(clip)
+        }
+    }
+
     pub fn same_archive(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
@@ -109,19 +121,24 @@ impl Reader {
         self.cancel();
         let archive = index.archive.clone();
         let (reply, result) = oneshot::channel();
+        // SQLite needs a 'static progress callback. Its weak reference
+        // expires as soon as the waiting task times out or is dismissed.
+        let interest = Arc::new(());
+        let pending = Arc::downgrade(&interest);
         let job = Box::new(move || {
             let active = || !reply.is_closed();
             if !active() {
                 return;
             }
             let value = {
-                let Ok(db) = archive.lock() else {
+                let Ok(mut db) = archive.lock() else {
                     return;
                 };
                 if !active() {
                     return;
                 }
-                read(&db, &active).ok()
+                db.desktop_read(move || pending.strong_count() == 0, |db| read(db, &active))
+                    .ok()
             };
             if active() {
                 let result = value.and_then(|value| process(value, &active).ok());
@@ -131,6 +148,7 @@ impl Reader {
         let jobs = self.sender(Self::spawn);
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
             let wait = async move {
+                let _interest = interest;
                 jobs?.send(job).await.ok()?;
                 result.await.ok().flatten()
             };
@@ -196,6 +214,12 @@ impl Selection {
             super::seek_target(clips.iter().map(|c| (c.start, c.end)), desired, false)
                 .unwrap_or((0, 0.));
         let first = clips.get(index);
+        // Ordinary scrubbing can clamp to the last picture. An explicit
+        // date/hour match cannot start before its lower bound.
+        anyhow::ensure!(
+            matching_time.is_none() || first.is_some_and(|clip| clip.end > desired),
+            "No recording reaches the requested time"
+        );
         // A refresh reconciles against the playhead when the reply arrives.
         let file = first
             .filter(|_| !refresh)
@@ -274,11 +298,38 @@ mod tests {
             Some(20),
         )?;
         assert_eq!((filtered.index, filtered.offset), (1, 6.));
+        for at in [25, 26] {
+            assert!(Selection::read(
+                &archive,
+                &cfg.camera[0],
+                event.clone(),
+                false,
+                false,
+                false,
+                Some(at),
+            )
+            .is_err());
+        }
         let refreshed = read(true)?;
         assert_eq!(refreshed.clips.len(), 2);
         assert!(refreshed.file.is_none());
         let index = Index::new(archive);
         assert!(!index.same_archive(&Index::new(Archive::open(&cfg)?)));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_file_keeps_the_index_free_for_other_lookups() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = fixture(temp.path())?;
+        let archive = Archive::open(&cfg)?;
+        let clips = archive.clips(&cfg.camera[0], 10, 25)?;
+        let index = Index::new(archive);
+        let open = index.opener();
+        let _file = open(&clips[0])?;
+        assert!(index.archive.try_lock().is_ok());
+        let _second = open(&clips[1])?;
+        assert!(index.archive.try_lock().is_ok());
         Ok(())
     }
 

@@ -614,11 +614,12 @@ impl Review {
         self.compare.paint(self.player.borrow().camera, None);
         let cam = lookup_camera(cam);
         let weak = self.weak.clone();
-        self.compare.reader.request_active(
+        self.compare.reader.request_then(
             archive,
+            None,
             move |archive, active| {
                 let match_frame = original.exact && original.camera != camera;
-                let mut point = if original.camera == camera {
+                let point = if original.camera == camera {
                     original
                 } else {
                     let clips = archive.comparison_clips(&cam, original.at, active)?;
@@ -628,10 +629,16 @@ impl Review {
                 };
                 ensure!(active(), "Comparison canceled");
                 let file = archive.open_clip(&point.clips[point.index])?;
+                Ok((point, file, match_frame))
+            },
+            |(mut point, file, match_frame), active| {
                 // Only a stepped pin justifies reading timestamps here. A
                 // different camera may have a different frame cadence.
                 if match_frame {
-                    if let Some(offset) = frames::near_frame(&file, point.offset, active) {
+                    let clip = &point.clips[point.index];
+                    if let Some(offset) =
+                        frames::near_frame(&file, point.offset, clip.end - clip.start, active)
+                    {
                         point.offset = offset;
                         point.exact = true;
                     }
