@@ -109,6 +109,7 @@ struct Total {
 /// only by its committed effect on the shared recordings index.
 #[derive(Default)]
 struct Budget {
+    clips: Arc<AtomicUsize>,
     total: Option<Total>,
     retention: events::Retention,
 }
@@ -163,7 +164,12 @@ impl Budget {
         let previous = self.take(db);
         let batch = self
             .retention
-            .expire_until(db, store, cutoff, || stop.load(Ordering::Relaxed))?;
+            .expire_until(db, store, cutoff, |processed| {
+                // Keep making progress under sustained traffic, but don't
+                // spend a full batch hashing old footage ahead of new saves.
+                stop.load(Ordering::Relaxed)
+                    || (processed > 0 && self.clips.load(Ordering::Relaxed) > 0)
+            })?;
         self.total = previous.and_then(|mut total| {
             total.bytes = total.bytes.checked_sub(batch.removed_bytes)?;
             total.local_changes = db.total_changes();
@@ -409,6 +415,9 @@ fn maintain_batch(
     let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
         return Ok(false);
     };
+    if expired > 0 && budget.clips.load(Ordering::Relaxed) > 0 {
+        return Ok(true);
+    }
     let Some(reason) = storage_limit(sample) else {
         return Ok(false);
     };
@@ -437,6 +446,7 @@ impl Publisher {
         let storage = Arc::new(StorageCache::default());
         let mut budget = Budget::default();
         maintain(&db, &cfg, &store, limit, &stop, &storage, &mut budget)?;
+        let clips = budget.clips.clone();
         let checks = storage.clone();
         let failures = Arc::new(Failures::default());
         let report = failures.clone();
@@ -502,7 +512,7 @@ impl Publisher {
             storage,
             failures,
             worker,
-            clips: Arc::default(),
+            clips,
             maintenance: Arc::default(),
         })
     }
@@ -1249,6 +1259,7 @@ mod tests {
             insert(&mut budget, &db, &cfg, &store, n)?;
         }
         let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
+        budget.clips = p.clips.clone();
         p.request_maintenance()?;
         let Job::Maintain(slot) = jobs.try_recv()? else {
             panic!("missing maintenance")
@@ -1261,7 +1272,7 @@ mod tests {
             &db,
             &cfg,
             &store,
-            1,
+            u64::MAX,
             &stop,
             &p.storage,
             &mut budget
@@ -1272,7 +1283,7 @@ mod tests {
                 [&cfg.camera[0].id],
                 |r| r.get::<_, u32>(0)
             )?,
-            1
+            32
         );
         let mut ready = VecDeque::new();
         resume_after_saves(&mut ready, &jobs, slot);
