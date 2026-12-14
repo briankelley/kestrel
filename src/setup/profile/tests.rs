@@ -340,3 +340,27 @@ fn saving_releases_the_folder_lock_even_with_the_editor_still_open() -> Result<(
     assert!(Config::load(&file).is_ok());
     Ok(())
 }
+
+#[test]
+fn a_restore_during_the_final_profile_sync_prevents_confirmation() -> Result<()> {
+    for directory in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("config");
+        fs::create_dir(&root)?;
+        let path = root.join("demo.toml");
+        let pin = Folder::open(&path)?.unwrap();
+        let published = File::create(&path)?;
+        published.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let result = pin.confirm(&path, &published, "", |_| {
+            if directory {
+                fs::rename(&root, tmp.path().join("previous"))?;
+                fs::create_dir(&root)?;
+            } else {
+                fs::rename(&path, tmp.path().join("previous"))?;
+            }
+            File::create(&path)?.set_permissions(fs::Permissions::from_mode(0o600))
+        });
+        assert!(matches!(result, Saved::NotSynced));
+    }
+    Ok(())
+}

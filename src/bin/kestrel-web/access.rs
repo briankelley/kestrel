@@ -71,7 +71,17 @@ struct Active {
 impl Active {
     // Publish grants, session retirements and quota changes as one operation.
     // Never let a replacement account inherit cookies or old playback handles.
-    fn publish(&mut self, users: Grants) -> Result<()> {
+    fn publish(&mut self, mut users: Grants) -> Result<()> {
+        // An unchanged account can keep its original key. A reappearing
+        // proof retires only that account. Never revive its sessions or
+        // block an unrelated new grant from this scan.
+        users.retain(|name, user| {
+            !self.issued.contains(&user.proof)
+                || self
+                    .users
+                    .get(name)
+                    .is_some_and(|old| old.profile == user.profile && old.proof == user.proof)
+        });
         let mut fresh = HashSet::new();
         let unchanged = |name: &String| {
             self.users
@@ -1048,7 +1058,19 @@ camera = [
         assert_eq!(active.sessions.len(), SESSION_LIMIT);
         active.publish(batch(1))?;
         assert_eq!(active.sessions.len(), 2);
-        assert!(active.publish(batch(2)).is_err());
+        let mut with_retired = batch(2);
+        let mut guest = with_retired["1"].profile.clone();
+        guest.username = "guest".into();
+        with_retired.insert(
+            guest.username.clone(),
+            Grant {
+                profile: guest,
+                proof: KeyDigest::hash("fresh"),
+            },
+        );
+        active.publish(with_retired)?;
+        assert!(active.users.contains_key("guest") && !active.users.contains_key("1"));
+        active.publish(batch(2))?;
         assert_eq!(active.users.len(), 1);
         assert_eq!(active.sessions.len(), 2);
         Ok(())

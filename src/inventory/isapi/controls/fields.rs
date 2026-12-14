@@ -76,14 +76,9 @@ impl Field {
             })
         };
         match self.key {
-            "enabled" => {
-                matches(self.key, expected)
-                    || motion_enabled(expected).is_some_and(|wanted| {
-                        scalar(root, self.key).and_then(motion_enabled) == Some(wanted)
-                    })
+            "enabled" | CODEC => {
+                scalar(root, self.key).is_some_and(|actual| equivalent(self.key, actual, expected))
             }
-            CODEC => codec_name(expected)
-                .is_some_and(|name| scalar(root, CODEC).and_then(codec_name) == Some(name)),
             WIDTH => expected
                 .split_once('x')
                 .is_some_and(|(w, h)| matches(WIDTH, w) && matches(HEIGHT, h)),
@@ -106,6 +101,21 @@ impl Field {
         } else {
             patch(self.key, text)
         }
+    }
+}
+
+// These are the only aliases accepted during readback and discovery.
+// A draft must still select an exact literal from the advertised list.
+fn equivalent(key: &str, actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match key {
+        "enabled" => {
+            motion_enabled(expected).is_some_and(|wanted| motion_enabled(actual) == Some(wanted))
+        }
+        CODEC => codec_name(expected).is_some_and(|wanted| codec_name(actual) == Some(wanted)),
+        _ => false,
     }
 }
 
@@ -299,13 +309,60 @@ fn resolution(root: Node<'_, '_>, caps: Node<'_, '_>) -> Option<(String, Limits)
     ))
 }
 
-pub(super) fn discover(section: Section, root: Node<'_, '_>, caps: Node<'_, '_>) -> Vec<Field> {
-    let specs = match section {
+fn specs(section: Section) -> &'static [Spec] {
+    match section {
         Section::Image => IMAGE,
         Section::Video => VIDEO,
         Section::Motion => MOTION,
+    }
+}
+
+// Show only recognized, bounded values from the settings document.
+// These are labels, never additional options or writable fields.
+pub(super) fn readings(
+    section: Section,
+    root: Node<'_, '_>,
+    fields: &[Field],
+) -> Vec<(&'static str, String)> {
+    let number = |key| {
+        scalar(root, key)
+            .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))?
+            .parse::<u64>()
+            .ok()
     };
-    specs
+    specs(section)
+        .iter()
+        .filter(|(key, _, _)| !fields.iter().any(|field| field.key == *key))
+        .filter_map(|&(key, label, kind)| {
+            let value = scalar(root, key)?;
+            let shown = match key {
+                WIDTH => format!("{} × {}", number(WIDTH)?, number(HEIGHT)?),
+                CODEC => match codec_name(value) {
+                    Some("h264") => "H.264".into(),
+                    Some("h265") => "H.265".into(),
+                    _ => "Unsupported".into(),
+                },
+                "enabled" => if motion_enabled(value)? { "On" } else { "Off" }.into(),
+                FPS => {
+                    let n = number(FPS)?;
+                    let fps = format!("{}.{:02}", n / 100, n % 100);
+                    format!("{} fps", fps.trim_end_matches('0').trim_end_matches('.'))
+                }
+                _ if matches!(kind, Level(..)) => number(key)?.to_string(),
+                _ if kind.valid_option(value) => match value {
+                    "true" | "open" => "On".into(),
+                    "false" | "close" => "Off".into(),
+                    _ => value.to_owned(),
+                },
+                _ => return None,
+            };
+            Some((label, shown))
+        })
+        .collect()
+}
+
+pub(super) fn discover(section: Section, root: Node<'_, '_>, caps: Node<'_, '_>) -> Vec<Field> {
+    specs(section)
         .iter()
         .filter_map(|&(key, label, kind)| {
             let (current, limits) = if matches!(kind, Resolution) {
@@ -316,7 +373,18 @@ pub(super) fn discover(section: Section, root: Node<'_, '_>, caps: Node<'_, '_>)
                     kind.limits(at(caps, key)?)?,
                 )
             };
-            limits.accepts(&current).then_some(Field {
+            let current = if limits.accepts(&current) {
+                current
+            } else {
+                let Limits::Options(options) = &limits else {
+                    return None;
+                };
+                options
+                    .iter()
+                    .find(|value| equivalent(key, &current, value))?
+                    .clone()
+            };
+            Some(Field {
                 key,
                 label,
                 limits,

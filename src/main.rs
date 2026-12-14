@@ -427,7 +427,7 @@ fn main() -> anyhow::Result<()> {
         move |window, route| {
             use settings::Route::*;
             match route {
-                Setup(section) => setup::open(&launch_path, window, &camera_file, &config, section),
+                Setup(section) => setup::open(&options.path, window, &camera_file, &config, section),
                 Recording => recording_settings::present(window, &camera_file, &config),
                 Devices(i) => monitor::camera_controls::show(window, &camera_file, &config, i),
                 Zones(i) => {

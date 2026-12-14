@@ -10,7 +10,9 @@ Surveys are optional, dated, local snapshots. A camera's own motion detector can
 
 ## Read a camera
 
-**Refresh details** asks one camera for its model, firmware, stream format, motion grid and image controls. Brightness, contrast, saturation and sharpness appear when reported. Those levels stay on screen for this visit. A complete survey saves the fields in the example below. An incomplete reading leaves the saved copy in place. Returning to **Streams** or closing the panel lets the read finish in the background.
+Choose **Refresh details** and check the web address and port. Only choose **Use login and refresh** if you know that web service belongs to the same camera. Separate services can share an IP address. **Cancel** leaves the camera and the saved survey untouched. Approval lasts until you leave this device card and is never saved to disk.
+
+An approved survey asks one camera for its model, firmware, stream format, motion grid and image controls. Brightness, contrast, saturation and sharpness appear when reported. Those levels stay on screen for this visit. A complete survey saves the fields in the example below. An incomplete reading leaves the saved copy in place. Returning to **Streams** or closing the panel lets the read finish in the background.
 
 Opening **Device** reads the local snapshot. Only pressing **Refresh details** starts an ISAPI survey. The survey sends read-only requests and skips redirects. It requires `/usr/bin/curl`, a private IPv4 address in the stream URL and a channel path such as `/Streaming/Channels/101` or `/ISAPI/Streaming/Channels/102`. Kestrel uses HTTP on port 80 for RTSP and certificate-verified HTTPS on port 443 for RTSPS. The stream login is used for HTTP Digest authentication. Only refresh over HTTP on a trusted camera network. Cameras that require Basic authentication or custom ports can use the offline import below.
 

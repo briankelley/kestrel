@@ -16,7 +16,7 @@ fn fixture() -> (TempDir, Config) {
     fs::create_dir(&root).unwrap();
     fs::create_dir_all(thumbs.join("gate")).unwrap();
     fs::write(thumbs.join("gate/event1.webp"), []).unwrap();
-    fs::write(root.join("first.mp4"), []).unwrap();
+    fs::write(root.join("first.mp4"), b"original").unwrap();
     fs::write(root.join("second.mp4"), b"second").unwrap();
     let index = root.join("index.db");
     let db = Connection::open(&index).unwrap();
@@ -68,7 +68,7 @@ fn tied_clips_keep_the_same_order_across_index_upgrades() -> anyhow::Result<()> 
     let (_temp, cfg) = fixture();
     let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
     for (path, end) in [("short.mp4", 305.), ("z.mp4", 315.), ("a.mp4", 315.)] {
-        fs::write(cfg.recordings.as_ref().unwrap().join(path), [])?;
+        fs::write(cfg.recordings.as_ref().unwrap().join(path), b"tied")?;
         db.execute(
             "INSERT INTO recordings VALUES('gate',?1,302.1,?2)",
             (path, end),
@@ -190,8 +190,12 @@ fn older_dates_and_labels_remain_searchable_after_the_desktop_limit() -> anyhow:
     )?;
     let m = cfg.store.as_ref().unwrap().join("first.mp4").metadata()?;
     db.execute(
-        "UPDATE motion_clips SET inode=?1,modified=?2 WHERE path='first.mp4'",
-        (m.ino(), format!("{}-{}", m.mtime(), m.mtime_nsec())),
+        "UPDATE motion_clips SET inode=?1,modified=?2,bytes=?3 WHERE path='first.mp4'",
+        (
+            m.ino(),
+            format!("{}-{}", m.mtime(), m.mtime_nsec()),
+            m.len(),
+        ),
     )?;
     for (native, footage) in [(false, false), (true, false), (true, true), (false, true)] {
         let all = Archive::desktop(&cfg, native, footage, None)?;
@@ -503,7 +507,10 @@ fn compare_at_the_exact_cut_rejects_gaps_and_skips_missing_overlaps() -> anyhow:
            ('gate','missing.mp4',301.75,330),
            ('garage','second.mp4',302.2,340)",
     )?;
-    fs::write(cfg.recordings.as_ref().unwrap().join("overlap.mp4"), [])?;
+    fs::write(
+        cfg.recordings.as_ref().unwrap().join("overlap.mp4"),
+        b"overlapping",
+    )?;
     let camera = &cfg.camera[0];
     for archive in [
         Archive::motion_reader(&cfg)?,

@@ -104,8 +104,9 @@ impl Trail {
         if self.held {
             return;
         }
-        // A no-data reply says nothing about the protocol or sequence.
-        if sample.is_none() || (id.is_some() && self.last_id == id) {
+        // Once numbered checks arrive a v1 fallback updates Latest only.
+        // It cannot distinguish a new check from a repeated poll.
+        if sample.is_none() || (self.last_id.is_some() && (id.is_none() || self.last_id == id)) {
             self.evict(at, false);
             return;
         }
@@ -475,8 +476,24 @@ mod tests {
         assert_eq!(trail.summary(&settings), Some((2, 2, 2)));
         trail.update_live(now + SPAN, Some(12), Some(sample()));
         assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
-        trail.update_live(now + SPAN, None, Some(sample()));
+        trail.update_live(now + SPAN, None, Some(Sample::default()));
+        assert!(!trail.legacy_polls());
+        trail.update_live(now + SPAN, Some(12), Some(sample()));
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+        trail.update_live(now + SPAN, Some(13), Some(sample()));
+        assert_eq!(trail.summary(&settings), Some((2, 2, 2)));
+    }
+
+    #[test]
+    fn legacy_only_polls_count_until_numbered_checks_start() {
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let now = Instant::now();
+        trail.update_live(now, None, Some(sample()));
+        trail.update_live(now, None, Some(sample()));
         assert!(trail.legacy_polls());
+        assert_eq!(trail.summary(&settings), Some((2, 2, 2)));
+        trail.update_live(now, Some(1), Some(sample()));
         assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
     }
 

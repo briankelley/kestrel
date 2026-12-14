@@ -108,6 +108,8 @@ KESTREL_LIMIT_GIB=30 kestrel-record
 
 For a dedicated Linux disk, set `store_uuid` to the filesystem UUID shown by `findmnt -no UUID -T /path/to/store`. Use a direct path to a pre-created private directory on that disk. Keep the underlying mount point root-owned and unwritable by the recorder. The recorder checks the device before creating files and monitors the mount while running. Media writes use an open directory handle. If the mount disappears, the recorder stops. Without a UUID, a normal launch can create the directory on any filesystem.
 
+Recording setup saves a `store_identity` when you select a new folder or set an expiry on a legacy profile. It identifies the directory by inode and creation time. If you replace that directory, restore the checked folder or choose a new empty one in Recording setup. This prevents the recorder from applying a saved deletion schedule to an unrelated archive. A new destination needs a filesystem that reports creation time.
+
 `--check-store` verifies the existing directory, mount and free-space reserve without recording, creating files or opening cameras. Install the viewer and recorder together before adding new configuration keys. Older builds reject unknown settings.
 
 By default the recorder continuously copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Choose **Refresh** or press **F5** to update the list while keeping your place.
@@ -158,7 +160,7 @@ Kestrel checks the same archive even if the other camera had no event of its own
 
 ### Keep a recording
 
-Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local folder you own outside the recording and configuration directories. Other users must not be able to rename your files there. When saving on the recording disk, Kestrel checks the 10 GiB reserve between writes. Other writers can still use that space. Export to a separate disk to isolate recording capacity.
+Choose **Save a copy** or press **Ctrl+S** in **Events** or **Recordings**. Pick a local folder you own outside the recording and configuration directories. Other users must not be able to rename your files there. With a recording folder configured, Kestrel checks the 10 GiB reserve between writes unless the running recorder confirms a separate checked disk. An offline recorder or a legacy profile can therefore require extra free space on an export drive. Other writers can still use that space. Export to a separate disk to isolate recording capacity.
 
 By default Kestrel saves the entire selection in a new private folder. For long events you can narrow the copy to 30 seconds or two minutes on either side of the moment you chose **Save a copy**. Shorter options appear when they reduce the number of clips. Kestrel copies whole original MP4s, so the first and last clips can include extra footage. Zoom has no effect on the copy. The accompanying `index.txt` lists the camera ID, UTC times, gaps, overlaps and SHA-256 checksums.
 

@@ -120,6 +120,32 @@ impl KeyOutput {
     }
 }
 
+// Resolve existing components, then append missing names. Dangling links
+// and unresolved parent traversal cannot prove that storage is separate.
+fn planned_path(root: &Path) -> std::io::Result<PathBuf> {
+    let mut path = std::path::absolute(root)?;
+    let mut suffix = Vec::new();
+    loop {
+        match path.symlink_metadata() {
+            Ok(_) => {
+                let mut full = path.canonicalize()?;
+                for name in suffix.into_iter().rev() {
+                    full.push(name);
+                }
+                return Ok(full);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = path.file_name() else {
+                    return Err(e);
+                };
+                suffix.push(name.to_owned());
+                path.pop();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<KeyOutput> {
     const PRIVATE: &str = "Cannot create a private key folder beside this configuration.";
     if !valid(account) {
@@ -132,11 +158,9 @@ fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<KeyOutput> {
         .into_iter()
         .flatten()
     {
-        match root.canonicalize() {
-            Ok(root) if folder.starts_with(&root) => return Err(PRIVATE),
-            Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(_) => return Err(PRIVATE),
+        let root = planned_path(root).map_err(|_| PRIVATE)?;
+        if folder.starts_with(&root) || root.starts_with(&folder) {
+            return Err(PRIVATE);
         }
     }
     let directory = accounts::prepare_sidecar(&folder).map_err(|_| PRIVATE)?;
@@ -168,8 +192,19 @@ fn active_config(path: &Path, cfg: &Config) -> Result<Config> {
 }
 
 #[cfg(test)]
-fn run(config: &Path, cfg: &Config, action: Action) -> Result<Outcome> {
+fn run(config: &Path, cfg: &Config, action: Action) -> std::result::Result<Outcome, String> {
     run_with_receipt(config, cfg, action, |_| {})
+}
+
+fn publication_error(error: &anyhow::Error, path: &Path, fallback: &str) -> String {
+    if error.is::<accounts::UnconfirmedKey>() {
+        format!(
+            "Account unchanged. Check the unused key at {} before retrying.",
+            path.display()
+        )
+    } else {
+        fallback.to_owned()
+    }
 }
 
 pub(super) fn run_with_receipt(
@@ -177,7 +212,7 @@ pub(super) fn run_with_receipt(
     cfg: &Config,
     action: Action,
     deliver: impl FnOnce(&Receipt),
-) -> Result<Outcome> {
+) -> std::result::Result<Outcome, String> {
     let dir = accounts::resolved_directory(config);
     // A missing or edited configuration prevents granting access, but it
     // should never trap a selected account. Read it only after revocation.
@@ -188,7 +223,7 @@ pub(super) fn run_with_receipt(
             let disk = disk()?;
             let users = accounts::list(&disk, &dir).map_err(|_| READ)?;
             if users.iter().any(|u| u.username == name) {
-                return Err("This account name is in use. Choose a different name.");
+                return Err("This account name is in use. Choose a different name.".into());
             }
             let output = key_path(config, &disk, &name)?;
             let (change, published) = accounts::issue_if_current(
@@ -199,16 +234,14 @@ pub(super) fn run_with_receipt(
                 &rights,
                 || output.active(config, &disk),
             )
-            .map_err(|_| {
-                "Could not create the account. Refresh and check the key folder before retrying."
-            })?;
+            .map_err(|error|publication_error(&error,&output.path,"Could not create the account. Refresh and check the key folder before retrying."))?;
             Receipt::Created(output.path, change, published)
         }
         Action::Update { account, rights } => {
             let disk = disk()?;
             let output = key_path(config, &disk, &account.username)?;
             let (change, published) = accounts::update_checked_if_current(&disk, &dir, &account, &output.pinned()?, &rights, || output.active(config, &disk))
-                .map_err(|_| "Could not save permissions. Refresh and check the account and key folder before retrying.")?;
+                .map_err(|error| publication_error(&error,&output.path,"Could not save permissions. Refresh and check the account and key folder before retrying."))?;
             Receipt::Updated(output.path, change, published)
         }
         Action::Revoke(expected) => {
@@ -234,6 +267,30 @@ pub(super) fn run_with_receipt(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::MetadataExt};
+
+    #[test]
+    fn only_unconfirmed_keys_identify_the_exact_unused_file() {
+        let path = Path::new("sample.web-keys/account-123.key");
+        let text = publication_error(&accounts::UnconfirmedKey.into(), path, "failed");
+        assert!(text.contains(path.to_str().unwrap()));
+        assert_eq!(
+            publication_error(&anyhow::anyhow!("private"), path, "failed"),
+            "failed"
+        );
+    }
+    #[test]
+    fn an_absent_recording_root_cannot_become_the_private_key_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, mut cfg) = example(tmp.path());
+        let mut folder = path.as_os_str().to_owned();
+        folder.push(".web-keys");
+        let folder = PathBuf::from(folder);
+        for root in [folder.clone(), folder.join("nested")] {
+            cfg.store = Some(root);
+            assert!(key_path(&path, &cfg, "reader").is_err());
+            assert!(!folder.exists());
+        }
+    }
 
     #[test]
     fn checked_revoke_survives_missing_or_invalid_config_but_rejects_links_and_stale_accounts() {
