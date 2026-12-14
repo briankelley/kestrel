@@ -392,7 +392,10 @@ enum Behavior {
     Canceled,
     Conditional,
     ConditionalReplaced,
-    ReplayVideo,
+    ReplayVideo(&'static str),
+    SwappedDuringReadback,
+    ProfileBusy,
+    ProfileReplaced,
     Ignore,
     Replace,
     Edited,
@@ -506,7 +509,12 @@ fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
     stream.read_exact(&mut prefix).unwrap();
     assert_eq!(prefix[..2], [0x16, 0x03]); // TLS handshake record
     drop(stream);
-    assert!(client.join().unwrap().is_err());
+    // No HTTP response or completed TLS connection. A user can still
+    // explicitly choose the legacy option on an eligible plain profile.
+    assert_eq!(
+        client.join().unwrap(),
+        Err(transport::Failure::Ambiguous(transport::FAILED))
+    );
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -618,7 +626,7 @@ fn fixture<T>(
         | Behavior::ReloadVideo(..)
         | Behavior::LostVideoReply(_)
         | Behavior::InvalidVideoReply(_)
-        | Behavior::ReplayVideo => (
+        | Behavior::ReplayVideo(_) => (
             Section::Video,
             "Streaming/channels/101",
             VIDEO,
@@ -663,15 +671,22 @@ fn fixture<T>(
     // ignored, even a failed follow-up request will queue a connection.
     let guard = matches!(
         behavior,
-        Behavior::BeforeWrite(_) | Behavior::Canceled | Behavior::Reject
+        Behavior::BeforeWrite(_)
+            | Behavior::Canceled
+            | Behavior::ProfileBusy
+            | Behavior::ProfileReplaced
     )
     .then(|| listener.try_clone().unwrap());
     let (send, done) = mpsc::channel();
+    let setup = std::fs::File::open(dir.path()).unwrap();
     thread::spawn(move || {
-        let replay = std::cell::Cell::<Option<(String, String)>>::default();
+        let replay = std::cell::Cell::new(None);
+        let replace = std::cell::Cell::new(false);
         let exchange = |request: &str, reply: &str| {
             let challenge="HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"fixture\", nonce=\"nonce\", algorithm=SHA-256, qop=\"auth\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-            if matches!(behavior, Behavior::ReplayVideo) && request.starts_with("PUT ") {
+            if let (Behavior::ReplayVideo(rejection), true) =
+                (behavior, request.starts_with("PUT "))
+            {
                 let mut socket = BufReader::new(listener.accept().unwrap().0);
                 assert!(receive(&mut socket, request).1.is_empty());
                 socket
@@ -686,17 +701,17 @@ fn fixture<T>(
                 assert!(headers.contains("Authorization: Digest "));
                 assert!(headers.contains("If-Match: \"rev1\"\r\n"));
                 // Commit the settings, then drop the connection before replying.
-                replay.set(Some((request.to_owned(), body.clone())));
+                replay.set(Some((request.to_owned(), body.clone(), rejection)));
                 return body;
             }
-            if let Some((put, committed)) = replay.take() {
+            if let Some((put, committed, rejection)) = replay.take() {
                 let mut socket = BufReader::new(listener.accept().unwrap().0);
                 let (headers, body) = receive(&mut socket, "");
                 if headers.starts_with(&put) {
                     assert!(headers.contains("If-Match: \"rev1\"\r\n"));
                     assert!(headers.contains("Authorization: Digest "));
                     assert_eq!(body, committed);
-                    socket.get_mut().write_all(b"HTTP/1.1 412 Precondition Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    socket.get_mut().write_all(rejection.as_bytes()).unwrap();
                     drop(socket);
                     eprintln!("Rejected a replayed PUT after committing the first body");
                     assert!(respond(&listener, request, challenge).is_empty());
@@ -707,6 +722,20 @@ fn fixture<T>(
                 }
             } else {
                 assert!(respond(&listener, request, challenge).is_empty());
+            }
+            if replace.take() {
+                // A non-cooperating editor ignores the directory lock
+                // during the last pre-dispatch identity request.
+                assert_eq!(request, "GET /ISAPI/System/deviceInfo ");
+                std::fs::write(&path, profile.replace("local-test", "changed")).unwrap();
+            }
+            if matches!(behavior, Behavior::Accept) && request.starts_with("PUT ") {
+                // The setup lock is still held while the authenticated PUT
+                // is in flight, including curl's second Digest exchange.
+                assert_eq!(
+                    fs2::FileExt::try_lock_exclusive(&setup).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
             }
             if matches!(behavior, Behavior::LostVideoReply(_)) && request.starts_with("PUT ") {
                 // Read the whole PUT, then close without an HTTP reply.
@@ -719,7 +748,7 @@ fn fixture<T>(
             }
             let conditional = matches!(
                 behavior,
-                Behavior::Conditional | Behavior::ConditionalReplaced | Behavior::ReplayVideo
+                Behavior::Conditional | Behavior::ConditionalReplaced | Behavior::ReplayVideo(_)
             );
             let status = if conditional && request.starts_with("PUT ") {
                 "412 Precondition Failed"
@@ -762,6 +791,16 @@ fn fixture<T>(
                     "HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                 ),
             };
+                let serial =
+                    if matches!(behavior, Behavior::SwappedDuringReadback) && source != original {
+                        "b"
+                    } else {
+                        serial
+                    };
+                exchange(
+                    "GET /ISAPI/System/deviceInfo ",
+                    &format!("<DeviceInfo><serialNumber>{serial}</serialNumber></DeviceInfo>"),
+                );
             };
         if let Behavior::ReloadVideo(codec, offer) = behavior {
             read("a", &original.replace(from, codec), offer);
@@ -777,6 +816,7 @@ fn fixture<T>(
         let updated = original.replace(from, to);
         match behavior {
             Behavior::BeforeWrite(offer) => read("a", original, offer),
+            Behavior::ProfileBusy => read("a", original, Offer::Normal),
             Behavior::Replace => read("b", original, Offer::Normal),
             Behavior::Edited => read("a", &updated, Offer::Normal),
             Behavior::ReplaceLate => {
@@ -788,11 +828,12 @@ fn fixture<T>(
             }
             _ => {
                 read("a", original, Offer::Normal);
+                replace.set(matches!(behavior, Behavior::ProfileReplaced));
                 exchange(
                     "GET /ISAPI/System/deviceInfo ",
                     "<DeviceInfo><serialNumber>a</serialNumber></DeviceInfo>",
                 );
-                if matches!(behavior, Behavior::Canceled) {
+                if matches!(behavior, Behavior::Canceled | Behavior::ProfileReplaced) {
                     send.send(()).unwrap();
                     return;
                 }
@@ -805,40 +846,39 @@ fn fixture<T>(
                     format!("<ResponseStatus><statusCode>{code}</statusCode></ResponseStatus>");
                 let received = exchange(&format!("PUT /ISAPI/{endpoint} "), &reply);
                 assert_eq!(received, updated);
-                if code == 1 {
-                    match behavior {
-                        Behavior::ReplayVideo | Behavior::InvalidVideoReply(_) => {
-                            let reported = updated.replace(">30<", ">5000<");
-                            read("a", &reported, Offer::Unavailable);
-                        }
-                        Behavior::ConditionalReplaced => read("b", &updated, Offer::Normal),
-                        Behavior::ReadOnly(offer) => read("a", &updated, offer),
-                        Behavior::WrongDevice => read("b", &updated, Offer::Unavailable),
-                        Behavior::WrongPage => {
-                            read("a", &updated.replace("<id>1", "<id>2"), Offer::Unavailable)
-                        }
-                        Behavior::IgnoredReadOnly => read("a", original, Offer::Unavailable),
-                        Behavior::IgnoredRate => {
-                            read("a", &original.replace("H.264", "H.265"), Offer::Normal)
-                        }
-                        Behavior::IgnoredGrid => {
-                            read("a", &original.replace(from, "00000000"), Offer::Normal)
-                        }
-                        Behavior::Accept => read("a", &updated, Offer::Normal),
-                        Behavior::LostVideoReply(offer) => {
-                            let reported =
-                                updated.replace("H.265", "H265").replace(">30<", ">5000<");
-                            read("a", &reported, offer); // Immediate readback.
-                            read("a", &reported, offer); // Manual reload.
-                        }
-                        Behavior::Video(interval, offer) => {
-                            let reported = updated
-                                .replace("H.265", "H265")
-                                .replace(">30<", &format!(">{interval}<"));
-                            read("a", &reported, offer);
-                        }
-                        _ => read("a", original, Offer::Normal),
+                match behavior {
+                    Behavior::ReplayVideo(_) | Behavior::InvalidVideoReply(_) => {
+                        let reported = updated.replace(">30<", ">5000<");
+                        read("a", &reported, Offer::Unavailable);
                     }
+                    Behavior::ConditionalReplaced => read("b", &updated, Offer::Normal),
+                    Behavior::ReadOnly(offer) => read("a", &updated, offer),
+                    Behavior::WrongDevice => read("b", &updated, Offer::Unavailable),
+                    Behavior::WrongPage => {
+                        read("a", &updated.replace("<id>1", "<id>2"), Offer::Unavailable)
+                    }
+                    Behavior::IgnoredReadOnly => read("a", original, Offer::Unavailable),
+                    Behavior::IgnoredRate => {
+                        read("a", &original.replace("H.264", "H.265"), Offer::Normal)
+                    }
+                    Behavior::IgnoredGrid => {
+                        read("a", &original.replace(from, "00000000"), Offer::Normal)
+                    }
+                    Behavior::Accept | Behavior::SwappedDuringReadback => {
+                        read("a", &updated, Offer::Normal)
+                    }
+                    Behavior::LostVideoReply(offer) => {
+                        let reported = updated.replace("H.265", "H265").replace(">30<", ">5000<");
+                        read("a", &reported, offer); // Immediate readback.
+                        read("a", &reported, offer); // Manual reload.
+                    }
+                    Behavior::Video(interval, offer) => {
+                        let reported = updated
+                            .replace("H.265", "H265")
+                            .replace(">30<", &format!(">{interval}<"));
+                        read("a", &reported, offer);
+                    }
+                    _ => read("a", original, Offer::Normal),
                 }
             }
         }
@@ -893,9 +933,13 @@ fn digest_put_requires_unchanged_origin_and_verified_readback() {
     let (actual, result) = simulate(Behavior::Ignore).unwrap();
     assert_eq!(actual.draft().values, ["30"]);
     assert_eq!(result, MISMATCHED);
-    for failure in [Behavior::Reject, Behavior::ConditionalReplaced] {
-        assert_eq!(simulate(failure).err(), Some(UNCONFIRMED));
-    }
+    assert_eq!(
+        simulate(Behavior::ConditionalReplaced).err(),
+        Some(UNCONFIRMED)
+    );
+    let (page, status) = simulate(Behavior::Reject).unwrap();
+    assert_eq!(page.draft().values, ["30"]);
+    assert_eq!(status.status, Readback::Unconfirmed);
 }
 
 #[test]
@@ -905,7 +949,10 @@ fn a_stale_put_reads_the_same_camera_without_claiming_success() {
     assert_eq!(status.status, Readback::Unconfirmed);
     assert!(!status.verified());
 
-    let (page, status) = simulate(Behavior::ReplayVideo).unwrap();
+    let (page, status) = simulate(Behavior::ReplayVideo(
+        "HTTP/1.1 412 Precondition Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    ))
+    .unwrap();
     assert_eq!(page.codec(), Some("h265"));
     assert_eq!(status.status, Readback::Unconfirmed);
     assert!(!status.verified());
@@ -1551,4 +1598,78 @@ fn readback_assesses_timing_even_beyond_the_editor_bounds() {
         check("18446744073709551615", "1").unwrap().timing_warning,
         None
     );
+}
+
+#[test]
+fn changed_serial_during_readback_never_confirms_another_cameras_settings() {
+    assert_eq!(
+        simulate(Behavior::SwappedDuringReadback).err(),
+        Some(UNCONFIRMED)
+    );
+}
+
+#[test]
+fn after_a_commit_replay_rejection_still_reads_video_and_warns() {
+    for reply in [
+        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 59\r\n\r\n<ResponseStatus><statusCode>4</statusCode></ResponseStatus>",
+    ] {
+        let (page, confirmation) = simulate(Behavior::ReplayVideo(reply)).unwrap();
+        assert_eq!(page.codec(),Some("h265"));
+        assert_eq!(confirmation.status,Readback::Unconfirmed);
+        assert!(confirmation.timing_warning.unwrap().contains("unsafe timing"));
+    }
+}
+
+#[test]
+fn camera_setup_cannot_replace_the_profile_at_dispatch() {
+    let mut busy = false;
+    let result = fixture(Behavior::Canceled, |target, section, to| {
+        let page = target.read(section)?;
+        let mut draft = page.draft();
+        draft.values[0] = to.trim().into();
+        let setup = std::fs::File::open(target.profile.parent().unwrap()).unwrap();
+        let result=target.apply_if(&page,&draft,|| {
+            busy=matches!(fs2::FileExt::try_lock_exclusive(&setup),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock);
+            false
+        });
+        fs2::FileExt::try_lock_exclusive(&setup).unwrap();
+        result
+    });
+    assert_eq!(result.err(), Some("Save canceled before sending changes."));
+    assert!(busy);
+}
+
+#[test]
+fn a_stalled_response_cannot_offer_a_transport_downgrade() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut socket = BufReader::new(listener.accept().unwrap().0);
+        assert!(receive(&mut socket, "GET / ").1.is_empty());
+        socket.get_mut().write_all(TRUNCATED.as_bytes()).unwrap();
+        // Keep the response outstanding until curl's transfer timeout.
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    });
+    let failure = transport::loopback(&url, "", "").unwrap_err();
+    server.join().unwrap();
+    let cfg = Config::parse(&plain_profile()).unwrap();
+    let target = Target::new(Path::new("demo"), &cfg, 0).unwrap();
+    assert!(!target.offer_legacy_http(failure));
+    assert!(failure.contains("timed out"));
+}
+
+#[test]
+fn concurrent_camera_setup_or_external_replacement_stops_before_put() {
+    let result = fixture(Behavior::ProfileBusy, |target, section, to| {
+        let page = target.read(section)?;
+        let mut draft = page.draft();
+        draft.values[0] = to.trim().into();
+        let setup = std::fs::File::open(target.profile.parent().unwrap()).unwrap();
+        fs2::FileExt::try_lock_exclusive(&setup).unwrap();
+        target.apply(&page, &draft)
+    });
+    assert_eq!(result.err(), Some(BUSY));
+    assert_eq!(simulate(Behavior::ProfileReplaced).err(), Some(CONFIG));
 }
