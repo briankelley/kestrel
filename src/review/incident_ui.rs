@@ -503,7 +503,6 @@ impl Dialog {
 
     fn background(&self) {
         if let Some(dialog) = self.window.upgrade() {
-            dialog.set_destroy_with_parent(false);
             dialog.set_modal(false);
             dialog.hide();
         }
@@ -616,6 +615,12 @@ impl Dialog {
     }
 
     fn track(self: &Rc<Self>, job: Job) {
+        // Bookmarks can close before the export finishes, even while the
+        // modal progress window is visible. Keep the window and its final
+        // result alive independently from the moment the job starts.
+        if let Some(dialog) = self.window.upgrade() {
+            dialog.set_destroy_with_parent(false);
+        }
         self.job.replace(Some(job));
         ACTIVE.set(Some(self.clone()));
         self.cancelling.set(false);
@@ -894,6 +899,60 @@ mod tests {
         assert_eq!(ui.selected(), vec![1]);
         assert!(ui.choose.is_sensitive());
         ui.window.upgrade().unwrap().close();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_visible_incident_survives_bookmarks_close_and_delivers_cleanup_warning() {
+        gtk::init().unwrap();
+        let (_dir, cfg, source) = fixture();
+        let wall = Window::new(gtk::WindowType::Toplevel);
+        wall.show();
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        parent.set_transient_for(Some(&wall));
+        parent.set_modal(true);
+        parent.show();
+        let ui = show(
+            &parent,
+            cfg.clone(),
+            PathBuf::new(),
+            source,
+            Some(0),
+            100.,
+            120.,
+        );
+        let (job, release) = Job::delayed(Status::CleanupFailed(None)).unwrap();
+        ui.track(job);
+        let destroyed = Rc::new(Cell::new(false));
+        let flag = destroyed.clone();
+        parent.connect_destroy(move |_| flag.set(true));
+        // Deliver the parent's close request even on a display that
+        // normally blocks it while a transient window has the input grab.
+        ui.window.upgrade().unwrap().grab_remove();
+        parent.close();
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while !destroyed.get() {
+            assert!(std::time::Instant::now() < end);
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dialog = ui.window.upgrade().expect("lost the active export");
+        assert!(dialog.is_visible());
+        let recalled = show(&wall, cfg, PathBuf::new(), source, Some(0), 100., 120.);
+        assert!(Rc::ptr_eq(&ui, &recalled));
+        assert!(dialog.is_visible() && dialog.is_modal());
+        assert_eq!(dialog.transient_for().as_ref(), Some(&wall));
+        release.send(()).unwrap();
+        while ui.job.borrow().is_some() {
+            assert!(std::time::Instant::now() < end);
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dialog.is_visible());
+        assert!(ui.status.text().contains("hidden partial folder"));
+        assert!(ACTIVE.with_borrow(Option::is_none));
+        dialog.close();
+        wall.close();
     }
 
     #[test]
