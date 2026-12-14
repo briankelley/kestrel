@@ -1183,6 +1183,64 @@ fn comparison_requires_both_event_grants_and_exact_coverage() -> Result<()> {
 }
 
 #[test]
+fn following_a_comparison_keeps_the_fractional_playhead_on_a_crowded_page() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("reader", &["--events", "a,b"])?;
+    let db = Connection::open(f.store.join("index.db"))?;
+    // Fifty separate early triggers crowd the desired late clip off a
+    // page ranked at 110.0. Both clips start in the same displayed second.
+    fs::write(f.store.join("late.mp4"), b"later")?;
+    db.execute_batch(
+        "UPDATE recordings SET start_time=110.0,end_time=110.1 WHERE camera='b';
+         INSERT INTO recordings VALUES ('b','late.mp4',110.4,110.6,5);
+         DROP VIEW event;
+         CREATE TABLE event(camera, label, id TEXT, start_time REAL, end_time REAL);
+         WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<50)
+         INSERT INTO event SELECT 'b','motion',printf('%03d',i),110.0,110.1 FROM n;
+         INSERT INTO event VALUES ('b','motion','late',110.4,110.6);",
+    )?;
+    let server = f.server(true)?;
+    let cookie = server.login("reader", &key)?;
+    let comparison = server
+        .request(
+            "POST /api/cameras/b/compare",
+            &cookie,
+            Some(&json!({"from":"a","at":110.5})),
+            &[],
+        )?
+        .json()?;
+    let id = comparison["clip"]["id"]
+        .as_str()
+        .context("Missing comparison clip")?;
+    let query = |session: &str, data: Value| {
+        server.request("POST /api/cameras/b/events", session, Some(&data), &[])
+    };
+    for bad in [
+        json!({"at":110.5}),
+        json!({"at":110.5,"target":null}),
+        json!({"at":110.5,"target":"malformed"}),
+        json!({"at":-0.5,"target":id}),
+        json!({"at":253402300800_i64,"target":id}),
+    ] {
+        query(&cookie, bad)?.expect(422);
+    }
+    let follow = |at: f64| query(&cookie, json!({"at":at,"target":id}));
+    follow(110.)?.expect(409);
+    follow(110.6)?.expect(409);
+    query(
+        &server.login("reader", &key)?,
+        json!({"at":110.5,"target":id}),
+    )?
+    .expect(409);
+    for at in [110.4, 110.5] {
+        let page = follow(at)?.json()?;
+        assert_eq!(page["events"][0]["id"], "late");
+        assert_eq!(page["events"][0]["clips"][0]["id"], id);
+    }
+    Ok(())
+}
+
+#[test]
 fn comparison_handles_are_bounded_without_evicting_primary_playback() -> Result<()> {
     let f = Fixture::new()?;
     let key = f.issue("reader", &["--events", "a,b"])?;

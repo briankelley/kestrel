@@ -422,7 +422,7 @@ impl Catalog {
             .ok_or(StatusCode::GONE)
     }
 
-    fn publish(&self, page: Page, target: Option<String>) -> Result<Value, StatusCode> {
+    fn publish(&self, page: Page, target: Option<(String, f64)>) -> Result<Value, StatusCode> {
         let salt = self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut index = HashMap::new();
         let mut events = Vec::with_capacity(page.events.len());
@@ -439,8 +439,13 @@ impl Catalog {
         }
         // Following a comparison must not evict the original clip if
         // retention or another writer removed the target in the meantime.
-        if target.as_ref().is_some_and(|id| !index.contains_key(id)) {
-            return Err(StatusCode::CONFLICT);
+        if let Some((id, at)) = target {
+            if !index
+                .get(&id)
+                .is_some_and(|handle| handle.clip.start <= at && at < handle.clip.end)
+            {
+                return Err(StatusCode::CONFLICT);
+            }
         }
         let mut handles = self
             .handles
@@ -475,7 +480,7 @@ impl Catalog {
         &self,
         deadline: Instant,
         build: impl FnOnce(&dyn Fn() -> bool) -> Result<Page> + Send + 'static,
-        target: Option<String>,
+        target: Option<(String, f64)>,
     ) -> Result<Value, StatusCode> {
         let page = Self::read_before(deadline, build).await?;
         self.publish(page, target)
@@ -1379,7 +1384,7 @@ mod tests {
             cursors: vec![],
         };
         assert_eq!(
-            catalog.publish(empty, Some(id.to_owned())),
+            catalog.publish(empty, Some((id.to_owned(), 2.))),
             Err(StatusCode::CONFLICT)
         );
         assert!(catalog.handles.lock().unwrap().current.contains_key(id));
