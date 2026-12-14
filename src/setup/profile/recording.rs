@@ -219,7 +219,10 @@ impl Plan {
 
 // Only this caller holds the profile publication lock. A blocked recording
 // disk keeps one read slot until it responds, never the pending save itself.
-fn recheck(timeout: Duration, read: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+pub(super) fn recheck<T: Send + 'static>(
+    timeout: Duration,
+    read: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let start = Instant::now();
     let slot = CHECKS
