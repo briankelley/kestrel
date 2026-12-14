@@ -6,6 +6,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 mod desktop;
 mod marks;
+mod notebook;
+pub use notebook::{Bookmark, Classifier};
 mod page;
 mod preview;
 pub mod recording;

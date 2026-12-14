@@ -52,33 +52,54 @@ impl Archive {
             "Native desktop archive required"
         );
         let mut scan = Scan::new(filter, TimeZone::local())?;
-        let mut pending = vec![None::<Range<f64>>; cameras.len()];
+        let mut pending = vec![None::<(Range<f64>, [u8; 3])>; cameras.len()];
         // One open run per camera. A quiet camera's only event may be
         // the newest yet close last. Keep testing filters after the cap.
         let mut latest = BTreeMap::new();
         let mut capped = false;
-        let mut collect = |camera: usize, span: Range<f64>| {
-            let Some(target) = scan.match_time("motion", span.start, span.end) else {
+        let mut collect = |camera: usize, (span, scores): (Range<f64>, [u8; 3])| {
+            // A person can be seen in a clip that also contains a vehicle.
+            // Labels supplement motion, they never replace the event identity.
+            let mut label = "motion";
+            scan.labels.insert(label.into());
+            for (kind, score) in ["person", "vehicle", "animal"].into_iter().zip(scores) {
+                if score > 0 {
+                    scan.labels.insert(kind.into());
+                    if scan.label == Some(kind) {
+                        label = kind;
+                    }
+                }
+            }
+            let Some(target) = scan.match_time(label, span.start, span.end) else {
                 return;
             };
             // Nonnegative finite timestamps have the same ordering as their
             // bits. Normalize signed zero and break ties by camera ID.
             let key = (Reverse(span.start.abs().to_bits()), &cameras[camera].id);
-            latest.insert(key, (camera, span, target));
+            latest.insert(key, (camera, span, target, scores));
             if latest.len() > RESULTS {
                 latest.pop_last();
                 capped = true;
             }
         };
         let scope = if selected.is_some() {
-            "AND camera=?1"
+            "AND m.camera=?1"
         } else {
             ""
         };
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT camera,start_time,end_time FROM motion_clips
-             WHERE state=1 {scope} ORDER BY end_time DESC"
-        ))?;
+        // Optional annotations must never hide unclassified or older footage.
+        let basic = format!(
+            "SELECT m.camera,m.start_time,m.end_time,0,0,0 FROM motion_clips m
+             WHERE m.state=1 {scope} ORDER BY m.end_time DESC"
+        );
+        let annotated=format!("SELECT m.camera,m.start_time,m.end_time,o.person,o.vehicle,o.animal
+             FROM motion_clips m LEFT JOIN kestrel_objects o
+             ON m.path=o.path AND m.camera=o.camera AND m.modified=o.stamp AND m.start_time=o.start_time
+             WHERE m.state=1 {scope} ORDER BY m.end_time DESC");
+        let mut stmt = self
+            .db
+            .prepare(&annotated)
+            .or_else(|_| self.db.prepare(&basic))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(selected.map(|c| &c.id)))?;
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
@@ -93,14 +114,23 @@ impl Archive {
             if !(0.0..=253_402_300_800.0).contains(&end) || !(0.0..=end).contains(&start) {
                 return Ok(false);
             }
+            let scores = std::array::from_fn(|i| {
+                row.get::<_, u8>(3 + i)
+                    .ok()
+                    .filter(|&v| v <= 100)
+                    .unwrap_or(0)
+            });
             let open = &mut pending[camera];
-            if let Some(span) = open {
+            if let Some((span, previous)) = open {
                 if end + 1.0 >= span.start {
                     span.start = start.min(span.start);
+                    for (old, score) in previous.iter_mut().zip(scores) {
+                        *old = (*old).max(score);
+                    }
                     continue;
                 }
             }
-            if let Some(closed) = open.replace(start..end) {
+            if let Some(closed) = open.replace((start..end, scores)) {
                 collect(camera, closed);
             }
         }
@@ -110,7 +140,11 @@ impl Archive {
             }
         }
         scan.overview.capped = capped;
-        for (camera, span, target) in latest.into_values() {
+        for (camera, span, target, scores) in latest.into_values() {
+            if scores != [0; 3] {
+                scan.overview.objects.resize(self.events.len(), [0; 3]);
+                scan.overview.objects.push(scores);
+            }
             let start = span.start as i64;
             scan.overview.seek.push((target > start).then_some(target));
             self.events.push(Event {
@@ -209,6 +243,8 @@ pub struct Overview {
     pub overview_capped: bool,
     /// Per result, the first matching Unix second if later than its start.
     pub seek: Vec<Option<i64>>,
+    /// Peak person, vehicle and animal confidence per native motion event.
+    pub objects: Vec<[u8; 3]>,
 }
 
 // Work on half-open intervals of Unix seconds. Local calendar boundaries
@@ -418,6 +454,36 @@ mod tests {
         DateTime::from_iso8601(text, None).unwrap().to_unix()
     }
 
+    #[test]
+    fn object_evidence_combines_across_clips_without_relabeling_or_matching_replaced_media(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch("CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state,path,modified);
+            INSERT INTO motion_clips VALUES('gate',100,110,1,'a','v1'),('gate',110,120,1,'b','v1'),('gate',150,160,1,'c','v2');
+            CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal);
+            INSERT INTO kestrel_objects VALUES('gate',100,'a','v1',83,0,0),('gate',110,'b','v1',61,77,0),('gate',150,'c','v1',0,0,98);")?;
+        for (label, count) in [("person", 1), ("vehicle", 1), ("animal", 0), ("motion", 2)] {
+            let archive = Archive::desktop_filtered(
+                &cfg,
+                true,
+                false,
+                None,
+                &DesktopFilter {
+                    label: Some(label.into()),
+                    ..DesktopFilter::default()
+                },
+            )?;
+            assert_eq!(archive.events.len(), count);
+            if count > 0 {
+                assert_eq!(archive.overview.objects.last(), Some(&[83, 77, 0]));
+                assert!(archive.events.iter().all(|e| e.label == "motion"));
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn desktop_journal_matches_the_sql_view_across_cameras_filters_and_limit() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -992,13 +992,32 @@ impl Review {
             item.add(&top);
             let sub = row(6);
             let subtitle = if native_events {
-                format!("Motion  ·  {}", stamp(e.duration))
+                let scores = a.overview.objects.get(n).copied().unwrap_or_default();
+                let labels = ["Person", "Vehicle", "Animal"]
+                    .into_iter()
+                    .zip(scores)
+                    .filter(|(_, score)| *score > 0)
+                    .map(|(kind, score)| format!("{kind} {score}%"))
+                    .collect::<Vec<_>>();
+                if labels.is_empty() {
+                    format!("Motion  ·  {}", stamp(e.duration))
+                } else {
+                    format!("{}  ·  {}", labels.join(" · "), stamp(e.duration))
+                }
             } else if self.footage {
                 stamp(e.duration)
             } else {
                 self.cfg.camera[e.camera].name.clone()
             };
             let description = label(&subtitle, "dim");
+            if native_events
+                && a.overview
+                    .objects
+                    .get(n)
+                    .is_some_and(|v| v.iter().any(|&s| s > 0))
+            {
+                class(&description, "healthy");
+            }
             description.set_ellipsize(gtk::pango::EllipsizeMode::End);
             description.set_tooltip_text(Some(&subtitle));
             description.set_single_line_mode(true);
