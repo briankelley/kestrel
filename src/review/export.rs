@@ -41,12 +41,47 @@ const EXISTS: &str = "A copy already exists. Choose another folder.";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Status {
     Copying { copied: u64, total: u64 },
-    Complete(PathBuf),
-    SavedUnsynced(PathBuf),
+    Complete(Bundle),
+    SavedUnsynced(Bundle),
     SavedUnlocated { synced: bool },
     CleanupFailed(Option<PathBuf>),
     Cancelled,
     Failed(&'static str),
+}
+
+// Retain the published directory, not just its name. Keeping the file
+// open prevents inode reuse until the completion message is dismissed.
+#[derive(Debug, Clone)]
+pub(super) struct Bundle {
+    path: PathBuf,
+    pin: Arc<File>,
+}
+
+impl PartialEq for Bundle {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && Arc::ptr_eq(&self.pin, &other.pin)
+    }
+}
+impl Eq for Bundle {}
+
+impl std::ops::Deref for Bundle {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Bundle {
+    pub(super) fn verified(&self) -> bool {
+        open_folder(&self.path).is_ok_and(|folder| same(&folder, &self.pin))
+    }
+    #[cfg(test)]
+    pub(super) fn fixture(path: PathBuf) -> Self {
+        Self {
+            path,
+            pin: Arc::new(tempfile::tempfile().unwrap()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -273,10 +308,20 @@ impl Request {
         if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
             return Err(DESTINATION);
         }
-        let how = OpenHow::new()
-            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
-        let dir = File::from(openat2(AT_FDCWD, path, how).map_err(|_| DESTINATION)?);
+        let dir = open_folder(path)?;
+        let destination = VolumePath::read(&dir)?;
+        let protected = |root: &Path, tree: bool| -> Result<bool> {
+            if root == path || (tree && path.starts_with(root)) {
+                return Ok(true);
+            }
+            let root = match root.canonicalize() {
+                Ok(real) => real,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(_) => return Err(PRIVATE),
+            };
+            let folder = open_folder(&root).map_err(|_| PRIVATE)?;
+            Ok(same(&dir, &folder) || (tree && destination.under(&VolumePath::read(&folder)?)))
+        };
         let config = self.config_path.canonicalize().map_err(|_| PRIVATE)?;
         let parent = config.parent().ok_or(PRIVATE)?;
         // A loose cameras.toml need not prevent saving in a sibling folder.
@@ -286,17 +331,16 @@ impl Request {
                 .iter()
                 .any(|&n| name == n)
         });
-        if path == parent
-            || (dedicated && path.starts_with(parent))
-            || path.starts_with(glib::user_config_dir())
-            || path.starts_with(glib::home_dir().join(".secrets"))
+        if protected(parent, dedicated)?
+            || protected(&glib::user_config_dir(), true)?
+            || protected(&glib::home_dir().join(".secrets"), true)?
         {
             return Err(PRIVATE);
         }
         for suffix in [".motion-zones", ".web-access", ".web-keys"] {
             let mut sidecar = config.as_os_str().to_owned();
             sidecar.push(suffix);
-            if path.starts_with(sidecar) {
+            if protected(Path::new(&sidecar), true)? {
                 return Err(PRIVATE);
             }
         }
@@ -305,11 +349,8 @@ impl Request {
             .into_iter()
             .flatten()
         {
-            match root.canonicalize() {
-                Ok(real) if path.starts_with(&real) => return Err(PRIVATE),
-                Ok(_) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(_) => return Err(PRIVATE),
+            if protected(root, true)? {
+                return Err(PRIVATE);
             }
         }
         let info = dir.metadata().map_err(|_| DESTINATION)?;
@@ -353,8 +394,15 @@ impl Request {
             Err(_) => return Err(DESTINATION),
         }
         let reserve = self.reserve(&parent)?;
-        control.space(&parent, self.total, self.clips.len(), reserve)?;
-        let mut stage = Stage::new(parent)?;
+        // JPEG size is known only after decoding. Reserve staging headroom
+        // now, then check the actual image before writing any of its bytes.
+        let bytes = if self.still.is_some() { 0 } else { self.total };
+        control.space(&parent, bytes, self.clips.len(), reserve)?;
+        let mut stage = match Stage::new(parent) {
+            Ok(stage) => stage,
+            Err(Status::Failed(reason)) => return Err(reason),
+            Err(status) => return Ok(status),
+        };
         let outcome = self.write_bundle(control, &archive, &mut stage, reserve, &folder);
         if outcome.is_err() && !stage.cleanup() {
             return Ok(Status::CleanupFailed(stage.location()));
@@ -411,7 +459,7 @@ impl Request {
             control.check()?;
             if n != 0 {
                 let remaining = self.total - control.copied.load(Ordering::Relaxed);
-                control.space(&stage.dir, remaining, self.clips.len() - n, reserve)?;
+                control.space(stage.dir.as_ref(), remaining, self.clips.len() - n, reserve)?;
             }
             let name = filename(n);
             let mut input = source(archive, clip, control)?;
@@ -485,7 +533,7 @@ impl Request {
             return Err(DESTINATION);
         }
         control.check()?;
-        control.space(&stage.dir, 0, 0, self.reserve(&stage.dir)?)?;
+        control.space(stage.dir.as_ref(), 0, 0, self.reserve(&stage.dir)?)?;
         // The probe can block while retention or an imported catalog
         // retires a source. Recheck membership and file identity after it
         // without hashing the entire selection for a third time.
@@ -509,9 +557,13 @@ impl Request {
         let synced = stage.parent.sync_all().is_ok();
         // A parent directory can move during the space probe or sync.
         // Follow the descriptor that owns the published contents.
-        Ok(match stage.location() {
-            Some(path) if synced => Status::Complete(path),
-            Some(path) => Status::SavedUnsynced(path),
+        let bundle = stage.location().map(|path| Bundle {
+            path,
+            pin: stage.dir.clone(),
+        });
+        Ok(match bundle {
+            Some(bundle) if synced => Status::Complete(bundle),
+            Some(bundle) => Status::SavedUnsynced(bundle),
             None => Status::SavedUnlocated { synced },
         })
     }
@@ -606,6 +658,83 @@ impl Control {
     }
 }
 
+fn open_folder(path: &Path) -> Result<File> {
+    let how = OpenHow::new()
+        .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS);
+    Ok(File::from(
+        openat2(AT_FDCWD, path, how).map_err(|_| DESTINATION)?,
+    ))
+}
+
+// A bind mount can name the root or any subtree of a protected folder.
+// Resolve the pinned descriptor in the filesystem's own coordinates, using
+// its actual mount ID (a path-prefix lookup cannot distinguish overmounts).
+struct VolumePath {
+    device: Vec<u8>,
+    path: PathBuf,
+}
+
+impl VolumePath {
+    fn read(dir: &File) -> Result<Self> {
+        let fd = dir.as_raw_fd();
+        let info =
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).map_err(|_| PRIVATE)?;
+        let id = info
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .ok_or(PRIVATE)?
+            .trim();
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| PRIVATE)?;
+        let mounts = std::fs::read("/proc/self/mountinfo").map_err(|_| PRIVATE)?;
+        Self::resolve(&mounts, id.as_bytes(), &path)
+    }
+
+    fn resolve(mounts: &[u8], id: &[u8], path: &Path) -> Result<Self> {
+        use std::os::unix::ffi::OsStringExt;
+        let decode = |mut field: &[u8]| -> Result<PathBuf> {
+            let mut out = Vec::with_capacity(field.len());
+            while let Some((&byte, rest)) = field.split_first() {
+                if byte == b'\\' {
+                    let digits = rest.get(..3).ok_or(PRIVATE)?;
+                    let value = match digits {
+                        b"040" => b' ',
+                        b"011" => b'\t',
+                        b"012" => b'\n',
+                        b"134" => b'\\',
+                        _ => return Err(PRIVATE),
+                    };
+                    out.push(value);
+                    field = &rest[3..];
+                } else {
+                    out.push(byte);
+                    field = rest;
+                }
+            }
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(out)))
+        };
+        for line in mounts.split(|b| *b == b'\n') {
+            let mut fields = line.split(|b| *b == b' ');
+            if fields.next() != Some(id) {
+                continue;
+            }
+            let device = fields.nth(1).ok_or(PRIVATE)?.to_vec();
+            let root = decode(fields.next().ok_or(PRIVATE)?)?;
+            let mount = decode(fields.next().ok_or(PRIVATE)?)?;
+            let relative = path.strip_prefix(mount).map_err(|_| PRIVATE)?;
+            return Ok(Self {
+                device,
+                path: root.join(relative),
+            });
+        }
+        Err(PRIVATE)
+    }
+
+    fn under(&self, tree: &Self) -> bool {
+        self.device == tree.device && self.path.starts_with(&tree.path)
+    }
+}
+
 fn trusted_parent(owner: u32, mode: u32) -> bool {
     // Sticky directories prevent other writers from moving our entries,
     // except for the directory owner. Trust only root and this account.
@@ -621,7 +750,7 @@ fn same(left: &File, right: &File) -> bool {
 struct Stage {
     parent: File,
     name: String,
-    dir: File,
+    dir: Arc<File>,
     created: Vec<(String, u64, u64)>,
     finished: bool,
 }
@@ -634,47 +763,56 @@ impl Stage {
         ))
     }
 
-    fn new(parent: File) -> Result<Self> {
+    fn new(parent: File) -> std::result::Result<Self, Status> {
         Self::create_directory(parent, Self::open)
     }
 
     fn create_directory(
         parent: File,
         open: impl FnOnce(&File, &str) -> Result<File>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, Status> {
         let mut random = [0; 16];
-        getrandom::fill(&mut random).map_err(|_| WRITE)?;
+        getrandom::fill(&mut random).map_err(|_| Status::Failed(WRITE))?;
         let name = format!(".kestrel-{:032x}.partial", u128::from_be_bytes(random));
-        mkdirat(&parent, name.as_str(), Mode::S_IRWXU).map_err(|_| DESTINATION)?;
+        mkdirat(&parent, name.as_str(), Mode::S_IRWXU).map_err(|_| Status::Failed(DESTINATION))?;
         let identity = || {
             let info = fstatat(&parent, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
             Some((info.st_dev, info.st_ino))
         };
-        let created = identity().ok_or(DESTINATION)?;
-        let dir = match open(&parent, &name) {
+        let created = identity().ok_or(Status::CleanupFailed(None))?;
+        let setup = open(&parent, &name).and_then(|dir| {
+            let info = dir.metadata().map_err(|_| DESTINATION)?;
+            if (info.dev(), info.ino()) != created {
+                return Err(DESTINATION);
+            }
+            Self::private(&dir, 0o700)?;
+            Ok(dir)
+        });
+        let dir = match setup {
             Ok(dir) => dir,
             Err(error) => {
-                // fstatat and rmdir still work at the file descriptor limit.
-                // Never recurse or remove a replacement after a failed open.
-                if identity() == Some(created) {
-                    let _ = unlinkat(&parent, name.as_str(), UnlinkatFlags::RemoveDir);
+                if identity() == Some(created)
+                    && unlinkat(&parent, name.as_str(), UnlinkatFlags::RemoveDir).is_ok()
+                {
+                    return Err(Status::Failed(error));
                 }
-                return Err(error);
+                let path = std::fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+                    .ok()
+                    .map(|base| base.join(&name))
+                    .filter(|p| {
+                        p.symlink_metadata()
+                            .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == created)
+                    });
+                return Err(Status::CleanupFailed(path));
             }
         };
-        let info = dir.metadata().map_err(|_| DESTINATION)?;
-        if (info.dev(), info.ino()) != created {
-            return Err(DESTINATION);
-        }
-        let stage = Self {
+        Ok(Self {
             parent,
             name,
-            dir,
+            dir: Arc::new(dir),
             created: Vec::new(),
             finished: false,
-        };
-        Self::private(&stage.dir, 0o700)?;
-        Ok(stage)
+        })
     }
 
     fn private(file: &File, mode: u32) -> Result<()> {
@@ -688,8 +826,13 @@ impl Stage {
     fn create(&mut self, name: &str) -> Result<File> {
         let flags =
             OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-        let fd =
-            openat(&self.dir, name, flags, Mode::S_IRUSR | Mode::S_IWUSR).map_err(|_| WRITE)?;
+        let fd = openat(
+            self.dir.as_ref(),
+            name,
+            flags,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
+        .map_err(|_| WRITE)?;
         let file = File::from(fd);
         let info = file.metadata().map_err(|_| WRITE)?;
         self.created.push((name.to_owned(), info.dev(), info.ino()));
@@ -740,9 +883,14 @@ impl Stage {
         // renamed. Never delete a file someone substituted in our stage.
         let mut clean = true;
         for (name, dev, ino) in &self.created {
-            match fstatat(&self.dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            match fstatat(
+                self.dir.as_ref(),
+                name.as_str(),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            ) {
                 Ok(stat) if (stat.st_dev, stat.st_ino) == (*dev, *ino) => {
-                    clean &= unlinkat(&self.dir, name.as_str(), UnlinkatFlags::NoRemoveDir).is_ok();
+                    clean &= unlinkat(self.dir.as_ref(), name.as_str(), UnlinkatFlags::NoRemoveDir)
+                        .is_ok();
                 }
                 Err(Errno::ENOENT) => (),
                 _ => clean = false,
@@ -918,7 +1066,9 @@ mod tests {
         let mut colors = Vec::new();
         for offset in [0.6, 0.8] {
             request.select_frame(camera, offset, true).unwrap();
-            let Status::Complete(path) = request.save(&ample()).unwrap() else {
+            let mut limited = ample();
+            limited.available = Some(|_, _, _| RECORDING_RESERVE_BYTES + (24 << 20));
+            let Status::Complete(path) = request.save(&limited).unwrap() else {
                 panic!()
             };
             assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o700);
@@ -971,7 +1121,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            path,
+            path.path,
             fixture
                 .destination
                 .join("Kestrel-gate-1-1970-01-01T00-00-01.250000000Z")
@@ -1266,19 +1416,69 @@ mod tests {
     }
 
     #[test]
+    fn mount_aliases_cover_subtrees_but_allow_siblings() {
+        let mounts = br"10 0 8:1 / / rw
+11 10 8:1 /private\040data/video /alias rw
+12 10 8:1 /private\040data/video/camera /other rw
+13 10 9:1 / /second rw";
+        let tree = VolumePath::resolve(mounts, b"10", Path::new("/private data/video")).unwrap();
+        for (id, name, blocked) in [
+            ("11", "/alias", true),
+            ("12", "/other/day", true),
+            ("10", "/private data/video-backup", false),
+            ("13", "/second/private data/video", false),
+        ] {
+            assert_eq!(
+                VolumePath::resolve(mounts, id.as_bytes(), Path::new(name))
+                    .unwrap()
+                    .under(&tree),
+                blocked
+            );
+        }
+        assert!(VolumePath::resolve(mounts, b"12", Path::new("/unrelated")).is_err());
+    }
+
+    #[test]
+    fn open_folder_rejects_a_replacement_at_the_published_name() {
+        let fixture = Fixture::new();
+        let Status::Complete(bundle) = fixture.request(true).save(&ample()).unwrap() else {
+            panic!()
+        };
+        assert!(bundle.verified());
+        fs::rename(&bundle.path, bundle.with_file_name("moved")).unwrap();
+        fs::create_dir(&bundle.path).unwrap();
+        assert!(!bundle.verified());
+    }
+
+    #[test]
     fn failed_stage_open_cleans_up_only_its_original_empty_directory() {
         let fixture = Fixture::new();
         let dir = || File::open(&fixture.destination).unwrap();
-        assert!(Stage::create_directory(dir(), |_, _| Err(DESTINATION)).is_err());
+        assert!(matches!(
+            Stage::create_directory(dir(), |_, _| Err(DESTINATION)),
+            Err(Status::Failed(DESTINATION))
+        ));
         assert!(fixture.empty());
-        let moved = fixture.destination.join("moved");
-        assert!(Stage::create_directory(dir(), |_, name| {
-            let path = fixture.destination.join(name);
-            fs::rename(&path, &moved).unwrap();
-            fs::create_dir(&path).unwrap();
+        let failed = Stage::create_directory(dir(), |_, name| {
+            fs::write(fixture.destination.join(name).join("keep"), b"test").unwrap();
             Err(DESTINATION)
-        })
-        .is_err());
+        });
+        let Err(Status::CleanupFailed(Some(location))) = failed else {
+            panic!()
+        };
+        assert_eq!(fs::read(location.join("keep")).unwrap(), b"test");
+        fs::remove_file(location.join("keep")).unwrap();
+        fs::remove_dir(location).unwrap();
+        let moved = fixture.destination.join("moved");
+        assert!(matches!(
+            Stage::create_directory(dir(), |_, name| {
+                let path = fixture.destination.join(name);
+                fs::rename(&path, &moved).unwrap();
+                fs::create_dir(&path).unwrap();
+                Err(DESTINATION)
+            }),
+            Err(Status::CleanupFailed(None))
+        ));
         assert_eq!(fs::read_dir(&fixture.destination).unwrap().count(), 2);
     }
 

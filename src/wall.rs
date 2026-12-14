@@ -19,6 +19,14 @@ mod arrange;
 mod preferences;
 pub use preferences::Preferences;
 
+fn start_failure(error: &anyhow::Error) -> (&'static str, Duration) {
+    if error.is::<tokio::sync::TryAcquireError>() {
+        ("Sample decoders busy. Retrying…", Duration::from_secs(1))
+    } else {
+        ("Missing video plugin", Duration::from_secs(60))
+    }
+}
+
 struct Tile {
     shell: gtk::EventBox,
     selection: BoxUi,
@@ -267,11 +275,7 @@ impl Wall {
                         _ => {}
                     }
                 },
-                move |change| {
-                    if let Some(app) = adjust.upgrade() {
-                        app.zoom(i, change);
-                    }
-                },
+                move |change| adjust.upgrade().is_some_and(|app| app.zoom(i, change)),
             );
         }
         let a = Rc::downgrade(&app);
@@ -387,18 +391,19 @@ impl Wall {
         true
     }
 
-    fn zoom(&self, i: usize, change: zoom::Adjustment) {
+    fn zoom(&self, i: usize, change: zoom::Adjustment) -> bool {
         if self.arranging() || self.editing() {
-            return;
+            return false;
         }
         let mut tiles = self.tiles.borrow_mut();
         let tile = &mut tiles[i];
         let Some(scale) = tile.feed.as_mut().and_then(|f| f.zoom(change)) else {
-            return;
+            return false;
         };
         if matches!(change, zoom::Adjustment::Scroll(..)) {
             tile.show_zoom(&self.cfg.camera[i].name, scale);
         }
+        true
     }
     pub fn select(&self, focus: Option<usize>) {
         if self.editing() || self.arranging() || focus.is_some_and(|i| i >= self.cfg.camera.len()) {
@@ -518,6 +523,12 @@ impl Wall {
                 };
                 match start {
                     Ok(mut feed) => {
+                        let editor = Rc::downgrade(&self.editor);
+                        feed.watch_picture(move || {
+                            if let Some(editor) = editor.upgrade() {
+                                editor.set_aspect(None);
+                            }
+                        });
                         if editing == Some(i) {
                             feed.editing(true);
                         }
@@ -527,10 +538,11 @@ impl Wall {
                         feed.start();
                         t.feed = Some(feed);
                     }
-                    Err(_) => {
-                        t.waiting
-                            .set_text(&format!("{}   /   Missing video plugin", cam.name));
-                        t.retry = Instant::now() + Duration::from_secs(60);
+                    Err(error) => {
+                        let (reason, delay) = start_failure(&error);
+                        t.waiting.set_text(&format!("{}   /   {reason}", cam.name));
+                        t.waiting.show();
+                        t.retry = Instant::now() + delay;
                     }
                 }
             }
@@ -640,5 +652,26 @@ impl Wall {
                 t.holder.remove(&f.widget);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn a_busy_sample_decoder_does_not_trigger_plugin_backoff() {
+        let slots = tokio::sync::Semaphore::new(0);
+        let busy = slots
+            .try_acquire()
+            .context("Sample decoders busy")
+            .unwrap_err();
+        assert_eq!(start_failure(&busy).1, Duration::from_secs(1));
+        let plugin = anyhow::anyhow!("Missing video widget");
+        assert_eq!(
+            start_failure(&plugin),
+            ("Missing video plugin", Duration::from_secs(60))
+        );
     }
 }

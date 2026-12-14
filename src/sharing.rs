@@ -647,7 +647,7 @@ impl Sharing {
                         panel.select(panel.selected.get());
                     }
                     if refresh {
-                        panel.unavailable();
+                        panel.unavailable(None, requested.as_deref());
                     } else {
                         panel.unseen_change.set(!panel.window.is_visible());
                     }
@@ -658,20 +658,18 @@ impl Sharing {
         });
     }
 
-    fn unavailable(self: &Rc<Self>) {
+    fn unavailable(self: &Rc<Self>, receipt: Option<&Receipt>, requested: Option<&str>) {
         // Keep the exact revisions for checked revocation only. Never
         // use the cached list to start the server or grant new access.
         self.stale.set(true);
         let mut cached = self.users.take();
+        if let Some(receipt) = receipt {
+            receipt.reconcile(&mut cached, requested);
+        }
         for account in &mut cached {
             account.valid = false;
         }
-        let keep = self
-            .selected
-            .get()
-            .and_then(|i| cached.get(i))
-            .map(|a| a.username.clone());
-        self.populate(cached, keep.as_deref());
+        self.populate(cached, requested);
     }
 
     fn receive(self: &Rc<Self>, out: Outcome, requested: Option<&str>) {
@@ -683,7 +681,7 @@ impl Sharing {
                 self.populate(users, requested)
             }
             Err(message) => {
-                self.unavailable();
+                self.unavailable(out.receipt.as_ref(), requested);
                 self.message(message, true);
             }
         }
@@ -695,7 +693,7 @@ impl Sharing {
     }
 
     fn show_key(&self, receipt: Option<Receipt>) {
-        if let Some(Receipt::Created(key, _) | Receipt::Updated(key, _)) = receipt {
+        if let Some(Receipt::Created(key, ..) | Receipt::Updated(key, ..)) = receipt {
             self.saved.set_text(&key.to_string_lossy());
             self.saved.set_tooltip_text(Some(&key.to_string_lossy()));
             self.key_path.replace(Some(key));

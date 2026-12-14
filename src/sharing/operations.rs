@@ -28,9 +28,24 @@ const READ: &str = "Cannot read the accounts. Check profile files and their perm
 
 #[derive(Clone)]
 pub(super) enum Receipt {
-    Created(PathBuf, Change),
-    Updated(PathBuf, Change),
-    Revoked(Change),
+    Created(PathBuf, Change, Option<Account>),
+    Updated(PathBuf, Change, Option<Account>),
+    Revoked(Change, Account),
+}
+
+impl Receipt {
+    pub fn reconcile(&self, cached: &mut Vec<Account>, requested: Option<&str>) {
+        match self {
+            Self::Created(_, _, account) | Self::Updated(_, _, account) => {
+                cached.retain(|u| Some(u.username.as_str()) != requested);
+                if let Some(user) = account {
+                    cached.push(user.clone());
+                    cached.sort_unstable_by(|a, b| a.username.cmp(&b.username));
+                }
+            }
+            Self::Revoked(_, removed) => cached.retain(|u| u != removed),
+        }
+    }
 }
 
 pub(super) struct Outcome {
@@ -47,9 +62,9 @@ impl Outcome {
 
     pub fn notice(&self) -> Option<(String, bool)> {
         let (message, change) = match self.receipt.as_ref()? {
-            Receipt::Created(_, change) => ("Account created.", change),
-            Receipt::Updated(_, change) => ("Permissions saved.", change),
-            Receipt::Revoked(change) => ("Access revoked.", change),
+            Receipt::Created(_, change, _) => ("Account created.", change),
+            Receipt::Updated(_, change, _) => ("Permissions saved.", change),
+            Receipt::Revoked(change, _) => ("Access revoked.", change),
         };
         let mut message = message.to_owned();
         let sync_failed = *change == Change::VisibleNotSynced;
@@ -65,7 +80,7 @@ impl Outcome {
                 Receipt::Updated(..) => {
                     " The old key no longer works. Share the new key privately."
                 }
-                Receipt::Revoked(_) => " Remove any saved copies of the old key.",
+                Receipt::Revoked(..) => " Remove any saved copies of the old key.",
             });
         }
         Some((message, sync_failed || self.users.is_err()))
@@ -167,8 +182,8 @@ pub(super) fn run_with_receipt(
     // A missing or edited configuration prevents granting access, but it
     // should never trap a selected account. Read it only after revocation.
     let disk = || active_config(config, cfg);
-    let (disk, receipt) = match action {
-        Action::Refresh => (disk()?, None),
+    let receipt = match action {
+        Action::Refresh => return Ok(Outcome::reload(&disk()?, &dir, None)),
         Action::Issue { name, rights } => {
             let disk = disk()?;
             let users = accounts::list(&disk, &dir).map_err(|_| READ)?;
@@ -176,7 +191,7 @@ pub(super) fn run_with_receipt(
                 return Err("This account name is in use. Choose a different name.");
             }
             let output = key_path(config, &disk, &name)?;
-            let change = accounts::issue_if_current(
+            let (change, published) = accounts::issue_if_current(
                 &disk,
                 &dir,
                 &name,
@@ -187,38 +202,32 @@ pub(super) fn run_with_receipt(
             .map_err(|_| {
                 "Could not create the account. Refresh and check the key folder before retrying."
             })?;
-            let receipt = Receipt::Created(output.path, change);
-            deliver(&receipt);
-            (disk, Some(receipt))
+            Receipt::Created(output.path, change, published)
         }
         Action::Update { account, rights } => {
             let disk = disk()?;
             let output = key_path(config, &disk, &account.username)?;
-            let change = accounts::update_checked_if_current(&disk, &dir, &account, &output.pinned()?, &rights, || output.active(config, &disk))
+            let (change, published) = accounts::update_checked_if_current(&disk, &dir, &account, &output.pinned()?, &rights, || output.active(config, &disk))
                 .map_err(|_| "Could not save permissions. Refresh and check the account and key folder before retrying.")?;
-            let receipt = Receipt::Updated(output.path, change);
-            deliver(&receipt);
-            (disk, Some(receipt))
+            Receipt::Updated(output.path, change, published)
         }
         Action::Revoke(expected) => {
             let change = accounts::revoke_config_checked(config, &expected).map_err(|_| {
                 "Could not verify revocation. The account may have changed. Refresh and check again."
             })?;
-            let done = Receipt::Revoked(change);
-            deliver(&done);
-            let receipt = Some(done);
-            match disk() {
-                Ok(disk) => (disk, receipt),
-                Err(error) => {
-                    return Ok(Outcome {
-                        users: Err(error),
-                        receipt,
-                    })
-                }
-            }
+            Receipt::Revoked(change, expected)
         }
     };
-    Ok(Outcome::reload(&disk, &dir, receipt))
+    deliver(&receipt);
+    let receipt = Some(receipt);
+    // A different viewer may have changed streams since publication.
+    Ok(match disk() {
+        Ok(disk) => Outcome::reload(&disk, &dir, receipt),
+        Err(error) => Outcome {
+            users: Err(error),
+            receipt,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -251,7 +260,7 @@ mod tests {
             let result = run(&path, &cfg, Action::Revoke(reader)).unwrap();
             assert!(matches!(
                 result.receipt,
-                Some(Receipt::Revoked(Change::Durable))
+                Some(Receipt::Revoked(Change::Durable, _))
             ));
             assert!(result.users.is_err());
             assert!(accounts::list(&cfg, &accounts::resolved_directory(&path))
@@ -269,6 +278,64 @@ mod tests {
         .unwrap();
         let cfg = Config::load(&path).unwrap();
         (path, cfg)
+    }
+
+    #[test]
+    fn stale_refresh_after_publication_preserves_exact_revoke_selection() {
+        for update in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (path, cfg) = example(temp.path());
+            let issue = || Action::Issue {
+                name: "viewer".into(),
+                rights: ["door".into(), String::new(), String::new()],
+            };
+            let mut cached = Vec::new();
+            let action = if update {
+                cached = run(&path, &cfg, issue()).unwrap().users.unwrap();
+                Action::Update {
+                    account: cached[0].clone(),
+                    rights: [String::new(), "door".into(), String::new()],
+                }
+            } else {
+                issue()
+            };
+            let changed = fs::read_to_string(&path).unwrap().replace("/test", "/new");
+            let out = run_with_receipt(&path, &cfg, action, |_| fs::write(&path, changed).unwrap())
+                .unwrap();
+            assert!(matches!(out.users, Err(RELOAD)));
+            let receipt = out.receipt.unwrap();
+            receipt.reconcile(&mut cached, Some("viewer"));
+            assert_eq!(cached.len(), 1);
+            assert!(!cached[0].valid && cached[0].live.is_empty() == update);
+            let revoked = run(&path, &cfg, Action::Revoke(cached[0].clone())).unwrap();
+            assert!(matches!(revoked.users, Err(RELOAD)));
+            revoked.receipt.unwrap().reconcile(&mut cached, None);
+            assert!(cached.is_empty());
+        }
+    }
+
+    #[test]
+    fn publication_receipt_does_not_authorize_revoking_a_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let dir = accounts::resolved_directory(&path);
+        let issue = Action::Issue {
+            name: "viewer".into(),
+            rights: ["door".into(), String::new(), String::new()],
+        };
+        let out = run_with_receipt(&path, &cfg, issue, |_| {
+            let profile = dir.join("viewer.toml");
+            let copy = dir.join("staged");
+            fs::copy(&profile, &copy).unwrap();
+            fs::rename(&copy, &profile).unwrap();
+            fs::write(dir.join("broken.toml"), "").unwrap();
+        })
+        .unwrap();
+        assert!(matches!(out.users, Err(READ)));
+        let mut cached = Vec::new();
+        out.receipt.unwrap().reconcile(&mut cached, Some("viewer"));
+        assert!(run(&path, &cfg, Action::Revoke(cached.remove(0))).is_err());
+        assert!(dir.join("viewer.toml").is_file());
     }
 
     #[test]
@@ -318,12 +385,12 @@ mod tests {
         .unwrap();
         let account = issued.users.unwrap().remove(0);
         let result = run_with_receipt(&path, &cfg, Action::Revoke(account), |done| {
-            assert!(matches!(done, Receipt::Revoked(_)));
+            assert!(matches!(done, Receipt::Revoked(..)));
             fs::remove_file(&path).unwrap();
         })
         .unwrap();
         assert!(result.users.is_err());
-        assert!(matches!(result.receipt, Some(Receipt::Revoked(_))));
+        assert!(matches!(result.receipt, Some(Receipt::Revoked(..))));
     }
 
     #[test]
@@ -341,7 +408,7 @@ mod tests {
             rights: ["door".into(), String::new(), String::new()],
         };
         let created = run(&path, &cfg, grant()).unwrap();
-        let Some(Receipt::Created(key, Change::Durable)) = created.receipt else {
+        let Some(Receipt::Created(key, Change::Durable, _)) = created.receipt else {
             panic!("Expected a saved key");
         };
         assert_eq!(key.metadata().unwrap().mode() & 0o777, 0o600);
@@ -357,7 +424,8 @@ mod tests {
             .users
             .unwrap()
             .is_empty());
-        let Some(Receipt::Created(second, _)) = run(&path, &cfg, grant()).unwrap().receipt else {
+        let Some(Receipt::Created(second, _, _)) = run(&path, &cfg, grant()).unwrap().receipt
+        else {
             panic!("Expected another saved key");
         };
         assert!(key.exists() && second.exists() && key != second);
@@ -377,7 +445,7 @@ mod tests {
             },
         )
         .unwrap();
-        let Some(Receipt::Created(first, _)) = issued.receipt else {
+        let Some(Receipt::Created(first, _, _)) = issued.receipt else {
             panic!()
         };
         let old = issued.users.unwrap().remove(0);
@@ -387,7 +455,7 @@ mod tests {
         };
         let saved = run(&path, &cfg, update()).unwrap();
         assert!(saved.notice().unwrap().0.contains("new key"));
-        let Some(Receipt::Updated(key, Change::Durable)) = saved.receipt else {
+        let Some(Receipt::Updated(key, Change::Durable, _)) = saved.receipt else {
             panic!()
         };
         assert!(key != first && first.exists() && key.exists());
@@ -444,7 +512,7 @@ mod tests {
         fs::write(&path, updated).unwrap();
         assert!(run(&path, &cfg, Action::Refresh).is_err());
         let revoked = run(&path, &cfg, Action::Revoke(account)).unwrap();
-        assert!(matches!(revoked.receipt, Some(Receipt::Revoked(_))));
+        assert!(matches!(revoked.receipt, Some(Receipt::Revoked(..))));
         assert!(revoked.users.is_err());
         assert!(accounts::list(&cfg, &accounts::directory(&path))
             .unwrap()
@@ -469,11 +537,15 @@ mod tests {
         assert!(stale.users.is_err());
         let (notice, warning) = stale.notice().unwrap();
         assert!(warning && notice.contains("created") && notice.contains("refresh failed"));
-        assert!(matches!(stale.receipt, Some(Receipt::Created(path, _)) if path.is_file()));
+        assert!(matches!(stale.receipt, Some(Receipt::Created(path, _, _)) if path.is_file()));
         fs::remove_file(&corrupt).unwrap();
         accounts::revoke_checked(&dir, &account).unwrap();
         fs::write(&corrupt, b"invalid").unwrap();
-        let stale = Outcome::reload(&cfg, &dir, Some(Receipt::Revoked(Change::VisibleNotSynced)));
+        let stale = Outcome::reload(
+            &cfg,
+            &dir,
+            Some(Receipt::Revoked(Change::VisibleNotSynced, account)),
+        );
         let (notice, warning) = stale.notice().unwrap();
         assert!(
             warning

@@ -21,6 +21,7 @@ pub(super) struct Store {
 pub(super) struct StoreLock {
     _directory: File,
     _legacy: File,
+    _profile: Option<std::os::unix::net::UnixDatagram>,
 }
 
 /// Keep the original index name and prefix so an older recorder can open
@@ -213,6 +214,26 @@ impl Store {
         Ok(db)
     }
 
+    /// Config::resolve supplies a stable absolute path even when a settings
+    /// save replaces the profile inode or selects another archive directory.
+    pub fn lock_profile(&self, path: &std::path::Path) -> Result<StoreLock> {
+        use sha2::{Digest, Sha256};
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        };
+        ensure!(path.is_absolute(), "Expected a resolved recorder profile");
+        let key = format!(
+            "kestrel-capture-{:x}",
+            Sha256::digest(path.as_os_str().as_encoded_bytes())
+        );
+        let lease = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
+            .context("A recorder is already active for this profile")?;
+        let mut guard = self.lock()?;
+        guard._profile = Some(lease);
+        Ok(guard)
+    }
+
     pub fn lock(&self) -> Result<StoreLock> {
         // Reopening the pinned descriptor gives each lock attempt its own
         // open file description. Removing the legacy file cannot unlock it.
@@ -248,6 +269,7 @@ impl Store {
         Ok(StoreLock {
             _directory: directory,
             _legacy: lock,
+            _profile: None,
         })
     }
 }
@@ -544,6 +566,28 @@ mod tests {
         drop(active);
         let _next = other.lock()?;
         assert_eq!(fs::read(&path)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn profile_lease_survives_store_change_until_capture_teardown() -> Result<()> {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config()?;
+        let profile = dir.path().join("profile.toml");
+        cfg.store = Some(dir.path().join("old"));
+        let first = Store::open(&cfg, false)?;
+        let writer = Arc::new(first.lock_profile(&profile)?);
+        let capture = writer.clone();
+        cfg.store = Some(dir.path().join("new"));
+        let second = Store::open(&cfg, false)?;
+        drop(writer);
+        assert!(second.lock_profile(&profile).is_err());
+        let other = dir.path().join("other.toml");
+        assert!(first.lock_profile(&other).is_err());
+        drop(second.lock_profile(&other)?);
+        drop(capture);
+        drop(second.lock_profile(&profile)?);
         Ok(())
     }
 

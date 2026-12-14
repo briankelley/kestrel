@@ -131,6 +131,15 @@ fn explicit_profile_is_bounded_before_desktop_startup() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("large.toml");
     let settings = include_str!("../cameras.example.toml");
+    let mut split = format!("{settings}\n# private-comment ");
+    split.push_str(&"x".repeat(1024 * 1024 - split.len()));
+    split.push('é');
+    std::fs::write(&path, split).unwrap();
+    let err = kestrel_wall::model::Config::load(&path)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("maximum 1 MiB") && !err.contains("private-comment"));
     std::fs::write(
         &path,
         format!("{settings}\n# private-comment {}", "x".repeat(1024 * 1024)),

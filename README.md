@@ -122,6 +122,8 @@ Open **Events** or **Recordings** from a focused live camera to see that camera�
 
 Use **↑** and **↓** to move between results, including across pages. Use **Refresh** or **F5** to pick up new clips in a growing recording. The player keeps your position, zoom and pause state while that part of the recording remains available. Switching to Live and back remembers the selected result for this session.
 
+For motion events longer than ten minutes, **Full event** lets you jump anywhere in the event. The lower timeline shows the loaded clips around your position. Playback loads the next section automatically. Motion markers and **Save a copy** apply to the clips on the lower timeline. Check the times in the copy dialog before saving.
+
 An event spanning midnight or an hour boundary appears on both sides of it. When a filter lands partway through an event, the list shows the matching time in green. Hover over the time to check the original start. The timeline shows the local playback time. Hover to inspect any moment. The green marker shows the event start. Amber lines mark gaps with no recording. Playback skips gaps and avoids replaying sections where segments overlap.
 
 Use the speed menu next to Play to review at 0.25×, 0.5×, 1×, 2× or 4×. You can change speed while paused. Events and Recordings each keep their own speed until you close the viewer. Changing speed leaves the live wall, recording and saved copies alone.
@@ -212,6 +214,10 @@ Open **Alerts** in the bell panel for up to 60 recent highlights seen by this vi
 Choose **Review** beside an alert to open the first observed second paused. For recent alerts Kestrel checks again up to ten times, waiting three seconds after each unsuccessful lookup while the recorder finishes saving. You can edit the time or press **Esc** to cancel. The alert clock reflects when the recorder detected movement. Use the blue motion marks to find the exact recorded burst.
 
 ### Storage and recovery
+
+Keep the viewer and recorder on the same version when cameras share a login. The viewer checks that motion previews and status come from the same camera profile. After an upgrade, restart both programs to reconnect.
+
+Continuous recording writes a small hidden `.kestrel-close-v1-…` receipt when a segment closes. Leave these files with the archive and its unfinished clips. On restart Kestrel verifies the completed segments and restores their index entries. Files it cannot verify stay on disk for inspection.
 
 Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording never selects new clips for expiration. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
 
