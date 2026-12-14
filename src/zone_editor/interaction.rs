@@ -37,7 +37,6 @@ impl Corner {
         matches!(self, Self::TopLeft | Self::TopRight)
     }
 
-    #[cfg(test)]
     fn position(self, z: &Zone) -> Point {
         (
             if self.left() { z.x } else { z.x + z.w },
@@ -129,7 +128,12 @@ fn adjust(start: f64, size: f64, delta: f64, near: Option<bool>, step: f64) -> (
         Some(true) => {
             let far = start + size;
             let edge = (start + delta).clamp(0., far - min);
-            (edge, far - edge)
+            if edge < far {
+                (edge, far - edge)
+            } else {
+                // The original span can be smaller than one ULP at start.
+                (start, size)
+            }
         }
         Some(false) => (start, (size + delta).clamp(min, (1. - start).max(min))),
     }
@@ -326,7 +330,27 @@ impl Draft {
                 Action::Resize(corner) => Some(corner),
                 _ => None,
             };
-            let delta = (drag.end.0 - drag.start.0, drag.end.1 - drag.start.1);
+            // A grip can be displaced from a tiny rectangle. Map the
+            // remaining pointer travel to the edge's remaining travel,
+            // preserving the original rectangle at the press point.
+            let delta = if let Some(corner) = corner {
+                let (x, y) = corner.position(&settings.zones[i]);
+                let travel = |from: f64, to: f64, edge: f64| {
+                    if to < from {
+                        (to - from) / from * edge
+                    } else if to > from {
+                        (to - from) / (1. - from) * (1. - edge)
+                    } else {
+                        0.
+                    }
+                };
+                (
+                    travel(drag.start.0, drag.end.0, x),
+                    travel(drag.start.1, drag.end.1, y),
+                )
+            } else {
+                (drag.end.0 - drag.start.0, drag.end.1 - drag.start.1)
+            };
             let zone = transform(&settings.zones[i], delta, corner);
             if zone != settings.zones[i] {
                 settings.to_mut().zones[i] = zone;
@@ -426,6 +450,54 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dragging_the_near_edge_keeps_a_subpixel_import_valid() {
+        let mut d = Draft::default();
+        let mut tiny = rect((0.5, 0.5), (0.6, 0.8), true);
+        tiny.w = 1e-17;
+        d.settings.zones.push(tiny.clone());
+        d.settings.validate().unwrap();
+        d.choose(Tool::Edit);
+        let (x, y, _) = Corner::TopLeft.handle(&tiny, F);
+        d.press(F, (x / F.w, y / F.h), 1);
+        d.drag_to(F, (0.8, y / F.h), true);
+        assert_eq!(d.settings.zones, [tiny]);
+        d.settings.validate().unwrap();
+    }
+
+    #[test]
+    fn displaced_resize_handles_reach_both_edges_without_jumping() {
+        for corner in Corner::ALL {
+            let mut d = Draft::default();
+            let x = if corner.left() { 1. - STEP_X } else { 0. };
+            let y = if corner.top() { 1. - STEP_Y } else { 0. };
+            let z = rect((x, y), (x + STEP_X, y + STEP_Y), false);
+            let (a, b, _) = corner.handle(&z, F);
+            let start = (a / F.w, b / F.h);
+            d.settings.zones.push(z.clone());
+            d.choose(Tool::Edit);
+            d.press(F, start, 1);
+            d.drag_to(F, (0.5, 0.5), false);
+            d.drag_to(F, start, false);
+            assert_eq!(d.preview().zones, [z]);
+            d.drag_to(
+                F,
+                (f64::from(!corner.left()), f64::from(!corner.top())),
+                true,
+            );
+            let result = &d.settings.zones[0];
+            for (actual, expected) in [
+                (result.x, 0.),
+                (result.y, 0.),
+                (result.w, 1.),
+                (result.h, 1.),
+            ] {
+                assert!((actual - expected).abs() < 1e-12, "{result:?}");
+            }
+            assert_eq!(d.history.len(), 1);
         }
     }
 

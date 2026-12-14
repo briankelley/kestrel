@@ -14,7 +14,7 @@ pub fn connect(
     surface: &gtk::EventBox,
     pan_target: impl Fn() -> Option<gtk::Widget> + 'static,
     click: impl Fn(u32) + 'static,
-    adjust: impl Fn(Adjustment) + 'static,
+    adjust: impl Fn(Adjustment) -> bool + 'static,
 ) {
     use gdk::EventMask as Mask;
     use glib::Propagation::Stop;
@@ -100,10 +100,7 @@ pub fn connect(
             gdk::ScrollDirection::Smooth => -event.delta().1,
             _ => 0.,
         };
-        if steps != 0. {
-            press.set(None);
-            adjust(Adjustment::Scroll(steps, event.position()));
-        }
+        scroll(&press, steps, event.position(), &*adjust);
         Stop
     });
     let press = pending.clone();
@@ -119,4 +116,33 @@ pub fn connect(
             pending.set(None);
         }
     });
+}
+
+fn scroll<T>(
+    press: &Cell<Option<T>>,
+    steps: f64,
+    position: (f64, f64),
+    adjust: impl FnOnce(Adjustment) -> bool,
+) {
+    if steps != 0. && adjust(Adjustment::Scroll(steps, position)) {
+        press.set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scroll_at_the_zoom_limit_keeps_the_pan() {
+        let mut zoom = crate::zoom::Zoom::default();
+        let press = Cell::new(Some(()));
+        zoom.scroll(12., (0.5, 0.5));
+        for steps in [1., 0., -1.] {
+            scroll(&press, steps, (50., 50.), |change| {
+                zoom.adjust(change, (100, 100), 1.)
+            });
+            assert_eq!(press.get().is_some(), steps >= 0.);
+        }
+    }
 }

@@ -302,6 +302,14 @@ impl CompiledMask {
         (count(&region.bits) > 0).then_some(region.threshold)
     }
 
+    pub fn watches(&self, x: usize, y: usize) -> bool {
+        if x >= WIDTH || y >= HEIGHT {
+            return false;
+        }
+        let i = y * WIDTH + x;
+        self.watched[i / 8] & (1 << (i % 8)) != 0
+    }
+
     /// Score an isolated pair. For sustained-motion tests use a Tracker.
     pub fn would_trigger(&self, sample: &Sample) -> bool {
         if self.filters != crate::zones::Filters::default() {

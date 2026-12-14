@@ -413,8 +413,10 @@ impl Search {
         self.go.set_sensitive(false);
         self.note.set_text("Checking recordings…");
         let weak = Rc::downgrade(self);
-        self.reader.request_active(
+        self.reader.request_private(
             index,
+            &review.cfg,
+            std::time::Duration::from_secs(10),
             move |db, active| find(db, &cam, camera, at, chosen, active),
             move |result| {
                 if let Some(s) = weak.upgrade() {

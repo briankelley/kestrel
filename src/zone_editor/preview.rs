@@ -5,11 +5,12 @@ use crate::widgets::*;
 use gtk::{cairo, prelude::*, Button, Label, ProgressBar};
 use kestrel_wall::{
     activity::Probe,
-    changes::{Decision, Sample, Suppressed},
+    changes::{CompiledMask, Decision, Sample, Suppressed},
     zones::{HEIGHT, WIDTH},
 };
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
@@ -25,6 +26,22 @@ impl Reading {
         self.sample
             .as_ref()
             .filter(|_| self.at.elapsed() <= Duration::from_millis(1200))
+    }
+
+    fn poll(
+        last: &mut Option<Self>,
+        trail: &mut Trail,
+        incoming: impl IntoIterator<Item = Self>,
+    ) -> bool {
+        // Every queued comparison can still belong to the 30 s trail.
+        // Only Latest has the shorter freshness requirement.
+        let mut newest = None;
+        for reading in incoming {
+            trail.update_live(reading.at, reading.id, reading.sample);
+            newest = Some(reading);
+        }
+        let changed = Self::update(last, newest);
+        trail.expire(Instant::now()) || changed
     }
 
     fn update(last: &mut Option<Self>, incoming: Option<Self>) -> bool {
@@ -51,7 +68,27 @@ pub(super) enum Layer {
     Trail,
 }
 
+// Keep just the last effective draft. Comparing the settings also
+// catches undo, an in-progress drag, and an edit with unchanged coverage.
+#[derive(Default)]
+struct DraftMask(RefCell<Option<(Settings, Rc<CompiledMask>)>>);
+
+impl DraftMask {
+    fn get(&self, settings: &Settings) -> Rc<CompiledMask> {
+        let mut entry = self.0.borrow_mut();
+        if let Some((key, mask)) = entry.as_ref() {
+            if key == settings {
+                return mask.clone();
+            }
+        }
+        let mask = Rc::new(CompiledMask::new(settings));
+        *entry = Some((settings.clone(), mask.clone()));
+        mask
+    }
+}
+
 pub(super) struct Preview {
+    draft: DraftMask,
     pub panel: gtk::Box,
     state: Label,
     bar: ProgressBar,
@@ -110,6 +147,7 @@ impl Preview {
             "Test the current draft using recent movement. Only saved settings affect recordings.",
         ));
         Self {
+            draft: DraftMask::default(),
             panel,
             state,
             bar,
@@ -188,7 +226,7 @@ impl Preview {
     }
 
     pub fn next_hit(&self, settings: &Settings, index: usize) -> Option<usize> {
-        self.trail.borrow().next_hit(settings, index)
+        self.trail.borrow().next_hit(&self.mask(settings), index)
     }
 
     pub fn stop(&self) {
@@ -247,25 +285,16 @@ impl Preview {
     }
 
     pub fn poll(&self) -> bool {
-        let incoming = self
-            .inbox
-            .borrow()
-            .as_ref()
-            .and_then(|rx| rx.try_iter().last());
-        let mut last = self.last.borrow_mut();
-        let changed = Reading::update(&mut last, incoming);
-        if changed {
-            if let Some(reading) = last.as_ref() {
-                self.trail.borrow_mut().update_live(
-                    reading.at,
-                    reading.id,
-                    reading.fresh().copied(),
-                );
-            }
-        }
-        // The recorder may be silent indefinitely. Trail checks still age
-        // out independently of the short-lived Latest sample.
-        self.trail.borrow_mut().expire(Instant::now()) || changed
+        let inbox = self.inbox.borrow();
+        Reading::poll(
+            &mut self.last.borrow_mut(),
+            &mut self.trail.borrow_mut(),
+            inbox.iter().flat_map(Receiver::try_iter),
+        )
+    }
+
+    pub fn mask(&self, settings: &Settings) -> Rc<CompiledMask> {
+        self.draft.get(settings)
     }
 
     pub fn score(&self, settings: &Settings, ready: bool) {
@@ -274,10 +303,11 @@ impl Preview {
         }
         let observation = self.last.borrow();
         let trail = self.trail.borrow();
+        let mask = self.mask(settings);
         let index = self.next_trigger.as_ref().map(|_| self.frame_index.get());
         let score =
             if ready && (trail.held() || observation.as_ref().and_then(Reading::fresh).is_some()) {
-                trail.decision(settings, index)
+                trail.decision(&mask, index)
             } else {
                 None
             };
@@ -310,7 +340,7 @@ impl Preview {
             self.panel.style_context().remove_class("triggered");
         }
         if let Some(next) = &self.next_trigger {
-            let counts = trail.summary(settings);
+            let counts = trail.summary_for(&mask);
             let available = counts.is_some_and(|(_, draft, _)| draft > 0);
             next.set_sensitive(available);
             let baseline = if self.practice { "Default" } else { "Saved" };
@@ -319,7 +349,7 @@ impl Preview {
                 None => "Too few frames to test motion.".into(),
             });
         } else if self.layer.get() == Layer::Trail {
-            let counts = trail.summary(settings);
+            let counts = trail.summary_for(&mask);
             self.hold.set_sensitive(counts.is_some());
             let caption = if let Some((saved, draft, total)) = counts {
                 let held = if trail.held() { "held " } else { "" };
@@ -352,7 +382,7 @@ impl Preview {
         if layer == Layer::Live && sample.is_none() {
             return;
         }
-        let mask = settings.mask();
+        let mask = self.mask(settings);
         let w = frame.w / WIDTH as f64;
         let h = frame.h / HEIGHT as f64;
         let _ = cr.save();
@@ -371,7 +401,7 @@ impl Preview {
             if strength == 0 {
                 0
             } else {
-                strength + 3 * u8::from(mask[y * WIDTH + x])
+                strength + 3 * u8::from(mask.watches(x, y))
             }
         };
         for y in 0..HEIGHT {
@@ -404,6 +434,63 @@ impl Preview {
 mod tests {
     use super::*;
     use kestrel_wall::changes::BYTES;
+
+    #[test]
+    fn one_compiled_mask_per_effective_draft_including_live_drags() {
+        use crate::zone_editor::Draft;
+        let mut draft = Draft::default();
+        let cache = DraftMask::default();
+        let frame = Frame::fit((640, 360), 16. / 9.).unwrap();
+        let original = cache.get(&draft.preview());
+        assert_eq!(original.watched_pixels(), WIDTH * HEIGHT);
+        draft.press(frame, (0., 0.), 1);
+        draft.drag_to(frame, (0.5, 0.5), false);
+        let moved = cache.get(&draft.preview());
+        assert_eq!(moved.watched_pixels(), WIDTH * HEIGHT / 4);
+        assert!(moved.watches(0, 0) && !moved.watches(WIDTH / 2, 0));
+        assert!(!moved.watches(usize::MAX, usize::MAX));
+        assert!(!Rc::ptr_eq(&moved, &original));
+        for _ in 0..4 {
+            assert!(Rc::ptr_eq(&cache.get(&draft.preview()), &moved));
+        }
+        draft.drag_to(frame, (0.5, 0.5), true);
+        assert!(Rc::ptr_eq(&cache.get(&draft.preview()), &moved));
+        draft.settings.sensitivity += 1;
+        let changed = cache.get(&draft.preview());
+        assert!(!Rc::ptr_eq(&changed, &moved));
+        assert_eq!(changed.watched_pixels(), moved.watched_pixels());
+    }
+
+    #[test]
+    fn delayed_numbered_checks_still_reach_the_trail_in_order() {
+        let now = Instant::now();
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        let reading = |id, age| Reading {
+            at: now - Duration::from_secs(age),
+            id: Some(id),
+            sample: Some(sample),
+        };
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let mut last = None;
+        assert!(Reading::poll(
+            &mut last,
+            &mut trail,
+            [reading(1, 32), reading(2, 3)]
+        ));
+        assert!(last.as_ref().unwrap().fresh().is_none());
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+        assert!(Reading::poll(
+            &mut last,
+            &mut trail,
+            [reading(2, 2), reading(3, 2), reading(4, 0)]
+        ));
+        assert!(last.as_ref().unwrap().fresh().is_some());
+        assert_eq!(trail.summary(&settings), Some((3, 3, 3)));
+    }
 
     #[test]
     fn delayed_readings_cannot_restore_a_stale_trigger() {

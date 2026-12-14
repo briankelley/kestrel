@@ -30,9 +30,12 @@ impl Archive {
         let canceled = std::sync::Arc::new(canceled);
         let check = canceled.clone();
         self.db.progress_handler(4096, Some(move || check()))?;
+        let check = canceled.clone();
+        self.search.progress_handler(4096, Some(move || check()))?;
         self.canceled = Some(canceled);
         let result = read(self);
         self.canceled = None;
+        self.search.progress_handler(0, None::<fn() -> bool>)?;
         self.db.progress_handler(0, None::<fn() -> bool>)?;
         result
     }
@@ -183,7 +186,7 @@ impl Archive {
         } else {
             "start_time>?2 ORDER BY start_time,end_time DESC,path"
         };
-        let mut query = self.db.prepare_cached(&format!(
+        let mut query = self.search.prepare_cached(&format!(
             "SELECT path,start_time,end_time FROM recordings WHERE camera=?1 AND {side}"
         ))?;
         let mut rows = query.query((&camera.id, at))?;

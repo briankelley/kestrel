@@ -7,8 +7,8 @@ use super::Clip;
 pub(super) struct Run {
     pub start: f64,
     pub end: f64,
-    clip: usize,
-    offset: f64,
+    pub(super) clip: usize,
+    pub(super) offset: f64,
 }
 
 pub(super) fn runs(clips: &[Clip], start: f64, gaps: &[(f64, f64)]) -> Vec<Run> {

@@ -44,15 +44,18 @@ pub(super) struct Steps {
 impl Steps {
     pub fn cancel(&self) {
         self.cancel_lookup();
+        self.marker.set(None);
         self.cursor.set(None);
     }
 
     // A library refresh can retain the paused feed and its precise PTS.
-    // Marker offsets, on the other hand, are relative to the old timeline.
+    // Drop pending lookups. Reconciliation translates settled markers
+    // only when the same recording survives the refresh.
     pub fn cancel_lookup(&self) {
         self.reader.cancel();
-        self.loading.set(false);
-        self.marker.set(None);
+        if self.loading.replace(false) {
+            self.marker.set(None);
+        }
         self.queued.set(0);
         self.failed.set(false);
     }
@@ -185,17 +188,29 @@ fn first_earlier(
     active: &dyn Fn() -> bool,
     load: impl Fn(&Clip) -> Result<Table>,
 ) -> Result<Option<(Table, usize, f64)>> {
+    // A longer overlapping recording can have a much earlier final
+    // picture. Compare actual timestamps relative to the cut, using the
+    // sorted exclusive end times only as an upper bound.
+    let mut best = None;
+    let mut distance = f64::INFINITY;
     for i in previous(clips.iter().map(|c| (c.start, c.end)), cut) {
+        if cut - clips[i].end >= distance {
+            break;
+        }
         ensure!(active(), "Frame step canceled");
         let result = load(&clips[i]);
         ensure!(active(), "Frame step canceled");
         if let Ok(table) = result {
-            if let Some(t) = last_before(&table.times, cut - clips[i].start) {
-                return Ok(Some((table, i, t)));
+            let boundary = cut - clips[i].start;
+            if let Some(t) = last_before(&table.times, boundary) {
+                if boundary - t < distance {
+                    best = Some((table, i, t));
+                    distance = boundary - t;
+                }
             }
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
 enum Request {
@@ -376,6 +391,8 @@ mod tests {
     fn refreshing_cancels_pending_lookups_without_rounding_the_settled_cursor() {
         let steps = Steps::default();
         steps.restore(Some(0.123456789), Some(4.0));
+        steps.cancel_lookup();
+        assert_eq!(steps.settled_marker(0.123456789, true), Some(4.));
         steps.loading.set(true);
         steps.queued.set(2);
         steps.cancel_lookup();
@@ -488,6 +505,17 @@ mod tests {
         }))?
         .is_none());
         assert!(first_earlier(&clips, 3., &|| false, back).is_err());
+        let mut nested = clips.clone();
+        nested[0].end = 4.;
+        nested[1].end = 2.95;
+        let (_, i, t) = first_earlier(&nested, 3., &|| true, |clip| {
+            Ok(Table {
+                clip: clip.clone(),
+                times: vec![if clip.start == 1. { 1. } else { 0.9 }],
+            })
+        })?
+        .unwrap();
+        assert_eq!((i, t), (1, 0.9));
         let active = Cell::new(true);
         assert!(first_later(&clips, 0, 1., &|| active.get(), |clip| {
             assert!(active.replace(false));
