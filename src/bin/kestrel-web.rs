@@ -239,27 +239,35 @@ impl App {
     }
 }
 
-fn trusted_request(app: &App, req: &Request) -> bool {
+fn trusted_request(port: u16, req: &Request) -> bool {
     let h = req.headers();
     let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port) {
+    // HTTP clients can omit :80 in either authority. Keep the hostname
+    // identical even when the Origin and Host use different spellings.
+    let host = host
+        .strip_suffix(&format!(":{port}"))
+        .or_else(|| (port == 80).then_some(host));
+    let Some(host @ ("127.0.0.1" | "localhost")) = host else {
         return false;
-    }
+    };
     if let Some(value) = h.get("sec-fetch-site") {
         if value != "same-origin" && value != "none" {
             return false;
         }
     }
     match h.get(header::ORIGIN) {
-        Some(origin) => origin == format!("http://{host}").as_str(),
+        Some(origin) => {
+            origin == format!("http://{host}:{port}").as_str()
+                || (port == 80 && origin == format!("http://{host}").as_str())
+        }
         None => req.method() == Method::GET || req.method() == Method::HEAD,
     }
 }
 
 async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
-    let mut res = if trusted_request(&app, &req) {
+    let mut res = if trusted_request(app.port, &req) {
         next.run(req).await
     } else {
         StatusCode::FORBIDDEN.into_response()
@@ -316,9 +324,11 @@ async fn login(
 
 async fn logout(State(app): State<Shared>, headers: HeaderMap) -> WebResult<Response> {
     let headers = app.origin.session(&headers, false)?;
-    app.access.logout(&headers);
-    let expired = app.origin.cookie(access::DELETE_COOKIE)?;
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, expired)]).into_response())
+    app.access.logout(&headers)?;
+    // A delayed Set-Cookie deletion could erase a newer login in another
+    // tab. The retired cookie cannot open clips or APIs, and expires on
+    // its own or is overwritten by the next login on this port.
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn cameras(
@@ -785,7 +795,7 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         previews: preview::Previews::new(cfg.clone(), samples),
         activity: (!args.sample)
-            .then(|| activity::Address::new(&path, &cfg))
+            .then(|| activity::Address::from_resolved(&path, &cfg))
             .transpose()?,
         status_cache: Arc::default(),
         probe_slots: Arc::new(Semaphore::new(4)),
@@ -839,6 +849,30 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_loopback_authorities_only_omit_the_default_http_port() {
+        let accepts = |port, host: &str, origin: &str| {
+            let req = Request::post("/api/login")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            trusted_request(port, &req)
+        };
+        for host in ["localhost", "127.0.0.1"] {
+            for header in [host.to_owned(), format!("{host}:80")] {
+                assert!(accepts(80, &header, &format!("http://{host}")));
+                assert!(accepts(80, &header, &format!("http://{host}:80")));
+                assert!(!accepts(8976, &header, &format!("http://{host}")));
+            }
+        }
+        assert!(!accepts(80, "localhost", "http://127.0.0.1"));
+        assert!(!accepts(80, "localhost:81", "http://localhost:81"));
+        assert!(!accepts(80, "example.invalid", "http://example.invalid"));
+        assert!(!accepts(8976, "localhost:8976", "http://localhost"));
+        assert!(accepts(8976, "localhost:8976", "http://localhost:8976"));
+    }
 
     #[test]
     fn motion_highlights_expire_and_reject_future_timestamps() {

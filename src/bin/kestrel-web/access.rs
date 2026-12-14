@@ -24,7 +24,6 @@ const SESSION_LIMIT: usize = 128;
 const PER_ACCOUNT_LIMIT: usize = 8;
 const FAILURE_LIMIT: usize = 24;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-pub const DELETE_COOKIE: &str = "kestrel_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0";
 
 fn token() -> Result<String> {
     let mut data = [0u8; 32];
@@ -346,10 +345,10 @@ impl Access {
         Ok((profile, catalog))
     }
 
-    pub fn logout(&self, headers: &HeaderMap) {
-        if let (Some(id), Ok(mut active)) = (session(headers), self.active.lock()) {
-            active.sessions.remove(id);
-        }
+    pub fn logout(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let id = session(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+        self.lock()?.sessions.remove(id);
+        Ok(())
     }
 }
 
@@ -769,6 +768,17 @@ camera = [
             &output,
             &["b".into(), "".into(), "".into()],
         )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while access
+            .lock()
+            .unwrap()
+            .users
+            .get("reader")
+            .is_none_or(|g| g.profile == old)
+        {
+            ensure!(Instant::now() < deadline, "New grant was not published");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let cookie = sign_in(&access, "reader", fs::read_to_string(output)?.trim());
         assert!(!confirm(&dir, &access.active, &old).unwrap());
         assert!(matches!(access.reader(&old), Err(StatusCode::UNAUTHORIZED)));

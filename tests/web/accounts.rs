@@ -91,7 +91,7 @@ fn issuing_and_rotating_credentials_never_transfers_old_cookies_or_handles() -> 
     let server = f.server(false)?;
     let first = server.login("first", &original)?;
     let second = f.issue("second", &["--events", "b"])?;
-    let guest = server.login("second", &second)?;
+    let guest = server.login_after_issue("second", &second)?;
     server.get("/api/cameras/a/events", &guest)?.expect(404);
     server.get("/api/cameras/b/events", &first)?.expect(404);
     let events = server.get("/api/cameras/b/events", &guest)?.json()?;
@@ -103,7 +103,7 @@ fn issuing_and_rotating_credentials_never_transfers_old_cookies_or_handles() -> 
     revoke(&f, "second")?;
     let rotated = f.issue("second", &["--live", "c", "--events", "b"])?;
     // No intervening request with the old cookie before reissuing its name.
-    let fresh = server.login("second", &rotated)?;
+    let fresh = server.login_after_issue("second", &rotated)?;
     rejected(&server, "second", &second)?;
     server.get("/api/cameras", &guest)?.expect(401);
     server.get(&clip, &guest)?.expect(401);
@@ -140,7 +140,7 @@ fn damaged_or_changed_camera_files_cannot_authorize_new_streams() -> Result<()> 
     server.get("/api/cameras/a/events", &first)?.expect(200);
     // Deleting the stale profile makes the remaining grants unambiguous.
     revoke(&f, "second")?;
-    let third = server.login("third", &next)?;
+    let third = server.login_after_issue("third", &next)?;
     server.get("/api/cameras/c/events", &third)?.expect(200);
     Ok(())
 }

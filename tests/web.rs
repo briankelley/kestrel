@@ -47,11 +47,13 @@ impl Fixture {
              CREATE VIEW motion_events AS SELECT camera,start_time,end_time FROM recordings;
              CREATE VIEW event AS SELECT *,camera AS id,'test' AS label FROM motion_events;",
         )?;
-        let mut text = format!(
-            "store = {store:?}\nrecordings = {store:?}\narchive_db = {:?}\n\
-             username = 'fixture-user'\npassword = 'fixture-password'\n",
-            store.join("index.db"),
-        );
+        let mut text = toml::to_string(&json!({
+            "store": store,
+            "recordings": store,
+            "archive_db": store.join("index.db"),
+            "username": "fixture-user",
+            "password": "fixture-password",
+        }))?;
         for (id, data) in [("a", "0123456789"), ("b", "abcdefghij"), ("c", "hidden")] {
             text.push_str(&format!(
                 "[[camera]]\nid='{id}'\nname='Camera {id}'\ncodec='h264'\nurl='rtsps://127.0.0.1:1/internal-{id}'\n"
@@ -283,10 +285,26 @@ impl Server {
     }
 
     fn login(&self, user: &str, key: &str) -> Result<String> {
+        self.sign_in(user, key, false)
+    }
+
+    // Only grants issued while this process is running can still be
+    // awaiting asynchronous publication. Never retry a revocation check.
+    fn login_after_issue(&self, user: &str, key: &str) -> Result<String> {
+        self.sign_in(user, key, true)
+    }
+
+    fn sign_in(&self, user: &str, key: &str, wait_for_grant: bool) -> Result<String> {
         let body = json!({"username":user, "key":key});
-        let res = self
-            .request("POST /api/login", "", Some(&body), &[])?
-            .expect(204);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let res = loop {
+            let res = self.request("POST /api/login", "", Some(&body), &[])?;
+            if !wait_for_grant || res.code != 401 || Instant::now() >= deadline {
+                break res.expect(204);
+            }
+            assert!(!res.headers.contains_key("set-cookie"));
+            thread::sleep(Duration::from_millis(300));
+        };
         let value = &res.headers["set-cookie"];
         assert!(
             value.starts_with(&format!("kestrel_session_{}=", self.addr.port()))
@@ -364,6 +382,14 @@ fn other_loopback_ports_cannot_reuse_a_cookie_or_a_different_sessions_clip() -> 
     server
         .request("POST /api/logout", cookie, Some(&json!({})), &[])?
         .expect(401);
+    server
+        .request(
+            "POST /api/logout",
+            &format!("{other}|{proof}"),
+            Some(&json!({})),
+            &[],
+        )?
+        .expect(401);
     let path = "/api/cameras/a/events";
     let clips = server.get(path, &first)?.expect(200).json()?;
     let id = clips["events"][0]["clips"][0]["id"]
@@ -397,6 +423,14 @@ fn other_loopback_ports_cannot_reuse_a_cookie_or_a_different_sessions_clip() -> 
         .get("/api/cameras", &format!("{cookie}; {cookie}|{proof}"))?
         .expect(401);
     another.get("/api/cameras", &first)?.expect(401);
+    for _ in 0..2 {
+        let retired = server
+            .request("POST /api/logout", &first, Some(&json!({})), &[])?
+            .expect(204);
+        assert!(!retired.headers.contains_key("set-cookie"));
+        server.get(&clip, cookie)?.expect(401);
+        server.get("/api/cameras", &second)?.expect(200);
+    }
     Ok(())
 }
 
@@ -461,7 +495,7 @@ fn account_lifecycle_and_request_boundaries() -> Result<()> {
     let logout = server
         .request("POST /api/logout", &cookie, Some(&json!({})), &[])?
         .expect(204);
-    assert!(logout.headers["set-cookie"].contains("Max-Age=0"));
+    assert!(!logout.headers.contains_key("set-cookie"));
     server.get("/api/cameras", &cookie)?.expect(401);
 
     let old = server.login("reader", &key)?;
@@ -474,7 +508,7 @@ fn account_lifecycle_and_request_boundaries() -> Result<()> {
     server.get("/api/cameras", &old)?.expect(401);
     login(&[])?.expect(401);
     let fresh = f.issue("reader", &["--live", "b"])?;
-    let replacement = server.login("reader", &fresh)?;
+    let replacement = server.login_after_issue("reader", &fresh)?;
     server.get("/api/cameras", &replacement)?.expect(200);
     server.get("/api/cameras", &old)?.expect(401);
     login(&[])?.expect(401);
