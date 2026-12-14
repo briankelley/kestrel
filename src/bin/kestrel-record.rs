@@ -719,7 +719,6 @@ fn main() -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
     let limit = events::prepare(&db, &cfg, &store, limit)?;
-    desk::tables(&db)?;
     // The optional covering index must not consume space needed for recovery.
     store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
     let mut sources = cfg

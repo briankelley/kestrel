@@ -4,6 +4,7 @@ use crate::zones::{Settings, HEIGHT, WIDTH};
 
 use std::time::Duration;
 
+pub(crate) const FLASH_AREA: usize = WIDTH * HEIGHT * 3 / 4;
 pub const BYTES: usize = WIDTH * HEIGHT / 8;
 const _: () = assert!(WIDTH * HEIGHT == BYTES * 8);
 
@@ -190,7 +191,7 @@ impl Tracker {
         let flash = mask.filters.suppress_flashes
             && [&sample.current, &sample.previous]
                 .into_iter()
-                .any(|bits| count(bits) >= WIDTH * HEIGHT * 3 / 4);
+                .any(|bits| count(bits) >= FLASH_AREA);
         let minimum = usize::from(mask.filters.minimum_area);
         let duration = Duration::from_millis(u64::from(mask.filters.minimum_ms));
         let mut decision = Decision {

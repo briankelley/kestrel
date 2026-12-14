@@ -220,10 +220,14 @@ impl Claim {
                 return Ok(false);
             }
             // Preserve both the disputed file and its ownership record.
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE main.kestrel_continuous_clips SET state=3 WHERE path=?1 AND state=2",
                 [&self.path],
             )?;
+            ensure!(
+                changed == 1 && self.intact(&tx, 3)?,
+                "Continuous dispute changed"
+            );
             tx.commit()?;
             eprintln!("Continuous recording changed during expiry. Preserving it for inspection.");
             return Ok(false);

@@ -24,7 +24,8 @@ use std::{
 /// Only the motion writer can select new rows for expiry.
 pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
     store.verify_catalog(cfg, db)?;
-    init_protection(db)?;
+    // Reconstruct any missing holds *before* replay can remove a file.
+    super::desk::tables(db)?;
     super::continuous::recover(db, store)?;
     super::continuous::recover_expiry(db, store)?;
     let has_journal: bool = db.query_row(
@@ -644,7 +645,10 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     let mut held = 0usize;
     let mut unverified = 0usize;
     {
-        let mut query = db.prepare("SELECT path,state,modified FROM motion_clips")?;
+        let mut query = db.prepare(
+            "SELECT path,state,modified FROM motion_clips m WHERE state<>2
+            OR NOT EXISTS (SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)",
+        )?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let path = row.get_ref(0)?.as_str()?;

@@ -484,6 +484,54 @@ mod tests {
     }
 
     #[test]
+    fn missing_protection_is_repaired_before_crash_replay() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        crate::desk::tables(&db)?;
+        let (_, held) = claim(&db, &store, 0)?;
+        let (_, free) = claim(&db, &store, 1)?;
+        recover(&db, &store)?;
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',10,20,1)",
+            [CAMERA],
+        )?;
+        db.execute("UPDATE kestrel_continuous_clips SET state=2", [])?;
+        drop(db);
+        let db = store.open_index()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        assert_eq!(fs::read(held)?, b"clip");
+        assert!(!free.exists());
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM kestrel_protected", [], |r| r
+                .get::<_, u32>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_dispute_requires_unchanged_identity_in_state_three() -> Result<()> {
+        for trigger in [
+            "BEFORE UPDATE OF state ON kestrel_continuous_clips WHEN NEW.state=3 BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER UPDATE OF state ON kestrel_continuous_clips WHEN NEW.state=3 BEGIN UPDATE kestrel_continuous_clips SET end_time=30; END"] {
+            let (_temp,cfg,store,db)=setup()?;
+            events::prepare(&db,&cfg,&store,100)?;
+            let (_,file)=claim(&db,&store,0)?;
+            recover(&db,&store)?;
+            fs::write(&file,b"bad")?;
+            db.execute_batch(&format!("CREATE TEMP TRIGGER suppress {trigger};"))?;
+            assert!(expire(&db,&store,CAMERA,100.).is_err());
+            assert_eq!(db.query_one("SELECT state FROM kestrel_continuous_clips",[],|r| r.get::<_,u8>(0))?,2);
+            db.execute_batch("DROP TRIGGER suppress")?;
+            events::prepare(&db,&cfg,&store,100)?;
+            assert_eq!(db.query_one("SELECT state FROM kestrel_continuous_clips",[],|r| r.get::<_,u8>(0))?,3);
+            assert_eq!(fs::read(file)?,b"bad");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pin_trigger_cannot_damage_the_retention_claim() -> Result<()> {
         let (_temp, cfg, store, db) = setup()?;
         events::prepare(&db, &cfg, &store, 100)?;

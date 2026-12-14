@@ -92,6 +92,11 @@ impl Settings {
             "Choose a smaller minimum object size"
         );
         ensure!(
+            !self.filters.suppress_flashes
+                || usize::from(self.filters.minimum_area) < crate::changes::FLASH_AREA,
+            "Choose a smaller minimum object size or turn off Ignore lighting changes"
+        );
+        ensure!(
             self.zones
                 .iter()
                 .filter(|z| z.sensitivity.is_some())
@@ -694,6 +699,17 @@ mod tests {
             assert!(check_windows([invalid]).is_err());
         }
         assert!(check_windows((0..9).map(|i| (1, i, i + 1))).is_err());
+    }
+
+    #[test]
+    fn lighting_filter_must_leave_a_possible_patch_size() {
+        let mut s = Settings::default();
+        s.filters.minimum_area = 10800;
+        assert!(s.validate().is_ok());
+        s.filters.suppress_flashes = true;
+        assert!(s.validate().is_err());
+        s.filters.minimum_area = 10799;
+        assert!(s.validate().is_ok());
     }
 
     #[test]
