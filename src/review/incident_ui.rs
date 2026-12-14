@@ -1,0 +1,745 @@
+//! Select a local time range and cameras before handing an immutable
+//! snapshot to the incident worker. All archive and media work stays there.
+use super::incident::{Job, Status};
+use crate::widgets::{class, col, label, row, spacer};
+use glib::{DateTime, TimeType, TimeZone};
+use gtk::{
+    gdk, gio, prelude::*, Button, CheckButton, ComboBoxText, Entry, FileChooserAction,
+    FileChooserDialog, Label, ProgressBar, ResponseType, Window,
+};
+use kestrel_wall::model::Config;
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+const FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+const INVALID: &str = "Use local dates and times in YYYY-MM-DD HH:MM:SS format.";
+
+fn local(at: f64, zone: &TimeZone) -> String {
+    if !at.is_finite() {
+        return String::new();
+    }
+    let mut text = super::in_zone(at.floor() as i64, FORMAT, zone);
+    let micros = ((at - at.floor()) * 1e6).round().min(999999.) as u32;
+    if micros > 0 && !text.is_empty() {
+        text.push_str(format!(".{micros:06}").trim_end_matches('0'));
+    }
+    text
+}
+
+// Like the archive time search, check actual UTC intervals on either side
+// of the local coordinate. Here each end may also contain a clip fraction.
+fn candidates(text: &str, zone: &TimeZone) -> Result<Vec<f64>, &'static str> {
+    let (stamp, fraction) = match text.trim().split_once('.') {
+        Some((stamp, digits))
+            if !digits.is_empty()
+                && digits.len() <= 6
+                && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (
+                stamp,
+                format!("0.{digits}").parse::<f64>().map_err(|_| INVALID)?,
+            )
+        }
+        Some(_) => return Err(INVALID),
+        None => (text.trim(), 0.),
+    };
+    if stamp.len() != 19 || !stamp.is_ascii() {
+        return Err(INVALID);
+    }
+    let wall = DateTime::from_iso8601(&format!("{}Z", stamp.replace(' ', "T")), None)
+        .map_err(|_| INVALID)?;
+    if wall.format(FORMAT).map_err(|_| INVALID)?.as_str() != stamp {
+        return Err(INVALID);
+    }
+    let wall = wall.to_unix();
+    let interval = |t| zone.find_interval(TimeType::Universal, t);
+    let mut times = Vec::new();
+    for i in interval(wall - 86_400)..=interval(wall + 86_400) {
+        let at = wall - i64::from(zone.offset(i));
+        if interval(at) == i {
+            times.push(at as f64 + fraction);
+        }
+    }
+    if times.is_empty() {
+        return Err("This time was skipped by a clock change. Choose another time.");
+    }
+    Ok(times)
+}
+
+struct Endpoint {
+    entry: Entry,
+    occurrence: ComboBoxText,
+    zone: TimeZone,
+    exact: Cell<f64>,
+}
+
+impl Endpoint {
+    fn new(zone: &TimeZone, title: &str, parent: &gtk::Box) -> Self {
+        let stack = col(5);
+        stack.add(&text(title, "footstrong"));
+        let entry = Entry::new();
+        entry.set_width_chars(24);
+        entry.set_hexpand(true);
+        entry.set_tooltip_text(Some(
+            "Local YYYY-MM-DD HH:MM:SS with optional fractional seconds",
+        ));
+        entry.set_placeholder_text(Some("YYYY-MM-DD HH:MM:SS"));
+        if let Some(a) = entry.accessible() {
+            a.set_name(title);
+        }
+        stack.add(&entry);
+        let occurrence = ComboBoxText::new();
+        if let Some(a) = occurrence.accessible() {
+            a.set_name(&format!("{title} clock occurrence"));
+        }
+        occurrence.set_no_show_all(true);
+        stack.add(&occurrence);
+        parent.pack_start(&stack, true, true, 0);
+        Self {
+            entry,
+            occurrence,
+            zone: zone.clone(),
+            exact: Cell::new(f64::NAN),
+        }
+    }
+
+    fn set(&self, at: f64) {
+        self.exact.set(at);
+        self.entry.set_text(&local(at, &self.zone));
+        self.update_occurrences();
+    }
+
+    fn update_occurrences(&self) {
+        let input = self.entry.text();
+        let options = candidates(&input, &self.zone).unwrap_or_default();
+        self.occurrence.remove_all();
+        self.occurrence.set_visible(options.len() > 1);
+        if options.len() > 1 {
+            self.occurrence.append_text("Choose which occurrence");
+            let mut selected = 0;
+            let exact = self.exact.get();
+            for (i, at) in options.iter().enumerate() {
+                let offset = super::in_zone(at.floor() as i64, "%:z", &self.zone);
+                let number = if i == 0 { "First" } else { "Second" };
+                self.occurrence
+                    .append_text(&format!("{number} · UTC{offset}"));
+                if input.as_str() == local(exact, &self.zone) && at.floor() == exact.floor() {
+                    selected = i as u32 + 1;
+                }
+            }
+            self.occurrence.set_active(Some(selected));
+        }
+    }
+
+    fn read(&self) -> Result<f64, &'static str> {
+        let input = self.entry.text();
+        let times = candidates(&input, &self.zone)?;
+        let at = if times.len() == 1 {
+            times[0]
+        } else {
+            let Some(i) = self.occurrence.active().and_then(|i| i.checked_sub(1)) else {
+                return Err("The clock repeated this time. Choose the first or second occurrence.");
+            };
+            *times
+                .get(i as usize)
+                .ok_or("Choose the clock occurrence.")?
+        };
+        // Preserve sub-microsecond endpoints supplied by the recording.
+        // Rounding one outward could pull in an adjacent full clip.
+        let exact = self.exact.get();
+        Ok(
+            if input.as_str() == local(exact, &self.zone) && at.floor() == exact.floor() {
+                exact
+            } else {
+                at
+            },
+        )
+    }
+}
+
+fn window(start: f64, end: f64) -> Result<Range<f64>, &'static str> {
+    if !start.is_finite() || !end.is_finite() || start >= end {
+        Err("The end must be later than the start.")
+    } else if end - start > 86_400. {
+        Err("Choose a range of up to 24 hours.")
+    } else {
+        Ok(start..end)
+    }
+}
+
+fn elapsed(seconds: f64) -> String {
+    let millis = (seconds * 1000.).round() as u64;
+    let clock = super::stamp(millis as f64 / 1000.);
+    match millis % 1000 {
+        _ if millis == 0 => "Under 1 ms".to_owned(),
+        0 => clock,
+        fraction => format!("{clock}.{fraction:03}")
+            .trim_end_matches('0')
+            .to_owned(),
+    }
+}
+
+fn text(value: &str, style: &str) -> Label {
+    let l = label(value, style);
+    l.set_xalign(0.);
+    l.set_max_width_chars(68);
+    l.set_line_wrap(true);
+    l.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    l
+}
+
+fn button(name: &str, style: &str) -> Button {
+    let b = Button::with_label(name);
+    class(&b, style);
+    b
+}
+
+struct Dialog {
+    window: glib::WeakRef<Window>,
+    config: Arc<Config>,
+    path: PathBuf,
+    native: bool,
+    form: gtk::Box,
+    start: Endpoint,
+    end: Endpoint,
+    cameras: Vec<CheckButton>,
+    count: Label,
+    status: Label,
+    progress: ProgressBar,
+    choose: Button,
+    close: Button,
+    open: Button,
+    job: RefCell<Option<Job>>,
+    cancelling: Cell<bool>,
+    saved: RefCell<Option<PathBuf>>,
+}
+
+pub(crate) fn show(
+    parent: &Window,
+    cfg: Arc<Config>,
+    config_path: PathBuf,
+    native: bool,
+    camera: usize,
+    start: f64,
+    end: f64,
+) {
+    let dialog = Window::new(gtk::WindowType::Toplevel);
+    dialog.set_title("Kestrel · Export incident");
+    dialog.set_transient_for(Some(parent));
+    dialog.set_modal(true);
+    dialog.set_destroy_with_parent(true);
+    dialog.set_position(gtk::WindowPosition::CenterOnParent);
+    let rows = cfg.camera.len().div_ceil(2).clamp(2, 6);
+    dialog.set_default_size(620, 410 + 28 * rows as i32);
+    class(&dialog, "sharing");
+    let body = col(12);
+    body.set_border_width(20);
+    dialog.add(&body);
+    body.add(&text("Export incident", "heading"));
+    body.add(&text(
+        "Save original clips and an offline index. When supported, Kestrel also creates a labeled MP4 in chronological order.",
+        "zone-copy",
+    ));
+    let form = col(10);
+    body.pack_start(&form, true, true, 0);
+    let zone = TimeZone::local();
+    let times = row(12);
+    times.set_homogeneous(true);
+    let from = Endpoint::new(&zone, "Start · local time", &times);
+    let to = Endpoint::new(&zone, "End · local time", &times);
+    from.set(start);
+    to.set(end);
+    form.add(&times);
+    let limits = row(8);
+    let extend = button("+30 s each side", "outline");
+    let reset = button("Reset range", "outline");
+    limits.add(&extend);
+    limits.add(&reset);
+    spacer(&limits);
+    limits.add(&label("Up to 24 hours", "dim"));
+    form.add(&limits);
+    form.add(&text(
+        "Original clips can include footage before and after the selected range.",
+        "zone-warning",
+    ));
+    let header = row(8);
+    let count = label("", "evtitle");
+    header.add(&count);
+    spacer(&header);
+    let all = button("All", "outline");
+    let current = button("Current only", "outline");
+    let none = button("None", "outline");
+    for b in [&all, &current, &none] {
+        header.add(b);
+    }
+    form.add(&header);
+    let list = gtk::Grid::new();
+    list.set_column_homogeneous(true);
+    list.set_column_spacing(12);
+    list.set_row_spacing(4);
+    list.set_margin_end(12);
+    let cameras = cfg
+        .camera
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let check = CheckButton::with_label(&c.name);
+            check.set_tooltip_text(Some(&c.name));
+            check.set_active(camera == i);
+            check.set_hexpand(true);
+            if let Some(caption) = check.child().and_then(|w| w.downcast::<Label>().ok()) {
+                caption.set_single_line_mode(true);
+                caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                caption.set_max_width_chars(25);
+            }
+            // Keep the current camera visible even for a long list. The
+            // selection itself always uses the original profile indices.
+            let position = match i.cmp(&camera) {
+                std::cmp::Ordering::Less if camera < cfg.camera.len() => i + 1,
+                std::cmp::Ordering::Equal => 0,
+                _ => i,
+            };
+            list.attach(&check, (position % 2) as i32, (position / 2) as i32, 1, 1);
+            check
+        })
+        .collect();
+    let scroller = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_min_content_height(70);
+    scroller.add(&list);
+    form.pack_start(&scroller, true, true, 0);
+    let progress = ProgressBar::new();
+    body.add(&progress);
+    let status = text("", "zone-copy");
+    status.set_lines(3);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status.set_selectable(true);
+    body.add(&status);
+    let actions = row(8);
+    let close = button("Close", "outline");
+    let open = button("Open folder", "primary");
+    let choose = button("Choose folder…", "primary");
+    actions.add(&close);
+    spacer(&actions);
+    actions.add(&open);
+    actions.add(&choose);
+    body.add(&actions);
+    let ui = Rc::new(Dialog {
+        window: dialog.downgrade(),
+        config: cfg,
+        path: config_path,
+        native,
+        form,
+        start: from,
+        end: to,
+        cameras,
+        count,
+        status,
+        progress,
+        choose,
+        close,
+        open,
+        job: RefCell::new(None),
+        cancelling: Cell::new(false),
+        saved: RefCell::new(None),
+    });
+    for (b, select, only_current) in [
+        (all, true, false),
+        (current, true, true),
+        (none, false, false),
+    ] {
+        b.connect_clicked(glib::clone!(@weak ui => move |_| {
+            for (i, c) in ui.cameras.iter().enumerate() {
+                c.set_active(select && (!only_current || i == camera));
+            }
+        }));
+    }
+    reset.connect_clicked(glib::clone!(@weak ui => move |_| {
+        ui.start.set(start);
+        ui.end.set(end);
+        ui.refresh();
+    }));
+    extend.connect_clicked(glib::clone!(@weak ui => move |_| {
+        if let Ok(span) = ui.range() {
+            match window(span.start - 30., span.end + 30.) {
+                Ok(expanded) => {
+                    ui.start.set(expanded.start);
+                    ui.end.set(expanded.end);
+                    ui.refresh();
+                }
+                Err(problem) => ui.message(problem, true),
+            }
+        }
+    }));
+    ui.connect(&dialog);
+    body.show_all();
+    ui.progress.hide();
+    ui.open.hide();
+    ui.refresh();
+    dialog.connect_destroy(move |_| {
+        // The transient window owns the state, never the reverse.
+        ui.job.take();
+    });
+    dialog.present();
+}
+
+impl Dialog {
+    fn connect(self: &Rc<Self>, dialog: &Window) {
+        for (start, endpoint) in [(true, &self.start), (false, &self.end)] {
+            endpoint
+                .entry
+                .connect_changed(glib::clone!(@weak self as ui => move |_| {
+                    let endpoint = if start { &ui.start } else { &ui.end };
+                    endpoint.update_occurrences();
+                    ui.refresh();
+                }));
+            endpoint
+                .occurrence
+                .connect_changed(glib::clone!(@weak self as ui => move |_| ui.refresh()));
+        }
+        for camera in &self.cameras {
+            camera.connect_toggled(glib::clone!(@weak self as ui => move |_| ui.refresh()));
+        }
+        self.choose
+            .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.destination()));
+        self.close
+            .connect_clicked(glib::clone!(@weak dialog => move |_| dialog.close()));
+        self.open
+            .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.reveal()));
+        dialog.connect_key_press_event(|dialog, event| {
+            if event.keyval() == gdk::keys::constants::Escape {
+                dialog.close();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        // Keep the result visible if cancellation races publication, or
+        // if removing the worker's private partial copy failed.
+        dialog.connect_delete_event(
+            glib::clone!(@weak self as ui => @default-return glib::Propagation::Proceed, move |_, _| {
+                let job = ui.job.borrow();
+                if let Some(job) = job.as_ref() {
+                    job.cancel();
+                    ui.cancelling.set(true);
+                    ui.close.set_sensitive(false);
+                    ui.message("Cancelling export…", false);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }),
+        );
+    }
+
+    fn range(&self) -> Result<Range<f64>, &'static str> {
+        window(self.start.read()?, self.end.read()?)
+    }
+
+    fn selected(&self) -> Vec<usize> {
+        self.cameras
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.is_active().then_some(i))
+            .collect()
+    }
+
+    fn message(&self, value: &str, warning: bool) {
+        self.status.set_text(value);
+        self.status
+            .set_tooltip_text((value.len() > 150).then_some(value));
+        if warning {
+            class(&self.status, "zone-warning");
+        } else {
+            self.status.style_context().remove_class("zone-warning");
+        }
+    }
+
+    fn refresh(&self) {
+        if !self.form.is_sensitive() {
+            return;
+        }
+        let n = self.selected().len();
+        self.count
+            .set_text(&format!("Cameras   {n} of {}", self.cameras.len()));
+        let range = self.range();
+        self.choose.set_sensitive(n > 0 && range.is_ok());
+        match range {
+            Err(problem) => self.message(problem, true),
+            Ok(_) if n == 0 => self.message("Choose at least one camera.", true),
+            Ok(span) => {
+                let duration = elapsed(span.end - span.start);
+                self.message(
+                    &format!("{duration}  ·  Only available recordings will be included."),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn destination(self: &Rc<Self>) {
+        let (Some(parent), Ok(span)) = (self.window.upgrade(), self.range()) else {
+            return;
+        };
+        let selected = self.selected();
+        if selected.is_empty() || !self.form.is_sensitive() {
+            return;
+        }
+        let prompt = FileChooserDialog::with_buttons(
+            Some("Choose where to save the incident"),
+            Some(&parent),
+            FileChooserAction::SelectFolder,
+            &[
+                ("Cancel", ResponseType::Cancel),
+                ("Export incident", ResponseType::Accept),
+            ],
+        );
+        class(&prompt, "copy-dialog");
+        prompt.set_modal(true);
+        prompt.set_destroy_with_parent(true);
+        prompt.set_local_only(true);
+        prompt.set_default_response(ResponseType::Accept);
+        if let Some(save) = prompt.widget_for_response(ResponseType::Accept) {
+            class(&save, "primary");
+        }
+        let selection = RefCell::new(Some((selected, span)));
+        let weak = Rc::downgrade(self);
+        prompt.connect_response(move |prompt, response| {
+            let Some((selected, span)) = selection.take() else {
+                return;
+            };
+            let destination = prompt.filename();
+            prompt.close();
+            if response == ResponseType::Accept {
+                if let (Some(ui), Some(path)) = (weak.upgrade(), destination) {
+                    ui.begin(selected, span, path);
+                }
+            }
+        });
+        prompt.show();
+    }
+
+    fn begin(self: &Rc<Self>, selected: Vec<usize>, span: Range<f64>, path: PathBuf) {
+        match Job::start(&self.config, &self.path, self.native, selected, span, path) {
+            Err(reason) => {
+                self.message(reason, true);
+                return;
+            }
+            Ok(job) => self.job.replace(Some(job)),
+        };
+        self.cancelling.set(false);
+        self.form.set_sensitive(false);
+        self.choose.hide();
+        self.progress.set_fraction(0.);
+        self.progress.show();
+        self.close.set_label("Cancel export");
+        self.message("Finding recordings…", false);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(120), move || {
+            let Some(ui) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let status = ui.job.borrow().as_ref().map(Job::status);
+            if status.is_some_and(|status| ui.poll(status)) {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    fn poll(&self, status: Status) -> bool {
+        match status {
+            Status::Scanning => self.progress.pulse(),
+            Status::Copying { copied, total } => {
+                self.progress.set_fraction(fraction(copied, total));
+                if !self.cancelling.get() {
+                    let copied = glib::format_size(copied);
+                    let total = glib::format_size(total);
+                    self.message(
+                        &format!("Copying original clips  ·  {copied} of {total}"),
+                        false,
+                    );
+                }
+            }
+            Status::Compiling { done, total } => {
+                self.progress
+                    .set_fraction(fraction(done as u64, total as u64));
+                if !self.cancelling.get() {
+                    self.message(
+                        &format!("Building chronological MP4  ·  {done} of {total} clips"),
+                        false,
+                    );
+                }
+            }
+            finished => {
+                let Some(result) = outcome(finished) else {
+                    return true;
+                };
+                self.job.take();
+                self.progress.hide();
+                self.close.set_sensitive(true);
+                self.close.set_label("Close");
+                self.message(&result.message, result.warning);
+                self.form.set_sensitive(result.retry);
+                self.choose.set_visible(result.retry);
+                self.open.set_visible(result.folder.is_some());
+                self.saved.replace(result.folder);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reveal(self: &Rc<Self>) {
+        let Some(path) = self.saved.borrow().clone() else {
+            return;
+        };
+        let uri = gio::File::for_path(&path).uri();
+        let weak = Rc::downgrade(self);
+        gio::AppInfo::launch_default_for_uri_async(
+            &uri,
+            None::<&gio::AppLaunchContext>,
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(ui) = weak.upgrade() {
+                    if result.is_err() {
+                        ui.message(
+                            &format!("{}\nOpen this folder manually.", ui.status.text()),
+                            true,
+                        );
+                        ui.open.hide();
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn fraction(done: u64, total: u64) -> f64 {
+    done.min(total) as f64 / total.max(1) as f64
+}
+
+struct Outcome {
+    message: String,
+    warning: bool,
+    retry: bool,
+    folder: Option<PathBuf>,
+}
+
+fn outcome(status: Status) -> Option<Outcome> {
+    let retry = matches!(status, Status::Cancelled | Status::Failed(_));
+    let warning = !matches!(status, Status::Complete(_) | Status::Cancelled);
+    let mut folder = None;
+    let message = match status {
+        Status::Complete(path) | Status::SavedUnsynced(path) => {
+            let note = if warning {
+                "Saved, but disk sync failed. Check the files in"
+            } else {
+                "Incident saved in"
+            };
+            let message = format!("{note} {}", path.display());
+            folder = Some(path);
+            message
+        }
+        Status::SavedUnlocated { synced: true } => {
+            "Saved, but the folder location could not be verified. Check the destination.".into()
+        }
+        Status::SavedUnlocated { synced: false } => {
+            "Saved, but disk sync failed and the folder location could not be verified. Check the destination.".into()
+        }
+        Status::CleanupFailed(Some(path)) => {
+            format!("Some footage may remain in the hidden folder at {}", path.display())
+        }
+        Status::CleanupFailed(None) => {
+            "Some footage may remain in a hidden partial folder at the destination.".into()
+        }
+        Status::Cancelled => "Export cancelled.".into(),
+        Status::Failed(reason) => reason.into(),
+        Status::Scanning | Status::Copying { .. } | Status::Compiling { .. } => return None,
+    };
+    Some(Outcome {
+        message,
+        warning,
+        retry,
+        folder,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_dates_fractional_ranges_and_half_open_bounds() {
+        let zone = TimeZone::utc();
+        for invalid in [
+            "",
+            "2026-02-29 10:30:15",
+            "2026-01-01 10:30:60",
+            "2026-01-01 10:30:15.1234567",
+            "2026-01-01 10:30:15.",
+            "2026-01-01 10:30:15Z",
+        ] {
+            assert!(candidates(invalid, &zone).is_err());
+        }
+        for at in [0., 1_800_000_000.125, 1_800_000_007.625] {
+            assert_eq!(candidates(&local(at, &zone), &zone).unwrap(), [at]);
+        }
+        assert_eq!(elapsed(7.5), "00:07.5");
+        assert_eq!(elapsed(3600.001), "1:00:00.001");
+        assert_eq!(elapsed(0.0001), "Under 1 ms");
+        assert!(window(0., 86_400.).is_ok());
+        assert!(window(0., 86_400.001).is_err());
+        assert!(window(1., 1.).is_err());
+        assert!(window(1., 0.).is_err());
+        assert!(window(f64::NAN, 1.).is_err());
+    }
+
+    #[test]
+    fn clock_changes_never_silently_select_a_different_hour() {
+        let zone = TimeZone::new(Some("America/New_York"));
+        assert!(candidates("2025-03-09 02:30:00", &zone).is_err());
+        let stamp = "2025-11-02 01:30:00.125";
+        let options = candidates(stamp, &zone).unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[1] - options[0], 3600.);
+        for at in options {
+            assert_eq!(local(at, &zone), stamp);
+        }
+        let zone = TimeZone::new(Some("Australia/Lord_Howe"));
+        let options = candidates("2025-04-06 01:45:00", &zone).unwrap();
+        assert_eq!(options[1] - options[0], 1800.);
+    }
+
+    #[test]
+    fn reveal_only_verified_folders_and_do_not_retry_uncertain_publications() {
+        let path = PathBuf::from("/sample/incident");
+        let complete = outcome(Status::Complete(path.clone())).unwrap();
+        assert!(!complete.warning && !complete.retry);
+        assert_eq!(complete.folder, Some(path.clone()));
+        let warning = outcome(Status::SavedUnsynced(path.clone())).unwrap();
+        assert!(warning.warning && !warning.retry && warning.folder.is_some());
+        for status in [
+            Status::SavedUnlocated { synced: true },
+            Status::SavedUnlocated { synced: false },
+            Status::CleanupFailed(None),
+            Status::CleanupFailed(Some(path)),
+        ] {
+            let warning = outcome(status).unwrap();
+            assert!(warning.warning && !warning.retry && warning.folder.is_none());
+        }
+        assert!(outcome(Status::Cancelled).unwrap().retry);
+        assert!(outcome(Status::Failed("failed")).unwrap().retry);
+        assert!(outcome(Status::Scanning).is_none());
+        assert_eq!(fraction(5, 10), 0.5);
+        assert_eq!(fraction(10, 0), 0.);
+        assert_eq!(fraction(20, 10), 1.);
+    }
+}

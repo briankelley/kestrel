@@ -18,6 +18,7 @@ mod compare;
 mod copies;
 mod export;
 mod frames;
+pub(crate) mod incident_ui;
 mod preview;
 mod reader;
 mod replay;
