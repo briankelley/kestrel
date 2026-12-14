@@ -23,6 +23,26 @@ function notice(text) {
   noticeTimer = setTimeout(() => { $("notice").hidden = true; }, 2500);
 }
 
+// Cookies on the same host can cross ports. This second half of the
+// session stays in this tab's origin and never enters a URL or a message.
+const proofKey = "kestrel-tab-proof";
+const validProof = value => typeof value === "string" && /^[a-fA-F0-9]{64}$/.test(value);
+let proof = null, retiringProof = null;
+try {
+  const saved = sessionStorage.getItem(proofKey);
+  if (validProof(saved)) proof = saved;
+  else if (saved?.startsWith("logout:") && validProof(saved.slice(7))) retiringProof = saved.slice(7);
+} catch { /* Without tab storage the session ends on reload. */ }
+
+function setProof(value, retiring = false) {
+  proof = retiring ? null : value;
+  retiringProof = retiring ? value : null;
+  try {
+    if (value) sessionStorage.setItem(proofKey, retiring ? "logout:" + value : value);
+    else sessionStorage.removeItem(proofKey);
+  } catch { /* Keep the proof only in memory. */ }
+}
+
 // Ignore late responses after a sign-out or a change of account.
 async function api(path, {body, method = "GET", controller = new AbortController(), jpeg = false,
                          compact = false, seen, tagged = false, ifMatch, timeout = jpeg ? 3000 : 12000} = {}) {
@@ -30,6 +50,8 @@ async function api(path, {body, method = "GET", controller = new AbortController
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const headers = body ? {"Content-Type": "application/json"} : {};
+    const credential = path === "/logout" ? retiringProof : proof;
+    if (path !== "/login" && credential) headers["X-Kestrel-Session"] = credential;
     if (ifMatch) headers["If-Match"] = ifMatch;
     if (jpeg && compact) headers["X-Kestrel-Preview"] = "tile";
     if (jpeg && seen) headers["If-None-Match"] = seen;
@@ -41,12 +63,21 @@ async function api(path, {body, method = "GET", controller = new AbortController
     if (response.status === 304 && jpeg && seen && start === epoch &&
         response.headers.get("ETag") === seen) return {unchanged: true};
     if (response.status === 401 && session && start === epoch) signIn("Session expired. Sign in again.");
-    if (!response.ok) throw new Error(String(response.status));
+    // An expired cookie and proof no longer identify a session to retire.
+    if (!response.ok && !(path === "/logout" && response.status === 401)) {
+      throw new Error(String(response.status));
+    }
     // A successful response can change the shared cookie even if another
     // tab has already invalidated the request that initiated the change.
     if (path === "/login" || path === "/logout") {
       notifyTabs("reset");
-      if (start !== epoch && session) signIn("Session changed. Sign in again.");
+      if (start !== epoch && (session || proof)) signIn("Session changed. Sign in again.");
+      if (start !== epoch) throw new Error("Session changed");
+      if (path === "/logout") return;
+      const issued = response.headers.get("X-Kestrel-Session");
+      if (response.status !== 204 || !validProof(issued)) throw new Error("Missing session proof");
+      setProof(issued);
+      return;
     }
     let value = null;
     if (response.status !== 204 && method !== "HEAD") {
@@ -65,8 +96,9 @@ function segment(id) {
 }
 const cameraPath = id => "/cameras/" + segment(id);
 
-function signIn(message = "") {
+function signIn(message = "", pendingLogout = false) {
   epoch++;
+  setProof(pendingLogout ? proof || retiringProof : null, pendingLogout);
   session = null;
   stopAccessCheck();
   accessStatus.hidden = true;
@@ -107,7 +139,9 @@ function signIn(message = "") {
 async function openSession() {
   const start = epoch;
   try {
-    session = await api("/cameras");
+    const grants = await api("/cameras");
+    if (start !== epoch) return;
+    session = grants;
     $("welcome").hidden = true;
     $("app").hidden = false;
     $("sample").hidden = !session.sample;
@@ -144,13 +178,14 @@ async function openSession() {
 $("login").onsubmit = async event => {
   event.preventDefault();
   if ($("credentials").disabled) return;
+  setProof(null);
   const start = epoch;
   const body = {username: $("account").value.trim(), key: $("key").value};
   $("credentials").disabled = true;
   $("login-message").textContent = "Signing in…";
   try {
     await api("/login", {method: "POST", body});
-    await openSession();
+    if (start === epoch) await openSession();
   } catch (error) {
     if (start !== epoch) return;
     $("credentials").disabled = false;
@@ -165,11 +200,11 @@ $("reveal").onclick = () => {
   $("key").type = show ? "text" : "password";
   $("reveal").setAttribute("aria-pressed", String(show));
 };
-// Keep only a flag in this tab. Reloading after a failed sign-out must not
-// silently open the wall with a still-valid cookie.
+// A pending sign-out retains the proof for a retry, including after reload.
+// Never reopen the wall while waiting for confirmation.
 const logoutFlag = "kestrel-logout-pending";
 function logoutPending() {
-  if (history.state?.[logoutFlag]) return true;
+  if (retiringProof || history.state?.[logoutFlag]) return true;
   try { return sessionStorage.getItem(logoutFlag) === "1"; }
   catch { return false; }
 }
@@ -201,7 +236,7 @@ function invalidateTab(signal) {
   // Overlapping sign-outs must not invalidate both in-flight confirmations.
   if (signal === "lock" && !session && logoutPending()) return;
   markLogout(signal === "lock");
-  signIn("Session changed in another tab. Sign in again.");
+  signIn("Session changed in another tab. Sign in again.", signal === "lock");
   if (signal === "lock") retryLogout("Sign-out started in another tab. Retry if needed.");
 }
 try {
@@ -222,7 +257,7 @@ function notifyTabs(signal) {
 
 $("logout").onclick = $("access-logout").onclick = $("retry-logout").onclick = async () => {
   markLogout(true);
-  signIn("Signing out…");
+  signIn("Signing out…", true);
   const start = epoch;
   notifyTabs("lock");
   $("credentials").hidden = $("credentials").disabled = true;
@@ -232,6 +267,8 @@ $("logout").onclick = $("access-logout").onclick = $("retry-logout").onclick = a
     if (start === epoch) retryLogout();
     return;
   }
+  if (start !== epoch) return;
+  setProof(null);
   markLogout(false);
   $("login-message").textContent = "";
   $("credentials").hidden = $("credentials").disabled = false;
@@ -2448,4 +2485,5 @@ document.addEventListener("visibilitychange", () => {
 });
 syncTimeZone();
 if (logoutPending()) retryLogout();
-else openSession();
+else if (proof) openSession();
+else signIn();
