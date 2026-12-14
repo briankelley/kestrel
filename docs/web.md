@@ -2,6 +2,8 @@
 
 The optional Rust companion serves a camera wall, motion events and a zone editor at [127.0.0.1:8976](http://127.0.0.1:8976/). Start it on the recorder workstation when needed. No service is installed automatically. The desktop viewer, recorder and browser companion can each run independently.
 
+For a single viewing session over your own SSH connection, choose [Away with PuTTY or OpenSSH](away.md). The temporary viewer uses a one-use key and leaves permanent accounts alone.
+
 ## Give someone access
 
 Use the same private camera configuration as the recorder. Give each person a separate account and keep all keys outside the repository.
@@ -45,7 +47,7 @@ If your camera file is in a different location, pass it as the first argument to
 
 An omitted permission grants nothing. A quoted `'*'` expands to the cameras in the configuration when the account is issued. Newly added cameras stay private. Each grant is tied to its camera ID and a digest of its stream URL. Revoke and reissue affected accounts when changing a URL, removing a camera or reusing an ID. **Restart the companion after editing the camera configuration.**
 
-The companion requires at least one valid account to start. It checks the complete set of grants before accepting new keys. If an account file is damaged, the access directory moves or the camera configuration no longer matches, correct the files and restart the companion. If the companion reports that account notifications are unavailable, restart it to load new keys. Revocation still takes effect on the next request. Restoring an old account file cannot revive its sessions. Create a fresh key instead.
+The regular companion requires at least one valid account to start. It checks the complete set of grants before accepting new keys. If an account file is damaged, the access directory moves or the camera configuration no longer matches, correct the files and restart the companion. If the companion reports that account notifications are unavailable, restart it to load new keys. Revocation still takes effect on the next request. Restoring an old account file cannot revive its sessions. Create a fresh key instead.
 
 Sign in using the account name and the contents of its key file. Each key is a reusable secret. Transfer it privately and keep it out of URLs, screenshots, shell arguments and logs. Access profiles live in a private directory beside the camera configuration, such as `cameras.toml.web-access/`. Profiles store key digests. Keep the actual key separately. Use **Sign out** on shared computers. Sessions expire after eight hours and end on server restart.
 
