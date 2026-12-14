@@ -71,6 +71,7 @@ struct Active {
     failures: Vec<Instant>,
     last_checked: String,
     terminal: TerminalState,
+    started: Option<TerminalStart>,
 }
 
 #[derive(Default, PartialEq)]
@@ -85,10 +86,17 @@ impl Active {
     // Keep the first observation of expiry under the same lock as key
     // redemption. Clock corrections cannot reopen an expired grant or an
     // in-flight response, even before the shutdown task gets its next turn.
-    fn terminal_open(&mut self, started: TerminalStart) -> bool {
+    fn terminal_open(&mut self) -> bool {
+        let Some(started) = self.started else {
+            return false;
+        };
+        self.terminal_open_after(started.elapsed())
+    }
+
+    fn terminal_open_after(&mut self, elapsed: Duration) -> bool {
         let open = match self.terminal {
-            TerminalState::Waiting => started.elapsed() < PAIR_WINDOW,
-            TerminalState::Paired => !self.sessions.is_empty() && started.elapsed() < TTL,
+            TerminalState::Waiting => elapsed < PAIR_WINDOW,
+            TerminalState::Paired => !self.sessions.is_empty() && elapsed < TTL,
             TerminalState::Closed => false,
         };
         if !open {
@@ -243,29 +251,34 @@ struct Saved {
 
 enum Source {
     Saved(Saved),
-    Terminal { started: TerminalStart },
+    Terminal,
 }
 
-// Linux monotonic time pauses during suspend. Expire on either clock
-// so sleeping the host or winding back its clock cannot buy extra access.
+// CLOCK_BOOTTIME counts suspend independently of wall-clock corrections.
+// Retain the existing earlier expiry on a forward wall-clock adjustment.
 #[derive(Clone, Copy)]
 struct TerminalStart {
-    monotonic: Instant,
+    boot: Duration,
     wall: SystemTime,
 }
 
 impl TerminalStart {
-    fn now() -> Self {
-        Self {
-            monotonic: Instant::now(),
+    fn now() -> Result<Self> {
+        Ok(Self {
+            boot: nix::time::ClockId::CLOCK_BOOTTIME.now()?.into(),
             wall: SystemTime::now(),
-        }
+        })
     }
 
     fn elapsed(self) -> Duration {
-        self.monotonic
-            .elapsed()
-            .max(self.wall.elapsed().unwrap_or_default())
+        Self::now().map_or(Duration::MAX, |now| self.elapsed_at(now))
+    }
+
+    fn elapsed_at(self, now: Self) -> Duration {
+        now.boot
+            .checked_sub(self.boot)
+            .unwrap_or(Duration::MAX)
+            .max(now.wall.duration_since(self.wall).unwrap_or_default())
     }
 }
 
@@ -275,15 +288,24 @@ const PAIR_WINDOW: Duration = Duration::from_secs(300);
 // Pending requests and slow readers must not keep that session alive.
 #[derive(Clone)]
 pub(crate) struct TerminalGrant {
-    started: TerminalStart,
     active: Weak<Mutex<Active>>,
 }
 
 impl TerminalGrant {
+    // Latch under the admission lock, leaving all catalog and session
+    // cleanup to the shutdown task after the input thread signals it.
+    pub(super) fn revoke(&self) {
+        if let Some(active) = self.active.upgrade() {
+            if let Ok(mut state) = active.lock() {
+                state.terminal = TerminalState::Closed;
+            }
+        }
+    }
+
     pub(crate) fn current(&self) -> bool {
         self.active.upgrade().is_some_and(|active| {
             active.lock().is_ok_and(|mut state| {
-                state.terminal_open(self.started) && state.terminal == TerminalState::Paired
+                state.terminal_open() && state.terminal == TerminalState::Paired
             })
         })
     }
@@ -344,7 +366,7 @@ impl Access {
 
     /// Only the local CLI can request this source. It does not load or watch
     /// saved accounts. In particular a saved user called "away" is unrelated.
-    pub fn terminal(cfg: &Config, live: &str, events: &str) -> Result<(Self, String)> {
+    pub fn prepare_terminal(cfg: &Config, live: &str, events: &str) -> Result<(Self, String)> {
         let key = token()?;
         let proof = KeyDigest::hash(&key);
         let profile = accounts::temporary_viewer(cfg, live, events, &proof)?;
@@ -355,9 +377,7 @@ impl Access {
         )]))?;
         Ok((
             Self {
-                source: Source::Terminal {
-                    started: TerminalStart::now(),
-                },
+                source: Source::Terminal,
                 dummy: KeyDigest::hash(""),
                 active: Arc::new(Mutex::new(state)),
             },
@@ -365,19 +385,39 @@ impl Access {
         ))
     }
 
+    // Arm exactly once after all startup I/O and the final profile check.
+    // Enter or EOF racing startup must never reopen a closed grant.
+    pub fn begin_pairing(&self) -> Result<()> {
+        let mut state = self
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cannot start pairing"))?;
+        ensure!(
+            matches!(self.source, Source::Terminal)
+                && state.terminal == TerminalState::Waiting
+                && state.started.is_none(),
+            "Pairing is unavailable"
+        );
+        state.started = Some(TerminalStart::now()?);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn terminal(cfg: &Config, live: &str, events: &str) -> Result<(Self, String)> {
+        let (access, key) = Self::prepare_terminal(cfg, live, events)?;
+        access.begin_pairing()?;
+        Ok((access, key))
+    }
+
     pub fn terminal_done(&self) -> bool {
         match self.source {
             Source::Saved(_) => false,
-            Source::Terminal { started } => !self
-                .lock()
-                .is_ok_and(|mut state| state.terminal_open(started)),
+            Source::Terminal => !self.lock().is_ok_and(|mut state| state.terminal_open()),
         }
     }
 
     pub fn terminal_grant(&self) -> Option<TerminalGrant> {
         match self.source {
-            Source::Terminal { started } => Some(TerminalGrant {
-                started,
+            Source::Terminal => Some(TerminalGrant {
                 active: Arc::downgrade(&self.active),
             }),
             Source::Saved(_) => None,
@@ -385,7 +425,7 @@ impl Access {
     }
 
     pub fn stop_terminal(&self) {
-        if matches!(self.source, Source::Terminal { .. }) {
+        if matches!(self.source, Source::Terminal) {
             if let Ok(mut state) = self.lock() {
                 // Stop redemption too, including a login in flight at EOF.
                 state.terminal = TerminalState::Closed;
@@ -399,7 +439,7 @@ impl Access {
     fn current(&self, profile: &Profile) -> Result<bool, StatusCode> {
         match &self.source {
             Source::Saved(saved) => confirm(&saved.dir, &self.active, profile),
-            Source::Terminal { started } => Ok(self.lock()?.terminal_open(*started)),
+            Source::Terminal => Ok(self.lock()?.terminal_open()),
         }
     }
 
@@ -418,8 +458,8 @@ impl Access {
 
     fn media(&self, profile: &Profile, download: bool) -> Result<Lease, StatusCode> {
         let mut state = self.lock()?;
-        if let Source::Terminal { started } = self.source {
-            if !state.terminal_open(started) || state.terminal != TerminalState::Paired {
+        if let Source::Terminal = self.source {
+            if !state.terminal_open() || state.terminal != TerminalState::Paired {
                 return Err(StatusCode::UNAUTHORIZED);
             }
         }
@@ -510,8 +550,8 @@ impl Access {
             }
             // Serialize redemption with admission. A concurrent second login
             // and a replay after sign-out must both fail.
-            if let Source::Terminal { started } = self.source {
-                if !active.terminal_open(started) || active.terminal != TerminalState::Waiting {
+            if let Source::Terminal = self.source {
+                if !active.terminal_open() || active.terminal != TerminalState::Waiting {
                     return Err(active.failed_login());
                 }
                 active.terminal = TerminalState::Paired;
@@ -587,7 +627,7 @@ mod tests {
         fn saved(&self) -> &Saved {
             match &self.source {
                 Source::Saved(saved) => saved,
-                Source::Terminal { .. } => panic!("Expected saved access"),
+                Source::Terminal => panic!("Expected saved access"),
             }
         }
     }
@@ -756,21 +796,105 @@ camera = [
     }
 
     #[test]
+    fn input_closes_checked_logins_and_live_grants_before_async_cleanup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for input in [b"\n".as_slice(), b"".as_slice()] {
+            for paired in [false, true] {
+                let (access, key) = Access::terminal(&cfg, "a", "")?;
+                let checked = access.check_login(credentials("away", &key)).unwrap();
+                let cookie = paired.then(|| sign_in(&access, "away", &key));
+                let grant = access.terminal_grant().unwrap();
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| crate::signal_input_stop(input, Some(grant.clone()), stop));
+                    stopped.blocking_recv().unwrap();
+                    // Deliberately do not call stop_terminal. The async task
+                    // has not taken ownership of session cleanup yet.
+                    assert!(access.terminal_done());
+                    assert!(!grant.current());
+                    assert!(matches!(
+                        access.admit_login(checked, Instant::now() + Duration::from_secs(3)),
+                        Err(StatusCode::UNAUTHORIZED)
+                    ));
+                    if let Some(cookie) = cookie {
+                        assert_eq!(access.lock().unwrap().sessions.len(), 1);
+                        assert!(matches!(
+                            access.user(&cookie),
+                            Err(StatusCode::UNAUTHORIZED)
+                        ));
+                    }
+                });
+                access.stop_terminal();
+                assert!(access.lock().unwrap().sessions.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_setup_cannot_consume_or_restart_the_pairing_window() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        let (access, key) = Access::prepare_terminal(&cfg, "a", "")?;
+        // No time is charged during potentially slow setup. No one can
+        // redeem the key before the profile is rechecked for display.
+        assert!(access.lock().unwrap().started.is_none());
+        assert!(access.login(credentials("away", &key)).is_err());
+        let before = TerminalStart::now()?;
+        access.begin_pairing()?;
+        assert!(access.lock().unwrap().started.unwrap().boot >= before.boot);
+        assert!(access.begin_pairing().is_err());
+        assert!(access.login(credentials("away", &key)).is_ok());
+        assert!(access.begin_pairing().is_err());
+
+        let (stopped, _) = Access::prepare_terminal(&cfg, "a", "")?;
+        stopped.terminal_grant().unwrap().revoke();
+        assert!(stopped.begin_pairing().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_counts_even_if_the_wall_clock_was_corrected_before_the_first_check() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for limit in [PAIR_WINDOW, TTL] {
+            let (access, key) = Access::terminal(&cfg, "a", "")?;
+            if limit == TTL {
+                sign_in(&access, "away", &key);
+            }
+            let mut state = access.lock().unwrap();
+            let start = state.started.unwrap();
+            let elapsed = |delta| {
+                start.elapsed_at(TerminalStart {
+                    boot: start.boot + delta,
+                    wall: start.wall - Duration::from_secs(60),
+                })
+            };
+            assert!(state.terminal_open_after(elapsed(limit - Duration::from_millis(1))));
+            assert!(!state.terminal_open_after(elapsed(limit)));
+            drop(state);
+            assert!(access.terminal_done());
+            assert!(!access.terminal_grant().unwrap().current());
+            assert!(access.login(credentials("away", &key)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn terminal_expiry_observed_by_any_reader_survives_clock_correction() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, _) = issue_test_account(root.path())?;
         for check in ["user", "body", "shutdown"] {
-            let (mut access, key) = Access::terminal(&cfg, "a", "")?;
+            let (access, key) = Access::terminal(&cfg, "a", "")?;
             let cookie = sign_in(&access, "away", &key);
             let profile = access.user(&cookie).unwrap().0;
             let pending = access.terminal_grant().unwrap();
-            let start = TerminalStart::now();
-            access.source = Source::Terminal {
-                started: TerminalStart {
-                    wall: start.wall - TTL,
-                    ..start
-                },
-            };
+            let start = TerminalStart::now()?;
+            access.lock().unwrap().started = Some(TerminalStart {
+                wall: start.wall - TTL,
+                ..start
+            });
             match check {
                 "user" => assert!(matches!(
                     access.user(&cookie),
@@ -779,7 +903,7 @@ camera = [
                 "body" => assert!(!access.terminal_grant().unwrap().current()),
                 _ => assert!(access.terminal_done()),
             }
-            access.source = Source::Terminal { started: start };
+            access.lock().unwrap().started = Some(start);
             assert!(!pending.current(), "{check} expiry was reversed");
             assert!(access.terminal_done());
             assert!(matches!(
@@ -799,18 +923,16 @@ camera = [
         let root = tempfile::tempdir()?;
         let (cfg, _) = issue_test_account(root.path())?;
         for check in ["check", "admit", "shutdown", "before", "rollback"] {
-            let (mut access, key) = Access::terminal(&cfg, "a", "")?;
+            let (access, key) = Access::terminal(&cfg, "a", "")?;
             let input = || credentials("away", &key);
             let checked = access.check_login(input()).unwrap();
-            let start = TerminalStart::now();
+            let start = TerminalStart::now()?;
             let wall = match check {
                 "before" => start.wall - (PAIR_WINDOW - Duration::from_secs(20)),
                 "rollback" => start.wall + Duration::from_secs(20),
                 _ => start.wall - PAIR_WINDOW,
             };
-            access.source = Source::Terminal {
-                started: TerminalStart { wall, ..start },
-            };
+            access.lock().unwrap().started = Some(TerminalStart { wall, ..start });
             match check {
                 "check" => assert!(matches!(
                     access.check_login(input()),
@@ -823,7 +945,7 @@ camera = [
                 "before" | "rollback" => assert!(!access.terminal_done()),
                 _ => assert!(access.terminal_done()),
             }
-            access.source = Source::Terminal { started: start };
+            access.lock().unwrap().started = Some(start);
             let valid = matches!(check, "before" | "rollback");
             assert_eq!(access.login(input()).is_ok(), valid, "{check}");
             assert_eq!(access.terminal_done(), !valid);
@@ -835,14 +957,12 @@ camera = [
     fn sleeping_through_the_limit_ends_existing_browser_access() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, _) = issue_test_account(root.path())?;
-        let (mut access, key) = Access::terminal(&cfg, "a", "")?;
+        let (access, key) = Access::terminal(&cfg, "a", "")?;
         let cookie = sign_in(&access, "away", &key);
-        access.source = Source::Terminal {
-            started: TerminalStart {
-                wall: SystemTime::now() - TTL,
-                ..TerminalStart::now()
-            },
-        };
+        access.lock().unwrap().started = Some(TerminalStart {
+            wall: SystemTime::now() - TTL,
+            ..TerminalStart::now()?
+        });
         assert!(access.terminal_done());
         assert!(!access.terminal_grant().unwrap().current());
         assert!(matches!(
@@ -858,7 +978,7 @@ camera = [
         let (cfg, _) = issue_test_account(root.path())?;
         assert!(Access::terminal(&cfg, "unknown", "").is_err());
         assert!(Access::terminal(&cfg, "b,b", "").is_err());
-        let (mut access, key) = Access::terminal(&cfg, "*", "")?;
+        let (access, key) = Access::terminal(&cfg, "*", "")?;
         let attempts = std::thread::scope(|s| {
             let try_key = || access.login(credentials("away", &key)).is_ok();
             let first = s.spawn(try_key);
@@ -866,21 +986,14 @@ camera = [
             [first.join().unwrap(), second.join().unwrap()]
         });
         assert_ne!(attempts[0], attempts[1]);
-        access.source = Source::Terminal {
-            started: TerminalStart {
-                monotonic: Instant::now() - TTL,
-                ..TerminalStart::now()
-            },
-        };
+        assert!(!access.lock().unwrap().terminal_open_after(TTL));
         assert!(access.terminal_done());
 
-        let (mut access, key) = Access::terminal(&cfg, "*", "")?;
-        access.source = Source::Terminal {
-            started: TerminalStart {
-                wall: SystemTime::now() - PAIR_WINDOW,
-                ..TerminalStart::now()
-            },
-        };
+        let (access, key) = Access::terminal(&cfg, "*", "")?;
+        access.lock().unwrap().started = Some(TerminalStart {
+            wall: SystemTime::now() - PAIR_WINDOW,
+            ..TerminalStart::now()?
+        });
         assert!(access.terminal_done());
         assert!(access.login(credentials("away", &key)).is_err());
         Ok(())
