@@ -36,9 +36,16 @@ def check(repo, number, head):
                        env=env, check=True, timeout=90)
         # check_tree has already rejected links and oversized files.
         (root / "Cargo.lock").write_bytes(git("-C", str(bare), "cat-file", "blob", "HEAD:Cargo.lock"))
+        # The operator's Cargo home may contain audit filters. Start with
+        # an empty one and fetch fresh advisory data for this check.
+        audit_env = {**env, "CARGO_HOME": str(root / ".cargo")}
+        # Cache only the advisory database. cargo-audit refreshes it on each run.
+        cache = Path.home() / ".cache" / "kestrel-review"
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (root / "report.json").open("wb") as report:
-            subprocess.run(["cargo-audit", "audit", "--file", "Cargo.lock", "--json"],
-                           cwd=root, stdout=report, check=True, timeout=120)
+            subprocess.run(["cargo-audit", "audit", "--db", cache / "advisory-db",
+                            "--file", "Cargo.lock", "--json"],
+                           cwd=root, env=audit_env, stdout=report, check=True, timeout=900)
         subprocess.run([sys.executable, "-I", POLICY / "verify_audit.py", "report.json"],
                        cwd=root, check=True, timeout=15)
         print(f"Independent checks passed for {head}")
