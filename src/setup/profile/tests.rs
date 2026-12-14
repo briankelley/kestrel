@@ -58,11 +58,11 @@ fn retry_syncs_the_parent_even_after_a_failed_save_created_the_folder() -> Resul
         let profile = Profile::read(&path)?;
         let parents = [temp.path(), config.as_path()];
         let save = || {
-            profile.save_with_sync(&[simple()], &Login::default(), |parent| {
+            profile.save_with_sync(&[simple()], &Login::default(), |parent, pinned| {
                 if parent == parents[failure_depth] {
                     Err(std::io::Error::other("sync failed"))
                 } else {
-                    File::open(parent)?.sync_all()
+                    pinned.sync_all()
                 }
             })
         };
@@ -71,12 +71,41 @@ fn retry_syncs_the_parent_even_after_a_failed_save_created_the_folder() -> Resul
         assert!(save().is_err());
         assert!(!path.exists());
         let mut synced = Vec::new();
-        let saved = profile.save_with_sync(&[simple()], &Login::default(), |parent| {
+        let saved = profile.save_with_sync(&[simple()], &Login::default(), |parent, pinned| {
             synced.push(parent.to_owned());
-            File::open(parent)?.sync_all()
+            pinned.sync_all()
         })?;
         assert_eq!(synced, parents);
         assert!(saved == Saved::Done);
+        assert!(path.is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn first_run_retry_refuses_a_replaced_child_at_each_sync_boundary() -> Result<()> {
+    for depth in [0, 1] {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("config");
+        let leaf = config.join("kestrel");
+        let path = leaf.join("wall.toml");
+        let profile = Profile::read(&path)?;
+        let child = [&config, &leaf][depth];
+        let failed = profile.save_with_sync(&[simple()], &Login::default(), |parent, pinned| {
+            if Some(parent) == child.parent() {
+                return Err(std::io::Error::other("sync failed"));
+            }
+            pinned.sync_all()
+        });
+        assert!(failed.is_err());
+        let retired = temp.path().join("retired");
+        fs::rename(child, &retired)?;
+        fs::create_dir(child)?;
+        assert!(profile.save(&[simple()], &Login::default()).is_err());
+        assert_eq!(child.read_dir()?.count(), 0);
+        fs::remove_dir(child)?;
+        fs::rename(retired, child)?;
+        assert!(profile.save(&[simple()], &Login::default())? == Saved::Done);
         assert!(path.is_file());
     }
     Ok(())

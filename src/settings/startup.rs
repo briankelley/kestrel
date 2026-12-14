@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
+    os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -58,10 +59,14 @@ impl Login {
     }
 
     pub fn enabled(&self) -> Result<bool> {
+        self.enabled_at(&self.target)
+    }
+
+    fn enabled_at(&self, target: &Path) -> Result<bool> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&self.target)
+            .open(target)
         {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             file => file?,
@@ -108,27 +113,35 @@ impl Login {
             "Expected a user login folder"
         );
         fs2::FileExt::try_lock_exclusive(&dir)?;
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let target = pinned.join(self.target.file_name().context("Missing login filename")?);
+        let check_folder = || -> Result<()> {
+            let now = folder.symlink_metadata()?;
+            ensure!(
+                now.is_dir() && (now.dev(), now.ino()) == (metadata.dev(), metadata.ino()),
+                "Login folder changed"
+            );
+            Ok(())
+        };
         if enable {
             // A previous attempt may have created autostart but failed
             // before its parent directory entry was durable.
-            sync(&fs::File::open(
-                folder.parent().context("Missing config folder")?,
-            )?)?;
+            sync(&fs::File::open(pinned.join(".."))?)?;
         }
-        if self.enabled()? == enable {
-            sync(&dir)?;
-            return Ok(());
-        }
-        if enable {
-            let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-            temp.write_all(self.entry.as_bytes())?;
-            temp.as_file().sync_all()?;
-            temp.persist_noclobber(&self.target)?;
-        } else {
-            fs::remove_file(&self.target)?;
+        if self.enabled_at(&target)? != enable {
+            if enable {
+                let mut temp = tempfile::NamedTempFile::new_in(pinned)?;
+                temp.write_all(self.entry.as_bytes())?;
+                temp.as_file().sync_all()?;
+                check_folder()?;
+                temp.persist_noclobber(&target)?;
+            } else {
+                check_folder()?;
+                fs::remove_file(&target)?;
+            }
         }
         sync(&dir)?;
-        Ok(())
+        check_folder()
     }
 }
 
@@ -147,6 +160,43 @@ mod tests {
         let config = root.join(".config");
         fs::create_dir_all(&config)?;
         Ok((dir, Login::new(&root, &config, &program)?))
+    }
+
+    #[test]
+    fn a_replaced_login_folder_is_never_written_or_confirmed() -> Result<()> {
+        for replace_on_sync in [1, 2] {
+            let (temp, login) = fixture()?;
+            let folder = login.target.parent().unwrap();
+            let mut syncs = 0;
+            let changed = login.set_with_sync(true, |dir| {
+                syncs += 1;
+                if syncs == replace_on_sync {
+                    fs::rename(folder, temp.path().join("retired"))?;
+                    fs::create_dir(folder)?;
+                }
+                dir.sync_all()
+            });
+            assert!(changed.is_err());
+            assert_eq!(syncs, replace_on_sync);
+            assert_eq!(folder.read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_an_unconfirmed_removal_only_flushes_the_directory() -> Result<()> {
+        let (_temp, login) = fixture()?;
+        login.set(true)?;
+        let changed = login.set_with_sync(false, |_| Err(std::io::Error::other("sync failed")));
+        assert!(changed.is_err() && !login.enabled()?);
+        let mut syncs = 0;
+        login.set_with_sync(false, |dir| {
+            syncs += 1;
+            dir.sync_all()
+        })?;
+        assert_eq!(syncs, 1);
+        assert!(!login.target.exists());
+        Ok(())
     }
 
     #[test]
