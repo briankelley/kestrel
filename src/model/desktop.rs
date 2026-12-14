@@ -18,6 +18,21 @@ const LABELS: usize = 256;
 const RESULTS: usize = 5000;
 
 impl Archive {
+    /// A sort or an unindexed scan can spend the entire request inside
+    /// SQLite before returning a single row. Scope cancellation to this
+    /// desktop read only. Stream readers already have their own deadline.
+    pub fn desktop_read<T>(
+        &mut self,
+        canceled: impl FnMut() -> bool + Send + 'static,
+        read: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(self.stream.is_none(), "Desktop archive required");
+        self.db.progress_handler(4096, Some(canceled))?;
+        let result = read(self);
+        self.db.progress_handler(0, None::<fn() -> bool>)?;
+        result
+    }
+
     /// Read published desktop clips in reverse motion_expiry index order.
     /// With the latest end first, the earliest start in each run is its
     /// boundary, even for nested clips. Once end + 1 is before that boundary
@@ -480,6 +495,45 @@ mod tests {
             [200, 100]
         );
         assert_eq!(archive.overview.seek, [None, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_desktop_sorts_stop_before_the_first_row_and_release_the_handler() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        rusqlite::Connection::open(dir.path().join("index.db"))?.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time REAL,end_time REAL);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO recordings SELECT 'gate','ok.mp4',i,i+1 FROM n;",
+        )?;
+        std::fs::write(dir.path().join("ok.mp4"), b"fixture")?;
+        let mut archive = Archive::motion_reader(&cfg)?;
+        let cam = &cfg.camera[0];
+        let ids = [cam.id.clone()];
+        let day = DateTime::from_unix_local(1)?.format("%Y-%m-%d")?;
+        for gap in [true, false] {
+            let query = |db: &Archive| -> Result<()> {
+                if gap {
+                    assert!(db.adjacent_clip(cam, 10002., true, || true)?.is_some());
+                } else {
+                    db.recording_day(&ids, &day, || true)?;
+                }
+                Ok(())
+            };
+            let failure = archive.desktop_read(|| true, query).unwrap_err();
+            assert_eq!(
+                failure
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(|e| e.sqlite_error_code()),
+                Some(rusqlite::ErrorCode::OperationInterrupted)
+            );
+            query(&archive)?;
+        }
+        assert!(Archive::stream_reader(&cfg, 0)?
+            .desktop_read(|| false, |_| Ok(()))
+            .is_err());
         Ok(())
     }
 

@@ -109,19 +109,24 @@ impl Reader {
         self.cancel();
         let archive = index.archive.clone();
         let (reply, result) = oneshot::channel();
+        // SQLite needs a 'static progress callback. Its weak reference
+        // expires as soon as the waiting task times out or is dismissed.
+        let interest = Arc::new(());
+        let pending = Arc::downgrade(&interest);
         let job = Box::new(move || {
             let active = || !reply.is_closed();
             if !active() {
                 return;
             }
             let value = {
-                let Ok(db) = archive.lock() else {
+                let Ok(mut db) = archive.lock() else {
                     return;
                 };
                 if !active() {
                     return;
                 }
-                read(&db, &active).ok()
+                db.desktop_read(move || pending.strong_count() == 0, |db| read(db, &active))
+                    .ok()
             };
             if active() {
                 let result = value.and_then(|value| process(value, &active).ok());
@@ -131,6 +136,7 @@ impl Reader {
         let jobs = self.sender(Self::spawn);
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
             let wait = async move {
+                let _interest = interest;
                 jobs?.send(job).await.ok()?;
                 result.await.ok().flatten()
             };
