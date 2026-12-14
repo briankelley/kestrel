@@ -1,0 +1,213 @@
+//! The live view and the recorder are independent. Never turn a healthy
+//! decoder into an assertion that the camera is recording.
+use super::*;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+pub struct Footer {
+    recorder: Button,
+    latest: Button,
+    space: Label,
+    fill: gtk::ProgressBar,
+    target: Rc<Cell<Option<(usize, i64)>>>,
+    cameras: Vec<String>,
+    samples: bool,
+}
+
+fn age(seconds: u64) -> String {
+    match seconds {
+        0..=2 => "now".into(),
+        3..=59 => format!("{seconds}s ago"),
+        60..=3599 => format!("{}m ago", seconds / 60),
+        3600..=86399 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86400),
+    }
+}
+
+fn status(s: &Snapshot) -> (String, bool) {
+    let mut watching = 0;
+    let mut continuous = 0;
+    for camera in &s.cameras {
+        if health::Problem::camera(camera).is_some() {
+            continue;
+        }
+        match camera.state {
+            State::Watching => watching += 1,
+            State::Recording => continuous += 1,
+            _ => {}
+        }
+    }
+    let missing = s.cameras.len() - watching - continuous;
+    let (mut title, warning) = if let Some(message) = storage_warning(s.storage) {
+        (message.to_owned(), true)
+    } else if missing > 0 {
+        (format!("Recorder · {missing} need attention"), true)
+    } else {
+        let text = match (watching, continuous) {
+            (0, c) => format!("{c} recording"),
+            (m, 0) => format!("{m} watching"),
+            (m, c) => format!("{m} motion · {c} continuous"),
+        };
+        (text, false)
+    };
+    if s.pending > 0 {
+        title.push_str(&format!(" · {} pending", s.pending));
+    }
+    (title, warning)
+}
+
+impl Footer {
+    pub fn attach(
+        bar: &gtk::Box,
+        cfg: &Config,
+        samples: bool,
+        monitor: &Rc<RefCell<Monitor>>,
+    ) -> Self {
+        let recorder = button(
+            "pulse",
+            "Checking recorder",
+            "Recorder status and alerts  (A)",
+        );
+        let open = Rc::downgrade(monitor);
+        recorder.connect_clicked(move |_| {
+            if let Some(m) = open.upgrade() {
+                m.borrow().show(false)
+            }
+        });
+        let latest = button("events", "Last motion", "Review last movement");
+        for button in [&recorder, &latest] {
+            class(button, "strip-action");
+            button.set_can_focus(true);
+            if let Some(label) = button.child().and_then(|c| c.downcast::<Label>().ok()) {
+                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            }
+        }
+        let fill = gtk::ProgressBar::new();
+        class(&fill, "capacity");
+        fill.set_valign(Align::Center);
+        fill.set_size_request(84, -1);
+        let space = label("", "foot");
+        bar.add(&recorder);
+        bar.add(&latest);
+        spacer(bar);
+        bar.add(&fill);
+        bar.add(&space);
+        let cameras = cfg.camera.iter().map(|c| c.name.clone()).collect();
+        Self {
+            recorder,
+            latest,
+            space,
+            fill,
+            target: Rc::new(Cell::new(None)),
+            cameras,
+            samples,
+        }
+    }
+    pub fn connect(&self, review: impl Fn(usize, i64) + 'static) {
+        let target = self.target.clone();
+        self.latest.connect_clicked(move |_| {
+            if let Some((camera, at)) = target.get() {
+                review(camera, at);
+            }
+        });
+    }
+    pub fn refresh(&self, monitor: &Monitor, width: i32) {
+        let snapshot = monitor
+            .report
+            .snapshot
+            .as_ref()
+            .filter(|_| monitor.recording);
+        let (title, warning) = match snapshot {
+            Some(s) => status(s),
+            None if self.samples => ("Sample archive".to_owned(), false),
+            None if !monitor.recording => ("Live view only".to_owned(), false),
+            None => ("Recorder unavailable".to_owned(), true),
+        };
+        if self.recorder.label().as_deref() != Some(title.as_str()) {
+            self.recorder.set_label(&title);
+        }
+        style(&self.recorder, "signal", warning);
+        style(
+            &self.recorder,
+            "strip-ready",
+            snapshot.is_some() && !warning,
+        );
+        let now = now();
+        let latest = snapshot.and_then(|s| {
+            s.cameras
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let t = c.last_motion?;
+                    (t <= now).then_some((i, t))
+                })
+                .max_by_key(|&(_, t)| t)
+        });
+        self.target.set(latest.map(|(i, t)| (i, t as i64)));
+        self.latest.set_visible(width >= 1150 && latest.is_some());
+        if let Some((i, time)) = latest {
+            if let Some(camera) = self.cameras.get(i) {
+                let mut name = camera.chars().take(16).collect::<String>();
+                if name.len() < camera.len() {
+                    name.push('…');
+                }
+                let detail = format!("{name} · {}", age(now - time));
+                if self.latest.label().as_deref() != Some(detail.as_str()) {
+                    self.latest.set_label(&detail);
+                    self.latest.set_tooltip_text(Some(&format!(
+                        "Last motion · {camera}\nOpen this moment in Events"
+                    )));
+                }
+            }
+        }
+        let disk = snapshot.and_then(|s| s.storage).filter(|s| !s.stale);
+        self.fill
+            .set_visible(width >= 1350 && disk.is_some_and(|s| s.budget_bytes > 0));
+        self.space.set_visible(width >= 980 && disk.is_some());
+        if let Some(s) = disk {
+            let ratio = (s.used_bytes as f64 / s.budget_bytes.max(1) as f64).min(1.);
+            let free = amount(s.available_bytes);
+            let text = if width < 1420 {
+                format!("{free} free")
+            } else {
+                format!("{} used  ·  {free} free", amount(s.used_bytes))
+            };
+            if self.space.text() != text {
+                self.space.set_text(&text);
+            }
+            if self.fill.fraction() != ratio {
+                self.fill.set_fraction(ratio);
+                let tip = storage_text(Some(s));
+                self.fill.set_tooltip_text(Some(&tip));
+                self.space.set_tooltip_text(Some(&tip));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn split_recorder_mode_and_alerts_ignore_failing_streams() {
+        let camera = |state| CameraStatus {
+            state,
+            last_motion: None,
+            invalid_zones: false,
+        };
+        let mut snapshot = Snapshot {
+            cameras: vec![camera(State::Watching), camera(State::Recording)],
+            pending: 2,
+            storage: None,
+        };
+        let (text, warning) = status(&snapshot);
+        assert!(
+            !warning && text.contains("1 motion · 1 continuous") && text.ends_with("2 pending")
+        );
+        snapshot.cameras.push(camera(State::Retry));
+        assert!(status(&snapshot).1);
+        assert_eq!(age(65), "1m ago");
+    }
+}

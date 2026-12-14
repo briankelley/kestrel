@@ -22,9 +22,6 @@ use wall::Wall;
 use widgets::*;
 
 const NARROW_HEADER: i32 = 1080;
-const WALL_HINTS: &str =
-    "Click for full screen   /   Scroll to zoom   /   Right-click for zones   /   Esc  Back";
-
 #[derive(Clone, Copy, PartialEq)]
 enum ScreenMode {
     Window,
@@ -275,31 +272,23 @@ fn main() -> anyhow::Result<()> {
     bottom.add(&wall.status);
     bottom.add(&divider());
     bottom.add(&wall.mode);
-    spacer(&bottom);
-    let hints = label(WALL_HINTS, "foot");
-    hints.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let footer = monitor::footer::Footer::attach(&bottom, &cfg, samples, &monitor);
     {
-        let hints = hints.clone();
-        {
-            let hints = hints.clone();
-            let tabs = tabs.clone();
-            let panel_button = monitor.borrow().button.clone();
-            wall.arrange.bar.connect_visible_notify(move |bar| {
-                tabs.set_sensitive(!bar.is_visible());
-                panel_button.set_sensitive(!bar.is_visible());
-                hints.set_text(if bar.is_visible() {
-                    "1–9, 0  Select camera     /     Ctrl+Z  Undo     /     Enter  Done     /     Esc  Cancel"
-                } else { WALL_HINTS });
-            });
-        }
-        wall.editor.panel.connect_visible_notify(move |panel| {
-            tabs.set_sensitive(!panel.is_visible());
-            hints.set_text(if panel.is_visible() {
-                "Click a zone to edit     /     Right-click to remove     /     Ctrl+Z  Undo     /     Esc  Back"
-            } else { WALL_HINTS });
+        let panel_button = monitor.borrow().button.clone();
+        let tabs = tabs.clone();
+        wall.arrange.bar.connect_visible_notify(move |bar| {
+            tabs.set_sensitive(!bar.is_visible());
+            panel_button.set_sensitive(!bar.is_visible());
         });
     }
-    bottom.add(&hints);
+    wall.editor
+        .panel
+        .connect_visible_notify(move |panel| tabs.set_sensitive(!panel.is_visible()));
+    let mode = wall.mode.clone();
+    bottom.connect_size_allocate(move |bar, area| {
+        mode.set_visible(area.width() >= 1250);
+        bar.set_spacing(if area.width() < 1160 { 6 } else { 13 });
+    });
     let unsaved = label("View not saved", "zone-warning");
     unsaved.set_no_show_all(true);
     unsaved.set_tooltip_text(Some("Check view.toml for errors or changes from another viewer. Your current choices will last for this session."));
@@ -375,14 +364,12 @@ fn main() -> anyhow::Result<()> {
                         review.leave();
                         library.enter(camera, from_recorder.is_some(), None);
                     }
-                    hints.set_text("Click or Space  Play / pause     /     Scroll to zoom     /     ← →  Seek 10s     /     Esc  Back");
                     wall.nav.hide();
                     wall.layout_button.hide();
                     wall.arrange.button.hide();
                 } else {
                     review.leave();
                     library.leave();
-                    hints.set_text(WALL_HINTS);
                     wall.select(wall.focus.get());
                 }
             },
@@ -411,6 +398,8 @@ fn main() -> anyhow::Result<()> {
             wall.select(Some(i));
         });
     }
+    let latest = navigate.clone();
+    footer.connect(move |i, t| latest("review", Some((i, Some(t)))));
     let set_page = Rc::new(move |page: &str| navigate(page, None));
     let set = set_page.clone();
     live.connect_clicked(move |_| set("live"));
@@ -605,6 +594,9 @@ fn main() -> anyhow::Result<()> {
         glib::Propagation::Stop
     });
     let autosave = settings.clone();
+    let mut last_health = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or_else(std::time::Instant::now);
     let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
     let status = monitor.clone();
@@ -630,6 +622,10 @@ fn main() -> anyhow::Result<()> {
         }
         wa.tick();
         status.borrow_mut().tick(&wa);
+        if last_health.elapsed() >= std::time::Duration::from_millis(800) {
+            last_health = std::time::Instant::now();
+            footer.refresh(&status.borrow(), bottom.allocated_width());
+        }
         progress.tick();
         r.tick();
         lib.tick();

@@ -15,6 +15,7 @@ use std::{
 
 mod alerts;
 mod devices;
+pub mod footer;
 mod health;
 mod history;
 mod notifications;

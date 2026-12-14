@@ -163,3 +163,9 @@ menu { border:1px solid #455161; padding:4px; }
 menu menuitem { padding:5px 7px; border-radius:4px; }
 menu menuitem:hover { color:#91f5d2; background:#214c40; }
 menu menuitem:disabled { color:#8997a8; }
+.app-footer button.strip-action { font-size:13px; color:#c5d1de; padding:2px 5px; }
+.app-footer button.strip-ready { color:#81ebc1; }
+.app-footer button.strip-action.signal { color:#ffcc83; }
+progressbar.capacity trough, progressbar.capacity progress { min-height:5px; border:0; border-radius:3px; }
+progressbar.capacity trough { min-width:82px; background:#35404c; }
+progressbar.capacity progress { background:#73dbb4; }
