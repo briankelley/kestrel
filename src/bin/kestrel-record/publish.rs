@@ -508,6 +508,7 @@ fn maintain_and_control(
                 )?;
             if storage.paused.load(Ordering::Acquire)
                 || holds
+                || events::Interrupted::unfinished(db)?
                 || budget.continuous.unfinished(db)?
             {
                 if !storage.paused.swap(true, Ordering::Release) {
@@ -1129,6 +1130,48 @@ mod tests {
             std::fs::read(store.media.join("motion-segment-6.mp4"))?,
             vec![1; 6]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn released_unreadable_motion_claim_waits_while_other_clips_expire() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        let (_temp, cfg, store, db) = accounting_store()?;
+        let mut budget = Budget::default();
+        for n in [5, 6] {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+        }
+        let file = store.media.join("motion-segment-5.mp4");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time IN (5,6);
+             INSERT INTO kestrel_motion_expiry
+             SELECT path,camera,start_time,end_time,bytes,inode,modified,state,end_time+1
+             FROM motion_clips WHERE state=2 ORDER BY start_time;
+             INSERT INTO kestrel_protected SELECT path,1 FROM motion_clips WHERE state=2;",
+        )?;
+        events::recover(&db, &store)?;
+        db.execute_batch("DELETE FROM kestrel_protected")?;
+        let cache = StorageCache::default();
+        let stop = AtomicBool::new(false);
+        maintain(&db, &cfg, &store, 54, &stop, &cache, &mut budget)?;
+        assert!(cache.paused.load(Ordering::Acquire));
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 55);
+        assert!(file.exists());
+        assert!(!store.media.join("motion-segment-6.mp4").exists());
+        events::recover(&db, &store)?;
+        assert_eq!(
+            db.query_one("SELECT start_time FROM kestrel_motion_expiry", [], |r| r
+                .get::<_, f64>(0))?,
+            5.
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        maintain(&db, &cfg, &store, 54, &stop, &cache, &mut budget)?;
+        assert!(!file.exists());
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
         Ok(())
     }
 

@@ -10,6 +10,7 @@ use nix::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
+    cell::Cell,
     fs,
     io::{self, Seek},
     os::{
@@ -742,24 +743,40 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
         );
     }
     let target = output.join(name);
+    let inaccessible = Cell::new(false);
     let inspect = |p: &Path, check_bytes: bool| -> Result<Identity> {
         let m = match fs::symlink_metadata(p) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
             result => result?,
         };
-        if m.is_file()
-            && m.len() == bytes
-            && m.ino() == inode
-            && seal::same_time(&m, stamp)
-            && (!check_bytes || seal::verify(p, &m, stamp)?)
-        {
-            Ok(Identity::Owned)
-        } else {
-            Ok(Identity::Changed)
+        if !m.is_file() || m.len() != bytes || m.ino() != inode || !seal::same_time(&m, stamp) {
+            return Ok(Identity::Changed);
+        }
+        if !check_bytes {
+            return Ok(Identity::Owned);
+        }
+        match seal::verify(p, &m, stamp) {
+            Ok(true) => Ok(Identity::Owned),
+            Ok(false) => Ok(Identity::Changed),
+            Err(error)
+                if state == 2
+                    && error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                // Restore a file already moved by retire. Keep the claim for
+                // retry. Directory, catalog and durability errors stay fatal.
+                inaccessible.set(true);
+                Ok(Identity::Changed)
+            }
+            Err(error) => Err(error),
         }
     };
     let identify = |p: &Path| inspect(p, true);
     let identity = identify(&target)?;
+    if inaccessible.get() {
+        return Ok(Outcome::Held);
+    }
     // Publication atomically inserts the index row and sets state 1. Any
     // existing row in state 0 belongs to a different operation. To expire a
     // file, require a matching row. If both are gone, just clear the journal.
@@ -791,6 +808,9 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
             }
         }
     } else if !retire(&target, identity, indexed == Some(true), identify, verify)? {
+        if inaccessible.get() {
+            return Ok(Outcome::Held);
+        }
         return dispute(tx, path);
     }
     fs::File::open(output)?.sync_all()?;
@@ -948,6 +968,15 @@ pub(super) struct Interrupted {
 }
 
 impl Interrupted {
+    pub fn unfinished(db: &Connection) -> Result<bool> {
+        Ok(db.table_exists(Some("main"), "kestrel_motion_expiry")?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.kestrel_motion_expiry)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?)
+    }
+
     pub fn retry(
         &mut self,
         db: &Connection,
