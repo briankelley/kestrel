@@ -44,6 +44,28 @@ pub struct Observation {
 static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 type PlaybackSlot = tokio::sync::SemaphorePermit<'static>;
 
+/// Keep the decoder choice tied to the same descriptor the archive verified.
+/// Inspect on the archive reader thread, never on the GTK event loop.
+pub struct PlaybackFile {
+    file: File,
+    codec: Option<&'static str>,
+}
+
+impl PlaybackFile {
+    pub fn inspect(file: File) -> Result<Self> {
+        let codec = kestrel_wall::mp4::video_codec(&file)?;
+        Ok(Self { file, codec })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    fn compatible(&self, previous: Option<&str>) -> bool {
+        self.codec.is_some() && self.codec == previous
+    }
+}
+
 pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
@@ -55,6 +77,7 @@ pub struct Feed {
     square_pixels: bool,
     // filesrc can open or reopen its location after the initial state change.
     clip: Option<File>,
+    clip_codec: Option<&'static str>,
     playback_slot: Option<PlaybackSlot>,
     trim: Option<(gst::Pad, gst::PadProbeId)>,
     pub hw: bool,
@@ -290,7 +313,7 @@ fn link_video(pipeline: &gst::Pipeline) -> Result<()> {
 
 impl Feed {
     pub fn live(config: &Config, cam: &Camera, zoom: Zoom) -> Result<Self> {
-        Self::new(config, cam, None, zoom, true)
+        Self::new(config, cam, None, None, zoom, true)
     }
 
     // Modal previews can be opened again before a previous RTSP teardown
@@ -305,11 +328,22 @@ impl Feed {
     }
 
     pub fn playback(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+        // Sample wall tiles use the configured codec without probing on GTK.
+        Self::recording(config, cam, PlaybackFile { file, codec: None }, zoom)
+    }
+
+    pub fn recording(
+        config: &Config,
+        cam: &Camera,
+        input: PlaybackFile,
+        zoom: Zoom,
+    ) -> Result<Self> {
+        let PlaybackFile { file, codec } = input;
         let slot = PLAYBACK_SLOTS
             .try_acquire()
             .context("Playback decoders busy")?;
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let mut feed = Self::new(config, cam, Some(Path::new(&path)), zoom, true)?;
+        let mut feed = Self::new(config, cam, Some(Path::new(&path)), codec, zoom, true)?;
         feed.clip = Some(file);
         feed.playback_slot = Some(slot);
         // Keep a single sample for the review player only. A paused sink may
@@ -343,7 +377,17 @@ impl Feed {
         true
     }
 
-    pub fn reopen(&mut self, file: File) {
+    pub fn can_reopen(&self, input: &PlaybackFile) -> bool {
+        input.compatible(self.clip_codec)
+    }
+
+    /// An inconclusive probe can use the camera's configured fallback only
+    /// in a fresh pipeline. A parked parser and decoder have a fixed format.
+    pub fn reopen(&mut self, input: PlaybackFile) -> Result<(), PlaybackFile> {
+        if !self.can_reopen(&input) {
+            return Err(input);
+        }
+        let file = input.file;
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         self.pipeline
             .by_name("source")
@@ -354,16 +398,18 @@ impl Feed {
         self.state = Health::Waiting;
         self.frames = 0;
         self.counter = next_counter();
+        Ok(())
     }
 
     fn new(
         config: &Config,
         cam: &Camera,
         file: Option<&Path>,
+        clip_codec: Option<&'static str>,
         initial: Zoom,
         gl_zoom: bool,
     ) -> Result<Self> {
-        let codec = &cam.codec;
+        let codec = clip_codec.unwrap_or(&cam.codec);
         let hw = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
             && gst::ElementFactory::find("gtkglsink").is_some()
             && gst::ElementFactory::find("glcolorconvert").is_some();
@@ -394,7 +440,7 @@ impl Feed {
             file.is_some()
         );
         let pipeline = match gst::parse_launch(&description) {
-            Err(_) if gl_zoom => return Self::new(config, cam, file, initial, false),
+            Err(_) if gl_zoom => return Self::new(config, cam, file, clip_codec, initial, false),
             other => other?,
         }
         .downcast::<gst::Pipeline>()
@@ -448,6 +494,7 @@ impl Feed {
             zoom,
             square_pixels: cam.force_square_pixels,
             clip: None,
+            clip_codec,
             playback_slot: None,
             trim: None,
             pipeline,
@@ -719,6 +766,43 @@ impl Drop for Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_playback_requires_a_matching_verified_stream_format() -> Result<()> {
+        gst::init()?;
+        let unknown = PlaybackFile::inspect(tempfile::tempfile()?)?;
+        assert!(!unknown.compatible(None));
+        assert!(!unknown.compatible(Some("h264")));
+        for (codec, other, encoder) in [
+            ("h264", "h265", "x264enc threads=1"),
+            (
+                "h265",
+                "h264",
+                "x265enc option-string=pools=none:frame-threads=1",
+            ),
+        ] {
+            let file = tempfile::tempfile()?;
+            let pipeline = gst::parse_launch(&format!(
+                "videotestsrc pattern=black num-buffers=2 ! \
+                 video/x-raw,width=160,height=120,format=I420 ! \
+                 {encoder} tune=zerolatency speed-preset=ultrafast ! \
+                 {codec}parse ! mp4mux ! filesink location=/proc/self/fd/{}",
+                file.as_raw_fd()
+            ))?;
+            pipeline.set_state(gst::State::Playing)?;
+            let end = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(6),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            pipeline.set_state(gst::State::Null)?;
+            assert!(end.is_some_and(|e| e.type_() == gst::MessageType::Eos));
+            let input = PlaybackFile::inspect(file)?;
+            assert!(input.compatible(Some(codec)));
+            assert!(!input.compatible(Some(other)));
+            assert!(!input.compatible(None));
+        }
+        Ok(())
+    }
 
     #[test]
     fn blocked_playback_teardown_keeps_its_file_and_does_not_block_the_caller() -> Result<()> {

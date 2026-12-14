@@ -1354,9 +1354,11 @@ impl Review {
             p.clips[i].clone()
         };
         let weak = self.weak.clone();
-        self.reader.request(
+        self.reader.request_then(
             a,
-            move |archive| archive.open_clip(&clip),
+            None,
+            move |archive, active| archive.open_clip_active(&clip, active),
+            |file, _| PlaybackFile::inspect(file),
             move |file| {
                 if let Some(review) = weak.upgrade() {
                     let offset = review.player.borrow().seek.unwrap_or(offset);
@@ -1365,14 +1367,22 @@ impl Review {
             },
         );
     }
-    fn start_clip(&self, i: usize, offset: f64, file: Option<std::fs::File>) {
+    fn start_clip(&self, i: usize, offset: f64, file: Option<PlaybackFile>) {
         let mut p = self.player.borrow_mut();
         let Some(mut f) = file.and_then(|file| {
-            if let Some(mut feed) = self.parked.take() {
-                feed.reopen(file);
-                return Some(feed);
-            }
-            Feed::playback(&self.cfg, &self.cfg.camera[p.camera], file, p.zoom).ok()
+            let file = if let Some(mut feed) = self.parked.take() {
+                match feed.reopen(file) {
+                    Ok(()) => return Some(feed),
+                    Err(file) => {
+                        // Unparent on GTK before asynchronous decoder teardown.
+                        self.holder.remove(&feed.widget);
+                        file
+                    }
+                }
+            } else {
+                file
+            };
+            Feed::recording(&self.cfg, &self.cfg.camera[p.camera], file, p.zoom).ok()
         }) else {
             drop(p);
             self.blank("Cannot open video");
