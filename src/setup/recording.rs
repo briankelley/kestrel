@@ -14,20 +14,7 @@ use gtk::{
     gdk, prelude::*, Button, CheckButton, ComboBoxText, Dialog, Entry, FileChooserAction,
     FileChooserDialog, ResponseType, Window,
 };
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
-
-fn quit(dialog: &Dialog) {
-    if let Some(settings) = dialog.transient_for() {
-        glib::idle_add_local_once(move || {
-            let parent = settings.transient_for();
-            settings.close();
-            if let Some(parent) = parent {
-                parent.close();
-            }
-        });
-    }
-    dialog.response(ResponseType::Cancel);
-}
+use std::{path::PathBuf, sync::Arc};
 
 fn browse(dialog: &Dialog, entry: &Entry, note: &gtk::Label) {
     let chooser = FileChooserDialog::with_buttons(
@@ -79,7 +66,7 @@ fn browse(dialog: &Dialog, entry: &Entry, note: &gtk::Label) {
     chooser.hide();
     chooser.close();
     if response == ResponseType::Close {
-        quit(dialog);
+        super::quit(dialog);
     }
 }
 
@@ -174,42 +161,6 @@ impl Form {
             hours,
         })
     }
-}
-
-// Let GTK keep servicing the live wall, including the close button, while
-// the storage device responds. Closing a check discards its result. Once
-// confirmed, an atomic save may still finish if the dialog was dismissed.
-fn work<T: Send + 'static>(
-    dialog: &Dialog,
-    run: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Option<Result<T>> {
-    let (send, receive) = tokio::sync::oneshot::channel();
-    if let Err(e) = std::thread::Builder::new()
-        .name("recording-setup".into())
-        .spawn(move || {
-            let _ = send.send(run());
-        })
-    {
-        return Some(Err(e.into()));
-    }
-    let output = Rc::new(RefCell::new(None));
-    let slot = output.clone();
-    let weak = dialog.downgrade();
-    let wait = glib::MainContext::ref_thread_default().spawn_local(async move {
-        let result = receive
-            .await
-            .context("Recording setup was interrupted.")
-            .and_then(|r| r);
-        if let Some(dialog) = weak.upgrade() {
-            slot.replace(Some(result));
-            dialog.response(ResponseType::Apply);
-        }
-    });
-    if dialog.run() != ResponseType::Apply {
-        wait.abort();
-        return None;
-    }
-    output.take()
 }
 
 fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
@@ -332,7 +283,7 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
         let quitting = event.state().contains(gdk::ModifierType::CONTROL_MASK)
             && matches!(event.keyval(), key::q | key::Q);
         if quitting {
-            quit(dialog);
+            super::quit(dialog);
             return glib::Propagation::Stop;
         }
         if event.keyval() == key::Escape {
@@ -365,7 +316,7 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
         check_button.set_sensitive(false);
         let source = profile.clone();
         let input = draft.clone();
-        let plan = match work(&dialog, move || Plan::prepare(source, input)) {
+        let plan = match super::check(&dialog, move || Plan::prepare(source, input)) {
             None => break,
             Some(Err(error)) => {
                 note.set_text(&error.to_string());
@@ -401,7 +352,7 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
         back.hide();
         next.set_sensitive(false);
         note.set_text("Saving. Closing this window won’t cancel the save.");
-        match work(&dialog, move || plan.save(approved)) {
+        match super::save(&dialog, true, move || plan.save(approved)) {
             None => break,
             Some(Err(error)) => note.set_text(&error.to_string()),
             Some(Ok(saved)) => {

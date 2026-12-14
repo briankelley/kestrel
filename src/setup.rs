@@ -3,7 +3,12 @@
 mod profile;
 mod recording;
 
-use crate::{model::Config, session::Launch, widgets::*};
+use crate::{
+    desktop_io::{self, Outcome},
+    model::Config,
+    session::Launch,
+    widgets::*,
+};
 use gtk::{
     gdk, prelude::*, Button, CheckButton, ComboBoxText, Dialog, Entry, Label, ListBox,
     ResponseType, Stack, Window,
@@ -13,6 +18,7 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 fn text(value: &str, style: &str) -> Label {
@@ -314,7 +320,79 @@ fn heading(dialog: &Dialog, body: &gtk::Box, new: bool) {
     body.add(&top);
 }
 
-fn editor(profile: &Profile, parent: Option<&Window>) -> Option<Saved> {
+fn quit(dialog: &Dialog) {
+    if let Some(settings) = dialog.transient_for() {
+        glib::idle_add_local_once(move || {
+            let parent = settings.transient_for();
+            settings.close();
+            if let Some(parent) = parent {
+                parent.close();
+            }
+        });
+    }
+    dialog.response(ResponseType::Cancel);
+}
+
+// The nested GTK loop continues dispatching redraws, Escape and Ctrl+Q.
+// Read-only checks can drop their reply immediately. They retain their
+// worker slot until the syscall returns, even after cancellation.
+fn check<T: Send + 'static>(
+    dialog: &Dialog,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Option<anyhow::Result<T>> {
+    let output = Rc::new(RefCell::new(None));
+    let slot = output.clone();
+    let weak = dialog.downgrade();
+    let task = desktop_io::read(work, move |result| {
+        if let Some(dialog) = weak.upgrade() {
+            slot.replace(Some(result));
+            dialog.response(ResponseType::Apply);
+        }
+    });
+    if dialog.run() != ResponseType::Apply {
+        task.abort();
+        return None;
+    }
+    output.take()
+}
+
+fn save(
+    dialog: &Dialog,
+    dismissible: bool,
+    work: impl FnOnce() -> anyhow::Result<Saved> + Send + 'static,
+) -> Option<anyhow::Result<Saved>> {
+    let output = Rc::new(RefCell::new(None));
+    let slot = Rc::downgrade(&output);
+    let weak = dialog.downgrade();
+    desktop_io::save(work, move |result| {
+        let saved = matches!(result, Ok(Saved::Done));
+        let shown = if let (Some(dialog), Some(slot)) = (weak.upgrade(), slot.upgrade()) {
+            slot.replace(Some(result));
+            dialog.response(ResponseType::Apply);
+            true
+        } else {
+            false
+        };
+        match (saved, shown) {
+            (true, _) => Outcome::Saved,
+            (false, true) => Outcome::WarningShown,
+            _ => Outcome::WarningUnseen,
+        }
+    });
+    loop {
+        let response = dialog.run();
+        if let Some(result) = output.take() {
+            return Some(result);
+        }
+        if dismissible && response != ResponseType::Accept {
+            return None;
+        }
+        // During first run there is no outer viewer to keep the save alive.
+        // Keep servicing GTK until the write has a result.
+    }
+}
+
+fn editor(profile: Arc<Profile>, parent: Option<&Window>) -> Option<Saved> {
     let dialog = Dialog::new();
     dialog.set_title("Kestrel · Camera setup");
     dialog.set_transient_for(parent);
@@ -336,7 +414,7 @@ fn editor(profile: &Profile, parent: Option<&Window>) -> Option<Saved> {
     heading(&dialog, &body, profile.is_new());
     body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
-    let forms = Forms::new(profile);
+    let forms = Forms::new(&profile);
     let columns = row(20);
     let left = col(8);
     let list_head = row(3);
@@ -409,6 +487,7 @@ fn editor(profile: &Profile, parent: Option<&Window>) -> Option<Saved> {
         let ctrl = event.state().contains(gdk::ModifierType::CONTROL_MASK);
         match event.keyval() {
             key::Escape => dialog.response(ResponseType::Cancel),
+            key::q | key::Q if ctrl => quit(dialog),
             key::s | key::S if ctrl => dialog.response(ResponseType::Accept),
             _ => return glib::Propagation::Proceed,
         }
@@ -433,9 +512,19 @@ fn editor(profile: &Profile, parent: Option<&Window>) -> Option<Saved> {
             .iter()
             .map(Card::collect)
             .collect::<Vec<_>>();
-        match profile.save(&rows, &login) {
-            Ok(saved) => break Some(saved),
-            Err(error) => {
+        let source = profile.clone();
+        columns.set_sensitive(false);
+        save.set_sensitive(false);
+        message.set_text("Saving camera profile…");
+        let result = self::save(&dialog, parent.is_some(), move || {
+            source.save(&rows, &login)
+        });
+        columns.set_sensitive(true);
+        save.set_sensitive(true);
+        match result {
+            None => break None,
+            Some(Ok(saved)) => break Some(saved),
+            Some(Err(error)) => {
                 class(&message, "zone-warning");
                 message.set_text(&error.to_string());
             }
@@ -494,8 +583,48 @@ fn note(parent: Option<&Window>, message: &str) {
     dialog.close();
 }
 
-fn read(path: &Path, parent: Option<&Window>) -> Option<Profile> {
-    match Profile::read(path) {
+fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+    let dialog = Dialog::new();
+    dialog.set_title("Kestrel · Opening profile");
+    dialog.set_transient_for(parent);
+    dialog.set_modal(true);
+    dialog.set_resizable(false);
+    dialog.set_position(if parent.is_some() {
+        gtk::WindowPosition::CenterOnParent
+    } else {
+        gtk::WindowPosition::Center
+    });
+    class(&dialog, "sharing");
+    let body = dialog.content_area();
+    body.set_border_width(16);
+    body.add(&text("Opening camera profile…", "zone-copy"));
+    dialog.add_button("Cancel  ·  Esc", ResponseType::Cancel);
+    dialog.connect_key_press_event(|dialog, event| {
+        use gdk::keys::constants as key;
+        if event.state().contains(gdk::ModifierType::CONTROL_MASK)
+            && matches!(event.keyval(), key::q | key::Q)
+        {
+            quit(dialog);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    let path = path.to_owned();
+    let loaded = loaded.map(Path::to_owned);
+    dialog.show_all();
+    let result = check(&dialog, move || {
+        let profile = Profile::read(&path)?;
+        if let Some(loaded) = loaded {
+            anyhow::ensure!(
+                Config::resolve(&path).ok() == Some(loaded),
+                "The saved profile has changed. Close and reopen Kestrel before editing it."
+            );
+        }
+        Ok(profile)
+    });
+    dialog.hide();
+    dialog.close();
+    match result? {
         Ok(profile) => Some(profile),
         Err(error) => {
             note(parent, &format!("Couldn’t edit this camera file. {error}"));
@@ -511,10 +640,10 @@ pub enum Section {
 }
 
 pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
-    let Some(profile) = read(path, Some(parent)) else {
+    let Some(profile) = read(path, Some(parent), Some(loaded)) else {
         return;
     };
-    if Config::resolve(path).ok().as_deref() != Some(loaded) || !profile.matches(running) {
+    if !profile.matches(running) {
         note(
             Some(parent),
             "The saved profile has changed. Close and reopen Kestrel before editing it.",
@@ -523,15 +652,16 @@ pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, secti
     }
     match section {
         Section::Cameras => {
-            edit(&profile, Some(parent));
+            edit(profile, Some(parent));
         }
         Section::Recording => recording::open(profile, parent, running),
     }
 }
 
-fn edit(profile: &Profile, parent: Option<&Window>) -> bool {
-    match editor(profile, parent) {
-        Some(Saved::Done) if profile.is_new() => true,
+fn edit(profile: Profile, parent: Option<&Window>) -> bool {
+    let new = profile.is_new();
+    match editor(Arc::new(profile), parent) {
+        Some(Saved::Done) if new => true,
         Some(Saved::Done) => {
             note(parent,"Profile saved. Close and reopen the viewer to see the changes. The recorder and web companion will use them on their next start.");
             false
@@ -554,11 +684,11 @@ pub fn start(
 ) -> anyhow::Result<Option<(Launch, PathBuf, Config)>> {
     let mut new = None;
     if explicit {
-        let Some(profile) = read(path, None) else {
+        let Some(profile) = read(path, None, None) else {
             return Ok(None);
         };
         if !profile.is_new() {
-            edit(&profile, None);
+            edit(profile, None);
             return Ok(None);
         }
         new = Some(profile);
@@ -572,14 +702,14 @@ pub fn start(
             .symlink_metadata()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
-        let Some(profile) = read(path, None) else {
+        let Some(profile) = read(path, None, None) else {
             return Ok(None);
         };
         if profile.is_new() {
             new = Some(profile);
         }
     }
-    if new.is_some_and(|profile| !edit(&profile, None)) {
+    if new.is_some_and(|profile| !edit(profile, None)) {
         return Ok(None);
     }
     let (path, cfg) = profile::load_live(path).inspect_err(|error| {

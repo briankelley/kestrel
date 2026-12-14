@@ -1,4 +1,5 @@
 use kestrel_wall::model;
+mod desktop_io;
 mod monitor;
 mod review;
 mod session;
@@ -553,19 +554,6 @@ fn main() -> anyhow::Result<()> {
         }
         glib::Propagation::Stop
     });
-    let on_close = copies.clone();
-    let closing = session.clone();
-    window.connect_delete_event(move |_, _| {
-        if account_changes
-            .as_ref()
-            .is_some_and(|panel| panel.hold_quit())
-        {
-            return glib::Propagation::Stop;
-        }
-        on_close.cancel();
-        closing.quit();
-        glib::Propagation::Stop
-    });
     window.maximize();
     window.show_all();
     wall.select(None);
@@ -582,6 +570,32 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let settings = Rc::new(RefCell::new(preferences));
+    let on_close = copies.clone();
+    let closing = session.clone();
+    let close_settings = settings.clone();
+    let close_wall = wall.clone();
+    let close_monitor = monitor.clone();
+    window.connect_delete_event(move |window, _| {
+        if desktop_io::closing() {
+            return glib::Propagation::Stop;
+        }
+        if account_changes
+            .as_ref()
+            .is_some_and(|panel| panel.hold_quit())
+        {
+            return glib::Propagation::Stop;
+        }
+        on_close.cancel();
+        let finished = close_settings.take().map(|p| {
+            p.finish(
+                &close_wall,
+                motion.then(|| close_monitor.borrow()).as_deref(),
+            )
+        });
+        let session = closing.clone();
+        desktop_io::finish(window, finished, move || session.quit());
+        glib::Propagation::Stop
+    });
     let autosave = settings.clone();
     let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
@@ -616,11 +630,6 @@ fn main() -> anyhow::Result<()> {
     session.run();
     heartbeat.remove();
     window.hide();
-    if let Some(p) = settings.take() {
-        if !p.finish(&wall, motion.then(|| monitor.borrow()).as_deref()) {
-            eprintln!("Could not save display preferences");
-        }
-    }
     review.leave();
     library.leave();
     wall.stop();
