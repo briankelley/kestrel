@@ -63,6 +63,9 @@ jobs:
           /usr/bin/python3 tools/demo.py --test-motion
           /usr/bin/python3 tools/demo.py --test-zones
           /usr/bin/python3 tools/demo.py --test-schedule
+          /usr/bin/python3 tools/demo.py --test-weekly
+      - name: Verify mixed camera policies in a disposable archive
+        run: /usr/bin/python3 tools/check_mixed.py
       - name: Verify recovery after an abrupt recorder exit
         run: /usr/bin/python3 tools/demo.py --test-restart
 
