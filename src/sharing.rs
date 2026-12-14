@@ -609,6 +609,11 @@ impl Sharing {
     }
 
     fn run(self: &Rc<Self>, action: Action) {
+        // The previous mutation already delivered its receipt, but its
+        // reload may still own the sole reader. Preserve that generation.
+        if matches!(action, Action::Refresh) && self.reload.available_permits() == 0 {
+            return;
+        }
         if (self.stale.get() && !matches!(action, Action::Refresh | Action::Revoke(_)))
             || self.busy.replace(true)
         {

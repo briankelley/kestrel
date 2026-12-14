@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use kestrel_wall::model::{
-    stream_identity, Archive, Camera, Clip, Config, Event, EventKey, EventPage, Moment,
+    stream_identity, Archive, Camera, Clip, ClipKey, Config, Event, EventKey, EventPage, Moment,
     PlaybackFile,
 };
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{FileExt, MetadataExt},
     },
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 #[path = "media/quota.rs"]
@@ -30,6 +30,7 @@ pub(super) use quota::{Lease, Quota};
 
 const MAX_CLIPS: usize = 512;
 const MAX_EVENTS: usize = 50;
+const MAX_TABS: usize = 8;
 pub(super) const INLINE_ID: usize = 4096;
 const SEARCH_EVENTS: usize = 1024;
 // More than enough for every possible burst in a 30-second recording.
@@ -66,6 +67,12 @@ struct Handles {
     // A successful page response can still fail the browser's grant
     // recheck. Keep a bounded set of originals through that handoff.
     originals: VecDeque<(String, Handle)>,
+    tabs: Vec<History>,
+}
+
+#[derive(Default)]
+struct History {
+    tab: u128,
     // Current and previous displayed pages. An empty turn only advances
     // one edge, leaving both the displayed page and the other edge live.
     cursors: [Vec<Arc<SavedKey>>; 2],
@@ -83,47 +90,92 @@ pub(super) struct SavedKey {
     row: Option<i64>,
     id: Option<SavedText>,
     details: Option<(f64, SavedText)>,
+    clip: Option<ClipKey>,
 }
 
 enum SavedText {
     Inline(String),
-    Large {
-        file: File,
-        length: usize,
-        _slot: tokio::sync::SemaphorePermit<'static>,
-    },
+    Large(Arc<Spill>),
+}
+
+struct Spill {
+    file: File,
+    length: usize,
+    digest: [u8; 32],
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+// Only immutable backing bytes are shared. Tokens, ordering keys and
+// authorization stay with the originating tab and session. Weak entries
+// release files as soon as the last page or in-flight read drops them.
+struct SpillPool {
+    slots: tokio::sync::Semaphore,
+    files: Mutex<Vec<Weak<Spill>>>,
+}
+
+impl SpillPool {
+    const fn new(limit: usize) -> Self {
+        Self {
+            slots: tokio::sync::Semaphore::const_new(limit),
+            files: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn files(&self) -> Result<std::sync::MutexGuard<'_, Vec<Weak<Spill>>>> {
+        let mut files = self
+            .files
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cursor storage unavailable"))?;
+        files.retain(|file| file.strong_count() != 0);
+        Ok(files)
+    }
 }
 
 impl SavedText {
     fn save(text: String) -> Result<Self> {
-        // Page boundaries live beyond their reader permits. Limit open
-        // spill files across all sessions, including pages still in flight.
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
-        Self::save_with_budget(text, &SLOTS)
+        static POOL: SpillPool = SpillPool::new(128);
+        Self::save_with_budget(text, &POOL)
     }
 
-    fn save_with_budget(text: String, slots: &'static tokio::sync::Semaphore) -> Result<Self> {
+    fn save_with_budget(text: String, pool: &'static SpillPool) -> Result<Self> {
         if text.len() <= INLINE_ID {
             return Ok(Self::Inline(text));
         }
-        let slot = slots
+        // Rebuilding an identical boundary must work even when every
+        // descriptor is in use. Never hold the shared lock over disk I/O.
+        let digest = Sha256::digest(text.as_bytes()).into();
+        let existing = pool
+            .files()?
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|file| file.length == text.len() && file.digest == digest);
+        if let Some(file) = existing {
+            let saved = Self::Large(file);
+            anyhow::ensure!(saved.read()? == text, "Cursor storage changed");
+            return Ok(saved);
+        }
+        let slot = pool
+            .slots
             .try_acquire()
             .context("Imported cursor storage is busy")?;
         let file = tempfile::tempfile()?;
         file.write_all_at(text.as_bytes(), 0)?;
-        Ok(Self::Large {
+        let spill = Arc::new(Spill {
             file,
             length: text.len(),
+            digest,
             _slot: slot,
-        })
+        });
+        pool.files()?.push(Arc::downgrade(&spill));
+        Ok(Self::Large(spill))
     }
 
     fn read(&self) -> Result<String> {
         match self {
             Self::Inline(text) => Ok(text.clone()),
-            Self::Large { file, length, .. } => {
-                let mut bytes = vec![0; *length];
-                file.read_exact_at(&mut bytes, 0)?;
+            Self::Large(spill) => {
+                let mut bytes = vec![0; spill.length];
+                spill.file.read_exact_at(&mut bytes, 0)?;
                 Ok(String::from_utf8(bytes)?)
             }
         }
@@ -140,7 +192,7 @@ impl SavedKey {
         let Some(key) = key else {
             return Ok(Value::Null);
         };
-        if !imported {
+        if !imported && key.clip.is_none() {
             return Ok(serde_json::to_value(key)?);
         }
         let mut random = [0; 32];
@@ -152,6 +204,7 @@ impl SavedKey {
             token,
             start: key.start,
             row: key.row,
+            clip: key.clip,
             id: key.id.map(SavedText::save).transpose()?,
             details: match key.details {
                 Some((end, label)) => Some((end, SavedText::save(label)?)),
@@ -170,6 +223,7 @@ impl SavedKey {
                 None => None,
             },
             row: self.row,
+            clip: self.clip.clone(),
         })
     }
 }
@@ -327,6 +381,12 @@ enum Turn {
     Newer,
 }
 
+pub(super) struct Follow {
+    pub id: String,
+    pub at: f64,
+    pub keep: Option<String>,
+}
+
 pub(super) struct Page {
     turn: Option<Turn>,
     events: Vec<PendingEvent>,
@@ -434,6 +494,7 @@ impl Page {
         archive.events.truncate(budget);
         // Rank on the index, then verify in priority order so a dense
         // hour does not require opening every file to build one page.
+        let (mut previous, mut next) = (None, None);
         let selected = if let Some(target) = target {
             archive.follow_page_clips(
                 cam,
@@ -443,6 +504,12 @@ impl Page {
                 target,
                 active,
             )?
+        } else if at.is_none() {
+            let timeline = archive.timeline_clips(cam, camera, page, MAX_CLIPS, active)?;
+            previous = timeline.previous;
+            next = timeline.next;
+            more |= next.is_some();
+            timeline.clips
         } else if sample {
             archive.page_clips(cam, camera, at, MAX_CLIPS, active)?
         } else {
@@ -508,8 +575,14 @@ impl Page {
                 .then_with(|| b.row.cmp(&a.row))
         });
         // Advance over unavailable recordings, even across a whole page.
-        let first = archive.events.first().map(EventKey::from);
-        let last = archive.events.last().filter(|_| more).map(EventKey::from);
+        let mut first = archive.events.first().map(EventKey::from);
+        let mut last = archive.events.last().filter(|_| more).map(EventKey::from);
+        if let Some(first) = &mut first {
+            first.clip = previous;
+        }
+        if let Some(last) = &mut last {
+            last.clip = next;
+        }
         let (older, newer) = match page {
             EventPage::Latest => (last, None),
             EventPage::Older(_) => (last, first),
@@ -561,15 +634,25 @@ impl Catalog {
         Ok(self.salt.get_or_init(|| salt))
     }
 
-    pub(super) fn cursor(&self, camera: usize, token: &str) -> Result<Arc<SavedKey>, StatusCode> {
+    pub(super) fn cursor(
+        &self,
+        tab: u128,
+        camera: usize,
+        token: &str,
+    ) -> Result<Arc<SavedKey>, StatusCode> {
         let handles = self
             .handles
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        handles
+        let history = handles
+            .tabs
+            .iter()
+            .find(|history| history.tab == tab)
+            .ok_or(StatusCode::GONE)?;
+        history
             .cursors
             .iter()
-            .chain(&handles.empty_turns)
+            .chain(&history.empty_turns)
             .flatten()
             .find(|key| key.camera == camera && key.token == token)
             .cloned()
@@ -591,19 +674,7 @@ impl Catalog {
             .ok_or(StatusCode::CONFLICT)
     }
 
-    pub(super) fn retain_original(&self, id: String) -> Result<(), StatusCode> {
-        let mut handles = self
-            .handles
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let original = handles.lookup(&id).cloned().ok_or(StatusCode::CONFLICT)?;
-        handles.originals.retain(|(other, _)| other != &id);
-        handles.originals.push_front((id, original));
-        handles.originals.truncate(QUOTA_SIZE);
-        Ok(())
-    }
-
-    fn publish(&self, page: Page, target: Option<(String, f64)>) -> Result<Value, StatusCode> {
+    fn publish(&self, tab: u128, page: Page, target: Option<Follow>) -> Result<Value, StatusCode> {
         let salt = self.salt().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut index = HashMap::new();
         let mut events = Vec::with_capacity(page.events.len());
@@ -621,10 +692,10 @@ impl Catalog {
         }
         // Following a comparison must not evict the original clip if
         // retention or another writer removed the target in the meantime.
-        if let Some((id, at)) = target {
+        if let Some(Follow { id, at, .. }) = &target {
             if !index
-                .get(&id)
-                .is_some_and(|handle| handle.clip.start <= at && at < handle.clip.end)
+                .get(id)
+                .is_some_and(|handle| handle.clip.start <= *at && *at < handle.clip.end)
             {
                 return Err(StatusCode::CONFLICT);
             }
@@ -633,16 +704,37 @@ impl Catalog {
             .handles
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        // Commit both changes under the same lock. A canceled lookup, a
+        // vanished target or a missing original must leave every tab intact.
+        if let Some(id) = target.and_then(|follow| follow.keep) {
+            let original = handles.lookup(&id).cloned().ok_or(StatusCode::CONFLICT)?;
+            handles.originals.retain(|(other, _)| other != &id);
+            handles.originals.push_front((id, original));
+            handles.originals.truncate(QUOTA_SIZE);
+        }
+        // Rotate only the requesting document's cursors. Evict the least
+        // recently used history when a new tab exceeds the session limit.
+        let mut history = handles
+            .tabs
+            .iter()
+            .position(|entry| entry.tab == tab)
+            .map(|i| handles.tabs.remove(i))
+            .unwrap_or_else(|| History {
+                tab,
+                ..Default::default()
+            });
         if let Some(turn) = page.turn.filter(|_| events.is_empty()) {
             // Keep at most the last response and its query per direction.
             // This is bounded even across arbitrarily many missing pages.
-            handles.empty_turns[turn as usize] = page.cursors;
+            history.empty_turns[turn as usize] = page.cursors;
         } else {
             handles.publish(index);
-            handles.cursors.rotate_right(1);
-            handles.cursors[0] = page.cursors;
-            handles.empty_turns = Default::default();
+            history.cursors.rotate_right(1);
+            history.cursors[0] = page.cursors;
+            history.empty_turns = Default::default();
         }
+        handles.tabs.insert(0, history);
+        handles.tabs.truncate(MAX_TABS);
         drop(handles);
         let mut body = json!({"older":page.older,"newer":page.newer});
         body["events"] = Value::Array(events);
@@ -667,12 +759,13 @@ impl Catalog {
 
     pub(super) async fn list_before(
         &self,
+        tab: u128,
         deadline: Instant,
         build: impl FnOnce(&dyn Fn() -> bool) -> Result<Page> + Send + 'static,
-        target: Option<(String, f64)>,
+        target: Option<Follow>,
     ) -> Result<Value, StatusCode> {
         let page = Self::read_before(deadline, build).await?;
-        self.publish(page, target)
+        self.publish(tab, page, target)
     }
 
     pub(super) async fn comparison(
@@ -683,7 +776,7 @@ impl Catalog {
         at: f64,
         permit: Lease,
     ) -> Result<Value, StatusCode> {
-        let anchor = Moment::search(at, sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let anchor = Moment::playhead(at, sample).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let found = Self::read_before(deadline, move |active| {
             let _permit = permit;
@@ -734,7 +827,7 @@ impl Catalog {
     #[cfg(test)]
     fn list(&self, cfg: &Config, camera: usize, sample: bool, at: Option<Moment>) -> Result<Value> {
         let page = at.map_or(EventPage::Latest, EventPage::Near);
-        self.publish(Page::build(cfg, camera, sample, &page, &|| true)?, None)
+        self.publish(0, Page::build(cfg, camera, sample, &page, &|| true)?, None)
             .map_err(|_| anyhow::anyhow!("Archive unavailable"))
     }
 
@@ -944,6 +1037,7 @@ mod tests {
         let job = tokio::spawn(async move {
             Catalog::default()
                 .list_before(
+                    0,
                     Instant::now() + Duration::from_secs(5),
                     move |_| {
                         let _permit = permit;
@@ -1492,7 +1586,7 @@ mod tests {
         assert_eq!(first["events"].as_array().unwrap().len(), 1);
         let key = |cursor: &Value| {
             catalog
-                .cursor(0, cursor["cursor"].as_str().unwrap())
+                .cursor(0, 0, cursor["cursor"].as_str().unwrap())
                 .unwrap()
                 .read()
         };
@@ -1504,7 +1598,7 @@ mod tests {
             &|| true,
         )?;
         assert_eq!(other.events.len(), 1);
-        let other = catalog.publish(other, None).unwrap();
+        let other = catalog.publish(0, other, None).unwrap();
         assert_ne!(first["events"][0]["id"], other["events"][0]["id"]);
         let back = Page::build(
             &cfg,
@@ -1514,7 +1608,7 @@ mod tests {
             &|| true,
         )?;
         assert_eq!(
-            catalog.publish(back, None).unwrap()["events"],
+            catalog.publish(0, back, None).unwrap()["events"],
             first["events"]
         );
         db.execute(
@@ -1568,10 +1662,10 @@ mod tests {
         assert_eq!(page.events.len(), 2);
         let mut reached = false;
         let catalog = Catalog::default();
-        let page = catalog.publish(page, None).unwrap();
+        let page = catalog.publish(0, page, None).unwrap();
         let key = |direction: &str| {
             catalog
-                .cursor(0, page[direction]["cursor"].as_str().unwrap())
+                .cursor(0, 0, page[direction]["cursor"].as_str().unwrap())
                 .unwrap()
                 .read()
         };
@@ -1683,18 +1777,37 @@ mod tests {
 
     #[test]
     fn cursor_files_hold_a_shared_permit_for_their_entire_lifetime() -> Result<()> {
-        static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        static ONE: SpillPool = SpillPool::new(1);
         let long = "ü".repeat(INLINE_ID);
         let save = || SavedText::save_with_budget(long.clone(), &ONE);
         let saved = save()?;
-        assert!(save().is_err());
+        let replacement = save()?;
+        assert!(SavedText::save_with_budget(format!("{long}x"), &ONE).is_err());
         assert_eq!(
             SavedText::save_with_budget("ok".into(), &ONE)?.read()?,
             "ok"
         );
         assert_eq!(saved.read()?, long);
         drop(saved);
+        assert_eq!(replacement.read()?, long);
+        drop(replacement);
+        assert_eq!(ONE.slots.available_permits(), 1);
         assert_eq!(save()?.read()?, long);
+        Ok(())
+    }
+
+    #[test]
+    fn full_spill_pool_still_refreshes_distinct_session_boundaries() -> Result<()> {
+        static FULL: SpillPool = SpillPool::new(128);
+        let save = |i| SavedText::save_with_budget(format!("{i:04097}"), &FULL);
+        let pages = (0..128).map(save).collect::<Result<Vec<_>>>()?;
+        assert_eq!(FULL.slots.available_permits(), 0);
+        assert!(save(128).is_err());
+        for (i, original) in pages.iter().enumerate() {
+            assert_eq!(save(i)?.read()?, original.read()?);
+        }
+        drop(pages);
+        assert_eq!(FULL.slots.available_permits(), 128);
         Ok(())
     }
 
@@ -1739,12 +1852,47 @@ mod tests {
         let catalog = Catalog::default();
         let page = catalog.list(&cfg, 0, true, None)?;
         let id = page["events"][0]["clips"][0]["id"].as_str().unwrap();
-        assert_eq!(
-            Catalog::default().retain_original(id.into()),
-            Err(StatusCode::CONFLICT)
-        );
+        let follow = || {
+            Some(Follow {
+                id: id.into(),
+                at: 2.,
+                keep: Some(id.into()),
+            })
+        };
+        let page = || Page::build(&cfg, 0, true, &EventPage::Latest, &|| true);
         {
             let mut index = catalog.handles.lock().unwrap();
+            let handle = index.current[id].clone();
+            index
+                .originals
+                .extend((0..QUOTA_SIZE).map(|i| (i.to_string(), handle.clone())));
+        }
+        // Retention removed the target after the original was nominated.
+        let mut gone = page()?;
+        gone.events.clear();
+        assert_eq!(
+            catalog.publish(0, gone, follow()),
+            Err(StatusCode::CONFLICT)
+        );
+        assert!(catalog.file(&cfg, 0, true, "0").is_ok());
+        let unknown = Some(Follow {
+            id: id.into(),
+            at: 2.,
+            keep: Some("absent".into()),
+        });
+        assert_eq!(
+            catalog.publish(0, page()?, unknown),
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            catalog.handles.lock().unwrap().originals.back().unwrap().0,
+            (QUOTA_SIZE - 1).to_string()
+        );
+        catalog.publish(0, page()?, follow()).unwrap();
+        {
+            let mut index = catalog.handles.lock().unwrap();
+            assert_eq!(index.originals.front().unwrap().0, id);
+            assert_eq!(index.originals.len(), QUOTA_SIZE);
             let handle = index.current[id].clone();
             index.publish(
                 (0..MAX_CLIPS)
@@ -1752,7 +1900,6 @@ mod tests {
                     .collect(),
             );
         }
-        catalog.retain_original(id.into()).unwrap();
         catalog.handles.lock().unwrap().publish(HashMap::new());
         assert!(catalog.file(&cfg, 0, true, id).is_ok());
         assert!(catalog.file(&cfg, 1, true, id).is_err());
@@ -1773,6 +1920,42 @@ mod tests {
              CREATE VIEW event AS SELECT 'e' AS id,'test' AS label,* FROM recordings;",
         )?;
         Ok((temp, cfg))
+    }
+
+    #[test]
+    fn imported_event_bounds_are_checked_before_ranking_and_cursor_creation() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        rusqlite::Connection::open(root.path().join("index.db"))?.execute_batch(
+            "DROP VIEW event;
+             CREATE TABLE event(id,camera,label,start_time,end_time);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<51)
+             INSERT INTO event SELECT 'bad','gate','rounded integer',9007199254740995,NULL FROM n;
+             INSERT INTO event VALUES('good','gate','test',1.25,3),
+                ('hidden','gate','would overlap',-8640000000001,3),
+                ('hidden','gate','bad end',1,8640000000001);",
+        )?;
+        let page = Catalog::default().list(&cfg, 0, true, None)?;
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["start"], 1);
+        assert_eq!(page["older"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_jump_ranks_by_seekable_position_before_the_clip_cutoff() -> Result<()> {
+        let (root, cfg) = playback_fixture()?;
+        rusqlite::Connection::open(root.path().join("index.db"))?.execute_batch(
+            "DROP VIEW event;
+             CREATE VIEW event AS SELECT 'e' id,'gate' camera,'test' label,1 start_time,112 end_time;
+             UPDATE recordings SET start_time=110.05,end_time=111;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO recordings SELECT 'gate','fixture.mp4',i/10.0,110 FROM n;",
+        )?;
+        let page = Catalog::default().list(&cfg, 0, true, Moment::new(110))?;
+        let clips = page["events"][0]["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), MAX_CLIPS);
+        assert_eq!(clips.last().unwrap()["start"], 110.05);
+        Ok(())
     }
 
     #[test]
@@ -1832,7 +2015,7 @@ mod tests {
         let before = catalog.list(&cfg, 0, true, Moment::new(2))?;
         assert!(!before.to_string().contains("private label"));
         let boundary = catalog
-            .cursor(0, before["newer"]["cursor"].as_str().unwrap())
+            .cursor(0, 0, before["newer"]["cursor"].as_str().unwrap())
             .unwrap();
         db.execute_batch(
             "INSERT INTO event VALUES('same','gate','test',1,1.5),('same','gate','early',1,3);",
@@ -2008,6 +2191,7 @@ mod tests {
         let initial = cfg.clone();
         let page = catalog
             .list_before(
+                0,
                 Instant::now() + Duration::from_secs(3),
                 move |active| Page::build(&initial, 0, true, &EventPage::Latest, active),
                 None,
@@ -2025,7 +2209,15 @@ mod tests {
             cursors: vec![],
         };
         assert_eq!(
-            catalog.publish(empty, Some((id.to_owned(), 2.))),
+            catalog.publish(
+                0,
+                empty,
+                Some(Follow {
+                    id: id.to_owned(),
+                    at: 2.,
+                    keep: None
+                })
+            ),
             Err(StatusCode::CONFLICT)
         );
         assert!(catalog.handles.lock().unwrap().current.contains_key(id));
@@ -2043,6 +2235,7 @@ mod tests {
             let task = tokio::spawn(async move {
                 worker
                     .list_before(
+                        0,
                         Instant::now() + wait,
                         move |active| {
                             let _ = entered.send(());

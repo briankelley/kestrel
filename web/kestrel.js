@@ -35,6 +35,9 @@ const validId = id => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
 function randomId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
 }
+// A duplicate tab inherits sessionStorage. Keep its paging history
+// independent with a fresh, non-authorizing identifier per document.
+const archiveTab = randomId();
 let proof = null, retiringProof = null, loginId = null;
 try {
   const saved = sessionStorage.getItem(proofKey);
@@ -69,6 +72,7 @@ async function api(path, {body, method = "GET", controller = new AbortController
     const headers = body ? {"Content-Type": "application/json"} : {};
     const credential = path === "/logout" ? retiringProof : proof;
     if (path !== "/login" && credential) headers["X-Kestrel-Session"] = credential;
+    if (path.endsWith("/events")) headers["X-Kestrel-Tab"] = archiveTab;
     if (ifMatch) headers["If-Match"] = ifMatch;
     if (jpeg && compact) headers["X-Kestrel-Preview"] = "tile";
     if (jpeg && seen) headers["If-None-Match"] = seen;

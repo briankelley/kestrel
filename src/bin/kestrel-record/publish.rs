@@ -40,12 +40,21 @@ fn indexed_bytes(db: &Connection) -> Result<u64> {
 struct StorageCache {
     reading: Mutex<Option<(Instant, Storage)>>,
     detached: AtomicBool,
+    #[cfg(test)]
+    available: Option<u64>,
 }
 
 impl StorageCache {
+    fn available_space(&self, root: &Path) -> Result<u64> {
+        #[cfg(test)]
+        if let Some(bytes) = self.available {
+            return Ok(bytes);
+        }
+        fs2::available_space(root).context("Cannot read recording disk free space")
+    }
+
     fn check(&self, root: &Path, used_bytes: u64, budget_bytes: u64) -> Result<Storage> {
-        let available_bytes =
-            fs2::available_space(root).context("Cannot read recording disk free space")?;
+        let available_bytes = self.available_space(root)?;
         let sample = Storage {
             used_bytes,
             budget_bytes,
@@ -115,6 +124,8 @@ struct Budget {
     // prepare() already deducted files held at startup. Carry new disputes
     // outside the index cache so rescans cannot lose their reservation.
     reserved_bytes: u64,
+    // Last overage and remaining continuations while accepted saves wait.
+    queued_pressure: Option<(u64, usize)>,
 }
 
 impl Budget {
@@ -255,10 +266,41 @@ impl Closed {
         stamp: Option<Duration>,
         frame_ns: u64,
     ) -> Result<Self> {
-        let stage = continuous::Stage::open(store, camera, path)?;
-        let movie = stage
-            .duration()
-            .context("Cannot read a closed recording fragment. Check storage.")?;
+        let inspected = continuous::Stage::open(store, camera, path).and_then(|stage| {
+            let movie = stage.duration()?;
+            Ok((stage, movie))
+        });
+        Self::from_read(store, camera, fragment, stamp, frame_ns, inspected)
+    }
+
+    fn from_read(
+        store: &Store,
+        camera: &str,
+        fragment: Fragment,
+        stamp: Option<Duration>,
+        frame_ns: u64,
+        inspected: Result<(continuous::Stage, Option<Duration>)>,
+    ) -> Result<Self> {
+        let (stage, movie) = match inspected {
+            Ok(pair) => pair,
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::UnexpectedEof
+                    ) || e.raw_os_error() == Some(nix::libc::EIO)
+                }) =>
+            {
+                // A read failure is not an absent duration. Preserve the
+                // original without guessing its timing. Drain this camera
+                // only if the shared directory and writer lock still match.
+                // Receipt, sync and catalog failures remain fatal.
+                store.check_directory()?;
+                eprintln!("{camera}: cannot read a closed continuous fragment ({error}). Preserving the unindexed file. Check the recording disk.");
+                return Ok(Self { receipt: None });
+            }
+            Err(error) => return Err(error),
+        };
         let receipt = if let Some((_, wall, length)) = fragment.span(stamp, movie, frame_ns) {
             Some(Box::new(continuous::handoff::Receipt::persist(
                 stage,
@@ -423,19 +465,34 @@ fn maintain_batch(
     let Some((sample, expired)) = measure().inspect_err(|_| storage.mark_stale())? else {
         return Ok(false);
     };
-    more_maintenance(sample, expired, budget.clips.load(Ordering::Relaxed) > 0)
+    let queued = budget.clips.load(Ordering::Relaxed) > 0;
+    budget.more_maintenance(sample, expired, queued)
 }
 
-fn more_maintenance(sample: Storage, expired: usize, queued: bool) -> Result<bool> {
-    let Some(reason) = storage_limit(sample) else {
-        return Ok(expired > 0 && queued);
-    };
-    // An absent file clears an index row without freeing any space.
-    // With live saves waiting, stop capture and drain accepted work.
-    if expired == 0 || queued {
-        bail!(reason);
+impl Budget {
+    fn more_maintenance(&mut self, sample: Storage, expired: usize, queued: bool) -> Result<bool> {
+        let previous = self.queued_pressure.take();
+        let Some(reason) = storage_limit(sample) else {
+            return Ok(expired > 0 && queued);
+        };
+        // An absent file clears an index row without freeing any space.
+        // Never defer accepted saves under the physical free-space floor.
+        if expired == 0 || (queued && sample.available_bytes < RESERVE) {
+            bail!(reason);
+        }
+        if queued {
+            // A queued save yields after one expiry. Keep maintenance at
+            // the front until the overage clears, only while improving
+            // and at most one extra expiry per writer slot.
+            let over = sample.used_bytes.saturating_sub(sample.budget_bytes);
+            let remaining = previous.map_or(MAX_CLIPS, |(_, left)| left);
+            if remaining == 0 || previous.is_some_and(|(prior, _)| over >= prior) {
+                bail!(reason);
+            }
+            self.queued_pressure = Some((over, remaining - 1));
+        }
+        Ok(true)
     }
-    Ok(true)
 }
 
 // Keep the maintenance slot while handing the writer to queued clips. A
@@ -694,10 +751,11 @@ mod tests {
             stale: false,
         };
         assert!(storage_limit(sample).is_none());
-        assert!(more_maintenance(sample, 1, true).unwrap());
+        let mut pressure = Budget::default();
+        assert!(pressure.more_maintenance(sample, 1, true).unwrap());
         sample.available_bytes -= 1;
-        assert!(more_maintenance(sample, 1, false).unwrap());
-        assert!(more_maintenance(sample, 1, true).is_err());
+        assert!(pressure.more_maintenance(sample, 1, false).unwrap());
+        assert!(pressure.more_maintenance(sample, 1, true).is_err());
         let low = storage_limit(sample).unwrap();
         assert!(
             low.contains("free-space reserve") && low.contains(&sample.available_bytes.to_string())
@@ -708,6 +766,9 @@ mod tests {
         assert!(both.contains("Recording budget") && both.contains("free-space reserve"));
         sample.available_bytes = RESERVE;
         sample.used_bytes = 49;
+        assert!(pressure.more_maintenance(sample, 1, true).unwrap());
+        assert!(pressure.more_maintenance(sample, 1, true).is_err());
+        assert!(pressure.more_maintenance(sample, 0, true).is_err());
         let budget = storage_limit(sample).unwrap();
         assert!(budget.contains("49 bytes indexed") && budget.contains("limit 40 bytes"));
         assert!(budget.contains("KESTREL_LIMIT_GIB") && !budget.contains("free-space reserve"));
@@ -1121,7 +1182,10 @@ mod tests {
             pending,
             worker,
             failures: Arc::default(),
-            storage: Arc::default(),
+            storage: Arc::new(StorageCache {
+                available: Some(RESERVE),
+                ..Default::default()
+            }),
             clips: Arc::default(),
             maintenance: Arc::default(),
         };
@@ -1294,6 +1358,54 @@ mod tests {
     }
 
     #[test]
+    fn queued_saves_wait_for_a_bounded_productive_budget_recovery() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.retention_hours = Some(1);
+        let mut budget = Budget::default();
+        for n in [10, 20] {
+            insert(&mut budget, &db, &cfg, &store, n)?;
+        }
+        let (p, jobs, release) = held_queue(MAX_CLIPS + 1);
+        budget.clips = p.clips.clone();
+        assert!(p
+            .save(&cfg.camera[0], segment(), tempfile::tempfile()?)?
+            .is_none());
+        let stop = AtomicBool::new(false);
+        for expected in [70, 50] {
+            assert!(maintain_batch(
+                &db,
+                &cfg,
+                &store,
+                60,
+                &stop,
+                &p.storage,
+                &mut budget
+            )?);
+            let sample = p.storage.snapshot().unwrap();
+            assert_eq!(sample.used_bytes, expected);
+            assert_eq!(storage_limit(sample).is_some(), expected >= 60);
+            assert_eq!(p.clips.load(Ordering::Relaxed), 1);
+        }
+        assert!(budget.queued_pressure.is_none());
+        assert!(matches!(jobs.try_recv()?, Job::Save { .. }));
+        release.send(())?;
+        p.finish(Instant::now() + Duration::from_secs(1))?;
+
+        let mut sample = Storage {
+            used_bytes: MAX_CLIPS as u64 + 1,
+            budget_bytes: 1,
+            available_bytes: RESERVE,
+            stale: false,
+        };
+        for _ in 0..MAX_CLIPS {
+            assert!(budget.more_maintenance(sample, 1, true)?);
+            sample.used_bytes -= 1;
+        }
+        assert!(budget.more_maintenance(sample, 1, true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn runtime_retention_yields_with_a_single_maintenance_slot() -> Result<()> {
         let (_temp, mut cfg, store, db) = accounting_store()?;
         cfg.motion_only = true;
@@ -1412,6 +1524,61 @@ mod tests {
             (1., 9.)
         );
         assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"queued");
+        Ok(())
+    }
+
+    #[test]
+    fn closed_fragment_read_failure_is_local_for_live_and_deferred_inputs() -> Result<()> {
+        use continuous::handoff::{Deferred, Handoffs};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp, _cfg, store, db) = accounting_store()?;
+        let part = store.media.join("continuous-b-1-00000000.part");
+        std::fs::write(&part, b"unreadable")?;
+        let fragment = || Fragment {
+            timing: Some((Duration::ZERO, 10.)),
+            opened: Instant::now(),
+        };
+        let stamp = Some(Duration::from_secs(1));
+        let failed_read = || {
+            Closed::from_read(
+                &store,
+                "b",
+                fragment(),
+                stamp,
+                0,
+                Err(std::io::Error::from_raw_os_error(nix::libc::EIO).into()),
+            )
+        };
+        let mut budget = Budget::default();
+        let closed = failed_read()?;
+        assert_eq!(
+            closed.finalize("b", &db, &store, &mut budget)?,
+            Finalized::Untimed
+        );
+        if !nix::unistd::Uid::effective().is_root() {
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o200))?;
+            let closed = Closed::prepare(&store, "b", &part, fragment(), stamp, 0);
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
+            assert!(closed?.receipt.is_none());
+        }
+
+        let (p, jobs, release) = held_queue(1);
+        let output = Output::Continuous(p);
+        let mut deferred = Deferred::new(Arc::new(Handoffs::default()), Some(failed_read()?));
+        assert!(!deferred.flush(&output, "b")?);
+        assert!(deferred.flush(&output, "b")?);
+        assert!(jobs.try_recv().is_err());
+        release.send(())?;
+        output.finish()?;
+        index_continuous(&db, &store, &mut budget, 12)?;
+        continuous::recover(&db, &store)?;
+        assert_eq!(indexed_bytes(&db)?, 62);
+        assert_eq!(std::fs::read(&part)?, b"unreadable");
+        assert!(!part.with_extension("mp4").exists());
+
+        std::fs::rename(&store.root, temp.path().join("detached"))?;
+        assert!(failed_read().is_err());
         Ok(())
     }
 

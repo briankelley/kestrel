@@ -513,15 +513,22 @@ fn run(
     let bus = pipe.0.bus().context("Missing preview bus")?;
     // Setting Playing is what first opens RTSP. Returning Ok also prevents
     // GPU fallback from opening another session when capture needs its slot.
-    if recorder.is_some_and(|r| !r.allows(camera, true)) {
-        return Ok(State::Retry(Instant::now() + RETRY));
-    }
-    if !wanted(shared) {
-        return Ok(State::Idle);
-    }
-    let start = Instant::now();
+    let mut refusal = State::Idle;
+    let mut start = Instant::now();
+    let Some(playing) = stream::play_if(&pipe.0, || {
+        if !wanted(shared) {
+            return false;
+        }
+        if recorder.is_some_and(|r| !r.allows(camera, true)) {
+            refusal = State::Retry(Instant::now() + RETRY);
+            return false;
+        }
+        start = Instant::now();
+        wanted(shared)
+    }) else {
+        return Ok(refusal);
+    };
     let mut looped = start;
-    let playing = stream::play(&pipe.0);
     loop {
         // A synchronous state change can fail after posting an authorization
         // error. Check the bus before treating it as a retryable failure.
@@ -643,6 +650,65 @@ mod tests {
         })?;
         assert!(matches!(result, State::Retry(_)));
         assert!(!recorder.allows(1, false));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_wait_cannot_reuse_a_stale_recorder_grant() -> Result<()> {
+        use std::{net::TcpListener, sync::mpsc};
+        gst::init()?;
+        let socket = TcpListener::bind(("127.0.0.1", 0))?;
+        socket.set_nonblocking(true)?;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.camera[0].url = format!("rtsp://{}/fixture", socket.local_addr()?);
+        cfg.store = Some(dir.path().join("store"));
+        let address = activity::Address::from_resolved(&dir.path().join("profile"), &cfg)?;
+        let server = address.listen()?;
+        let previews = Previews::new(Arc::new(cfg), None, Some(address));
+
+        // Hold the same startup lock as an earlier camera's transition.
+        let blocker = gst::parse_launch("fakesrc num-buffers=1 ! fakesink")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let (started, ready) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        let gate = Mutex::new(Some(resume));
+        blocker.bus().unwrap().set_sync_handler(move |_, _| {
+            if let Some(wait) = gate.lock().unwrap().take() {
+                let _ = started.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+            }
+            gst::BusSyncReply::Pass
+        });
+        let holder = thread::spawn(move || {
+            let blocker = Pipeline(blocker);
+            stream::play(&blocker.0)
+        });
+        ready.recv_timeout(Duration::from_secs(3))?;
+        let shared = Arc::downgrade(&previews.slots[0]);
+        let cfg = previews.config.clone();
+        let recorder = previews.recorder.clone().unwrap();
+        let worker = thread::spawn(move || run(&cfg, 0, None, &shared, false, Some(&recorder)));
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            server.publish(&report(activity::State::Watching))?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!worker.is_finished());
+        release.send(())?;
+        holder.join().unwrap()?;
+        let until = Instant::now() + Duration::from_secs(3);
+        while !worker.is_finished() {
+            ensure!(Instant::now() < until, "Preview ignored recorder retry");
+            server.publish(&report(activity::State::Retry))?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(worker.join().unwrap()?, State::Retry(_)));
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         Ok(())
     }
 
