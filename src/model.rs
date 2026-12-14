@@ -304,9 +304,10 @@ pub struct Clip {
     pub start: f64,
     pub end: f64,
     identity: Metadata,
-    journal: Option<(MotionKey, PlaybackStamp)>,
+    journal: Option<MotionKey>,
+    stamp: PlaybackStamp,
     trigger_ms: Box<[u32]>,
-    // Non-journaled recordings still require exact catalog membership on reopen.
+    // Non-motion recordings still require exact catalog membership on reopen.
     indexed: Option<(bool, String, String)>,
 }
 
@@ -348,10 +349,9 @@ impl Clip {
         let b = other.metadata();
         self.path == other.path
             && self.start == other.start
-            && self.journal.as_ref().map(|(_, stamp)| stamp)
-                == other.journal.as_ref().map(|(_, stamp)| stamp)
-            && (!matches!(self.journal, Some((_, PlaybackStamp::Sealed(_))))
-                || seal::unchanged(a, b))
+            && self.journal.is_some() == other.journal.is_some()
+            && self.stamp == other.stamp
+            && (!matches!(self.stamp, PlaybackStamp::Sealed(_)) || seal::unchanged(a, b))
             && a.dev() == b.dev()
             && a.ino() == b.ino()
             && a.len() == b.len()
@@ -1151,18 +1151,64 @@ impl Archive {
             .optional()?)
     }
 
+    // An enrolled clip can be back at its public name while its retirement
+    // is still pending. Only the original sealed file can play there. Missing
+    // journal rows are reserved for older recordings and imported archives.
+    fn continuous_stamp(
+        &self,
+        path: &str,
+        camera: &str,
+        clip: &Clip,
+        file: &Metadata,
+    ) -> Result<Option<PlaybackStamp>> {
+        if !self.identity.native || !self.has_table("kestrel_continuous_clips")? {
+            return Ok(Some(PlaybackStamp::Legacy));
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT CASE WHEN c.camera=?2 AND c.start_time=?3 AND c.end_time=?4
+                   AND c.bytes=?5 AND c.inode=?6 AND c.directory_inode=?7 AND c.state IN (1,2,3)
+                   AND EXISTS(SELECT 1 FROM main.recordings r WHERE r.path=c.path
+                        AND r.camera=c.camera AND r.start_time=c.start_time
+                        AND r.end_time=c.end_time AND r.bytes=c.bytes)
+                 THEN c.modified END
+             FROM main.kestrel_continuous_clips c WHERE c.path=?1",
+        )?;
+        let enrolled = stmt
+            .query_row(
+                (
+                    path,
+                    camera,
+                    clip.start,
+                    clip.end,
+                    file.len(),
+                    file.ino(),
+                    self.identity.directory.1,
+                ),
+                |row| {
+                    Ok(row
+                        .get_ref(0)?
+                        .as_str()
+                        .ok()
+                        .and_then(|text| PlaybackStamp::parse(file, text))
+                        .filter(|stamp| matches!(stamp, PlaybackStamp::Sealed(_))))
+                },
+            )
+            .optional()?;
+        Ok(enrolled.unwrap_or(Some(PlaybackStamp::Legacy)))
+    }
+
     /// A recorded scene may only guide changes to the camera which made it.
     /// Older, imported or unbound clips still work as read-only practice.
     pub fn open_for_replay(&self, clip: &Clip, cam: &Camera) -> Result<(File, bool)> {
         ensure!(self.stream.is_none(), "Desktop archive required");
         let file = self.open_clip(clip)?;
-        if let Some((origin, stamp)) = &clip.journal {
+        if let Some(origin) = &clip.journal {
             if origin.camera == cam.id && self.has_table("motion_origins")? {
                 let key = MotionKey {
                     source: Some(stream_identity(cam)),
                     ..origin.clone()
                 };
-                let matches = self.published(&key, clip, &file.metadata()?, stamp)?;
+                let matches = self.published(&key, clip, &file.metadata()?, &clip.stamp)?;
                 return Ok((file, matches));
             }
         }
@@ -1176,7 +1222,7 @@ impl Archive {
             ensure!(
                 clip.journal
                     .as_ref()
-                    .is_some_and(|(key, _)| key.camera == stream.camera
+                    .is_some_and(|key| key.camera == stream.camera
                         && key.source.as_ref() == Some(&stream.source)),
                 "Clip does not belong to this stream"
             );
@@ -1229,11 +1275,11 @@ impl Archive {
         let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
         ensure!(running(), "Playback canceled");
         let (file, now) = self.open_candidate(clip)?;
-        if let Some((_, stamp)) = &clip.journal {
+        if matches!(clip.stamp, PlaybackStamp::Sealed(_)) {
             ensure!(self.identity.native, "Native archive required");
             // Only hash the requested file, never every match in an event
             // or a day. Check publication again after potentially slow I/O.
-            cache.verify(&file, &now, stamp, running)?;
+            cache.verify(&file, &now, &clip.stamp, running)?;
         }
         self.check_publication(clip, &now)?;
         ensure!(
@@ -1260,10 +1306,10 @@ impl Archive {
     }
 
     fn check_publication(&self, clip: &Clip, now: &Metadata) -> Result<()> {
-        if let Some((key, stamp)) = &clip.journal {
+        if let Some(key) = &clip.journal {
             ensure!(
                 self.identity.native
-                    && self.published(key, clip, now, stamp)?
+                    && self.published(key, clip, now, &clip.stamp)?
                     && !self.disputed(&key.path)?,
                 "Motion clip is no longer published"
             );
@@ -1275,6 +1321,8 @@ impl Archive {
             ensure!(
                 self.identity.native == *native
                     && !self.disputed(path)?
+                    && self.continuous_stamp(path, camera, clip, now)?.as_ref()
+                        == Some(&clip.stamp)
                     && !(*native
                         && self.has_table("motion_clips")?
                         && self.db.query_row(
@@ -1587,6 +1635,7 @@ impl Archive {
             end,
             identity,
             journal: None,
+            stamp: PlaybackStamp::Legacy,
             trigger_ms: Box::default(),
             indexed: None,
         };
@@ -1601,7 +1650,8 @@ impl Archive {
                     stamp: Some(stamp),
                     marks,
                 }) => {
-                    clip.journal = Some((key, stamp));
+                    clip.journal = Some(key);
+                    clip.stamp = stamp;
                     clip.trigger_ms = marks;
                 }
                 None if !motion && self.stream.is_none() => {}
@@ -1609,6 +1659,11 @@ impl Archive {
             }
         }
         if clip.journal.is_none() {
+            let Some(stamp) = self.continuous_stamp(&indexed, &cam.id, &clip, &clip.identity)?
+            else {
+                return Ok(None);
+            };
+            clip.stamp = stamp;
             clip.indexed = Some((self.identity.native, cam.id.clone(), indexed));
         }
         Ok(Some(clip))

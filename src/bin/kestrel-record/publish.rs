@@ -1349,6 +1349,8 @@ mod tests {
                     .verified_clip_at(camera, 5.5, || true)?
                     .context("Restored hold cannot play")?;
                 assert_eq!(reader.open_clip(&clip)?.metadata()?.len(), 5);
+                assert!(reader.verified_clip_at(camera, 6.5, || true)?.is_none());
+                assert!(reader.verified_clip_at(camera, 7.5, || true)?.is_none());
             }
             for (n, file, retired, original) in &clips {
                 match n {
@@ -1385,6 +1387,36 @@ mod tests {
                 2
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn enrolled_continuous_playback_rechecks_the_seal_and_journal() -> Result<()> {
+        use kestrel_wall::model::Archive;
+        use std::fs;
+        let (_temp, cfg, store, db) = accounting_store()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let stage = store.media.join("continuous-gate-1-00000001.part");
+        fs::write(&stage, b"video")?;
+        continuous::Stage::open(&store, "gate", &stage)?.publish(&db, &store, 8., 9.)?;
+        let file = stage.with_extension("mp4");
+        let time = file.metadata()?.modified()?;
+        let reader = Archive::motion_reader(&cfg)?;
+        let lookup = || reader.verified_clip_at(&cfg.camera[0], 8.5, || true);
+        let clip = lookup()?.context("Original continuous clip unavailable")?;
+        for data in [b"other", b"video"] {
+            fs::write(&file, data)?;
+            File::open(&file)?.set_modified(time)?;
+            assert_eq!(lookup()?.is_some(), data == b"video");
+            assert_eq!(reader.open_clip(&clip).is_ok(), data == b"video");
+        }
+        db.execute("UPDATE kestrel_continuous_clips SET modified='invalid'", [])?;
+        assert!(reader.open_clip(&clip).is_err());
+        assert!(lookup()?.is_none());
+        db.execute("DELETE FROM kestrel_continuous_clips", [])?;
+        assert!(reader.open_clip(&clip).is_err());
+        // A new lookup of an unenrolled legacy recording still works.
+        assert!(lookup()?.is_some());
         Ok(())
     }
 
@@ -1433,33 +1465,43 @@ mod tests {
 
     #[test]
     fn suppressed_pin_keeps_publication_pending_until_recovery() -> Result<()> {
-        let (_temp, cfg, store, db) = accounting_store()?;
-        super::super::desk::tables(&db)?;
-        db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(1,'gate','Foo',5,8,1);
-            CREATE TEMP TRIGGER skip_pin BEFORE INSERT ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END")?;
-        assert!(insert(&mut Budget::default(), &db, &cfg, &store, 6).is_err());
-        let path = store.media.join("continuous-gate-1-00000001.part");
-        std::fs::write(&path, b"video")?;
-        assert!(continuous::Stage::open(&store, "gate", &path)?
-            .publish(&db, &store, 5., 7.)
-            .is_err());
-        let count = || -> Result<(usize, usize)> {
-            Ok(db.query_row(
-                "SELECT (SELECT COUNT(*) FROM recordings WHERE camera='gate'),
+        for trigger in [
+            "BEFORE INSERT ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER INSERT ON kestrel_protected BEGIN
+                DELETE FROM kestrel_protected WHERE bookmark_id=NEW.bookmark_id;
+                UPDATE kestrel_bookmarks SET protected=0 WHERE id=NEW.bookmark_id;
+             END",
+        ] {
+            let (_temp, cfg, store, db) = accounting_store()?;
+            super::super::desk::tables(&db)?;
+            db.execute_batch(&format!(
+                "INSERT INTO kestrel_bookmarks VALUES(1,'gate','Foo',5,8,1);
+            CREATE TEMP TRIGGER skip_pin {trigger}"
+            ))?;
+            assert!(insert(&mut Budget::default(), &db, &cfg, &store, 6).is_err());
+            let path = store.media.join("continuous-gate-1-00000001.part");
+            std::fs::write(&path, b"video")?;
+            assert!(continuous::Stage::open(&store, "gate", &path)?
+                .publish(&db, &store, 5., 7.)
+                .is_err());
+            let count = || -> Result<(usize, usize)> {
+                Ok(db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM recordings WHERE camera='gate'),
                 (SELECT COUNT(*) FROM kestrel_protected)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        };
-        assert_eq!(count()?, (0, 0));
-        db.execute_batch("DROP TRIGGER skip_pin")?;
-        events::prepare(&db, &cfg, &store, 100)?;
-        assert_eq!(count()?, (2, 2));
-        assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"video");
-        assert_eq!(
-            std::fs::read(store.media.join("motion-segment-6.mp4"))?,
-            vec![1; 6]
-        );
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            };
+            assert_eq!(count()?, (0, 0));
+            db.execute_batch("DROP TRIGGER skip_pin")?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            assert_eq!(count()?, (2, 2));
+            assert_eq!(std::fs::read(path.with_extension("mp4"))?, b"video");
+            assert_eq!(
+                std::fs::read(store.media.join("motion-segment-6.mp4"))?,
+                vec![1; 6]
+            );
+        }
         Ok(())
     }
 

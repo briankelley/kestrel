@@ -239,7 +239,7 @@ impl Archive {
         let camera = wanted
             .journal
             .as_ref()
-            .map(|(key, _)| &key.camera)
+            .map(|key| &key.camera)
             .or_else(|| wanted.indexed.as_ref().map(|(_, id, _)| id));
         ensure!(
             camera == Some(&cam.id) && (wanted.start..wanted.end).contains(&at),

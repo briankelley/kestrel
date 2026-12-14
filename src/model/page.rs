@@ -357,7 +357,7 @@ impl Archive {
             let path = clip
                 .journal
                 .as_ref()
-                .map(|(key, _)| &key.path)
+                .map(|key| &key.path)
                 .or_else(|| clip.indexed.as_ref().map(|(_, _, path)| path))
                 .ok_or_else(|| anyhow::anyhow!("Missing recording identity"))?;
             args.extend([path.clone().into(), clip.start.into(), clip.end.into()]);
