@@ -1,7 +1,7 @@
 use crate::seal::{self, PlaybackCache, PlaybackStamp};
 use anyhow::{ensure, Context, Result};
 use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
-use nix::sys::inotify::{AddWatchFlags as Watch, InitFlags, Inotify};
+use nix::sys::inotify::{AddWatchFlags as Watch, InitFlags, Inotify, WatchDescriptor};
 use rusqlite::{Connection, FileControl, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -77,10 +77,24 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        Self::read_config(&File::open(path).context("Cannot open the camera configuration")?)
+        let file = File::open(path).context("Cannot open the camera configuration")?;
+        let version = file.metadata()?;
+        let config = Self::read_config(&file)?;
+        // A save can roll back between open and lock acquisition. Only
+        // start retention from the inode that still occupies this path.
+        ensure!(
+            seal::unchanged(&version, &file.metadata()?)
+                && seal::unchanged(&version, &path.metadata()?),
+            "Camera configuration changed during loading"
+        );
+        Ok(config)
     }
 
     pub(crate) fn read_config(file: &File) -> Result<Self> {
+        // The desktop holds an exclusive lock on the draft from staging
+        // through validation of the displaced profile or rollback.
+        file.try_lock_shared()
+            .context("Cannot verify the camera configuration. Retry after saving.")?;
         use std::io::Read;
         const LIMIT: u64 = 1024 * 1024;
         let mut data = Vec::new();
@@ -366,6 +380,13 @@ struct MotionKey {
     source: Option<String>,
 }
 
+struct ClipScan {
+    range: std::ops::Range<f64>,
+    grouped: bool,
+    motion: bool,
+    max_rows: Option<usize>,
+}
+
 struct Publication {
     // A row with no valid stamp differs from an absent journal row.
     stamp: Option<PlaybackStamp>,
@@ -416,9 +437,9 @@ pub struct Archive {
     directory: File,
     identity: ArchiveIdentity,
     motion_listing: bool,
-    // Current group containing the saved native clip, resolved in the
-    // same SQLite snapshot as the event list for this browser page.
-    native_resume: Option<f64>,
+    // Only a still-published edge authorizes the exact native tuple cutoff.
+    // Check it in the same SQLite snapshot as the browser's event list.
+    native_edge_present: bool,
     playback_cache: PlaybackCache,
     canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
@@ -529,19 +550,45 @@ fn grouped_motion_sql(filter: &str) -> String {
 // HasMoved checks the currently named inode. A temporary replacement can
 // pass both SQLite checks and be swapped back before the final stat. Keep
 // a short-lived watch on the pinned inode and each directory leading to it
-// while opening. Do not watch data writes, child entries or WAL activity.
+// while opening. For a search-only directory, watch its name in the
+// enclosing directory instead. Ignore unrelated siblings and WAL activity.
 struct CatalogPin {
     file: File,
     changes: Inotify,
+    entries: Vec<(WatchDescriptor, std::ffi::OsString)>,
 }
 
 impl CatalogPin {
     fn open(index: &Path) -> Result<Self> {
         let changes = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
         let moved = Watch::IN_MOVE_SELF | Watch::IN_DELETE_SELF;
+        let mut entries = Vec::new();
         let parents = index.ancestors().skip(1).collect::<Vec<_>>();
+        // Bind aliases can revisit an inode. Never replace an earlier
+        // child-name watch when adding a second guard on that inode.
+        let directory = moved
+            | Watch::IN_ONLYDIR
+            | Watch::IN_DONT_FOLLOW
+            | Watch::from_bits_retain(nix::libc::IN_MASK_ADD);
         for parent in parents.into_iter().rev().skip(1) {
-            changes.add_watch(parent, moved | Watch::IN_ONLYDIR | Watch::IN_DONT_FOLLOW)?;
+            match changes.add_watch(parent, directory) {
+                Ok(_) => {}
+                Err(nix::errno::Errno::EACCES) => {
+                    // Keep the enclosing directory's own move/delete guard.
+                    // If it too is search-only we cannot prove this entry
+                    // stayed in place through both opens, so fail closed.
+                    let outer = parent.parent().context("Missing catalog ancestor")?;
+                    let name = parent.file_name().context("Missing catalog directory")?;
+                    let wd =
+                        changes.add_watch(outer, directory | Watch::IN_MOVE | Watch::IN_DELETE)?;
+                    ensure!(
+                        parent.symlink_metadata()?.is_dir(),
+                        "Invalid catalog directory"
+                    );
+                    entries.push((wd, name.to_owned()));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         // Closing a normal descriptor can release SQLite's POSIX locks on
         // this inode elsewhere in the process. O_PATH only pins the inode.
@@ -553,7 +600,11 @@ impl CatalogPin {
         // Unlink changes the link count. DELETE_SELF can wait for close.
         let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
         changes.add_watch(fd.as_str(), moved | Watch::IN_ATTRIB)?;
-        let pin = Self { file, changes };
+        let pin = Self {
+            file,
+            changes,
+            entries,
+        };
         pin.verify(index)?;
         Ok(pin)
     }
@@ -562,11 +613,29 @@ impl CatalogPin {
         let info = self.file.metadata()?;
         let catalog = index.symlink_metadata()?;
         ensure!(
-            (catalog.dev(), catalog.ino()) == (info.dev(), info.ino())
-                && matches!(self.changes.read_events(), Err(nix::errno::Errno::EAGAIN)),
+            (catalog.dev(), catalog.ino()) == (info.dev(), info.ino()),
             "Recording index changed while opening"
         );
-        Ok(())
+        // Drain past unrelated names, but never wait indefinitely for
+        // a busy directory. Self events and queue overflow have no name.
+        for _ in 0..16 {
+            match self.changes.read_events() {
+                Err(nix::errno::Errno::EAGAIN) => return Ok(()),
+                Err(error) => return Err(error.into()),
+                Ok(events) => {
+                    for event in events {
+                        let name = event
+                            .name
+                            .context("Recording index changed while opening")?;
+                        ensure!(
+                            !self.entries.contains(&(event.wd, name)),
+                            "Recording index changed while opening"
+                        );
+                    }
+                }
+            }
+        }
+        anyhow::bail!("Recording directory too busy to verify")
     }
 }
 
@@ -634,7 +703,7 @@ impl Archive {
                 catalog: (info.dev(), info.ino()),
             },
             motion_listing: native,
-            native_resume: None,
+            native_edge_present: false,
             stream: None,
             events: Vec::new(),
             overview: Overview::default(),
@@ -917,27 +986,17 @@ impl Archive {
                 } else {
                     "motion_events".to_owned()
                 };
-                if edge.is_some() {
-                    // An older member may expire, shifting the group's start.
-                    // Locate the saved recording in the same authorized stream
-                    // before applying the event cutoff. A removed edge falls
-                    // back to the original start, never an unrelated group.
-                    format!("WITH grouped AS {source}, boundary AS (
-                       SELECT COALESCE((SELECT start_time FROM grouped
-                          WHERE start_time<=?5 AND end_time>=?6 AND EXISTS (
-                             SELECT 1 FROM recordings r
-                             JOIN motion_clips m USING(camera,path,start_time,end_time)
-                             JOIN motion_origins o ON o.path=m.path
-                             WHERE r.camera=?2 AND o.source=?3 AND r.path=?7
-                               AND r.start_time=?5 AND r.end_time=?6 AND m.state=1)
-                          LIMIT 1),?4) AS pivot)
-                       SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time,pivot
-                       FROM grouped CROSS JOIN boundary {filter} {window}
-                       ORDER BY start_time {direction} {cap}")
+                let check = if edge.is_some() {
+                    ",EXISTS (SELECT 1 FROM recordings r
+                         JOIN motion_clips m USING(camera,path,start_time,end_time)
+                         JOIN motion_origins o ON o.path=m.path
+                         WHERE r.camera=?2 AND o.source=?3 AND r.path=?6
+                           AND r.start_time=?4 AND r.end_time=?5 AND m.state=1)"
                 } else {
-                    format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time
+                    ""
+                };
+                format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time{check}
                      FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
-                }
             }
             Listing::Footage => {
                 let scope = if camera.is_some() { "AND camera=:camera" } else { "" };
@@ -995,11 +1054,12 @@ impl Archive {
                 }
             }
             if let Some(key) = page.boundary() {
-                args.push(&key.start);
                 if let Some((start, end, path)) = edge {
                     args.push(start);
                     args.push(end);
                     args.push(path);
+                } else {
+                    args.push(&key.start);
                 }
                 if imported {
                     args.push(&key.id);
@@ -1060,7 +1120,7 @@ impl Archive {
                             .then(|| base.join(key).join(format!("{id}.webp")))
                     });
                     if edge.is_some() && archive.events.is_empty() {
-                        archive.native_resume = Some(r.get(6)?);
+                        archive.native_edge_present = r.get(6)?;
                     }
                     archive.events.push(Event {
                         id: id.map(str::to_owned),
@@ -1477,9 +1537,13 @@ impl Archive {
                 return Ok(clips);
             }
         }
-        clips.clear();
+        self.later_motion(cam, event, event.exact_start + Self::WINDOW_SECONDS)
+    }
+
+    fn later_motion(&self, cam: &Camera, event: &Event, from: f64) -> Result<Vec<Clip>> {
+        let active = || !self.canceled.as_ref().is_some_and(|cancel| cancel());
         ensure!(active(), "Archive scan canceled");
-        let from = event.exact_start + Self::WINDOW_SECONDS;
+        let mut clips = Vec::new();
         if from >= event.exact_end {
             return Ok(clips);
         }
@@ -1525,6 +1589,27 @@ impl Archive {
     /// Only open files around the requested time. Bound file probes even
     /// on an irregular journal full of overlapping or unreadable rows.
     pub fn motion_window(&self, cam: &Camera, event: &Event, at: f64) -> Result<Vec<Clip>> {
+        self.read_motion_window(cam, event, at, false)
+    }
+
+    /// Continuous playback and forward frame steps may skip a missing
+    /// region. Explicit seeks and refreshes never use this fallback.
+    pub fn advancing_motion_window(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        at: f64,
+    ) -> Result<Vec<Clip>> {
+        self.read_motion_window(cam, event, at, true)
+    }
+
+    fn read_motion_window(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        at: f64,
+        advance: bool,
+    ) -> Result<Vec<Clip>> {
         ensure!(
             self.identity.native && self.stream.is_none() && self.motion_listing,
             "Desktop motion archive required"
@@ -1537,18 +1622,36 @@ impl Archive {
         );
         let lo = (at - span / 2.).clamp(start, (end - span).max(start));
         let hi = (lo + span).min(end);
-        let inspected = std::cell::Cell::new(0);
-        let active = || {
-            inspected.set(inspected.get() + 1);
-            inspected.get() <= Self::WINDOW_ROWS
-                && !self.canceled.as_ref().is_some_and(|cancel| cancel())
-        };
+        let active = || !self.canceled.as_ref().is_some_and(|cancel| cancel());
         let mut clips = Vec::new();
-        self.visit_clips(cam, lo..hi, lo == start, true, active, |clip| {
+        let scan = ClipScan {
+            range: lo..hi,
+            grouped: lo == start,
+            motion: true,
+            max_rows: Some(Self::WINDOW_ROWS),
+        };
+        let truncated = self.visit_clips(cam, scan, active, |clip| {
             if clip.start >= start && clip.end <= end {
                 clips.push(clip);
             }
         })?;
+        ensure!(active(), "Archive scan canceled");
+        // A seek normally snaps to the last clip across a gap. With a
+        // truncated scan, unseen rows may cover the requested instant.
+        // Never present the end of the inspected prefix as that position.
+        ensure!(
+            !truncated || at <= start || clips.iter().any(|clip| clip.end > at),
+            "Too many overlapping recordings to locate this time"
+        );
+        if advance && !truncated && at < end && hi < end {
+            for clip in clips.iter().filter(|clip| clip.end > at) {
+                ensure!(active(), "Archive scan canceled");
+                if self.open_clip(clip).is_ok() {
+                    return Ok(clips);
+                }
+            }
+            return self.later_motion(cam, event, hi);
+        }
         Ok(clips)
     }
 
@@ -1580,7 +1683,14 @@ impl Archive {
             window.end = window.end.next_up();
         }
         let grouped = self.motion_listing && window.start == event.exact_start;
-        self.visit_clips(cam, window, grouped, self.motion_listing, active, visit)
+        let scan = ClipScan {
+            range: window,
+            grouped,
+            motion: self.motion_listing,
+            max_rows: None,
+        };
+        self.visit_clips(cam, scan, active, visit)?;
+        Ok(())
     }
 
     pub fn group(&self, cam: &Camera, event: &Event) -> Result<Vec<Clip>> {
@@ -1603,29 +1713,35 @@ impl Archive {
         motion: bool,
     ) -> Result<Vec<Clip>> {
         let mut clips = Vec::new();
-        self.visit_clips(
-            cam,
-            from..to,
+        let scan = ClipScan {
+            range: from..to,
             grouped,
             motion,
-            || true,
-            |clip| clips.push(clip),
-        )?;
+            max_rows: None,
+        };
+        self.visit_clips(cam, scan, || true, |clip| clips.push(clip))?;
         Ok(clips)
     }
 
+    /// Return true if the row limit left candidates unexamined. One
+    /// index-only lookahead distinguishes a full window from a truncated
+    /// one. Cancellation and query errors always propagate separately.
     fn visit_clips(
         &self,
         cam: &Camera,
-        range: std::ops::Range<f64>,
-        grouped: bool,
-        motion: bool,
+        scan: ClipScan,
         active: impl Fn() -> bool,
         mut visit: impl FnMut(Clip),
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let ClipScan {
+            range,
+            grouped,
+            motion,
+            max_rows,
+        } = scan;
         let (from, to) = (range.start, range.end);
         let Some(journal) = self.clip_journal(cam)? else {
-            return Ok(());
+            return Ok(false);
         };
         // In the library each segment belongs to exactly one five-minute group.
         // Events need every overlapping segment, including one already in progress.
@@ -1635,10 +1751,13 @@ impl Archive {
             "r.end_time>?2"
         };
         let filter = self.clip_filter(journal && motion);
+        let cap = max_rows
+            .map(|n| format!("LIMIT {}", n + 1))
+            .unwrap_or_default();
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} AND {} {filter}
-             ORDER BY r.start_time,r.end_time DESC,r.path",
+             ORDER BY r.start_time,r.end_time DESC,r.path {cap}",
             page::VALID_BOUNDS,
             page::VALID_PATH
         ))?;
@@ -1646,15 +1765,19 @@ impl Archive {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
             None => query.query((&cam.id, from, to))?,
         };
-        while let Some(row) = rows.next()? {
+        for inspected in 0.. {
+            let Some(row) = rows.next()? else { break };
             // Check before opening each file, even during a long series of
             // missing or replaced recordings that never reach the visitor.
             ensure!(active(), "Archive scan canceled");
+            if max_rows == Some(inspected) {
+                return Ok(true);
+            }
             if let Some(clip) = self.checked_clip(cam, journal, motion, row)? {
                 visit(clip);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn clip_journal(&self, cam: &Camera) -> Result<Option<bool>> {
@@ -1767,15 +1890,27 @@ impl Archive {
         Ok(Some(clip))
     }
     pub fn sample_file(&self, cam: &Camera) -> Result<File> {
-        self.sample_versioned(cam).map(PlaybackFile::into_file)
+        self.sample_file_if_indexed(cam)?.context("Sample missing")
+    }
+
+    /// None means no eligible recording matched this camera. Verification
+    /// failures on indexed candidates remain distinct from an empty result.
+    pub fn sample_file_if_indexed(&self, cam: &Camera) -> Result<Option<File>> {
+        Ok(self.sample_if_indexed(cam)?.map(PlaybackFile::into_file))
     }
 
     /// Keep the verified version until an offline preview is sealed.
     pub fn sample_versioned(&self, cam: &Camera) -> Result<PlaybackFile> {
+        self.sample_if_indexed(cam)?.context("Sample missing")
+    }
+
+    fn sample_if_indexed(&self, cam: &Camera) -> Result<Option<PlaybackFile>> {
         // Missing files can cover an arbitrarily long run at the end of an
         // imported archive. Bound file probes while retaining camera scope,
         // journal checks and descriptor pinning for every candidate.
-        let journal = self.clip_journal(cam)?.context("Sample missing")?;
+        let Some(journal) = self.clip_journal(cam)? else {
+            return Ok(None);
+        };
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
              WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'
@@ -1790,14 +1925,17 @@ impl Archive {
             Some(stream) => query.query((&cam.id, &stream.source))?,
             None => query.query([&cam.id])?,
         };
+        let mut indexed = false;
         while let Some(row) = rows.next()? {
+            indexed = true;
             if let Some(clip) = self.checked_clip(cam, journal, self.motion_listing, row)? {
                 if let Ok(file) = self.open_clip_versioned(&clip, &self.playback_cache, || true) {
-                    return Ok(file);
+                    return Ok(Some(file));
                 }
             }
         }
-        anyhow::bail!("Sample missing")
+        ensure!(!indexed, "Sample missing");
+        Ok(None)
     }
 }
 
@@ -1805,6 +1943,57 @@ impl Archive {
 mod tests {
     use super::*;
     use std::{fs, io, os::unix::fs::symlink};
+
+    #[test]
+    fn catalog_search_only_ancestor_allows_reads_but_rejects_a_restored_swap() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let hidden = root.join("hidden");
+        let other = root.join("other");
+        for (folder, version) in [(&hidden, 1), (&other, 2)] {
+            fs::create_dir(folder)?;
+            Connection::open(folder.join("db"))?.pragma_update(None, "user_version", version)?;
+        }
+        let nested = hidden.join("nested");
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("db"), [])?;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o100))?;
+        let index = hidden.join("db");
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(index.clone());
+        cfg.recordings = Some(root.to_owned());
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o100))?;
+        let result = (|| -> Result<()> {
+            let archive = Archive::imported_reader(&cfg)?;
+            for reader in [&archive.db, &archive.search] {
+                assert_eq!(
+                    reader.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                    1
+                );
+            }
+            if fs::read_dir(&hidden).is_err() {
+                assert!(CatalogPin::open(&nested.join("db")).is_err());
+            }
+            let pin = CatalogPin::open(&index)?;
+            let sibling = Connection::open(root.join("extra.db"))?;
+            sibling.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE data(n);")?;
+            drop(sibling);
+            pin.verify(&index)?;
+            let parked = root.join("parked");
+            for _ in 0..2 {
+                fs::rename(&hidden, &parked)?;
+                fs::rename(&other, &hidden)?;
+                fs::rename(&parked, &other)?;
+            }
+            assert_eq!(index.metadata()?.ino(), pin.file.metadata()?.ino());
+            assert!(pin.verify(&index).is_err());
+            Ok(())
+        })();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
+        result
+    }
 
     #[test]
     fn catalog_pin_detects_swaps_restored_after_both_sqlite_checks() -> Result<()> {
@@ -2212,6 +2401,13 @@ mod tests {
         )?;
         let reader = Archive::motion_reader(&cfg)?;
         let cam = &cfg.camera[0];
+        // Metadata alone admits this candidate, but the final checksum
+        // must reject it even on an ordinary, short comparison scan.
+        let clips = reader.comparison_clips(cam, 20., || true)?;
+        let damaged = clips.iter().find(|clip| clip.start == 19.).unwrap();
+        assert!(reader
+            .comparison_clips_for(cam, 20., damaged, || true)
+            .is_err());
         assert_eq!(
             reader.verified_clip_at(cam, 20., || true)?.unwrap().start,
             10.
@@ -2636,6 +2832,39 @@ mod tests {
         )?;
         assert!(other.open_clip(&other_clips[0]).is_err());
         assert!(catalog(&cfg)?.events.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_motion_window_keeps_verified_rows_and_honors_cancellation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera,start_time,end_time,bytes,inode,modified,state);
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO motion_clips SELECT i||'.mp4','gate',100+i,101+i,4,1,'0-0',1 FROM n;
+             CREATE TABLE recordings AS SELECT camera,path,start_time,end_time FROM motion_clips;",
+        )?;
+        for name in ["0.mp4", "512.mp4"] {
+            let path = temp.path().join(name);
+            fs::write(&path, b"data")?;
+            let info = path.metadata()?;
+            db.execute(
+                "UPDATE motion_clips SET inode=?1,modified=?2 WHERE path=?3",
+                (info.ino(), seal::create(&File::open(&path)?, &info)?, name),
+            )?;
+        }
+        let mut archive = Archive::motion(&cfg)?;
+        let read = |archive: &Archive| archive.initial_motion_window(cam, &archive.events[0]);
+        let clips = read(&archive)?;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].start, 100.);
+        assert!(archive.desktop_read(|| true, read).is_err());
+        fs::remove_file(temp.path().join("0.mp4"))?;
+        assert!(read(&archive)?.is_empty());
         Ok(())
     }
 

@@ -134,6 +134,38 @@ fn bounded_offset(start: f64, end: f64, offset: f64) -> Option<f64> {
     })
 }
 
+enum Opened {
+    Ready(Point, PlaybackFile),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picture {
+    Opening,
+    Ready,
+    Failed,
+}
+
+impl Picture {
+    fn current(review: &Review) -> (usize, Self) {
+        let player = review.player.borrow();
+        let ready = player.seek.is_none()
+            && player.feed.as_ref().is_some_and(|feed| {
+                !feed.waiting()
+                    && feed.pipeline.pending_state() == gst::State::VoidPending
+                    && feed.displayed_time().is_some()
+            });
+        let state = if ready {
+            Self::Ready
+        } else if player.clips.is_empty() || player.finished {
+            Self::Failed
+        } else {
+            Self::Opening
+        };
+        (player.camera, state)
+    }
+}
+
 enum Back {
     Result(Point),
     Results,
@@ -177,6 +209,8 @@ pub(super) struct Compare {
     prev: Button,
     next: Button,
     session: RefCell<Option<Session>>,
+    rendered: Cell<Option<(usize, Picture)>>,
+    full: glib::WeakRef<Button>,
     reader: Reader,
 }
 
@@ -303,6 +337,8 @@ impl Compare {
             prev: prev.clone(),
             next: next.clone(),
             session: RefCell::default(),
+            rendered: Cell::default(),
+            full: glib::WeakRef::new(),
             reader: Reader::default(),
         }
     }
@@ -342,7 +378,40 @@ impl Compare {
         }
     }
 
+    // A modal window intercepts F11. Mirror the real top-bar button so
+    // both keyboard and mouse keep the same screen state and exit label.
+    fn add_fullscreen(&self, window: &gtk::Window, bar: &BoxUi) {
+        let Some(full) = self.full.upgrade() else {
+            return;
+        };
+        let mirror = Button::new();
+        class(&mirror, "outline");
+        mirror.set_tooltip_text(Some("Toggle full screen  (F11)"));
+        full.bind_property("label", &mirror, "label")
+            .sync_create()
+            .build();
+        mirror.connect_clicked(glib::clone!(@weak full => move |_| full.emit_clicked()));
+        bar.add(&mirror);
+        let keys = gtk::AccelGroup::new();
+        window.add_accel_group(&keys);
+        mirror.add_accelerator(
+            "activate",
+            &keys,
+            *gdk::keys::constants::F11,
+            gdk::ModifierType::empty(),
+            gtk::AccelFlags::VISIBLE,
+        );
+    }
+
     pub fn update_buttons(&self, review: &Review) {
+        // A successful archive read says nothing about decoding. Follow
+        // the active player through preroll, queued seeks and later errors.
+        if self.session.borrow().is_some() {
+            let state = Picture::current(review);
+            if self.rendered.get() != Some(state) {
+                self.paint(state, None);
+            }
+        }
         self.open.set_sensitive(review.can_compare());
         let available = review.can_jump();
         self.jump.set_sensitive(available);
@@ -395,6 +464,7 @@ impl Compare {
 
     fn close(&self) -> Option<Back> {
         let session = self.session.take()?;
+        self.rendered.set(None);
         self.reader.cancel();
         self.sidebar.set_visible_child_name("results");
         self.prev.set_sensitive(true);
@@ -404,11 +474,12 @@ impl Compare {
         Some(session.previous.unwrap_or(Back::Result(session.original)))
     }
 
-    fn paint(&self, viewing: usize, message: Option<&str>) {
+    fn paint(&self, (viewing, picture): (usize, Picture), message: Option<&str>) {
         let session = self.session.borrow();
         let Some(session) = session.as_ref() else {
             return;
         };
+        self.rendered.set(Some((viewing, picture)));
         let checking = session.choices.is_empty();
         let count = session.choices.iter().flatten().count();
         // The current player can retain a retired file by descriptor. It
@@ -425,8 +496,10 @@ impl Compare {
         };
         let status = message.unwrap_or(if checking {
             "Checking recordings…"
-        } else if session.pending.is_some() {
+        } else if session.pending.is_some() || picture == Picture::Opening {
             "Opening recording…"
+        } else if picture == Picture::Failed {
+            "Playback failed. Try another camera."
         } else if session.failed {
             "Check failed. Try Refresh."
         } else if !other {
@@ -441,18 +514,20 @@ impl Compare {
         self.next.set_sensitive(other);
         for (i, (button, detail)) in self.cameras.iter().enumerate() {
             let available = !checking && session.choices[i].is_some();
-            active(button, i == viewing);
+            active(button, i == viewing && picture == Picture::Ready);
             button.set_sensitive(available);
             let state = if checking {
                 "Checking…"
+            } else if session.pending == Some(i) || (i == viewing && picture == Picture::Opening) {
+                "Opening…"
+            } else if i == viewing && picture == Picture::Failed {
+                "Failed"
             } else if !available && i == viewing {
                 "Viewing only"
             } else if !available && session.failed {
                 "Unavailable"
             } else if !available {
                 "No clip"
-            } else if session.pending == Some(i) {
-                "Opening…"
             } else if i == session.original.camera && session.previous.is_some() {
                 "Pinned"
             } else if i == session.original.camera {
@@ -477,6 +552,10 @@ fn lookup_camera(camera: &Camera) -> Camera {
 }
 
 impl Review {
+    pub fn bind_fullscreen(&self, full: &Button) {
+        self.compare.full.set(Some(full));
+    }
+
     pub fn comparing(&self) -> bool {
         self.compare.session.borrow().is_some()
     }
@@ -544,7 +623,7 @@ impl Review {
             session.pending = None;
             session.original.clone()
         };
-        self.compare.paint(self.player.borrow().camera, None);
+        self.compare.paint(Picture::current(self), None);
         let cameras = self
             .cfg
             .camera
@@ -587,7 +666,7 @@ impl Review {
             session.pending.take()
         };
         let camera = self.player.borrow().camera;
-        self.compare.paint(camera, None);
+        self.compare.paint(Picture::current(self), None);
         // Time and day searches can begin on a camera far below the fold.
         // Wait until the scan enables its button before asking GTK to scroll.
         self.compare.cameras[camera].0.grab_focus();
@@ -630,7 +709,7 @@ impl Review {
             session.pending = Some(camera);
             (session.original.clone(), clip)
         };
-        self.compare.paint(self.player.borrow().camera, None);
+        self.compare.paint(Picture::current(self), None);
         let cam = lookup_camera(cam);
         let weak = self.weak.clone();
         self.compare.reader.request_private(
@@ -642,13 +721,32 @@ impl Review {
                 let mut point = if original.camera == camera {
                     original
                 } else {
-                    let clips = archive.comparison_clips_for(&cam, original.at, &wanted, active)?;
-                    let mut point = Point::other(camera, original.at, &wanted, clips)?;
+                    let context = archive
+                        .comparison_clips_for(&cam, original.at, &wanted, active)
+                        .and_then(|clips| Point::other(camera, original.at, &wanted, clips));
+                    let mut point = match context {
+                        Ok(point) => point,
+                        Err(error) => {
+                            // A failed context query alone is not proof of
+                            // retirement. Check the exact discovery again.
+                            if active()
+                                && archive.open_clip_active(&wanted, active).is_err()
+                                && active()
+                            {
+                                return Ok(Opened::Unavailable);
+                            }
+                            return Err(error);
+                        }
+                    };
                     point.offset = original.relative_to(wanted.start);
                     point
                 };
                 ensure!(active(), "Comparison canceled");
-                let file = archive.open_clip_active(&point.clips[point.index], active)?;
+                let file = match archive.open_clip_active(&point.clips[point.index], active) {
+                    Ok(file) => file,
+                    Err(_) if active() => return Ok(Opened::Unavailable),
+                    Err(error) => return Err(error),
+                };
                 let file = PlaybackFile::inspect(file);
                 // Only a stepped pin justifies reading timestamps here. A
                 // different camera may have a different frame cadence.
@@ -662,7 +760,7 @@ impl Review {
                     }
                     ensure!(active(), "Comparison canceled");
                 }
-                Ok((point, file))
+                Ok(Opened::Ready(point, file))
             },
             move |result| {
                 if let Some(review) = weak.upgrade() {
@@ -672,7 +770,7 @@ impl Review {
         );
     }
 
-    fn accept_point(&self, camera: usize, result: Option<(Point, PlaybackFile)>) {
+    fn accept_point(&self, camera: usize, result: Option<Opened>) {
         {
             let mut session = self.compare.session.borrow_mut();
             let Some(session) = session.as_mut() else {
@@ -682,17 +780,20 @@ impl Review {
                 return;
             }
             session.pending = None;
-            if result.is_none() {
+            if matches!(result, Some(Opened::Unavailable)) {
                 session.choices[camera] = None;
             }
         }
-        let message = if let Some((point, file)) = result {
-            self.show_point(point, Some(file));
-            None
-        } else {
-            Some("Clip unavailable. Refresh.")
+        let message = match result {
+            Some(Opened::Ready(point, file)) => {
+                self.show_point(point, Some(file));
+                None
+            }
+            Some(Opened::Unavailable) => Some("Clip unavailable. Refresh."),
+            // Pool pressure and deadlines do not invalidate discovery.
+            None => Some("Could not check recording. Try again."),
         };
-        self.compare.paint(self.player.borrow().camera, message);
+        self.compare.paint(Picture::current(self), message);
         if message.is_none() {
             // Keyboard navigation may have reached a camera below the fold.
             self.compare.cameras[camera].0.grab_focus();
@@ -829,6 +930,173 @@ mod tests {
         assert_eq!(archive.events.len(), 1);
         assert_eq!(archive.events[0].camera, 0);
         Ok((cfg, archive))
+    }
+
+    fn private_comparison(dir: &Path) -> Result<(gtk::Window, Rc<Review>)> {
+        gtk::init()?;
+        gst::init()?;
+        let (mut cfg, archive) = fixture(dir)?;
+        cfg.camera[0].codec = "h264".into();
+        std::io::copy(
+            &mut frames::fixture()?,
+            &mut fs::File::create(dir.join("gate.mp4"))?,
+        )?;
+        let at = midnight() as f64 - 3.;
+        let choices = cfg
+            .camera
+            .iter()
+            .map(|cam| archive.verified_clip_at(cam, at, || true))
+            .collect::<Result<Vec<_>>>()?;
+        let gate = choices[0].as_ref().unwrap();
+        let original = Point::other(0, at, gate, vec![gate.clone()])?;
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&window, dir.join("test.toml"));
+        let review = Review::new(Rc::new(cfg), Some(archive), false, copies);
+        window.add(&review.view);
+        window.show_all();
+        review.open.set(true);
+        review.compare.show(original, None);
+        review.accept_choices(Some(choices));
+        Ok((window, review))
+    }
+
+    fn wait_until(ready: impl Fn() -> bool) -> Result<()> {
+        use std::time::Duration;
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(4), async {
+                while !ready() {
+                    glib::timeout_future(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display and isolated generated playback"]
+    fn comparison_busy_readers_do_not_erase_the_verified_choice() -> Result<()> {
+        use std::{sync::mpsc, time::Duration};
+        let dir = tempfile::tempdir()?;
+        let (_window, review) = private_comparison(dir.path())?;
+        let mut holds = Vec::new();
+        for _ in 0..2 {
+            let (started, entered) = mpsc::channel();
+            let (release, hold) = mpsc::channel();
+            holds.push(release);
+            review.compare.reader.request_private(
+                review.archive.borrow().as_ref().unwrap(),
+                &review.cfg,
+                Duration::from_secs(10),
+                move |_, _| {
+                    started.send(())?;
+                    hold.recv_timeout(Duration::from_secs(8))?;
+                    Ok(())
+                },
+                |_| {},
+            );
+            wait_until(|| entered.try_recv().is_ok())?;
+        }
+        review.compare_camera(1);
+        wait_until(|| !review.compare.switching())?;
+        assert!(review.compare.cameras[1].0.is_sensitive());
+        assert!(review.compare.session.borrow().as_ref().unwrap().choices[1].is_some());
+        drop(holds);
+        review.leave();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display and isolated generated playback"]
+    fn failed_comparison_decoder_keeps_other_cameras_available() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_window, review) = private_comparison(dir.path())?;
+        let (retry, state) = &review.compare.cameras[1];
+        review.compare_camera(1);
+        assert_eq!(state.text().as_str(), "Opening…");
+        wait_until(|| {
+            review.tick();
+            review.player.borrow().camera == 1 && review.clip_list.get() == ClipList::Unavailable
+        })?;
+        review.tick();
+        assert_eq!(state.text().as_str(), "Failed");
+        assert!(retry.is_sensitive());
+        assert!(review.compare.cameras[0].0.is_sensitive());
+        review.compare_camera(0);
+        wait_until(|| {
+            review.tick();
+            review.player.borrow().camera == 0
+                && review
+                    .player
+                    .borrow()
+                    .feed
+                    .as_ref()
+                    .and_then(Feed::displayed_time)
+                    .is_some()
+        })?;
+        review.tick();
+        assert_eq!(review.compare.cameras[0].1.text().as_str(), "Original");
+        fs::remove_file(dir.path().join("left.mp4"))?;
+        review.compare_camera(1);
+        wait_until(|| !review.compare.switching())?;
+        assert!(!retry.is_sensitive());
+        assert_eq!(state.text().as_str(), "No clip");
+        assert_eq!(review.player.borrow().camera, 0);
+        review.leave();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display for simulated keyboard events"]
+    fn archive_dialogs_mirror_the_screen_control_and_keep_the_modal_open() -> Result<()> {
+        fn control(widget: gtk::Widget) -> Option<Button> {
+            if let Some(button) = widget.downcast_ref::<Button>() {
+                return (button.label().as_deref() == Some("Full screen")).then(|| button.clone());
+            }
+            widget
+                .downcast_ref::<gtk::Container>()?
+                .children()
+                .into_iter()
+                .find_map(control)
+        }
+        let dir = tempfile::tempdir()?;
+        let (window, review) = private_comparison(dir.path())?;
+        let full = Button::with_label("Full screen");
+        full.connect_clicked(|button| {
+            button.set_label(if button.label().as_deref() == Some("Full screen") {
+                "Exit full screen  ·  F11"
+            } else {
+                "Full screen"
+            });
+        });
+        review.bind_fullscreen(&full);
+        for day in [true, false] {
+            if day {
+                review.show_day();
+            } else {
+                review.jump_to_time();
+            }
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.is_visible() && w.transient_for().as_ref() == Some(&window))
+                .context("Missing archive dialog")?;
+            let mirror = control(dialog.clone().upcast()).context("No full-screen control")?;
+            mirror.emit_clicked();
+            assert_eq!(mirror.label().as_deref(), Some("Exit full screen  ·  F11"));
+            assert!(dialog.is_visible());
+            assert!(gtk::accel_groups_activate(
+                &dialog,
+                *gdk::keys::constants::F11,
+                gdk::ModifierType::empty()
+            ));
+            wait_until(|| full.label().as_deref() == Some("Full screen")).context("Dialog F11")?;
+            assert_eq!(mirror.label(), full.label());
+            assert!(dialog.is_visible());
+            review.compare.discard();
+        }
+        review.leave();
+        Ok(())
     }
 
     #[test]

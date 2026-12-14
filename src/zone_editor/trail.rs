@@ -13,6 +13,9 @@ use std::{
 
 const SPAN: Duration = Duration::from_secs(30);
 const LIMIT: usize = 101; // One poll every 300 ms, plus one boundary sample.
+                          // The recorder serves a comparison for at most SAMPLE_LIFETIME after
+                          // capture. Neither the v1 nor the numbered probe includes its capture time.
+const MAX_SAMPLE_AGE: Duration = Duration::from_secs(2);
 
 struct Check {
     at: Instant,
@@ -172,6 +175,20 @@ impl Trail {
                 self.last_id = id;
             }
             return;
+        }
+        if let Some(resume) = self.resumed_at {
+            // A first poll after Resume can still return a comparison made
+            // during Hold. Use that number as a baseline. The next distinct
+            // one was observed after this serial poll. Without numbers, wait
+            // until the recorder can no longer serve a pre-Resume sample.
+            if at.saturating_duration_since(resume) <= MAX_SAMPLE_AGE {
+                if id.is_some() && sample.is_some() {
+                    self.last_id = id;
+                    self.resumed_at = None;
+                }
+                return;
+            }
+            self.resumed_at = None;
         }
         // Once numbered checks arrive a v1 fallback updates Latest only.
         // It cannot distinguish a new check from a repeated poll.
@@ -713,6 +730,20 @@ mod tests {
         assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
         trail.update_live(now + SPAN, Some(13), Some(sample()));
         assert_eq!(trail.summary(&settings), Some((2, 2, 2)));
+    }
+
+    #[test]
+    fn unnumbered_resume_waits_for_any_prior_sample_to_expire() {
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        trail.update_live(Instant::now(), None, Some(sample()));
+        trail.toggle();
+        trail.toggle();
+        let resume = trail.resumed_at.unwrap();
+        trail.update_live(resume + Duration::from_secs(2), None, Some(sample()));
+        assert!(trail.summary(&settings).is_none());
+        trail.update_live(resume + Duration::from_millis(2001), None, Some(sample()));
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
     }
 
     #[test]

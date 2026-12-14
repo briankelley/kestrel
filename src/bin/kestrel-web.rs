@@ -1177,6 +1177,12 @@ async fn accepted_connections_expire_stalled_writes() -> Result<()> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--kestrel-live-preview")])
+    {
+        return preview::live::child();
+    }
     let Some(args) = Args::parse(std::env::args().skip(1))? else {
         println!("{HELP}");
         return Ok(());

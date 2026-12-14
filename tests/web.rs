@@ -1,5 +1,5 @@
 //! Black-box tests. Each test owns its process, accounts, camera fixtures and
-//! loopback port. Only sample mode ever requests an authorized live preview.
+//! loopback port. Live preview tests use only disposable loopback listeners.
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{activity, model::Config, zones};
@@ -677,6 +677,128 @@ fn zone_test_scores_only_an_authorized_draft_and_never_publishes_it() -> Result<
     test(&editor, &full)?.expect(503);
     assert_eq!(server.get(zones, &editor)?.expect(200).headers["etag"], tag);
     assert!(!f.zone_path("a")?.exists());
+    Ok(())
+}
+
+#[test]
+fn recorder_retry_reaps_a_frozen_preview_without_stopping_the_companion() -> Result<()> {
+    use std::{io::ErrorKind, net::TcpListener};
+
+    let f = Fixture::new()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let profile = format!(
+        "store='{}'\n[[camera]]\nid='a'\nname='Test'\ncodec='h264'\nurl='rtsp://{}/test'\n",
+        f.store.display(),
+        listener.local_addr()?
+    );
+    fs::write(&f.config, profile)?;
+    let source = activity::Address::new(&f.config, &Config::load(&f.config)?)?.listen()?;
+    let publish = |state| {
+        source.publish(&activity::Snapshot {
+            cameras: vec![activity::CameraStatus {
+                state,
+                last_motion: None,
+                invalid_zones: false,
+            }],
+            pending: 0,
+            storage: None,
+        })
+    };
+    let key = f.issue("preview", &["--live", "a"])?;
+    let server = f.server(false)?;
+    let session = server.login("preview", &key)?;
+    let route = "/api/cameras/a/preview.jpg";
+    server.get(route, &session)?.expect(204);
+    let until = Instant::now() + TIMEOUT;
+    let mut peer = loop {
+        publish(activity::State::Watching)?;
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+            Err(e) => return Err(e.into()),
+        }
+        ensure!(Instant::now() < until, "Preview did not connect");
+        thread::sleep(Duration::from_millis(10));
+    };
+    peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut request = [0; 8];
+    peer.read_exact(&mut request)?;
+    assert_eq!(&request, b"OPTIONS ");
+
+    // Pin the only child of this disposable server before validating its
+    // identity. Both stop and failure cleanup use that same pidfd.
+    let freeze = r#"
+import os, pathlib, signal, sys, time
+parent = pathlib.Path('/proc') / sys.argv[1]
+children = set()
+for path in (parent / 'task').glob('*/children'):
+    try:
+        children.update(path.read_text().split())
+    except FileNotFoundError:
+        pass
+pid, = children
+fd = os.pidfd_open(int(pid))
+child = pathlib.Path('/proc') / pid
+status = child / 'status'
+if not ((child / 'exe').samefile(parent / 'exe')
+        and (child / 'cmdline').read_bytes().split(b'\0')[1:] == [b'--kestrel-live-preview', b'']
+        and 'PPid:\t' + parent.name in status.read_text().splitlines()):
+    raise RuntimeError('Unexpected preview worker')
+deadline = time.monotonic() + 12
+def tick():
+    if time.monotonic() >= deadline or not parent.exists():
+        raise RuntimeError('Preview was not reaped by its supervisor')
+    time.sleep(.01)
+try:
+    signal.pidfd_send_signal(fd, signal.SIGSTOP)
+    while 'State:\tT' not in status.read_text():
+        tick()
+    print('stopped', flush=True)
+    while status.exists():
+        tick()
+finally:
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+"#;
+    let mut watcher = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", freeze])
+        .arg(server.child.id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let output = BufReader::new(watcher.stdout.take().unwrap());
+    let stopped = output.lines().next().transpose()?;
+    assert_eq!(stopped.as_deref(), Some("stopped"));
+    let until = Instant::now() + Duration::from_secs(12);
+    peer.set_nonblocking(true)?;
+    let mut closed = false;
+    let mut poll = Instant::now();
+    while !closed || watcher.try_wait()?.is_none() {
+        ensure!(
+            Instant::now() < until,
+            "Preview held RTSP or was not reaped"
+        );
+        publish(activity::State::Retry)?;
+        if Instant::now() >= poll {
+            server.get(route, &session)?.expect(204);
+            poll = Instant::now() + Duration::from_secs(2);
+        }
+        if !closed {
+            match peer.read(&mut [0; 4096]) {
+                Ok(n) => closed = n == 0,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => closed = true,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(watcher.wait()?.success());
+    server.get(route, &session)?.expect(204);
+    server.get("/api/cameras", &session)?.expect(200);
     Ok(())
 }
 
