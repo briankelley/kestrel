@@ -328,7 +328,7 @@ fn same_file(path: &Path, file: &File) -> bool {
 fn exchange(
     tmp: tempfile::NamedTempFile,
     target: &Path,
-    original: &Settings,
+    original: &Profile,
     checked: &File,
 ) -> Result<bool> {
     exchange_with_cleanup(tmp, target, original, checked, |path| fs::remove_file(path))
@@ -866,7 +866,7 @@ mod tests {
         assert!(exchange_with_cleanup(
             tmp,
             &target,
-            &original,
+            &original.clone().into(),
             &checked,
             |_| { Err(io::ErrorKind::PermissionDenied.into()) }
         )?);
