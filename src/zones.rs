@@ -494,6 +494,16 @@ pub fn save_profile_checked(
     save_with_sync(path, original, settings, File::sync_all)
 }
 
+// Closing a descriptor alone leaves its lock active if a concurrently
+// spawned process has inherited a copy and has not reached exec yet.
+struct SaveLock<'a>(&'a File);
+
+impl Drop for SaveLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn save_with_sync(
     path: &Path,
     original: &Profile,
@@ -517,6 +527,7 @@ fn save_with_sync(
         Err(fs::TryLockError::WouldBlock) => return Ok(SaveOutcome::Conflict),
         Err(e) => return Err(e).context("Cannot lock motion settings"),
     }
+    let _lock = SaveLock(&dir);
     let target = pinned(&dir, path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
     tmp.write_all(text.as_bytes())?;
@@ -997,6 +1008,33 @@ mod tests {
         cam.id.pop();
         cam.url.push('2');
         assert_ne!(camera_path(&cfg, &cam), long);
+        Ok(())
+    }
+
+    #[test]
+    fn an_inherited_descriptor_does_not_keep_a_completed_save_locked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let base = Profile::default();
+        let changed = pair();
+        let mut inherited = None;
+        let result = save_with_sync(&path, &base, &changed, |dir| {
+            if inherited.is_none() {
+                // Like a subprocess between fork and exec, retain the same open file description.
+                inherited = Some(dir.try_clone()?);
+                assert!(matches!(
+                    File::open(tmp.path())?.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            Ok(())
+        })?;
+        assert_eq!(result, SaveOutcome::Saved);
+        assert!(inherited.is_some());
+        assert_eq!(
+            save_profile_checked(&path, &changed, &base)?,
+            SaveOutcome::Saved
+        );
         Ok(())
     }
 
