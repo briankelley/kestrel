@@ -12,7 +12,13 @@ use std::time::{Duration, Instant};
 
 const RETRY: Duration = Duration::from_secs(4);
 
+#[cfg(test)]
 pub(super) fn tables(db: &Connection) -> Result<()> {
+    schema(db)?;
+    repair(db)
+}
+
+pub(super) fn schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS kestrel_bookmarks(
             id INTEGER PRIMARY KEY AUTOINCREMENT, camera TEXT NOT NULL, title TEXT NOT NULL,
@@ -32,6 +38,10 @@ pub(super) fn tables(db: &Connection) -> Result<()> {
             person INTEGER NOT NULL, vehicle INTEGER NOT NULL, animal INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS kestrel_by_time ON kestrel_objects(camera,start_time);",
     )?;
+    Ok(())
+}
+
+pub(super) fn repair(db: &Connection) -> Result<()> {
     // Repair missed publications from previous versions before the first
     // retention pass. Lead with active holds, never a full scan of recordings
     // when the operator has no holds.

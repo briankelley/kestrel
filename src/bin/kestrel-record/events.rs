@@ -23,13 +23,39 @@ use std::{
 #[cfg(test)]
 pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
     prepare_index(db, cfg, store)?;
-    replay(db, store, limit, || Ok(true))
+    Ok(limit.saturating_sub(replay(db, store, || Ok(true))?))
 }
 
 pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Result<()> {
     store.verify_catalog(cfg, db)?;
-    // Reconstruct any missing holds *before* replay can remove a file.
-    super::desk::tables(db)?;
+    super::desk::schema(db)?;
+    if let Err(error) = super::desk::repair(db) {
+        if !db.is_autocommit()
+            || error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                != Some(rusqlite::ErrorCode::DiskFull)
+        {
+            return Err(error);
+        }
+        // Missing pins are not permission to expire anything. Only retry
+        // existing claims with neither a pin nor a matching bookmark, with
+        // both checked under the same writer lock as the actual removal.
+        store.verify_catalog(cfg, db)?;
+        super::continuous::Sweep::reclaim(db, store)?;
+        let mut claims = Interrupted {
+            repairing: true,
+            ..Interrupted::default()
+        };
+        loop {
+            claims.retry(db, store, |_| false)?;
+            if claims.next.is_none() {
+                break;
+            }
+        }
+        store.verify_catalog(cfg, db)?;
+        super::desk::repair(db)?;
+    }
     super::continuous::recover_for(db, store, cfg.any_continuous())?;
     if cfg.any_motion() || db.table_exists(Some("main"), "motion_clips")? {
         init(db)?;
@@ -43,7 +69,6 @@ pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Res
 pub(super) fn replay(
     db: &Connection,
     store: &Store,
-    limit: u64,
     mut service: impl FnMut() -> Result<bool>,
 ) -> Result<u64> {
     super::continuous::recover_expiry(db, store, &mut service)?;
@@ -54,7 +79,10 @@ pub(super) fn replay(
         // archive free of motion tables and still account for unknown copies.
         reserve_partials(store, None)?
     };
-    Ok(limit.saturating_sub(reserved))
+    if reserved != 0 {
+        eprintln!("Preserved unindexed motion files. Reserving {reserved} bytes in the recording budget until the files are moved.");
+    }
+    Ok(reserved)
 }
 
 // Exact sqlite_schema definitions from the original journal and the later
@@ -109,6 +137,19 @@ pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
     Ok(db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE path=?1)")?
         .query_row([path], |r| r.get(0))?)
+}
+
+// During a failed repair, require an indexed candidate and check the
+// bookmarks themselves. A standalone pin always prevents deletion too.
+pub(super) fn unheld(tx: &Transaction<'_>, path: &str) -> Result<bool> {
+    Ok(!protected(tx, path)?
+        && tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM main.recordings r WHERE r.path=?1
+          AND NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks b WHERE b.protected=1
+            AND b.camera=r.camera AND b.start_time<r.end_time AND b.end_time>r.start_time))",
+            )?
+            .query_row([path], |row| row.get(0))?)
 }
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -794,6 +835,7 @@ enum Completion<'a> {
     Publish(&'a Intent),
     Recovery,
     Retry,
+    Reclaim,
     Expiry,
 }
 
@@ -814,8 +856,11 @@ fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Re
         Completion::Expiry if version.state != 2 || protected(&tx, path)? => {
             return Ok(Outcome::Held)
         }
+        Completion::Reclaim if version.state != 2 || !unheld(&tx, path)? => {
+            return Ok(Outcome::Held)
+        }
         Completion::Retry if version.state != 2 => return Ok(Outcome::Held),
-        Completion::Recovery | Completion::Retry | Completion::Expiry => None,
+        Completion::Recovery | Completion::Retry | Completion::Reclaim | Completion::Expiry => None,
     };
     if version.state == 1
         || (version.state == 2 && !version.claimed(&tx, path)?)
@@ -1105,12 +1150,18 @@ fn recover_serviced(
     reserve_partials(store, Some(db))
 }
 
+pub(super) fn refresh_reserve(store: &Store, db: &Connection) -> Result<u64> {
+    reserve_partials(
+        store,
+        db.table_exists(Some("main"), "motion_clips")?.then_some(db),
+    )
+}
+
 fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
     // A crash after rename can leave an unindexed final instead of a partial.
     // Only look up local pending or disputed journal paths. Never follow links
     // or reserve the same hard-linked copy under both names.
     let mut reserved = 0u64;
-    let mut count = 0;
     let mut linked = std::collections::HashSet::new();
     let mut reserve = |path: &Path, expected: Option<u64>, indexed: u64| -> Result<()> {
         let m = match fs::symlink_metadata(path) {
@@ -1127,7 +1178,6 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
             // A conflicting row can already charge part of this file.
             // Mark the inode seen even when the index covers all its bytes.
             let extra = m.len().saturating_sub(indexed);
-            count += usize::from(extra > 0);
             reserved = reserved.saturating_add(extra);
         }
         Ok(())
@@ -1157,9 +1207,6 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
         if name.starts_with(b"motion-") && name.ends_with(b".part") {
             reserve(&entry.path(), None, 0)?;
         }
-    }
-    if count != 0 {
-        eprintln!("Preserved {count} unindexed motion file(s). Reserving {reserved} bytes in the recording budget until inspected and restarted.");
     }
     Ok(reserved)
 }
@@ -1191,6 +1238,7 @@ pub(super) struct Batch {
 pub(super) struct Interrupted {
     next: Option<i64>,
     restored: bool,
+    repairing: bool,
 }
 
 impl Interrupted {
@@ -1249,7 +1297,12 @@ impl Interrupted {
             }
             // Re-read the full claim, publication and all pins under the
             // writer lock before attempting any filesystem operation.
-            let removed = match finish(db, store, &path, Completion::Retry)? {
+            let mode = if self.repairing {
+                Completion::Reclaim
+            } else {
+                Completion::Retry
+            };
+            let removed = match finish(db, store, &path, mode)? {
                 Outcome::Expired(bytes) | Outcome::Disputed(bytes) => bytes,
                 Outcome::Held => continue,
                 // Retry only accepts state 2. A verified active hold was
