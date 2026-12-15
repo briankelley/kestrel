@@ -483,7 +483,7 @@ fn finish(
     holds.pin(&tx, path)?;
     // A trigger can silently change the row after a successful INSERT.
     let pending: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path IN (?1,?2))",
+        "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
         (path, path.as_bytes()),
         |row| row.get(0),
     )?;
@@ -1051,6 +1051,7 @@ mod tests {
     fn continuous_expiry_preserves_ambiguous_ownership_before_and_after_claim() -> Result<()> {
         for replay in [false, true] {
             for conflict in [
+                "INSERT INTO kestrel_protected SELECT CAST(path AS BLOB),1 FROM recordings",
                 "INSERT INTO kestrel_continuous_clips SELECT CAST(path AS BLOB),camera,
                  start_time,end_time,bytes,inode,modified,directory_inode,3 FROM kestrel_continuous_clips",
                 "INSERT INTO recordings SELECT camera,CAST(path AS BLOB),start_time,end_time,bytes FROM recordings",

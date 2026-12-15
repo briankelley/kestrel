@@ -103,11 +103,11 @@ pub(super) fn matches(
                   AND typeof(start_time) IN ('integer','real') AND start_time=?3
                   AND typeof(end_time) IN ('integer','real') AND end_time=?4
                   AND typeof(bytes)='integer' AND bytes=?5)=1
-            FROM main.recordings WHERE path IN (?1,?10))
+            FROM main.recordings WHERE path IN (?1,?10,CAST(?1 AS BLOB)))
         AND (SELECT COUNT(*)=1 AND COUNT(*) FILTER (
                 WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4 AND bytes=?5
                   AND inode=?6 AND modified=?7 AND directory_inode=?8 AND state=?9)=1
-            FROM main.kestrel_continuous_clips WHERE path IN (?1,?10))",
+            FROM main.kestrel_continuous_clips WHERE path IN (?1,?10,CAST(?1 AS BLOB)))",
         (
             path,
             camera,
@@ -344,8 +344,8 @@ impl Claim {
             [&self.path],
         )?;
         let gone: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM main.recordings WHERE path IN (?1,?2))
-            AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips WHERE path IN (?1,?2))",
+            "SELECT NOT EXISTS(SELECT 1 FROM main.recordings WHERE path IN (?1,?2,CAST(?1 AS BLOB)))
+            AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
             (&self.path, self.path.as_bytes()),
             |r| r.get(0),
         )?;

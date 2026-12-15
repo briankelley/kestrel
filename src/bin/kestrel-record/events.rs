@@ -173,8 +173,11 @@ pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
 
 fn pinned(db: &Connection, path: &str) -> Result<bool> {
     Ok(db
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE path=?1)")?
-        .query_row([path], |r| r.get(0))?)
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_protected
+             WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
+        )?
+        .query_row((path, path.as_bytes()), |r| r.get(0))?)
 }
 
 // During a failed repair, require an indexed candidate and check the
