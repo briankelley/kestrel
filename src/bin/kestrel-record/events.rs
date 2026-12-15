@@ -28,15 +28,23 @@ pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) 
 
 pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Result<()> {
     store.verify_catalog(cfg, db)?;
-    let prepare_desk = || -> Result<()> {
+    let prepare = || -> Result<()> {
         // Leave no partial protection schema if an upgrade runs out of
         // pages. Reclaiming a legacy claim requires proving the old layout.
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         super::desk::schema(&tx)?;
         tx.commit()?;
-        super::desk::repair(db)
+        super::desk::repair(db)?;
+        // Completing a pending continuous publication can itself create
+        // the retention journal and indexes. Include that work in the
+        // disk-full retry, even when the desk schema already fits.
+        super::continuous::recover_for(db, store, cfg.any_continuous())?;
+        if cfg.any_motion() || db.table_exists(Some("main"), "motion_clips")? {
+            init(db)?;
+        }
+        Ok(())
     };
-    if let Err(error) = prepare_desk() {
+    if let Err(error) = prepare() {
         if !db.is_autocommit()
             || error
                 .downcast_ref::<rusqlite::Error>()
@@ -61,11 +69,7 @@ pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Res
             }
         }
         store.verify_catalog(cfg, db)?;
-        prepare_desk()?;
-    }
-    super::continuous::recover_for(db, store, cfg.any_continuous())?;
-    if cfg.any_motion() || db.table_exists(Some("main"), "motion_clips")? {
-        init(db)?;
+        prepare()?;
     }
     Ok(())
 }

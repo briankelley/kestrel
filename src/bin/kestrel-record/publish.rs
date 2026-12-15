@@ -692,9 +692,9 @@ fn maintain_batch(
         budget.resume_pages |= budget.scanning();
         return Ok(false);
     }
-    if budget.scanning() {
-        // Empty writer queues do not mean idle muxers. Drain inputs now,
-        // and resume only on a fresh successful measurement above.
+    if budget.scanning() || expired != 0 {
+        // A productive final page can still leave the disk below reserve.
+        // Drain active inputs even when the writer queue is empty.
         if !storage.paused.swap(true, Ordering::Release) {
             eprintln!("{reason} Capture paused while checking further expiry pages.");
         }
@@ -703,31 +703,28 @@ fn maintain_batch(
         }
         return Ok(true);
     }
-    if expired == 0 {
-        // A protected store must still accept release requests through
-        // its only writer. Keep the control loop and mount checks alive
-        // while the camera pipelines drain. Resume only on a fresh,
-        // successful measurement, never merely on a release request.
-        let holds = db.table_exists(Some("main"), "kestrel_bookmarks")?
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE protected=1)",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?;
-        if storage.pause().is_some()
-            || holds
-            || (budget.reserved_bytes != 0 && sample.used_bytes < limit)
-            || events::Interrupted::unfinished(db)?
-            || budget.continuous.unfinished(db)?
-        {
-            if !storage.paused.swap(true, Ordering::Release) {
-                eprintln!("{reason} Capture paused. Check open expiry claims, release protected footage or free space to resume.");
-            }
-            return Ok(false);
+    // A protected store must still accept release requests through
+    // its only writer. Keep the control loop and mount checks alive
+    // while the camera pipelines drain. Resume only on a fresh,
+    // successful measurement, never merely on a release request.
+    let holds = db.table_exists(Some("main"), "kestrel_bookmarks")?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE protected=1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if storage.pause().is_some()
+        || holds
+        || (budget.reserved_bytes != 0 && sample.used_bytes < limit)
+        || events::Interrupted::unfinished(db)?
+        || budget.continuous.unfinished(db)?
+    {
+        if !storage.paused.swap(true, Ordering::Release) {
+            eprintln!("{reason} Capture paused. Check open expiry claims, release protected footage or free space to resume.");
         }
-        bail!("{reason} Restart the recorder once there is room to record.");
+        return Ok(false);
     }
-    Ok(true)
+    bail!("{reason} Restart the recorder once there is room to record.")
 }
 
 // Keep the maintenance slot while handing the writer to queued clips. A
@@ -1770,12 +1767,29 @@ mod tests {
 
     #[test]
     fn an_upgrade_can_reclaim_a_legacy_motion_claim_before_new_ddl() -> Result<()> {
-        for partial in ["none", "pins", "bookmarks", "desk"] {
+        for partial in ["none", "pins", "bookmarks", "desk", "pending"] {
             let (_temp, cfg, store, db) = accounting_store()?;
             insert(&mut Budget::default(), &db, &cfg, &store, 7)?;
             let path = store.media.join("motion-segment-7.mp4");
-            if partial == "desk" {
+            let staged = store.media.join("continuous-garage-1-00000001.part");
+            if matches!(partial, "desk" | "pending") {
                 crate::desk::tables(&db)?;
+                if partial == "pending" {
+                    // Leave a sealed continuous publication pending across the
+                    // upgrade, without creating its new retention journal.
+                    std::fs::write(&staged, b"video")?;
+                    db.execute_batch(
+                        "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON recordings
+                         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+                    )?;
+                    assert!(continuous::Stage::open(&store, "garage", &staged)?
+                        .publish(&db, &store, 8., 9.)
+                        .is_err());
+                    db.execute_batch("DROP TRIGGER interrupt")?;
+                    assert!(db
+                        .prepare("SELECT 1 FROM kestrel_continuous_pending")?
+                        .exists([])?);
+                }
                 assert!(!db.table_exists(Some("main"), "kestrel_continuous_clips")?);
             } else if partial != "pins" {
                 db.execute_batch("DROP TABLE kestrel_protected")?;
@@ -1800,10 +1814,23 @@ mod tests {
             db.execute_batch(&format!("PRAGMA max_page_count={pages}"))?;
             let result = events::prepare_index(&db, &cfg, &store);
             assert!(db.is_autocommit());
-            if matches!(partial, "none" | "desk") {
+            if matches!(partial, "none" | "desk" | "pending") {
                 result?;
-                if partial == "desk" {
+                if matches!(partial, "desk" | "pending") {
                     events::replay(&db, &store, || false, || Ok(()))?;
+                }
+                if partial == "pending" {
+                    assert_eq!(std::fs::read(staged.with_extension("mp4"))?, b"video");
+                    assert!(!db
+                        .prepare("SELECT 1 FROM kestrel_continuous_pending")?
+                        .exists([])?);
+                    assert!(db
+                        .prepare(
+                            "SELECT 1 FROM recordings JOIN kestrel_continuous_clips
+                         USING(path,camera,start_time,end_time,bytes)
+                         WHERE camera='garage' AND state=1",
+                        )?
+                        .exists([])?);
                 }
                 assert!(!path.exists());
                 assert!(db.table_exists(Some("main"), "kestrel_bookmarks")?);
@@ -2727,6 +2754,45 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         assert_eq!(counts, (2, 2, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn productive_expiry_still_pauses_active_inputs_below_the_reserve() -> Result<()> {
+        let (_temp, mut cfg, store, db) = accounting_store()?;
+        cfg.retention_hours = Some(1);
+        let mut budget = Budget::default();
+        insert(&mut budget, &db, &cfg, &store, 1)?;
+        std::fs::remove_file(store.media.join("motion-segment-1.mp4"))?;
+        let stop = AtomicBool::new(false);
+        let mut cache = StorageCache {
+            available: Some(RESERVE - 1),
+            buffer_available: Some(super::super::buffer::READY),
+            ..StorageCache::default()
+        };
+        assert!(maintain_batch(
+            &db,
+            &cfg,
+            &store,
+            100,
+            &stop,
+            &cache,
+            &mut budget
+        )?);
+        assert_eq!(cache.snapshot().unwrap().used_bytes, 50);
+        assert!(!budget.scanning());
+        assert_eq!(cache.pause(), Some(Pause::Archive));
+        cache.available = Some(RESERVE + 1);
+        assert!(!maintain_batch(
+            &db,
+            &cfg,
+            &store,
+            100,
+            &stop,
+            &cache,
+            &mut budget
+        )?);
+        assert_eq!(cache.pause(), None);
         Ok(())
     }
 
