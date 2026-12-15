@@ -874,6 +874,48 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
 }
 
 #[test]
+fn revocation_while_sending_a_zone_draft_prevents_publication() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.issue("operator", &["--live", "a", "--zones", "a"])?;
+    let server = f.server(false)?;
+    let session = server.login("operator", &key)?;
+    let path = "/api/cameras/a/zones";
+    let tag = server.get(path, &session)?.expect(200).headers["etag"].clone();
+    let (cookie, proof) = session.split_once('|').context("Missing session proof")?;
+    let body = json!({"sensitivity":73,"zones":[]}).to_string();
+    let host = server.addr;
+    let mut stream = TcpStream::connect_timeout(&host.into(), TIMEOUT)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    write!(
+        stream,
+        "PUT {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+         Cookie: {cookie}\r\nX-Kestrel-Session: {proof}\r\nIf-Match: {tag}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Expect: 100-continue\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    // Hyper sends Continue when the server polls the body. No sleeps or
+    // guesses about when the request headers reached the middleware.
+    let mut ready = [0; 25];
+    stream.read_exact(&mut ready)?;
+    assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+    assert!(f
+        .cli()
+        .args(["--revoke", "operator"])
+        .output()?
+        .status
+        .success());
+    server.get(path, &session)?.expect(401);
+    stream.write_all(body.as_bytes())?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    assert!(!f.zone_path("a")?.exists());
+    assert!(reply.starts_with("HTTP/1.1 401 "));
+    Ok(())
+}
+
+#[test]
 fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
     let f = Fixture::new()?;
     let key = f.issue("operator", &["--live", "*", "--zones", "*"])?;
