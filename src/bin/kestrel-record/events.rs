@@ -478,7 +478,8 @@ impl Version {
     }
 
     // Keep conflicting spellings in the lookup. A restored table can
-    // change collation or lose its primary key, including on replay.
+    // change collation or lose its primary key, including on replay. Probe
+    // BLOB aliases as in store::indexed, but never accept one as a key.
     fn unique(mut rows: rusqlite::Rows<'_>, path: &str) -> rusqlite::Result<Option<Self>> {
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -497,9 +498,9 @@ impl Version {
     fn load(db: &Connection, table: &str, path: &str) -> rusqlite::Result<Option<Self>> {
         let mut stmt = db.prepare_cached(&format!(
             "SELECT camera,start_time,end_time,bytes,inode,modified,state,path
-             FROM main.{table} WHERE path=?1 LIMIT 2"
+             FROM main.{table} WHERE path IN (?1,?2,CAST(?1 AS BLOB)) LIMIT 2"
         ))?;
-        let rows = stmt.query([path])?;
+        let rows = stmt.query((path, path.as_bytes()))?;
         Self::unique(rows, path)
     }
 
@@ -507,21 +508,21 @@ impl Version {
         crate::store::indexed(db, path, &self.camera, self.start, self.end, self.bytes)
     }
 
-    fn pending(tx: &Transaction<'_>, path: &str) -> rusqlite::Result<bool> {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.kestrel_motion_expiry WHERE path=?1)",
-            [path],
-            |row| row.get(0),
-        )
+    fn pending(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+        db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_motion_expiry
+                           WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
+        )?
+        .query_row((path, path.as_bytes()), |row| row.get(0))
     }
 
     fn claimed(&self, tx: &Transaction<'_>, path: &str) -> Result<bool> {
         let mut stmt = tx.prepare_cached(
             "SELECT camera,start_time,end_time,bytes,inode,modified,state,
-                    CASE WHEN typeof(cutoff)='real' AND end_time<cutoff AND cutoff<=?2 THEN path END
-             FROM main.kestrel_motion_expiry WHERE path=?1 LIMIT 2",
+                    CASE WHEN typeof(cutoff)='real' AND end_time<cutoff AND cutoff<=?3 THEN path END
+             FROM main.kestrel_motion_expiry WHERE path IN (?1,?2,CAST(?1 AS BLOB)) LIMIT 2",
         )?;
-        let claim = Self::unique(stmt.query((path, f64::MAX))?, path)?;
+        let claim = Self::unique(stmt.query((path, path.as_bytes(), f64::MAX))?, path)?;
         Ok(claim.as_ref() == Some(self))
     }
 
@@ -1141,11 +1142,8 @@ impl Retention {
         let mut held = false;
         {
             let mut query = db.prepare_cached(
-                "SELECT camera,start_time,end_time,bytes,inode,modified,state,path
-                 FROM motion_clips WHERE state=1 AND end_time>=?1
-                 AND end_time<?2
-                 AND NOT EXISTS (SELECT 1 FROM main.kestrel_motion_expiry claim
-                                 WHERE claim.path=motion_clips.path)
+                "SELECT path FROM main.motion_clips
+                 WHERE state=1 AND end_time>=?1 AND end_time<?2
                  ORDER BY end_time",
             )?;
             let mut rows = query.query((from, cutoff))?;
@@ -1154,15 +1152,22 @@ impl Retention {
                 if stopped(0) {
                     return Ok(Batch::default());
                 }
-                let (Ok(path), Some(version)) = (row.get_ref(7)?.as_str(), Version::read(row))
-                else {
+                let Ok(path) = row.get_ref(0)?.as_str() else {
                     held = true;
                     continue;
                 };
-                if !matches!(local_name(&store.root, path), Ok(Some(_))) {
+                // Pending or ambiguous paths must not fill the batch ahead
+                // of eligible clips. Recheck both under the writer lock.
+                if !matches!(local_name(&store.root, path), Ok(Some(_)))
+                    || Version::pending(db, path)?
+                {
                     held = true;
                     continue;
                 }
+                let Some(version) = Version::load(db, "motion_clips", path)? else {
+                    held = true;
+                    continue;
+                };
                 batch.push((path.to_owned(), version));
             }
         }
@@ -1665,20 +1670,35 @@ mod tests {
     #[test]
     fn outstanding_claims_cannot_fill_the_retention_batch() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
-        for i in 0..32 {
+        for i in 0..96 {
             let path = store.root.join(format!("motion-held-{i}.mp4"));
             db.execute(
                 "INSERT INTO motion_clips VALUES(?1,'sim',0,1,1,1,'0-0:sha256:'||lower(hex(zeroblob(32))),1)",
                 [path.to_str().unwrap()],
             )?;
         }
-        db.execute("INSERT INTO kestrel_motion_expiry SELECT path,camera,start_time,end_time,bytes,inode,modified,2,20 FROM motion_clips",[])?;
+        // A full batch each of pending text keys, pending BLOB keys and
+        // duplicated journals must leave the next eligible clip reachable.
+        db.execute_batch(
+            "INSERT INTO kestrel_motion_expiry
+             SELECT path,camera,start_time,end_time,bytes,inode,modified,2,20
+             FROM motion_clips WHERE rowid<=64;
+             UPDATE kestrel_motion_expiry SET path=CAST(path AS BLOB) WHERE rowid>32;
+             INSERT INTO motion_clips
+             SELECT CAST(path AS BLOB),camera,start_time,end_time,bytes,inode,modified,state
+             FROM motion_clips WHERE rowid>64;",
+        )?;
         save(&db, &store, &cfg.camera[0], &source(temp.path(), 5)?)?;
         assert_eq!(expire(&db, &store, 20.)?, 1);
         assert_eq!(
             db.query_one("SELECT count(*) FROM kestrel_motion_expiry", [], |r| r
                 .get::<_, u32>(0))?,
-            32
+            64
+        );
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_clips", [], |r| r
+                .get::<_, u32>(0))?,
+            128
         );
         Ok(())
     }
@@ -1967,6 +1987,12 @@ mod tests {
                 "gate",
                 "TEXT",
                 "INSERT INTO recordings SELECT * FROM recordings",
+                2,
+            ),
+            (
+                "gate",
+                "TEXT",
+                "INSERT INTO recordings SELECT camera,CAST(path AS BLOB),start_time,end_time,bytes FROM recordings",
                 2,
             ),
         ] {
@@ -2497,6 +2523,40 @@ mod tests {
                 b"motion"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_holds_blob_aliases_even_with_text_primary_keys() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch("UPDATE motion_clips SET state=2")?;
+        persist_claims(&db)?;
+        db.execute_batch(
+            "INSERT INTO motion_clips
+             SELECT CAST(path AS BLOB),camera,start_time,end_time,bytes,inode,modified,state
+             FROM motion_clips WHERE start_time=0;
+             INSERT INTO kestrel_motion_expiry
+             SELECT CAST(path AS BLOB),camera,start_time,end_time,bytes,inode,modified,state,cutoff
+             FROM kestrel_motion_expiry WHERE start_time=1;",
+        )?;
+        assert_eq!(recover(&db, &store)?, 0);
+        for i in 0..2 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        assert!(!store.media.join("motion-clip-2.mp4").exists());
+        let counts: (u32, u32, u32) = db.query_one(
+            "SELECT (SELECT count(*) FROM recordings), (SELECT count(*) FROM motion_clips),
+                    (SELECT count(*) FROM kestrel_motion_expiry)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(counts, (2, 3, 3));
         Ok(())
     }
 

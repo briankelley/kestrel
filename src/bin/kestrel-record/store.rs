@@ -27,6 +27,9 @@ pub(super) struct StoreLock {
 /// Use the catalog's own index to find conflicts, then compare the stored
 /// values without SQLite collation or affinity conversions. A restored table
 /// can also lack a unique path constraint. Only one exact row proves ownership.
+/// Even a TEXT primary key allows a second copy as a BLOB. Probe both the
+/// native path bytes and SQLite's encoding (which can be UTF-16), keeping
+/// the indexed column bare. Only the TEXT key can authorize a match.
 pub(super) fn indexed(
     db: &Connection,
     path: &str,
@@ -36,9 +39,10 @@ pub(super) fn indexed(
     bytes: u64,
 ) -> rusqlite::Result<Option<bool>> {
     let mut stmt = db.prepare_cached(
-        "SELECT path,camera,start_time,end_time,bytes FROM main.recordings WHERE path=?1 LIMIT 2",
+        "SELECT path,camera,start_time,end_time,bytes FROM main.recordings
+         WHERE path IN (?1,?2,CAST(?1 AS BLOB)) LIMIT 2",
     )?;
-    let mut rows = stmt.query([path])?;
+    let mut rows = stmt.query((path, path.as_bytes()))?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
