@@ -548,6 +548,15 @@ impl Capture {
         }
         let bus = self.pipeline.bus().context("Missing message bus")?;
         while self.waiting.is_none() {
+            // A burst may include more closes after the one that started
+            // the drain. Leave them on this camera's bus, with their tmpfs
+            // descriptors pinned, until the writer accepts a selected clip.
+            if let Some(motion) = self.motion.as_mut().filter(|m| m.drain_slot_occupied()) {
+                motion.flush(output.motion()?, cam, true)?;
+                if motion.drain_slot_occupied() {
+                    break;
+                }
+            }
             let Some(m) = bus.pop() else { break };
             if self
                 .motion
