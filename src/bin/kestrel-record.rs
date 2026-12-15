@@ -408,6 +408,17 @@ impl Capture {
         } else {
             None
         };
+        Self::start_with_writer(pipe, cam, session, writer, stamp, motion)
+    }
+
+    fn start_with_writer(
+        pipe: gst::Pipeline,
+        cam: &Camera,
+        session: Arc<Session>,
+        writer: gst::Element,
+        stamp: u128,
+        motion: Option<motion::Motion>,
+    ) -> Result<Self> {
         let ingress = pipe.by_name("ingress").context("Missing queue")?;
         let origin = Instant::now();
         let activity = Arc::new(InputActivity::default());
@@ -1554,7 +1565,8 @@ mod tests {
         let mut slot = Some(lease.clone());
         let pipe = gst::parse_launch(
             "videotestsrc is-live=true ! video/x-raw,width=160,height=90,framerate=5/1 ! \
-             queue name=ingress ! filesink name=writer sync=false async=false",
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true",
         )?
         .downcast::<gst::Pipeline>()
         .unwrap();
@@ -1564,7 +1576,7 @@ mod tests {
         let wait = Mutex::new(wait);
         pipe.by_name("writer")
             .unwrap()
-            .static_pad("sink")
+            .static_pad("video")
             .unwrap()
             .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 // Hold a real streaming thread until the peer finishes.

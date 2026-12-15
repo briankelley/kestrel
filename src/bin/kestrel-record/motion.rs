@@ -1181,18 +1181,23 @@ mod tests {
             // The idle appsrc supplies a real asynchronous EOS path. Drive
             // the mux notifications explicitly to model malformed clocks.
             let pipe = gst::parse_launch(
-                "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+                "appsrc is-live=true ! queue name=ingress ! fakesink name=writer sync=false async=false"
             )?.downcast::<gst::Pipeline>().unwrap();
-            let mut capture =
-                Capture::start(pipe, cam, Session::new(&store, &lock), &Settings::default())?;
+            let writer = pipe.by_name("writer").context("Missing fixture sink")?;
             let mut motion = synthetic();
             let mut clip = pending(0.)?;
             clip.segment.path = format!("{name}.part").into();
             clip.file.write_all(b"selected")?;
             motion.waiting.push_back(clip);
             motion.detector.lock().unwrap().hits.push_back(secs(2.));
-            capture.motion = Some(motion);
-            Ok(capture)
+            Capture::start_with_writer(
+                pipe,
+                cam,
+                Session::new(&store, &lock),
+                writer,
+                0,
+                Some(motion),
+            )
         };
         // Fresh encoded input can hide a detector that never delivered a picture.
         let mut stalled = feed(&cfg.camera[0], "stalled")?;

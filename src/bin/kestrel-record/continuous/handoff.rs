@@ -417,13 +417,14 @@ impl Handoffs {
         const INVALID: &str = "/dev/null/missing-continuous-fragment";
         let parts = Arc::new(Mutex::new(HashMap::new()));
         let active = parts.clone();
-        let directory = session.store.media.clone();
+        let lease = session.clone();
         let stem = format!("continuous-{}-{stamp}", super::file_id(&camera));
         writer.set_property("location", INVALID);
         writer.connect("format-location", false, move |args| {
             let reserve = || {
                 let index = args.get(1)?.get::<u32>().ok()?;
-                let part = Part::reserve(directory.join(format!("{stem}-{index:08}.part"))).ok()?;
+                let part = Part::reserve(lease.store.media.join(format!("{stem}-{index:08}.part")))
+                    .ok()?;
                 let location = format!("/proc/self/fd/{}", part.file.as_raw_fd());
                 active.lock().ok()?.insert(PathBuf::from(&location), part);
                 Some(location)
