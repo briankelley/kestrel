@@ -33,6 +33,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 const CANCELLED: &str = "Copy cancelled";
 const SOURCE: &str = "The recording changed or expired. Refresh the archive and try again.";
 const DESTINATION: &str = "Choose a writable local folder without symbolic links.";
+const STORAGE_CHANGED: &str = "Recording storage changed. Reopen the viewer before saving a copy.";
 const PRIVATE: &str = "Choose a folder outside the recording and configuration folders.";
 const WRITE: &str = "Could not save the copy. Check the destination and available space.";
 const SPACE: &str = "There is not enough free space for this copy.";
@@ -366,6 +367,20 @@ impl Request {
     fn checked_parent(&self, path: &Path) -> Result<File> {
         if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
             return Err(DESTINATION);
+        }
+        // Recording setup may have selected a new store since launch.
+        // A new folder has no recorder marker yet. Do not use the old
+        // exclusions or space reserve until the viewer reloads the profile.
+        let current = kestrel_wall::accounts::load_resolved(&self.config_path)
+            .map_err(|_| STORAGE_CHANGED)?;
+        for (saved, running) in [
+            (&current.store, &self.config.store),
+            (&current.recordings, &self.config.recordings),
+            (&current.thumbnails, &self.config.thumbnails),
+        ] {
+            if saved.is_some() && saved != running {
+                return Err(STORAGE_CHANGED);
+            }
         }
         let dir = open_folder(path)?;
         let destination = VolumePath::read(&dir)?;
@@ -1769,6 +1784,33 @@ mod tests {
             64 << 30
         });
         assert_eq!(fixture.request(false).save(&control), Err(WRITE));
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn an_import_viewer_cannot_export_into_a_newly_configured_store() {
+        let fixture = Fixture::new();
+        let request = Request {
+            still: None,
+            config: Config::load(&fixture.path).unwrap(),
+            config_path: fixture.path.clone(),
+            native: false,
+            id: "gate-1".into(),
+            clips: Vec::new(),
+            destination: fixture.destination.clone(),
+            total: 0,
+        };
+        let new_profile = format!(
+            "store='{}'\n{}",
+            fixture.destination.display(),
+            fs::read_to_string(&fixture.path).unwrap()
+        );
+        fs::write(&fixture.path, new_profile).unwrap();
+        assert_eq!(
+            Config::load(&fixture.path).unwrap().store.as_ref(),
+            Some(&fixture.destination)
+        );
+        assert_eq!(request.parent().unwrap_err(), STORAGE_CHANGED);
         assert!(fixture.empty());
     }
 
