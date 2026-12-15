@@ -477,14 +477,30 @@ impl Version {
         .then_some(version)
     }
 
+    // Keep conflicting spellings in the lookup. A restored table can
+    // change collation or lose its primary key, including on replay.
+    fn unique(mut rows: rusqlite::Rows<'_>, path: &str) -> rusqlite::Result<Option<Self>> {
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        if row.get_ref(7)?.as_str().ok() != Some(path) {
+            return Ok(None);
+        }
+        let version = Self::read(row);
+        Ok(if rows.next()?.is_none() {
+            version
+        } else {
+            None
+        })
+    }
+
     fn load(db: &Connection, table: &str, path: &str) -> rusqlite::Result<Option<Self>> {
-        db.prepare_cached(&format!(
-            "SELECT camera,start_time,end_time,bytes,inode,modified,state
-             FROM main.{table} WHERE path=?1"
-        ))?
-        .query_row([path], |r| Ok(Self::read(r)))
-        .optional()
-        .map(Option::flatten)
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT camera,start_time,end_time,bytes,inode,modified,state,path
+             FROM main.{table} WHERE path=?1 LIMIT 2"
+        ))?;
+        let rows = stmt.query([path])?;
+        Self::unique(rows, path)
     }
 
     fn indexed(&self, db: &Connection, path: &str) -> rusqlite::Result<Option<bool>> {
@@ -500,16 +516,12 @@ impl Version {
     }
 
     fn claimed(&self, tx: &Transaction<'_>, path: &str) -> Result<bool> {
-        let claim = tx
-            .query_row(
-                "SELECT camera,start_time,end_time,bytes,inode,modified,state
-             FROM main.kestrel_motion_expiry WHERE path=?1 AND typeof(cutoff)='real'
-             AND end_time<cutoff AND cutoff<=?2",
-                (path, f64::MAX),
-                |r| Ok(Self::read(r)),
-            )
-            .optional()?
-            .flatten();
+        let mut stmt = tx.prepare_cached(
+            "SELECT camera,start_time,end_time,bytes,inode,modified,state,
+                    CASE WHEN typeof(cutoff)='real' AND end_time<cutoff AND cutoff<=?2 THEN path END
+             FROM main.kestrel_motion_expiry WHERE path=?1 LIMIT 2",
+        )?;
+        let claim = Self::unique(stmt.query((path, f64::MAX))?, path)?;
         Ok(claim.as_ref() == Some(self))
     }
 
@@ -2483,6 +2495,39 @@ mod tests {
             assert_eq!(
                 fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
                 b"motion"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_requires_one_exact_journal_row_and_claim_before_unlinking() -> Result<()> {
+        for change in [
+            "UPDATE kestrel_motion_expiry SET path=upper(path)",
+            "INSERT INTO kestrel_motion_expiry SELECT * FROM kestrel_motion_expiry",
+            "INSERT INTO motion_clips SELECT * FROM motion_clips",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 1)?)?;
+            db.execute_batch(
+                "DROP TABLE kestrel_motion_expiry;
+                 CREATE TABLE kestrel_motion_expiry(path TEXT COLLATE NOCASE, camera, start_time,
+                    end_time, bytes, inode, modified, state, cutoff REAL);
+                 ALTER TABLE motion_clips RENAME TO original;
+                 CREATE TABLE motion_clips AS SELECT * FROM original;
+                 UPDATE motion_clips SET state=2;",
+            )?;
+            persist_claims(&db)?;
+            db.execute_batch(change)?;
+            let result = recover(&db, &store);
+            let clip = store.media.join("motion-clip-1.mp4");
+            assert!(clip.exists(), "lost footage after {change}: {result:?}");
+            assert_eq!(result?, 0);
+            assert_eq!(fs::read(&clip)?, b"motion");
+            assert_eq!(
+                db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                    .get::<_, i32>(0))?,
+                1
             );
         }
         Ok(())
