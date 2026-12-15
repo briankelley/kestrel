@@ -175,6 +175,8 @@ class WebInteractions(unittest.TestCase):
             route.fulfill(status=404)
 
     def test_offline_incident_skips_failed_originals_only_in_sequence(self):
+        from playwright.sync_api import expect
+
         player = WEB.parent / "src/review/incident/player.html"
         span = dict(start_unix=0, end_unix=8, start_utc="2026-01-01T00:00:00Z",
                     end_utc="2026-01-01T00:00:08Z")
@@ -196,14 +198,15 @@ class WebInteractions(unittest.TestCase):
         page = self.page
         page.route("**/incident/*", incident)
         page.goto("http://kestrel.invalid/incident/index.html")
-        page.wait_for_function("document.querySelector('video').error !== null")
+        page.locator('#status:text("Cannot play 000001.mp4")').wait_for()
         self.assertEqual(page.inner_text("#position"), "1 / 2")
         page.click("#play")
-        page.wait_for_function("document.querySelector('video').currentTime > 0")
+        page.locator('#status:text("Skipped 000001.mp4")').wait_for()
+        expect(page.locator("video")).not_to_have_js_property("currentTime", 0)
         self.assertEqual(page.inner_text("#position"), "2 / 2")
         self.assertIn("000001.mp4", page.inner_text("#status"))
         page.locator("#clips button").first.click()
-        page.wait_for_function("document.querySelector('video').error !== null")
+        page.locator('#status:text("Cannot play 000001.mp4")').wait_for()
         self.assertEqual(page.inner_text("#position"), "1 / 2")
         self.assertIn("000001.mp4", page.inner_text("#status"))
 
