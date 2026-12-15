@@ -118,10 +118,18 @@ impl ViewSettings {
     }
 
     fn capture(wall: &Wall, previous: Option<&Self>) -> Self {
+        // The grid omits absent cameras and only ten-camera walls expose the
+        // layout choice. Keep the stored values across unrelated edits until
+        // the operator explicitly commits a replacement.
         Self {
-            balanced: wall.balanced.get(),
+            balanced: wall
+                .layout_choice()
+                .unwrap_or_else(|| previous.is_some_and(|p| p.balanced)),
             labels: wall.labels.get(),
-            order: wall.saved_order(),
+            order: match previous {
+                Some(p) if !wall.edited.get().order => p.order.clone(),
+                _ => wall.saved_order(),
+            },
             alerts: previous.map(|p| p.alerts.clone()).unwrap_or_default(),
         }
     }
@@ -208,7 +216,8 @@ impl Preferences {
                     .context("View settings timed out")?
                     .map_err(|_| anyhow::anyhow!("Cannot open view settings"))??;
                 let now = ViewSettings::capture(&wall, None);
-                let edits = wall.edited.take();
+                // Keep an early Arrange commit visible to the first autosave.
+                let edits = wall.edited.get();
                 if let Some(mut view) = previous.clone() {
                     view.preserve_changes(&before, &now, &edits);
                     view.apply(&wall);
@@ -216,11 +225,7 @@ impl Preferences {
                 if samples {
                     return Ok(None);
                 }
-                let last = if before == now && edits == WallEdits::default() {
-                    ViewSettings::capture(&wall, previous.as_ref())
-                } else {
-                    previous.unwrap_or(before)
-                };
+                let last = previous.unwrap_or(before);
                 Ok(Some(Self::writer(store, last)?))
             };
             done(apply());
@@ -298,6 +303,73 @@ mod tests {
 
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn label_saves_keep_hidden_cameras_and_layout_until_an_explicit_arrangement() -> Result<()> {
+        use crate::{model::Config, widgets::row, Screen, ScreenMode};
+        use gtk::prelude::*;
+        gtk::init()?;
+        for early_swap in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("view.toml");
+            let mut original = settings();
+            original.order = ["missing", "gate", "garage"].map(String::from).into();
+            Store::open(path.clone())?.0.write(&original)?;
+            let cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+            let screen = Rc::new(Screen {
+                window: gtk::Window::new(gtk::WindowType::Toplevel),
+                top: row(0),
+                bottom: row(0),
+                button: gtk::Button::new(),
+                mode: std::cell::Cell::new(ScreenMode::Window),
+            });
+            let window = screen.window.clone();
+            let wall = Wall::new(
+                Rc::new(cfg),
+                vec![None, None],
+                screen,
+                dir.path().join("test.toml"),
+            );
+            window.add(&wall.view);
+            window.show_all();
+            let swap = |apply| {
+                wall.begin_arrange();
+                assert!(wall.arranging());
+                wall.pick_tile(0);
+                wall.pick_tile(1);
+                wall.finish_arrange(apply);
+            };
+            let (send, restored) = tokio::sync::oneshot::channel();
+            Preferences::restore(path.clone(), wall.clone(), false, move |settings| {
+                let _ = send.send(settings);
+            });
+            if early_swap {
+                swap(true);
+            }
+            let mut writer = glib::MainContext::default().block_on(restored)??.unwrap();
+            let mut save = || -> Result<ViewSettings> {
+                assert!(writer.update(&wall));
+                assert!(writer.flush().recv_timeout(Duration::from_secs(3))?);
+                Ok(Store::open(path.clone())?.1.unwrap())
+            };
+            if !early_swap {
+                swap(false);
+                wall.toggle_labels();
+                let saved = save()?;
+                assert!(saved.labels);
+                assert_eq!(saved.order, original.order);
+                assert!(saved.balanced);
+                swap(true);
+            }
+            let saved = save()?;
+            assert_eq!(saved.order, ["garage", "gate"]);
+            assert!(saved.balanced);
+            swap(true);
+            assert!(save()?.order.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
