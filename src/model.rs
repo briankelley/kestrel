@@ -2791,7 +2791,8 @@ mod tests {
             start: 1.,
             end: 2.,
             identity,
-            journal: Some((key, PlaybackStamp::Legacy)),
+            journal: Some(key),
+            stamp: PlaybackStamp::Legacy,
             trigger_ms: Box::default(),
             indexed: None,
         };
