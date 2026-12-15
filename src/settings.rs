@@ -7,6 +7,7 @@ use crate::{
     widgets::*,
 };
 use gtk::{gdk, prelude::*, Button, CheckButton, Window};
+pub(crate) use startup::check_program_folder;
 use startup::Login;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 

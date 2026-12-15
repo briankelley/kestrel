@@ -9,6 +9,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn check_program_folder(program: &Path) -> Result<()> {
+    let owner = nix::unistd::geteuid().as_raw();
+    for dir in program.ancestors().skip(1) {
+        let info = dir.symlink_metadata()?;
+        // A sticky shared ancestor such as /tmp cannot replace an
+        // entry owned by this user or root. Never follow links here.
+        ensure!(
+            info.is_dir()
+                && (info.uid() == 0 || info.uid() == owner)
+                && (info.mode() & 0o022 == 0 || info.mode() & 0o1000 != 0),
+            "Use an installation folder other accounts cannot modify"
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct Login {
     target: PathBuf,
     executable: PathBuf,
@@ -48,18 +64,7 @@ impl Login {
     }
 
     fn check_program(&self) -> Result<()> {
-        let owner = nix::unistd::geteuid().as_raw();
-        for dir in self.executable.ancestors().skip(1) {
-            let info = dir.symlink_metadata()?;
-            // A sticky shared ancestor such as /tmp cannot replace an
-            // entry owned by this user or root. Never follow links here.
-            ensure!(
-                info.is_dir()
-                    && (info.uid() == 0 || info.uid() == owner)
-                    && (info.mode() & 0o022 == 0 || info.mode() & 0o1000 != 0),
-                "Use an installation folder other accounts cannot modify"
-            );
-        }
+        check_program_folder(&self.executable)?;
         let info = self.executable.symlink_metadata()?;
         ensure!(
             info.is_file()
