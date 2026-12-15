@@ -1316,17 +1316,23 @@ impl Archive {
         if !self.identity.native || !self.has_table("kestrel_continuous_clips")? {
             return Ok(Some(PlaybackStamp::Legacy));
         }
+        // Probe using the journal collation so a mismatched alias fails
+        // validation instead of looking like an unenrolled legacy clip.
+        // A non-STRICT table can also hold the same path bytes as a BLOB.
         let mut stmt = self.db.prepare_cached(
-            "SELECT CASE WHEN c.camera=?2 AND c.start_time=?3 AND c.end_time=?4
+            "SELECT CASE WHEN c.path COLLATE BINARY=?1 AND typeof(c.path)='text'
+                   AND c.camera COLLATE BINARY=?2 AND typeof(c.camera)='text'
+                   AND c.start_time=?3 AND c.end_time=?4
                    AND c.bytes=?5 AND c.inode=?6 AND c.directory_inode=?7 AND c.state IN (1,2,3)
-                   AND EXISTS(SELECT 1 FROM main.recordings r WHERE r.path=c.path
-                        AND r.camera=c.camera AND r.start_time=c.start_time
-                        AND r.end_time=c.end_time AND r.bytes=c.bytes)
+                   AND EXISTS(SELECT 1 FROM main.recordings r
+                        WHERE r.path COLLATE BINARY=c.path AND typeof(r.path)='text'
+                        AND r.camera COLLATE BINARY=c.camera AND typeof(r.camera)='text'
+                        AND r.start_time=c.start_time AND r.end_time=c.end_time AND r.bytes=c.bytes)
                  THEN c.modified END
-             FROM main.kestrel_continuous_clips c WHERE c.path=?1",
+             FROM main.kestrel_continuous_clips c WHERE c.path IN (?1,CAST(?1 AS BLOB))",
         )?;
         let enrolled = stmt
-            .query_row(
+            .query_one(
                 (
                     path,
                     camera,
@@ -2044,6 +2050,70 @@ mod tests {
             "CREATE TABLE events(t); INSERT INTO events VALUES(1); PRAGMA wal_checkpoint;",
         )?;
         pin.verify(&index)?;
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_publication_requires_exact_text_keys_in_both_tables() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera NUMERIC COLLATE NOCASE,path TEXT COLLATE RTRIM,
+                start_time,end_time,bytes);
+             CREATE TABLE kestrel_continuous_clips(camera NUMERIC COLLATE NOCASE,
+                path TEXT PRIMARY KEY COLLATE RTRIM,start_time,end_time,bytes,inode,
+                directory_inode,state,modified);
+             INSERT INTO recordings VALUES ('gate','clip.mp4',1,5,4);",
+        )?;
+        let path = temp.path().join("clip.mp4");
+        fs::write(&path, b"clip")?;
+        let file = File::open(&path)?;
+        let identity = file.metadata()?;
+        let stamp = seal::create(&file, &identity)?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let clip = Clip {
+            path,
+            start: 1.,
+            end: 5.,
+            stamp: PlaybackStamp::parse(&identity, &stamp).unwrap(),
+            identity,
+            journal: None,
+            trigger_ms: Box::default(),
+            indexed: Some((true, "gate".into(), "clip.mp4".into())),
+        };
+        let lookup = |camera| archive.continuous_stamp("clip.mp4", camera, &clip, &clip.identity);
+        assert!(matches!(lookup("gate")?, Some(PlaybackStamp::Legacy)));
+        db.execute(
+            "INSERT INTO kestrel_continuous_clips
+             SELECT *,?1,?2,1,?3 FROM recordings",
+            (clip.identity.ino(), temp.path().metadata()?.ino(), stamp),
+        )?;
+        for state in 1..=3 {
+            db.execute("UPDATE kestrel_continuous_clips SET state=?1", [state])?;
+            archive.check_publication(&clip, &clip.identity)?;
+        }
+        for table in ["kestrel_continuous_clips", "recordings"] {
+            for change in [
+                "camera='GATE'",
+                "path='clip.mp4 '",
+                "path=CAST(path AS BLOB)",
+            ] {
+                db.execute(&format!("UPDATE {table} SET {change}"), [])?;
+                assert!(lookup("gate")?.is_none(), "{table} {change}");
+                assert!(archive.check_publication(&clip, &clip.identity).is_err());
+                db.execute(
+                    &format!("UPDATE {table} SET camera='gate',path='clip.mp4'"),
+                    [],
+                )?;
+            }
+        }
+        // BINARY alone still lets numeric affinity equate 1 and "01".
+        db.execute_batch(
+            "UPDATE recordings SET camera=1; UPDATE kestrel_continuous_clips SET camera=1;",
+        )?;
+        assert!(lookup("01")?.is_none());
         Ok(())
     }
 
