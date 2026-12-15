@@ -77,18 +77,51 @@ pub(super) fn register(
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1)",
         values,
     )?;
-    let matches: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips
-        WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4 AND bytes=?5
-        AND inode=?6 AND modified=?7 AND directory_inode=?8 AND state=1)",
-        values,
-        |r| r.get(0),
-    )?;
     ensure!(
-        inserted == 1 && matches,
+        inserted == 1 && matches(tx, path, camera, start, end, identity, 1)?,
         "Continuous retention journal changed during publication"
     );
     Ok(())
+}
+
+// Find conflicts under the catalog's own path collation, including a
+// binary key with the same bytes. Neither duplicate rows nor SQLite's
+// numeric affinity may turn a different owner into authority to unlink.
+pub(super) fn matches(
+    tx: &Transaction<'_>,
+    path: &str,
+    camera: &str,
+    start: f64,
+    end: f64,
+    identity: &Identity,
+    state: u8,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT (SELECT COUNT(*)=1 AND COUNT(*) FILTER (
+                WHERE typeof(path)='text' AND path COLLATE BINARY=?1
+                  AND typeof(camera)='text' AND camera COLLATE BINARY=?2
+                  AND typeof(start_time) IN ('integer','real') AND start_time=?3
+                  AND typeof(end_time) IN ('integer','real') AND end_time=?4
+                  AND typeof(bytes)='integer' AND bytes=?5)=1
+            FROM main.recordings WHERE path IN (?1,?10))
+        AND (SELECT COUNT(*)=1 AND COUNT(*) FILTER (
+                WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4 AND bytes=?5
+                  AND inode=?6 AND modified=?7 AND directory_inode=?8 AND state=?9)=1
+            FROM main.kestrel_continuous_clips WHERE path IN (?1,?10))",
+        (
+            path,
+            camera,
+            start,
+            end,
+            identity.bytes,
+            identity.inode,
+            &identity.modified,
+            identity.directory,
+            state,
+            path.as_bytes(),
+        ),
+        |row| row.get(0),
+    )
 }
 
 #[derive(Debug)]
@@ -160,23 +193,14 @@ impl Claim {
     }
 
     fn matches(&self, tx: &Transaction<'_>, state: u8) -> Result<bool> {
-        Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips c
-            JOIN main.recordings USING(path,camera,start_time,end_time,bytes)
-            WHERE c.path=?1 AND c.camera=?2 AND c.start_time=?3 AND c.end_time=?4 AND c.bytes=?5
-            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=?9)",
-            (
-                &self.path,
-                &self.camera,
-                self.start,
-                self.end,
-                self.identity.bytes,
-                self.identity.inode,
-                &self.identity.modified,
-                self.identity.directory,
-                state,
-            ),
-            |r| r.get(0),
+        Ok(matches(
+            tx,
+            &self.path,
+            &self.camera,
+            self.start,
+            self.end,
+            &self.identity,
+            state,
         )?)
     }
 
@@ -320,9 +344,9 @@ impl Claim {
             [&self.path],
         )?;
         let gone: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)
-            AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips WHERE path=?1)",
-            [&self.path],
+            "SELECT NOT EXISTS(SELECT 1 FROM main.recordings WHERE path IN (?1,?2))
+            AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_clips WHERE path IN (?1,?2))",
+            (&self.path, self.path.as_bytes()),
             |r| r.get(0),
         )?;
         ensure!(
