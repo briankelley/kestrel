@@ -1,6 +1,6 @@
 # Kestrel
 
-Kestrel is a native Linux camera wall and recorder written in Rust. Open it to watch RTSP cameras, double-click a tile to focus, or switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
+Kestrel is a native Linux camera wall and recorder written in Rust. Open it to watch RTSP cameras, click a tile to focus, or switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
 
 The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording.
 
@@ -24,7 +24,7 @@ The demo connects ten tiles to two local test sources. It binds only to loopback
 
 Copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` with file mode 600. Edit it before opening Kestrel.
 
-- Give each camera a unique ID using letters, digits, hyphens or underscores. The order in the file determines the grid order.
+- Give each camera a unique ID using letters, digits, hyphens or underscores. The grid starts in file order. Use Arrange to save a different order.
 - Set the RTSP URL and codec (`h264` or `h265`) for each camera. Use the stream you want to see and record.
 - Set the shared username and literal password in the top-level fields. Keep credentials out of URLs. If authentication fails, correct the config and restart the affected program.
 - Prefer `rtsps://` for authenticated streams. With plain `rtsp://`, Basic authentication can expose the password to anyone who can observe the connection. If a camera only supports plain RTSP on a trusted network, explicitly set `allow_insecure_rtsp = true` above the first camera. This setting applies to the whole configuration.
@@ -38,7 +38,10 @@ GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. Th
 
 | Control | Action |
 | --- | --- |
-| Double-click a tile | Focus or return to the grid |
+| Click a tile | Open the camera full screen from the window, or switch between focus and the grid in full screen |
+| Right-click a tile | Edit motion zones |
+| M | Arrange the grid. Select two tiles to swap, then choose Done or press Esc to cancel |
+| Scroll, drag, Backspace | Zoom, pan while zoomed, reset zoom |
 | 1–9, 0 | Focus cameras 1–10 |
 | G | Switch between two ten-camera layouts |
 | H | Show or hide camera labels |
@@ -48,7 +51,7 @@ GStreamer uses NVDEC and OpenGL when the corresponding plugins are available. Th
 | F11, Esc | Toggle full screen, exit full screen or go back |
 | Ctrl+Q | Close the viewer |
 
-The default configuration remembers layout and label choices in `view.toml`. Each launch starts on the wall with the desktop accessible.
+The default configuration remembers the grid order, layout and label choices in `view.toml`. Each launch starts on the wall with the desktop accessible.
 
 ## Record
 
