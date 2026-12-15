@@ -6,14 +6,14 @@ pub(crate) mod handoff;
 use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::mp4;
-use nix::{fcntl::OFlag, unistd::Uid};
+use nix::unistd::Uid;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     fs::{self, File, Metadata},
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -153,7 +153,18 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    #[cfg(test)]
     pub fn open(store: &Store, camera: &str, part: &Path) -> Result<Self> {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(part)?;
+        Self::from_file(store, camera, part, file)
+    }
+
+    fn from_file(store: &Store, camera: &str, part: &Path, file: File) -> Result<Self> {
         let path = store
             .root
             .join(part.file_name().context("Missing continuous filename")?)
@@ -164,11 +175,12 @@ impl Stage {
                 .is_some_and(|p| p.with_extension("part").as_os_str() == part.as_os_str()),
             "Unexpected continuous fragment path"
         );
-        let file = File::options()
-            .read(true)
-            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
-            .open(part)?;
         let info = file.metadata()?;
+        let named = fs::symlink_metadata(part)?;
+        ensure!(
+            named.dev() == info.dev() && named.ino() == info.ino(),
+            "Continuous fragment replaced during capture"
+        );
         let parent = store.media.metadata()?;
         ensure!(
             info.is_file()
