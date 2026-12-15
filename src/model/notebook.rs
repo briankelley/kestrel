@@ -63,8 +63,9 @@ impl Archive {
         );
         let mut statement = self.db.prepare(
             "SELECT id,camera,start_time,end_time,substr(title,1,120),protected,
-            (SELECT COUNT(*) FROM recordings r WHERE r.camera=b.camera AND
-                r.end_time>b.start_time AND r.start_time<b.end_time)
+            (SELECT COUNT(*) FROM recordings r
+               WHERE r.camera COLLATE BINARY=b.camera AND typeof(r.camera)='text'
+                AND r.end_time>b.start_time AND r.start_time<b.end_time)
             FROM kestrel_bookmarks b ORDER BY id DESC",
         )?;
         let mut rows = statement.query([])?;
@@ -85,5 +86,34 @@ impl Archive {
             });
         }
         Ok(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Config;
+    use std::path::Path;
+
+    #[test]
+    fn bookmark_counts_exclude_other_camera_spellings_and_numeric_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        cfg.camera[1].id = "01".into();
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera NUMERIC COLLATE NOCASE,start_time,end_time);
+             CREATE TABLE kestrel_protected(path,bookmark_id);
+             CREATE TABLE kestrel_bookmarks(id,camera TEXT,title,start_time,end_time,protected);
+             INSERT INTO recordings VALUES ('gate',1,2),('GATE',2,3),(1,3,4);
+             INSERT INTO kestrel_bookmarks VALUES
+                (1,'gate','Exact',1,4,0),(2,'01','Numeric alias',1,4,0);",
+        )?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let items = archive.bookmarks(&cfg.camera)?;
+        assert_eq!(items[0].clips, 0);
+        assert_eq!(items[1].clips, 1);
+        Ok(())
     }
 }
