@@ -13,8 +13,8 @@ use gtk::{
     gdk, prelude::*, Button, CheckButton, ComboBoxText, Dialog, Entry, Label, ListBox,
     ResponseType, Stack, Window,
 };
-pub(crate) use profile::Saved;
-use profile::{Login, Profile, Row};
+use profile::{Login, Row};
+pub(crate) use profile::{Profile, Saved};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -384,7 +384,9 @@ pub(crate) fn save(
     };
     match section {
         Section::Cameras => desktop_io::save(work, complete),
-        Section::Recording => desktop_io::save_for(desktop_io::Setting::Recording, work, complete),
+        Section::Recording | Section::PerCamera => {
+            desktop_io::save_for(desktop_io::Setting::Recording, work, complete)
+        }
     }
     let mut quitting = false;
     loop {
@@ -771,7 +773,7 @@ fn inspect(
     })
 }
 
-pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
     match inspect(path, parent, loaded)? {
         Ok(profile) => Some(profile),
         Err(error) => {
@@ -785,6 +787,7 @@ pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) 
 pub enum Section {
     Cameras,
     Recording,
+    PerCamera,
 }
 
 pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
@@ -799,7 +802,9 @@ pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, secti
     let Some(profile) = read(path, Some(parent), Some(loaded)) else {
         return;
     };
-    if !profile.matches(running) {
+    // The per-camera editor checks recording_config so it can reopen
+    // pending policies. All editors require the same direct launch path.
+    if !matches!(section, Section::PerCamera) && !profile.matches(running) {
         note(
             Some(parent),
             "The saved profile has changed. Close and reopen Kestrel before editing it.",
@@ -811,6 +816,7 @@ pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, secti
             edit(profile, Some(parent));
         }
         Section::Recording => recording::open(profile, parent, running),
+        Section::PerCamera => crate::recording_settings::present(parent, profile, running),
     }
 }
 

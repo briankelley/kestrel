@@ -479,7 +479,6 @@ fn main() -> anyhow::Result<()> {
                 Setup(section) => {
                     setup::open(&options.path, window, &camera_file, &config, section)
                 }
-                Recording => recording_settings::present(window, &camera_file, &config),
                 Devices(i) => monitor::camera_controls::request(window, &camera_file, &config, i),
                 Zones(i) => {
                     if let Some(wall) = current.upgrade() {
