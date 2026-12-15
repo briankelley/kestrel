@@ -645,7 +645,7 @@ impl Archive {
             return Ok(false);
         }
         Ok(Self::motion_reader(cfg)?.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='motion_events' AND type IN ('view','table'))",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE='motion_events' AND type IN ('view','table'))",
                 [],
                 |row| row.get::<_, bool>(0),
             )?)
@@ -1069,6 +1069,12 @@ impl Archive {
         file: &Metadata,
         stamp: &PlaybackStamp,
     ) -> Result<bool> {
+        // A restored catalog can replace a table with a view after lookup.
+        if !self.has_table("motion_clips")?
+            || (key.source.is_some() && !self.has_table("motion_origins")?)
+        {
+            return Ok(false);
+        }
         Ok(self
             .publication(key, clip, file, false)?
             .and_then(|row| row.stamp)
@@ -1087,6 +1093,8 @@ impl Archive {
         // The desktop query must also work before motion_origins exists.
         // Keep the catalog lookup broad. A colliding journal entry must give
         // an invalid stamp, never fall back to unjournaled playback.
+        // A restored journal can lack a unique key or store the same path
+        // bytes as both TEXT and BLOB. Two rows suffice to detect ambiguity.
         let origin = if key.source.is_some() {
             "EXISTS(SELECT 1 FROM motion_origins o WHERE o.path COLLATE BINARY=m.path
                 AND typeof(o.path)='text' AND o.source COLLATE BINARY=?7 AND typeof(o.source)='text')"
@@ -1107,35 +1115,37 @@ impl Archive {
                            AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
                 AND {origin}, {offsets}, modified
-             FROM motion_clips m WHERE path=?1",
+             FROM motion_clips m WHERE path IN (?1,?8) LIMIT 2",
         ))?;
-        Ok(stmt
-            .query_row(
-                (
-                    &key.path,
-                    &key.camera,
-                    clip.start,
-                    clip.end,
-                    file.len(),
-                    file.ino(),
-                    &key.source,
-                ),
-                |row| {
-                    let stamp = if row.get::<_, bool>(0)? {
-                        row.get_ref(2)?
-                            .as_str()
-                            .ok()
-                            .and_then(|text| PlaybackStamp::parse(file, text))
-                    } else {
-                        None
-                    };
-                    Ok(Publication {
-                        stamp,
-                        marks: marks::read(row.get_ref(1)?, clip.end - clip.start),
-                    })
-                },
-            )
-            .optional()?)
+        let mut rows = stmt.query((
+            &key.path,
+            &key.camera,
+            clip.start,
+            clip.end,
+            file.len(),
+            file.ino(),
+            &key.source,
+            key.path.as_bytes(),
+        ))?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let stamp = if row.get::<_, Option<bool>>(0)? == Some(true) {
+            row.get_ref(2)?
+                .as_str()
+                .ok()
+                .and_then(|text| PlaybackStamp::parse(file, text))
+        } else {
+            None
+        };
+        let marks = marks::read(row.get_ref(1)?, clip.end - clip.start);
+        if rows.next()?.is_some() {
+            return Ok(Some(Publication {
+                stamp: None,
+                marks: Box::default(),
+            }));
+        }
+        Ok(Some(Publication { stamp, marks }))
     }
 
     /// A recorded scene may only guide changes to the camera which made it.
@@ -1214,8 +1224,8 @@ impl Archive {
         Ok(self.identity.native
             && self.has_table("motion_disputes")?
             && self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM motion_disputes WHERE path=?1)",
-                [path],
+                "SELECT EXISTS(SELECT 1 FROM motion_disputes WHERE path IN (?1,?2))",
+                (path, path.as_bytes()),
                 |r| r.get::<_, bool>(0),
             )?)
     }
@@ -1239,8 +1249,8 @@ impl Archive {
                     && !(*native
                         && self.has_table("motion_clips")?
                         && self.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE path=?1)",
-                            [path],
+                            "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE path IN (?1,?2))",
+                            (path, path.as_bytes()),
                             |r| r.get::<_, bool>(0)
                         )?)
                     && self.db.query_row(
@@ -1417,11 +1427,19 @@ impl Archive {
         self.query_clips(cam, from, from + 300., true, false)
     }
     fn has_table(&self, name: &str) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
-            [name],
-            |row| row.get(0),
-        )?)
+        // SQLite resolves identifiers without regard to ASCII case. Only an
+        // absent journal permits legacy fallback. A trigger may share its name.
+        let table: Option<bool> = self
+            .db
+            .query_row(
+                "SELECT type='table' FROM sqlite_schema
+             WHERE name COLLATE NOCASE=?1 AND type IN ('table','view')",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(table != Some(false), "Invalid recording journal");
+        Ok(table.is_some())
     }
     fn query_clips(
         &self,
@@ -1729,6 +1747,114 @@ mod tests {
             "CREATE TABLE events(t); INSERT INTO events VALUES(1); PRAGMA wal_checkpoint;",
         )?;
         pin.verify(&index)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restored_native_catalog_recognizes_mixed_case_journals_and_rejects_views() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        let reader = Archive::motion_reader(&cfg)?;
+        let journal = || reader.clip_journal(&cfg.camera[0]);
+        db.execute_batch(
+            "CREATE TABLE history(path);
+             CREATE TRIGGER motion_clips AFTER INSERT ON history BEGIN SELECT 1; END;",
+        )?;
+        assert_eq!(journal()?, Some(false));
+        assert!(!reader.disputed("clip.mp4")?);
+        db.execute_batch(
+            "CREATE TABLE Motion_Clips(path TEXT PRIMARY KEY);
+             CREATE TABLE MOTION_DISPUTES(path TEXT PRIMARY KEY);
+             INSERT INTO motion_disputes VALUES ('clip.mp4');
+             CREATE VIEW Motion_Events AS SELECT * FROM Motion_Clips;",
+        )?;
+        assert_eq!(journal()?, Some(true));
+        assert!(reader.disputed("clip.mp4")?);
+        assert!(!reader.disputed("CLIP.mp4")?);
+        assert!(Archive::has_motion_index(&cfg)?);
+        db.execute_batch(
+            "DROP VIEW Motion_Events;
+             DROP TABLE Motion_Clips;
+             DROP TABLE MOTION_DISPUTES;
+             CREATE VIEW Motion_Clips AS SELECT 'clip.mp4' AS path;
+             CREATE VIEW MOTION_DISPUTES AS SELECT 'clip.mp4' AS path;",
+        )?;
+        assert!(journal().is_err());
+        assert!(reader.disputed("clip.mp4").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restored_native_catalog_checks_journal_keys_and_revalidates_tables() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','clip.mp4',1,5);
+             CREATE TABLE motion_disputes(path TEXT PRIMARY KEY);
+             CREATE TABLE motion_clips(path TEXT PRIMARY KEY,camera,start_time,end_time,
+                bytes,inode,modified,state);",
+        )?;
+        let reader = Archive::footage(&cfg, true)?;
+        let path = temp.path().join("clip.mp4");
+        fs::write(&path, b"clip")?;
+        let key = MotionKey {
+            path: "clip.mp4".into(),
+            camera: "gate".into(),
+            source: None,
+        };
+        let clip = Clip {
+            identity: path.metadata()?,
+            path,
+            start: 1.,
+            end: 5.,
+            journal: None,
+            trigger_ms: Box::default(),
+            indexed: Some((true, key.camera.clone(), key.path.clone())),
+        };
+        let recheck = || reader.check_publication(&clip, &clip.identity);
+        let publication = || reader.publication(&key, &clip, &clip.identity, false);
+        recheck()?;
+        assert!(publication()?.is_none());
+        db.execute(
+            "INSERT INTO motion_disputes VALUES(?1)",
+            [key.path.as_bytes()],
+        )?;
+        assert!(reader.disputed(&key.path)?);
+        assert!(recheck().is_err());
+        db.execute_batch("DELETE FROM motion_disputes")?;
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,'gate',1,5,4,?2,?3,1)",
+            (
+                &key.path,
+                clip.identity.ino(),
+                format!("{}-{}", clip.identity.mtime(), clip.identity.mtime_nsec()),
+            ),
+        )?;
+        assert!(publication()?.unwrap().stamp.is_some());
+        let published = || reader.published(&key, &clip, &clip.identity, &PlaybackStamp::Legacy);
+        assert!(published()?);
+        db.execute_batch(
+            "ALTER TABLE motion_clips RENAME TO old_clips;
+             CREATE VIEW motion_clips AS SELECT * FROM old_clips;",
+        )?;
+        assert!(published().is_err());
+        db.execute_batch(
+            "DROP VIEW motion_clips;
+             CREATE TABLE motion_clips AS SELECT * FROM old_clips;
+             INSERT INTO motion_clips VALUES('clip.mp4','gate',1,5,4,0,'',2);",
+        )?;
+        assert!(publication()?.unwrap().stamp.is_none());
+        assert!(!published()?);
+        db.execute_batch("UPDATE motion_clips SET path=CAST(path AS BLOB) WHERE state=2")?;
+        assert!(publication()?.unwrap().stamp.is_none());
+        db.execute_batch("DELETE FROM motion_clips WHERE typeof(path)='text'")?;
+        assert!(publication()?.unwrap().stamp.is_none());
+        assert!(recheck().is_err());
         Ok(())
     }
 
