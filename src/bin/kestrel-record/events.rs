@@ -1737,10 +1737,10 @@ impl Retention {
                     end: row.get(2)?,
                     after: Some(row.get(8)?),
                 });
-                if !indexed
-                    && camera.is_some_and(|id| {
-                        row.get_ref(0).ok().and_then(|v| v.as_str().ok()) != Some(id)
-                    })
+                // A restored journal can use NOCASE even with the expected
+                // index. Only the exact camera ID can authorize its deadline.
+                if camera
+                    .is_some_and(|id| row.get_ref(0).ok().and_then(|v| v.as_str().ok()) != Some(id))
                 {
                     continue;
                 }
@@ -1940,6 +1940,40 @@ mod tests {
             end: f64::from(i + 1),
             triggers: Some(TriggerWindow::fixture()),
         })
+    }
+
+    #[test]
+    fn motion_expiry_keeps_case_distinct_cameras_with_or_without_the_camera_index() -> Result<()> {
+        for indexed in [false, true] {
+            let (temp, mut cfg, store) = blank()?;
+            let db = store.open_index()?;
+            db.execute_batch(
+                "CREATE TABLE motion_clips(
+                    path TEXT PRIMARY KEY, camera TEXT COLLATE NOCASE NOT NULL,
+                    start_time REAL NOT NULL, end_time REAL NOT NULL, bytes INTEGER NOT NULL,
+                    inode INTEGER NOT NULL, modified TEXT NOT NULL, state INTEGER NOT NULL);",
+            )?;
+            tables(&db)?;
+            if indexed {
+                db.execute_batch(
+                    "CREATE INDEX motion_camera_expiry ON motion_clips(camera,state,end_time)",
+                )?;
+            }
+            let camera = &mut cfg.camera[0];
+            camera.id = "Gate".into();
+            save(&db, &store, camera, &source(temp.path(), 1)?)?;
+            camera.id = "gate".into();
+            save(&db, &store, camera, &source(temp.path(), 2)?)?;
+
+            let batch =
+                Retention::default().expire_until(&db, &store, 10., Some("gate"), |_| false)?;
+            assert_eq!(batch.processed, 1, "indexed={indexed}");
+            assert_eq!(fs::read(store.media.join("motion-clip-1.mp4"))?, b"motion");
+            assert!(!store.media.join("motion-clip-2.mp4").exists());
+            let owner: String = db.query_one("SELECT camera FROM recordings", [], |r| r.get(0))?;
+            assert_eq!(owner, "Gate");
+        }
+        Ok(())
     }
 
     #[test]
