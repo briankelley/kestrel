@@ -1,3 +1,4 @@
+mod thumbnails;
 use crate::{model::*, video::*, widgets::*};
 use gst::prelude::*;
 use gtk::{prelude::*, Box as BoxUi, Button, ComboBoxText, Label, ListBox, Orientation, Scale};
@@ -8,6 +9,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+pub(crate) use thumbnails::Thumbnails;
 
 const PAGE: usize = 50;
 
@@ -117,6 +119,7 @@ struct Playback {
 pub struct Review {
     weak: std::rc::Weak<Self>,
     reader: ClipReader,
+    thumbnails: Option<Thumbnails>,
     pub view: BoxUi,
     archive: RefCell<Option<Archive>>,
     footage: bool,
@@ -144,7 +147,12 @@ pub struct Review {
     pub open: Cell<bool>,
 }
 impl Review {
-    pub fn new(cfg: Rc<Config>, archive: Option<Archive>, footage: bool) -> Rc<Self> {
+    pub fn new(
+        cfg: Rc<Config>,
+        archive: Option<Archive>,
+        thumbnails: Option<Thumbnails>,
+        footage: bool,
+    ) -> Rc<Self> {
         let view = row(0);
         let side = col(0);
         class(&side, "side");
@@ -252,6 +260,7 @@ impl Review {
         let r = Rc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             reader: ClipReader::new(),
+            thumbnails,
             view,
             archive: RefCell::new(archive),
             footage,
@@ -444,13 +453,15 @@ impl Review {
             });
             return;
         };
+        let mut pictures = Vec::new();
         for &n in visible.iter().skip(first).take(PAGE) {
             let e = &a.events[n];
             let group = row(12);
-            if let Some(path) = &e.thumbnail {
-                if let Ok(buf) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 56, 56, true) {
-                    group.add(&gtk::Image::from_pixbuf(Some(&buf)));
-                }
+            if let (Some(_), Some(path)) = (&self.thumbnails, &e.thumbnail) {
+                let image = gtk::Image::new();
+                image.set_no_show_all(true);
+                group.add(&image);
+                pictures.push((path.clone(), image));
             }
             let item = col(5);
             item.set_valign(gtk::Align::Center);
@@ -478,6 +489,9 @@ impl Review {
             self.list.add(&group);
         }
         self.list.show_all();
+        if let Some(thumbnails) = &self.thumbnails {
+            thumbnails.show(pictures);
+        }
         if let Some(r) = self.list.row_at_index(selected as i32) {
             self.list.select_row(Some(&r));
             r.grab_focus();

@@ -1,5 +1,5 @@
 //! A bounded playback page, ranked across authorized events before file I/O.
-use super::{Archive, Camera, Clip, Event, Moment};
+use super::{Archive, Camera, Clip, Event, Moment, CAMERA_MATCH};
 use anyhow::{ensure, Result};
 use rusqlite::{params_from_iter, types::Value};
 use std::time::{Duration, Instant};
@@ -185,7 +185,7 @@ impl Archive {
         };
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND r.start_time<=?2 AND r.end_time>?2 {filter}
+             WHERE {CAMERA_MATCH} AND r.start_time<=?2 AND r.end_time>?2 {filter}
                AND {VALID_BOUNDS}
              ORDER BY r.start_time DESC,r.end_time DESC,r.path {limit}"
         ))?;
@@ -300,7 +300,7 @@ impl Archive {
         let mut query = self.db.prepare_cached(&format!(
             "WITH windows(pos,first,lo,hi) AS (VALUES {})
              SELECT r.path,r.start_time,r.end_time,w.pos
-             FROM windows w JOIN recordings r ON r.camera=? {lower}
+             FROM windows w JOIN recordings r ON {CAMERA_MATCH} {lower}
                 AND typeof(r.path)='text' AND r.start_time<=w.hi AND (w.hi=w.lo OR r.start_time<w.hi)
                 AND r.end_time>w.lo AND {VALID_BOUNDS} {}
              ORDER BY {order} LIMIT {}",

@@ -34,6 +34,7 @@ fn main() -> anyhow::Result<()> {
     }
     gst::init()?;
     gtk::init().map_err(|_| anyhow::anyhow!("No desktop session"))?;
+    let thumbnails = cfg.thumbnails.as_deref().and_then(review::Thumbnails::open);
     let archive = Archive::open(&cfg).ok();
     let clips = if samples {
         let a = archive
@@ -103,8 +104,8 @@ fn main() -> anyhow::Result<()> {
     let pages = gtk::Stack::new();
     pages.set_homogeneous(false);
     pages.add_named(&wall.view, "live");
-    let review = review::Review::new(cfg.clone(), archive, false);
-    let library = review::Review::new(cfg.clone(), None, true);
+    let review = review::Review::new(cfg.clone(), archive, thumbnails, false);
+    let library = review::Review::new(cfg.clone(), None, None, true);
     pages.add_named(&library.view, "recordings");
     pages.add_named(&review.view, "review");
     root.pack_start(&pages, true, true, 0);
