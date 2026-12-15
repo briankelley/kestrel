@@ -311,11 +311,17 @@ impl Job {
         let p = &self.published;
         db.prepare_cached(
             "SELECT 1 FROM main.motion_clips m
-             JOIN main.recordings r USING(path,camera,start_time,end_time,bytes)
-             JOIN main.motion_origins o ON o.path=m.path
-             JOIN main.kestrel_classifiers c ON c.camera=m.camera AND c.source=o.source
-             WHERE m.state=1 AND m.path=?1 AND m.camera=?2 AND m.modified=?3
-               AND o.source=?4 AND c.threshold=?5 AND m.start_time=?6 AND m.end_time=?7
+             JOIN main.recordings r ON r.path COLLATE BINARY=?1 AND typeof(r.path)='text'
+               AND r.camera COLLATE BINARY=?2 AND typeof(r.camera)='text'
+               AND r.start_time=m.start_time AND r.end_time=m.end_time AND r.bytes=m.bytes
+             JOIN main.motion_origins o ON o.path COLLATE BINARY=?1 AND typeof(o.path)='text'
+               AND o.source COLLATE BINARY=?4 AND typeof(o.source)='text'
+             JOIN main.kestrel_classifiers c ON c.camera COLLATE BINARY=?2 AND typeof(c.camera)='text'
+               AND c.source COLLATE BINARY=?4 AND typeof(c.source)='text'
+             WHERE m.state=1 AND m.path COLLATE BINARY=?1 AND typeof(m.path)='text'
+               AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
+               AND m.modified COLLATE BINARY=?3 AND typeof(m.modified)='text'
+               AND c.threshold=?5 AND m.start_time=?6 AND m.end_time=?7
                AND m.bytes=?8 AND m.inode=?9 AND o.kestrel_trigger_ms=?10",
         )?
         .exists((
@@ -724,7 +730,8 @@ impl Objects {
             match db
                 .query_row(
                     "SELECT threshold FROM main.kestrel_classifiers
-                 WHERE camera=?1 AND source=?2 AND threshold BETWEEN 10 AND 99",
+                 WHERE camera COLLATE BINARY=?1 AND typeof(camera)='text'
+                   AND source COLLATE BINARY=?2 AND typeof(source)='text' AND threshold BETWEEN 10 AND 99",
                     (&cam.id, stream_identity(cam)),
                     |r| r.get::<_, u8>(0),
                 )
@@ -963,6 +970,44 @@ mod tests {
             marks: Some(vec![0; 4]),
         };
         Ok((temp, cfg, Arc::new(store), db, published))
+    }
+
+    #[test]
+    fn classifier_requires_exact_camera_and_stream_on_restored_catalogs() -> Result<()> {
+        let (_temp, cfg, store, db, published) = fixture()?;
+        db.execute_batch(
+            "ALTER TABLE kestrel_classifiers RENAME TO old_policy;
+             CREATE TABLE kestrel_classifiers(camera TEXT COLLATE NOCASE PRIMARY KEY,
+                source TEXT COLLATE NOCASE,threshold,status,last_seen);
+             INSERT INTO kestrel_classifiers SELECT * FROM old_policy;
+             ALTER TABLE motion_clips RENAME TO old_clips;
+             CREATE TABLE motion_clips(path TEXT COLLATE NOCASE PRIMARY KEY,
+                camera TEXT COLLATE NOCASE,start_time,end_time,bytes,inode,modified,state);
+             INSERT INTO motion_clips SELECT * FROM old_clips;",
+        )?;
+        let mut objects = Objects::new(&db, &cfg);
+        let (_results, rx) = mpsc::sync_channel(1);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        objects.queue = Some(Queue { tx, rx });
+        objects.submit(&db, &store, published);
+        let job = jobs.try_recv()?;
+        for change in [
+            "UPDATE kestrel_classifiers SET camera='A'",
+            "UPDATE kestrel_classifiers SET source=upper(source)",
+            "UPDATE motion_clips SET camera='A'",
+            "UPDATE motion_clips SET path=upper(path)",
+            "UPDATE recordings SET camera='A'",
+        ] {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(change)?;
+            assert!(!job.current(&tx)?, "{change}");
+            if change.contains("classifiers") {
+                assert!(Objects::new(&tx, &cfg).enabled.is_empty(), "{change}");
+            }
+            tx.rollback()?;
+            assert!(job.current(&db)?);
+        }
+        Ok(())
     }
 
     #[test]

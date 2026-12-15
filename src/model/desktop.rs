@@ -86,7 +86,7 @@ impl Archive {
             }
         };
         let scope = if selected.is_some() {
-            "AND m.camera=?1"
+            "AND m.camera COLLATE BINARY=?1 AND typeof(m.camera)='text'"
         } else {
             ""
         };
@@ -100,12 +100,18 @@ impl Archive {
         // camera, losing valid labels on unrelated clips.
         let annotated=format!("SELECT m.camera,m.start_time,m.end_time,o.person,o.vehicle,o.animal
              FROM motion_clips m LEFT JOIN kestrel_objects o
-             ON m.path=o.path AND m.camera=o.camera AND m.modified=o.stamp AND m.start_time=o.start_time
+             ON m.path COLLATE BINARY=o.path AND typeof(m.path)='text' AND typeof(o.path)='text'
+               AND m.camera COLLATE BINARY=o.camera AND typeof(o.camera)='text'
+               AND m.modified COLLATE BINARY=o.stamp AND typeof(m.modified)='text' AND typeof(o.stamp)='text'
+               AND m.start_time=o.start_time
                AND m.end_time=o.end_time AND m.bytes=o.bytes AND m.inode=o.inode
-               AND EXISTS (SELECT 1 FROM recordings r JOIN motion_origins x ON r.path=x.path
-                           WHERE r.path=m.path AND r.camera=m.camera AND r.start_time=m.start_time
+               AND EXISTS (SELECT 1 FROM recordings r JOIN motion_origins x ON r.path COLLATE BINARY=x.path
+                           WHERE typeof(r.path)='text' AND typeof(x.path)='text'
+                             AND r.path COLLATE BINARY=m.path AND r.camera COLLATE BINARY=m.camera
+                             AND typeof(r.camera)='text' AND r.start_time=m.start_time
                              AND r.end_time=m.end_time AND r.bytes=m.bytes
-                             AND x.source=o.source AND x.kestrel_trigger_ms=o.trigger_ms)
+                             AND x.source COLLATE BINARY=o.source AND typeof(x.source)='text'
+                             AND typeof(o.source)='text' AND x.kestrel_trigger_ms=o.trigger_ms)
              WHERE m.state=1 {scope}
                AND typeof(m.start_time) IN ('integer','real')
                AND typeof(m.end_time) IN ('integer','real')
@@ -601,11 +607,11 @@ mod tests {
         let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
         cfg.store = Some(dir.path().to_owned());
         let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
-        db.execute_batch("CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state,path,modified,bytes,inode);
+        db.execute_batch("CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,start_time REAL,end_time REAL,state,path TEXT COLLATE NOCASE,modified,bytes,inode);
             INSERT INTO motion_clips VALUES('gate',1,2,1,'a','v1',10,44);
-            CREATE TABLE motion_origins(path,source,kestrel_trigger_ms);
+            CREATE TABLE motion_origins(path,source TEXT COLLATE NOCASE,kestrel_trigger_ms);
             INSERT INTO motion_origins VALUES('a','stream',x'00000000');
-            CREATE TABLE recordings(path,camera,start_time,end_time,bytes);
+            CREATE TABLE recordings(path TEXT COLLATE NOCASE,camera TEXT COLLATE NOCASE,start_time,end_time,bytes);
             INSERT INTO recordings VALUES('a','gate',1,2,10);
             CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms);
             INSERT INTO kestrel_objects VALUES('gate',1,'a','v1',83,0,0,2,10,44,'stream',x'00000000');")?;
@@ -625,6 +631,12 @@ mod tests {
         };
         assert_eq!(events("person")?, 1);
         for change in [
+            "UPDATE kestrel_objects SET camera='Gate'",
+            "UPDATE kestrel_objects SET path='A'",
+            "UPDATE recordings SET camera='GATE'",
+            "UPDATE recordings SET path='A'",
+            "UPDATE motion_origins SET path='A'",
+            "UPDATE motion_origins SET source='STREAM'",
             "UPDATE recordings SET end_time=3",
             "UPDATE recordings SET end_time=3; UPDATE motion_clips SET end_time=3",
             "UPDATE recordings SET bytes=12; UPDATE motion_clips SET bytes=12",
@@ -639,11 +651,24 @@ mod tests {
             assert_eq!(events("person")?, 0, "{change}");
             assert_eq!(events("motion")?, 1, "{change}");
             db.execute_batch(
-                "UPDATE recordings SET bytes=10,end_time=2;
+                "UPDATE recordings SET camera='gate',path='a',bytes=10,end_time=2;
               UPDATE motion_clips SET bytes=10,inode=44,end_time=2;
-              UPDATE motion_origins SET source='stream',kestrel_trigger_ms=x'00000000';
-              UPDATE kestrel_objects SET end_time=2;",
+              UPDATE motion_origins SET path='a',source='stream',kestrel_trigger_ms=x'00000000';
+              UPDATE kestrel_objects SET camera='gate',path='a',end_time=2;",
             )?;
+        }
+        cfg.camera.push(Camera {
+            id: "Gate".into(),
+            ..cfg.camera[0].clone()
+        });
+        db.execute_batch("INSERT INTO motion_clips VALUES('Gate',5,6,1,'b','v2',10,45)")?;
+        for drop_labels in [false, true] {
+            if drop_labels {
+                db.execute_batch("DROP TABLE kestrel_objects")?;
+            }
+            let scoped = Archive::desktop(&cfg, true, false, Some(0))?;
+            assert_eq!(scoped.events.len(), 1);
+            assert_eq!(scoped.events[0].camera, 0);
         }
         Ok(())
     }
