@@ -503,6 +503,18 @@ mod tests {
         assert_eq!(clips.len(), 2);
         db.execute("DELETE FROM recordings WHERE start_time=700", [])?;
         assert!(open_at(&archive, &clips, (0, 0.)).is_none());
+        let transition = |cut| {
+            super::super::open_transition(
+                (0, 0.),
+                cut,
+                clips.iter().map(|clip| (clip.start, clip.end)),
+                |i| Ok(archive.open_clip(&clips[i]).ok()),
+            )
+        };
+        assert!(transition(None).is_err());
+        let (index, offset, file) = transition(Some(700.))?;
+        assert_eq!((index, offset), (1, 0.));
+        assert_eq!(std::io::read_to_string(file)?, "second");
         let (index, offset, file) = open_initial(&archive, &clips).unwrap();
         assert_eq!((index, offset), (1, 0.));
         assert_eq!(std::io::read_to_string(file)?, "second");

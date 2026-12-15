@@ -265,6 +265,29 @@ fn next_unseen(
     })
 }
 
+// The same bounded list serves explicit seeks and automatic transitions.
+fn open_transition<T>(
+    preferred: (usize, f64),
+    covered: Option<f64>,
+    intervals: impl Iterator<Item = (f64, f64)>,
+    mut open: impl FnMut(usize) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<(usize, f64, T)> {
+    let (index, offset) = preferred;
+    if let Some(file) = open(index)? {
+        return Ok((index, offset, file));
+    }
+    if let Some(cut) = covered {
+        for (i, (start, end)) in intervals.enumerate().skip(index + 1) {
+            if end > cut {
+                if let Some(file) = open(i)? {
+                    return Ok((i, (cut - start).max(0.), file));
+                }
+            }
+        }
+    }
+    anyhow::bail!("Recording unavailable")
+}
+
 struct Playback {
     // A comparison keeps the original selection without copying a long
     // event, even when the user visits several other cameras.
@@ -275,6 +298,7 @@ struct Playback {
     zoom: Zoom,
     seek: Option<f64>,
     trim_seek: bool,
+    advancing: bool,
     paused: bool,
     finished: bool,
 }
@@ -293,6 +317,7 @@ impl Playback {
     // A GL redraw of a paused sample must return to its exact presentation
     // timestamp. A later scrub supersedes both the time and the trim flag.
     fn queue_seek(&mut self, target: Option<f64>, trim: bool) {
+        self.advancing = false;
         self.seek = target;
         self.trim_seek = trim;
     }
@@ -303,11 +328,10 @@ impl Playback {
             .map(|target| (target, std::mem::take(&mut self.trim_seek)))
     }
 
-    fn next_clip(&self, alternate: bool) -> Option<(usize, f64)> {
-        // A comparison deliberately opens the most recent covering segment.
-        // If it was nested, an earlier segment may still have an unseen tail.
-        // Only rescan this short window, never a whole multi-hour event.
-        let rest = if alternate { 0 } else { self.active + 1 };
+    fn next_clip(&self, rescan: bool) -> Option<(usize, f64)> {
+        // A comparison or motion mark can select a nested segment. Revisit
+        // earlier tails only in bounded comparison and native motion windows.
+        let rest = if rescan { 0 } else { self.active + 1 };
         let intervals = self.clips[rest..].iter().map(|clip| (clip.start, clip.end));
         let (delta, offset) = next_unseen(intervals, self.clips[self.active].end)?;
         Some((rest + delta, offset))
@@ -593,6 +617,7 @@ impl Review {
                 zoom: Zoom::default(),
                 seek: None,
                 trim_seek: false,
+                advancing: false,
                 paused: true,
                 finished: false,
             }),
@@ -1471,9 +1496,10 @@ impl Review {
             drop(p);
             self.show_clip(i, offset);
         } else if p.finished {
-            if let Some((index, offset)) = p.next_clip(false) {
+            if let Some((index, offset)) = p.next_clip(self.native_motion()) {
+                let cut = self.native_motion().then_some(p.clips[p.active].end);
                 drop(p);
-                self.show_clip(index, offset);
+                self.open_segment(index, offset, cut);
             }
         }
         true
@@ -1489,6 +1515,9 @@ impl Review {
         }
     }
     fn show_clip(&self, i: usize, offset: f64) {
+        self.open_segment(i, offset, None);
+    }
+    fn open_segment(&self, i: usize, offset: f64, covered: Option<f64>) {
         self.deferred_decoder.set(false);
         self.frames.clear();
         let old = self.player.borrow_mut().feed.take();
@@ -1498,7 +1527,7 @@ impl Review {
         }
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
-        let clip = {
+        let clips = {
             let mut p = self.player.borrow_mut();
             p.active = i;
             p.finished = false;
@@ -1509,19 +1538,45 @@ impl Review {
             if self.clip_list.get() == ClipList::Refreshing {
                 return;
             }
-            p.clips[i].clone()
+            p.advancing = covered.is_some();
+            p.clips.clone()
         };
         let weak = self.weak.clone();
         self.reader.request_private(
             a,
             &self.cfg,
             std::time::Duration::from_secs(10),
-            move |archive, active| archive.open_clip_active(&clip, active),
-            move |file| {
-                if let Some(review) = weak.upgrade() {
-                    let offset = review.player.borrow().seek.unwrap_or(offset);
-                    review.start_clip(i, offset, file);
-                }
+            move |archive, active| {
+                open_transition(
+                    (i, offset),
+                    covered,
+                    clips.iter().map(|clip| (clip.start, clip.end)),
+                    |index| {
+                        anyhow::ensure!(active(), "Playback canceled");
+                        Ok(archive.open_clip_active(&clips[index], active).ok())
+                    },
+                )
+            },
+            move |result| {
+                let Some(review) = weak.upgrade() else { return };
+                let Some((index, target, file)) = result else {
+                    review.blank("Cannot open video");
+                    return;
+                };
+                // A scrub on the provisional clip supersedes automatic
+                // advance, even when it requests the same offset.
+                let player = review.player.borrow();
+                let target = if index == i {
+                    player.seek.unwrap_or(target)
+                } else if player.advancing {
+                    target
+                } else {
+                    drop(player);
+                    review.blank("Cannot open video");
+                    return;
+                };
+                drop(player);
+                review.start_clip(index, target, Some(file));
             },
         );
     }
@@ -1890,9 +1945,13 @@ impl Review {
         }
         match health {
             Health::Ended => {
-                if let Some((index, offset)) = p.next_clip(self.compare.alternate(p.camera)) {
+                let motion = self.native_motion() && !self.comparing();
+                if let Some((index, offset)) =
+                    p.next_clip(motion || self.compare.alternate(p.camera))
+                {
+                    let cut = motion.then_some(p.clips[p.active].end);
                     drop(p);
-                    self.show_clip(index, offset);
+                    self.open_segment(index, offset, cut);
                 } else if let Some(event) = self
                     .event_bar
                     .current()
@@ -1932,8 +1991,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_automatic_motion_playback_skips_a_retired_segment() -> anyhow::Result<()> {
+        let clips = [(0., 10.), (8., 15.), (9., 10.), (9.5, 16.), (25., 30.)];
+        let advance = |end, missing| {
+            open_transition((1, 2.), end, clips.into_iter(), |i| {
+                assert_ne!(i, 2, "already covered");
+                Ok((i != 1 && i != missing).then_some(i))
+            })
+        };
+        assert!(advance(None, 0).is_err());
+        assert_eq!(advance(Some(10.), 0)?, (3, 0.5, 3));
+        assert_eq!(advance(Some(10.), 3)?, (4, 0., 4));
+        Ok(())
+    }
+
+    #[test]
     fn playback_skips_overlaps_and_can_seek_both_ways_across_gaps() {
         let parts = [(10., 20.), (11., 12.), (18., 23.), (35., 39.), (36., 37.)];
+        // A mark in the nested [11,12) clip must return to the outer tail.
+        assert_eq!(next_unseen(parts.into_iter(), 12.), Some((0, 2.)));
         assert_eq!(next_unseen(parts[1..].iter().copied(), 20.), Some((1, 2.)));
         assert_eq!(next_unseen(parts[3..].iter().copied(), 23.), Some((0, 0.)));
         assert_eq!(next_unseen(parts[4..].iter().copied(), 39.), None);
