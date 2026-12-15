@@ -140,20 +140,15 @@ impl Receipt {
         let path = target(store, &stage.path, &stage.camera).context("Nonlocal receipt path")?;
         if !matches!(super::journal(&tx)?, super::Journal::Present)
             || super::inspect(&path.with_extension("part"))?.is_some()
-            || !tx.query_one(
-                "SELECT count(*)=1 AND count(CASE WHEN camera=?2 AND start_time=?3
-                  AND end_time=?4 AND bytes=?5 THEN 1 END)=1
-                  AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)
-                 FROM main.recordings WHERE path=?1",
-                (
-                    &stage.path,
-                    &stage.camera,
-                    self.start,
-                    self.end,
-                    stage.identity.bytes,
-                ),
-                |row| row.get::<_, bool>(0),
-            )?
+            || super::has_pending(&tx, &stage.path)?
+            || crate::store::indexed(
+                &tx,
+                &stage.path,
+                &stage.camera,
+                self.start,
+                self.end,
+                stage.identity.bytes,
+            )? != Some(true)
             || !stage.identity.verify(&path, &store.media.metadata()?)?
         {
             return Ok(false);
@@ -576,6 +571,10 @@ mod tests {
     fn replay_retires_a_blocked_receipt_only_for_the_exact_finished_recording() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+        db.execute_batch(
+            "DROP TABLE recordings;
+             CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE PRIMARY KEY,start_time,end_time,bytes);"
+        )?;
         let private = store.media.join(".kestrel-expiring");
         fs::DirBuilder::new().mode(0o700).create(&private)?;
         let (part, pending) = receipt(&store, 0)?;
@@ -593,6 +592,9 @@ mod tests {
         fs::remove_file(&path)?;
         db.execute_batch("CREATE TEMP TRIGGER forbid BEFORE INSERT ON kestrel_continuous_pending BEGIN SELECT RAISE(ABORT,'new claim'); END;
             UPDATE recordings SET camera='other';")?;
+        super::super::recover(&db, &store)?;
+        assert!(held.exists());
+        db.execute_batch("UPDATE recordings SET camera='SAMPLE'")?;
         super::super::recover(&db, &store)?;
         assert!(held.exists());
         db.execute_batch("UPDATE recordings SET camera='sample'")?;

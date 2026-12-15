@@ -386,26 +386,23 @@ pub(super) fn retire(
 // A missing clip can still have an indexed size. A dispute can leave an
 // unrelated recording untouched. Count the row removed, never the file size.
 fn remove_indexed(tx: &Transaction<'_>, path: &str) -> Result<u64> {
-    const MATCHES: &str = "path=?1 AND EXISTS(
-        SELECT 1 FROM motion_clips m WHERE m.path=?1 AND m.state=2
-        AND m.camera=recordings.camera AND m.start_time=recordings.start_time
-        AND m.end_time=recordings.end_time AND m.bytes=recordings.bytes)";
+    let version = Version::load(tx, "motion_clips", path)?.context("Missing motion intent")?;
+    if version.state != 2 || version.indexed(tx, path)? != Some(true) {
+        return Ok(0);
+    }
+    // The writer transaction still holds the unique, exact match checked above.
     let removed = tx
         .query_row(
-            &format!("DELETE FROM recordings WHERE {MATCHES} RETURNING bytes"),
+            "DELETE FROM main.recordings WHERE path=?1 RETURNING bytes",
             [path],
             |row| row.get(0),
         )
         .optional()?;
-    // An ignored DELETE and an absent row both yield no RETURNING row.
-    // Keep the expiry intent replayable if a trigger left the match in place.
-    let remains: bool = tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM recordings WHERE {MATCHES})"),
-        [path],
-        |row| row.get(0),
-    )?;
-    ensure!(!remains, "Motion recording deletion suppressed");
-    Ok(removed.unwrap_or(0))
+    ensure!(
+        removed == Some(version.bytes) && version.indexed(tx, path)? != Some(true),
+        "Motion recording deletion suppressed"
+    );
+    Ok(version.bytes)
 }
 
 fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
@@ -488,6 +485,10 @@ impl Version {
         .query_row([path], |r| Ok(Self::read(r)))
         .optional()
         .map(Option::flatten)
+    }
+
+    fn indexed(&self, db: &Connection, path: &str) -> rusqlite::Result<Option<bool>> {
+        crate::store::indexed(db, path, &self.camera, self.start, self.end, self.bytes)
     }
 
     fn pending(tx: &Transaction<'_>, path: &str) -> rusqlite::Result<bool> {
@@ -727,6 +728,7 @@ fn finish_while(
     } else {
         None
     };
+    let indexed = version.indexed(&tx, path)?;
     let Version {
         state,
         bytes,
@@ -735,14 +737,6 @@ fn finish_while(
         ..
     } = version;
     let stamp = content_stamp(state, &stamp);
-    let indexed: Option<bool> = tx.query_row(
-        "SELECT (SELECT r.camera IS m.camera AND r.start_time IS m.start_time
-                        AND r.end_time IS m.end_time AND r.bytes IS m.bytes
-                 FROM recordings r WHERE r.path=m.path)
-         FROM motion_clips m WHERE m.path=?1",
-        [path],
-        |r| r.get(0),
-    )?;
     ensure!(
         live.is_none() || state == 0,
         "Unexpected motion publication state"
@@ -844,15 +838,10 @@ fn finish_while(
         ensure!(published == 1, "Motion publication suppressed");
         // RETURNING cannot see trigger effects. Both rows must still agree
         // after the last write, or roll back to the replayable intent.
-        let intact: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM motion_clips m
-             JOIN recordings USING(path,camera,start_time,end_time,bytes)
-             WHERE m.path=?1 AND m.state=1)",
-            [path],
-            |row| row.get(0),
-        )?;
         ensure!(
-            intact && Intent::read(&tx, path, 1)? == intent,
+            crate::store::indexed(&tx, path, &intent.camera, intent.start, intent.end, bytes)?
+                == Some(true)
+                && Intent::read(&tx, path, 1)? == intent,
             "Motion recording changed during publication"
         );
         Outcome::Published(bytes)
@@ -974,8 +963,9 @@ fn preserved(store: &Store, name: &str, inode: u64) -> Result<Option<fs::Metadat
 fn reserve_dispute(store: &Store, db: &Connection, path: &str) -> Result<u64> {
     let name = local_name(&store.root, path)?.context("Nonlocal motion dispute")?;
     let (inode, indexed) = db.query_one(
-        "SELECT d.inode,CASE WHEN typeof(r.bytes)='integer' AND r.bytes>0 THEN r.bytes ELSE 0 END
-           FROM motion_disputes d LEFT JOIN recordings r USING(path) WHERE d.path=?1 AND d.state=2",
+        "SELECT d.inode,COALESCE((SELECT MAX(bytes) FROM recordings
+                WHERE path COLLATE BINARY=d.path AND typeof(bytes)='integer' AND bytes>0),0)
+           FROM motion_disputes d WHERE d.path=?1 AND d.state=2",
         [path],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -998,11 +988,12 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
     if let Some(db) = db {
         let mut query = db.prepare(
             "SELECT held.path,held.inode,
-                    CASE WHEN typeof(r.bytes)='integer' AND r.bytes>0 THEN r.bytes ELSE 0 END
+                    COALESCE((SELECT MAX(bytes) FROM recordings
+                        WHERE path COLLATE BINARY=held.path AND typeof(bytes)='integer' AND bytes>0),0)
              FROM (
                 SELECT path,inode FROM motion_clips WHERE state=0
                 UNION SELECT path,inode FROM motion_disputes WHERE state IN (0,2)
-             ) held LEFT JOIN recordings r ON r.path=held.path",
+             ) held",
         )?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
@@ -1039,7 +1030,7 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
                     indexed = db
                         .query_row(
                             "SELECT bytes FROM recordings
-                             WHERE path=?1 AND typeof(bytes)='integer' AND bytes>0",
+                             WHERE path COLLATE BINARY=?1 AND typeof(bytes)='integer' AND bytes>0",
                             [path],
                             |r| r.get(0),
                         )
@@ -1946,6 +1937,57 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("Catalog changed"));
         assert_eq!(fs::read(target)?, b"motion");
         assert_eq!(fs::read(store.media.join("index.db"))?, b"unrelated");
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_preserves_ambiguous_or_coerced_index_entries() -> Result<()> {
+        for (camera, schema, change, rows) in [
+            (
+                "gate",
+                "TEXT COLLATE NOCASE",
+                "UPDATE recordings SET camera='GATE'",
+                1,
+            ),
+            ("gate", "TEXT", "UPDATE recordings SET path=upper(path)", 1),
+            ("01", "NUMERIC", "SELECT 1", 1),
+            (
+                "gate",
+                "TEXT",
+                "INSERT INTO recordings SELECT * FROM recordings",
+                2,
+            ),
+        ] {
+            let (temp, mut cfg, store, db) = setup()?;
+            cfg.camera[0].id = camera.into();
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 1)?)?;
+            db.execute_batch(&format!(
+                "ALTER TABLE recordings RENAME TO original;
+                 CREATE TABLE recordings(camera {schema},path TEXT COLLATE NOCASE,start_time,end_time,bytes);
+                 INSERT INTO recordings SELECT * FROM original;
+                 {change};"
+            ))?;
+            let result = expire(&db, &store, 10.);
+            let clip = store.media.join("motion-clip-1.mp4");
+            assert!(
+                clip.exists(),
+                "lost footage for {schema}, {change}: {result:?}"
+            );
+            assert_eq!(fs::read(&clip)?, b"motion");
+            assert_eq!(result?, 1);
+            assert_eq!(
+                db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                    .get::<_, i32>(0))?,
+                rows
+            );
+            assert_eq!(
+                db.query_one("SELECT state FROM motion_disputes", [], |r| r
+                    .get::<_, i32>(0))?,
+                2
+            );
+            recover(&db, &store)?;
+            assert_eq!(fs::read(&clip)?, b"motion");
+        }
         Ok(())
     }
 
