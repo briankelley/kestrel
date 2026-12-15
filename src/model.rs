@@ -431,15 +431,21 @@ impl Moment {
     }
 }
 
+// Camera IDs are exact strings. Override imported NOCASE/RTRIM collations
+// and reject numeric storage before ranking or opening any candidate. Keep
+// the column bare on the equality side so ordinary camera indexes still work.
+const CAMERA_MATCH: &str = "camera COLLATE BINARY=:camera AND typeof(camera)='text'";
+
 /// Group adjacent published clips exactly as in the recorder's motion view.
 /// SQLite cannot push a camera restriction through both window functions.
 /// The web query binds both camera (?2) and source (?3) before either window
 /// runs. Other streams must never extend or join this stream's events.
 pub fn motion_events_sql(scoped: bool) -> String {
     let filter = if scoped {
-        "AND m.camera=?2 AND EXISTS (
+        "AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text' AND EXISTS (
             SELECT 1 FROM motion_origins o WHERE o.path=m.path AND o.source=?3)
-         AND EXISTS (SELECT 1 FROM recordings r WHERE r.path=m.path AND r.camera=m.camera
+         AND EXISTS (SELECT 1 FROM recordings r WHERE r.path=m.path
+            AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
             AND r.start_time=m.start_time AND r.end_time=m.end_time)"
     } else {
         ""
@@ -453,7 +459,7 @@ fn grouped_motion_sql(filter: &str) -> String {
     format!(
         "WITH cuts AS (
             SELECT camera,start_time,end_time, CASE WHEN start_time <= MAX(end_time) OVER
-                (PARTITION BY camera ORDER BY start_time,end_time DESC
+                (PARTITION BY camera COLLATE BINARY ORDER BY start_time,end_time DESC
                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
                 + 1.0 THEN 0 ELSE 1 END AS new_event
             FROM motion_clips m WHERE state=1 {filter}
@@ -462,10 +468,10 @@ fn grouped_motion_sql(filter: &str) -> String {
               AND start_time>=0 AND end_time>start_time AND end_time<=253402300800
          ), numbered AS (
             SELECT *, SUM(new_event) OVER
-                (PARTITION BY camera ORDER BY start_time RANGE UNBOUNDED PRECEDING) AS batch FROM cuts
+                (PARTITION BY camera COLLATE BINARY ORDER BY start_time RANGE UNBOUNDED PRECEDING) AS batch FROM cuts
          )
          SELECT camera, MIN(start_time) AS start_time, MAX(end_time) AS end_time
-         FROM numbered GROUP BY camera,batch"
+         FROM numbered GROUP BY camera COLLATE BINARY,batch"
     )
 }
 
@@ -821,11 +827,13 @@ impl Archive {
             ""
         };
         let filter = match (camera, limit) {
-            (None, _) => "",
-            (Some(_), None) => "WHERE camera=:camera",
-            (Some(_), Some(_)) if imported_page => "WHERE camera COLLATE BINARY=:camera",
-            (Some(_), Some(_)) => "WHERE camera=?2",
+            (None, _) => String::new(),
+            (Some(_), Some(_)) if !imported_page => "WHERE camera COLLATE BINARY=?2".to_owned(),
+            _ => format!("WHERE {CAMERA_MATCH}"),
         };
+        let scope = camera
+            .map(|_| format!("AND {CAMERA_MATCH}"))
+            .unwrap_or_default();
         let imported = matches!(listing, Listing::Imported);
         let (window, priority, direction) = page.sql(imported);
         let sql = match listing {
@@ -842,8 +850,7 @@ impl Archive {
                     }
                     // For irregular journals retain the original SQL semantics
                     // independently of the version of the stored view.
-                    let scope = if camera.is_some() { "AND m.camera=:camera" } else { "" };
-                    format!("({})", grouped_motion_sql(scope))
+                    format!("({})", grouped_motion_sql(&scope))
                 } else {
                     "motion_events".to_owned()
                 };
@@ -851,12 +858,11 @@ impl Archive {
                  FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
             }
             Listing::Footage => {
-                let scope = if camera.is_some() { "AND camera=:camera" } else { "" };
                 // SQLite casts truncate toward zero. Floor the bucket for
                 // negative timestamps so it cannot span the Unix epoch.
                 format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
                  FROM recordings r WHERE {} {scope}
-                 GROUP BY camera, CAST(start_time/300 AS INTEGER)-(start_time<300*CAST(start_time/300 AS INTEGER))
+                 GROUP BY camera COLLATE BINARY, CAST(start_time/300 AS INTEGER)-(start_time<300*CAST(start_time/300 AS INTEGER))
                  ORDER BY MIN(start_time) DESC", page::VALID_BOUNDS)
             }
             // Imported views and WITHOUT ROWID tables need not have a physical
@@ -1088,9 +1094,11 @@ impl Archive {
             "NULL".into()
         };
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT state=1 AND camera=?2 AND start_time=?3 AND end_time=?4
+            "SELECT state=1 AND camera COLLATE BINARY=?2 AND typeof(camera)='text'
+                AND start_time=?3 AND end_time=?4
                 AND bytes=?5 AND inode=?6
-                AND EXISTS(SELECT 1 FROM recordings r WHERE r.path=m.path AND r.camera=m.camera
+                AND EXISTS(SELECT 1 FROM recordings r WHERE r.path=m.path
+                           AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
                 AND {origin}, {offsets}, modified
              FROM motion_clips m WHERE path=?1",
@@ -1230,8 +1238,11 @@ impl Archive {
                             |r| r.get::<_, bool>(0)
                         )?)
                     && self.db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
-                     AND start_time=?3 AND end_time=?4)",
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM recordings WHERE {CAMERA_MATCH}
+                            AND path COLLATE BINARY=?2 AND typeof(path)='text'
+                            AND start_time=?3 AND end_time=?4)"
+                        ),
                         (camera, path, clip.start, clip.end),
                         |row| row.get::<_, bool>(0),
                     )?,
@@ -1295,7 +1306,7 @@ impl Archive {
         };
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND r.start_time>=?2 AND r.start_time<?3
+             WHERE {CAMERA_MATCH} AND r.start_time>=?2 AND r.start_time<?3
                AND r.end_time<=?3 AND {} {}
              ORDER BY r.start_time,r.end_time DESC,r.path LIMIT {}",
             page::VALID_BOUNDS,
@@ -1458,7 +1469,7 @@ impl Archive {
             .unwrap_or_default();
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND {lower} AND r.start_time<?3 AND {} {filter}
+             WHERE {CAMERA_MATCH} AND {lower} AND r.start_time<?3 AND {} {filter}
              ORDER BY r.start_time,r.end_time DESC,r.path {cap}",
             page::VALID_BOUNDS
         ))?;
@@ -1495,12 +1506,13 @@ impl Archive {
     fn clip_filter(&self, published_motion: bool) -> &'static str {
         if self.stream.is_some() {
             "AND EXISTS (SELECT 1 FROM motion_clips m JOIN motion_origins o ON o.path=m.path
-                WHERE m.path=r.path AND m.camera=r.camera AND m.state=1 AND o.source=:source
+                WHERE m.path=r.path AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text'
+                AND m.state=1 AND o.source=:source
                 AND m.start_time=r.start_time AND m.end_time=r.end_time)"
         } else if published_motion {
             // Unrelated continuous clips must not consume the candidate budget.
             "AND EXISTS (SELECT 1 FROM motion_clips m
-                WHERE m.path=r.path AND m.camera=r.camera AND m.state=1
+                WHERE m.path=r.path AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text' AND m.state=1
                 AND m.start_time=r.start_time AND m.end_time=r.end_time)"
         } else {
             ""
@@ -1590,7 +1602,7 @@ impl Archive {
         let t: i64 = self.db.query_row(
             &format!(
                 "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
-             WHERE camera=? AND end_time-start_time>8 AND {}",
+             WHERE {CAMERA_MATCH} AND end_time-start_time>8 AND {}",
                 page::VALID_BOUNDS
             ),
             [&cam.id],
