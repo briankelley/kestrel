@@ -28,15 +28,23 @@ pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) 
 
 pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Result<()> {
     store.verify_catalog(cfg, db)?;
-    let prepare_desk = || -> Result<()> {
+    let prepare = || -> Result<()> {
         // Leave no partial protection schema if an upgrade runs out of
         // pages. Reclaiming a legacy claim requires proving the old layout.
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         super::desk::schema(&tx)?;
         tx.commit()?;
-        super::desk::repair(db)
+        super::desk::repair(db)?;
+        // Completing a pending continuous publication can itself create
+        // the retention journal and indexes. Include that work in the
+        // disk-full retry, even when the desk schema already fits.
+        super::continuous::recover_for(db, store, cfg.any_continuous())?;
+        if cfg.any_motion() || db.table_exists(Some("main"), "motion_clips")? {
+            init(db)?;
+        }
+        Ok(())
     };
-    if let Err(error) = prepare_desk() {
+    if let Err(error) = prepare() {
         if !db.is_autocommit()
             || error
                 .downcast_ref::<rusqlite::Error>()
@@ -62,11 +70,7 @@ pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Res
             }
         }
         store.verify_catalog(cfg, db)?;
-        prepare_desk()?;
-    }
-    super::continuous::recover_for(db, store, cfg.any_continuous())?;
-    if cfg.any_motion() || db.table_exists(Some("main"), "motion_clips")? {
-        init(db)?;
+        prepare()?;
     }
     Ok(())
 }
@@ -149,7 +153,26 @@ fn init_protection(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// A pin can be lost independently of its bookmark, for example when
+// publishing another clip in the same interval. Check the active range
+// under the writer lock before either recorder can retire the original.
 pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
+    if pinned(db, path)? {
+        return Ok(true);
+    }
+    if !db.table_exists(Some("main"), "kestrel_bookmarks")? {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM main.recordings r JOIN main.kestrel_bookmarks b
+             ON b.camera=r.camera AND b.start_time<r.end_time AND b.end_time>r.start_time
+             WHERE r.path=?1 AND b.protected=1 LIMIT 1",
+        )?
+        .exists([path])?)
+}
+
+fn pinned(db: &Connection, path: &str) -> Result<bool> {
     Ok(db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE path=?1)")?
         .query_row([path], |r| r.get(0))?)
@@ -174,7 +197,7 @@ pub(super) fn unheld(tx: &Transaction<'_>, path: &str) -> Result<bool> {
             |row| row.get(0),
         )?);
     }
-    Ok(!protected(tx, path)?
+    Ok(!pinned(tx, path)?
         && tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM main.recordings r WHERE r.path=?1
@@ -3843,6 +3866,41 @@ mod tests {
                 .get::<_, i32>(0))?,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_cannot_expose_an_older_clip_if_a_sibling_pin_is_lost() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time);
+             INSERT INTO recordings VALUES('first','a',1,10),('other','b',1,10),
+                 ('before','a',0,1),('after','a',20,30);",
+        )?;
+        super::super::desk::schema(&db)?;
+        db.execute_batch(
+            "INSERT INTO kestrel_bookmarks VALUES(1,'a','First',1,20,1);
+             INSERT INTO kestrel_protected VALUES('first',1);",
+        )?;
+        super::super::desk::repair(&db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER lose_old_pin AFTER INSERT ON kestrel_protected BEGIN
+                 DELETE FROM kestrel_protected WHERE path='first';
+             END;",
+        )?;
+        let tx = db.transaction()?;
+        let holds = super::super::desk::PublicationHolds::capture(&tx, "a", 10., 20.)?;
+        tx.execute("INSERT INTO recordings VALUES('second','a',10,20)", [])?;
+        holds.pin(&tx, "second")?;
+        tx.commit()?;
+        assert!(protected(&db, "first")?);
+        assert!(protected(&db, "second")?);
+        for path in ["before", "after", "other"] {
+            assert!(!protected(&db, path)?);
+        }
+        db.execute_batch("UPDATE kestrel_bookmarks SET protected=0")?;
+        assert!(!protected(&db, "first")?);
+        assert!(protected(&db, "second")?);
         Ok(())
     }
 }

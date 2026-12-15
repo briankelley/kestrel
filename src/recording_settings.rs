@@ -14,7 +14,7 @@ use kestrel_wall::model::{
     Camera, Config, RecordingMode, RecordingPolicy,
 };
 use kestrel_wall::storage::Location;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 fn number(camera: &Camera, title: &str, value: impl ToString) -> Entry {
     let entry = setup::input(&format!("{} · {title}", camera.name), "");
@@ -273,10 +273,7 @@ fn copy(value: &str, style: &str) -> gtk::Label {
     label
 }
 
-pub(crate) fn present(parent: &Window, config_path: &Path, cfg: &Config) {
-    let Some(profile) = setup::read(config_path, Some(parent), Some(config_path)) else {
-        return;
-    };
+pub(crate) fn present(parent: &Window, profile: setup::Profile, cfg: &Config) {
     let profile = Arc::new(profile);
     let current = match profile.recording_config(cfg) {
         Ok(value) => value,
@@ -438,7 +435,7 @@ pub(crate) fn present(parent: &Window, config_path: &Path, cfg: &Config) {
         back.hide();
         save.set_sensitive(false);
         note.set_text("Saving. Closing this window won’t cancel the save.");
-        match setup::save(&dialog, setup::Section::Recording, true, move || {
+        match setup::save(&dialog, setup::Section::PerCamera, true, move || {
             source.save_policies(draft, approved)
         }) {
             None => break,
@@ -461,4 +458,65 @@ pub(crate) fn present(parent: &Window, config_path: &Path, cfg: &Config) {
     }
     dialog.hide();
     dialog.close();
+}
+
+#[test]
+#[ignore = "requires a disposable GTK display"]
+fn per_camera_recording_requires_the_direct_launch_path() -> Result<()> {
+    use std::{cell::RefCell, fs, os::unix::fs::symlink, path::Path, rc::Rc, time::Duration};
+
+    gtk::init()?;
+    let dir = tempfile::tempdir()?;
+    let profile = tempfile::NamedTempFile::new_in(dir.path())?;
+    let data = format!(
+        "store='{}'\n{}",
+        dir.path().join("store").display(),
+        include_str!("../cameras.example.toml")
+    );
+    fs::write(profile.path(), &data)?;
+    let alias = dir.path().join("alias.toml");
+    symlink(profile.path(), &alias)?;
+    let loaded = Config::resolve(&alias)?;
+    let running = Config::load(&loaded)?;
+    let visit = |requested: &Path| {
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        parent.show_all();
+        let owner = parent.clone();
+        let seen = Rc::new(RefCell::new(String::new()));
+        let title = seen.clone();
+        glib::timeout_add_local(Duration::from_millis(10), move || {
+            let Some(dialog) = Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<Dialog>().ok())
+                .find(|d| {
+                    d.is_mapped()
+                        && d.transient_for().as_ref() == Some(&owner)
+                        && d.title().as_deref() != Some("Kestrel · Opening profile")
+                })
+            else {
+                return glib::ControlFlow::Continue;
+            };
+            title.replace(dialog.title().unwrap_or_default().to_string());
+            dialog.response(ResponseType::Cancel);
+            glib::ControlFlow::Break
+        });
+        setup::open(
+            requested,
+            &parent,
+            &loaded,
+            &running,
+            setup::Section::PerCamera,
+        );
+        parent.close();
+        seen.take()
+    };
+    assert_eq!(visit(profile.path()), "Kestrel · Camera recording");
+    assert_eq!(visit(&alias), "Kestrel · Camera setup");
+    fs::remove_file(&alias)?;
+    fs::write(&alias, &data)?;
+    fs::set_permissions(&alias, profile.as_file().metadata()?.permissions())?;
+    assert_eq!(visit(&alias), "Kestrel · Camera setup");
+    assert_eq!(fs::read_to_string(&alias)?, data);
+    assert_eq!(fs::read_to_string(&loaded)?, data);
+    Ok(())
 }
