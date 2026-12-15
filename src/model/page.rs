@@ -731,6 +731,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_page_requires_the_exact_published_edge_on_a_restored_index() -> Result<()> {
+        use crate::model::{stream_identity, Config};
+        let root = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+        cfg.store = Some(root.path().to_owned());
+        let db = rusqlite::Connection::open(root.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE PRIMARY KEY,start_time,end_time);
+             CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE PRIMARY KEY,start_time,end_time,state);
+             CREATE TABLE motion_origins(path TEXT COLLATE NOCASE PRIMARY KEY,source TEXT COLLATE NOCASE);
+             INSERT INTO recordings VALUES('gate','clip',10,20),('gate','other',15,25);
+             INSERT INTO motion_clips SELECT *,1 FROM recordings;",
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,? FROM recordings",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        let mut key = EventKey::from(Moment::new(10).unwrap());
+        key.clip = Some(ClipKey::after(ClipEdge {
+            start: 10.,
+            end: 20.,
+            path: "clip".into(),
+            inclusive: false,
+        }));
+        let page = EventPage::Newer(key);
+        let present = || -> Result<bool> {
+            let result = Archive::camera_event_page(&cfg, true, 0, 50, &page)?;
+            assert_eq!(result.events.len(), 1);
+            Ok(result.native_edge_present)
+        };
+        assert!(present()?);
+        for change in [
+            "UPDATE recordings SET path='CLIP' WHERE path='clip';
+             UPDATE motion_clips SET path='CLIP' WHERE path='clip';
+             UPDATE motion_origins SET path='CLIP' WHERE path='clip'",
+            "UPDATE motion_clips SET camera='GATE' WHERE path='clip'",
+            "UPDATE recordings SET camera='GATE' WHERE path='clip'",
+            "UPDATE motion_origins SET path='CLIP' WHERE path='clip'",
+            "UPDATE motion_clips SET path='CLIP' WHERE path='clip'",
+            "UPDATE motion_origins SET source=upper(source) WHERE path='clip'",
+        ] {
+            db.execute_batch("BEGIN")?;
+            db.execute_batch(change)?;
+            db.execute_batch("COMMIT")?;
+            assert!(!present()?, "{change}");
+            db.execute_batch(
+                "UPDATE recordings SET camera='gate',path='clip' WHERE path='clip';
+                 UPDATE motion_clips SET camera='gate',path='clip' WHERE path='clip';
+                 UPDATE motion_origins SET path='clip',source=lower(source) WHERE path='clip'",
+            )?;
+            assert!(present()?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn oversized_sort_input_is_stopped_inside_sqlite() -> Result<()> {
         let mut db = rusqlite::Connection::open_in_memory()?;
         limit_query_work(&mut db, deadline())?;

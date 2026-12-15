@@ -482,25 +482,15 @@ fn finish(
     expiry::register(&tx, path, &camera, start, end, &identity)?;
     holds.pin(&tx, path)?;
     // A trigger can silently change the row after a successful INSERT.
-    let published: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.recordings r JOIN main.kestrel_continuous_clips c
-            USING(path,camera,start_time,end_time,bytes)
-            WHERE r.path=?1 AND r.camera=?2 AND r.start_time=?3 AND r.end_time=?4 AND r.bytes=?5
-            AND c.inode=?6 AND c.modified=?7 AND c.directory_inode=?8 AND c.state=1)
-         AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)",
-        (
-            path,
-            camera,
-            start,
-            end,
-            identity.bytes,
-            identity.inode,
-            &identity.modified,
-            identity.directory,
-        ),
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
+        (path, path.as_bytes()),
         |row| row.get(0),
     )?;
-    ensure!(published, "Continuous index changed during publication");
+    ensure!(
+        !pending && expiry::matches(&tx, path, &camera, start, end, &identity, 1)?,
+        "Continuous index changed during publication"
+    );
     tx.commit()?;
     Ok(true)
 }
@@ -1062,6 +1052,75 @@ mod tests {
         assert_eq!(fs::read(&first)?, b"swap");
         assert_eq!(fs::read(legacy)?, b"keep");
         assert_eq!(counts(&db)?, (2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_expiry_preserves_ambiguous_ownership_before_and_after_claim() -> Result<()> {
+        for replay in [false, true] {
+            for conflict in [
+                "INSERT INTO kestrel_protected SELECT CAST(path AS BLOB),1 FROM recordings",
+                "INSERT INTO kestrel_continuous_clips SELECT CAST(path AS BLOB),camera,
+                 start_time,end_time,bytes,inode,modified,directory_inode,3 FROM kestrel_continuous_clips",
+                "INSERT INTO recordings SELECT camera,CAST(path AS BLOB),start_time,end_time,bytes FROM recordings",
+                "INSERT INTO recordings SELECT 'other',path,start_time,end_time,bytes FROM recordings",
+                "ALTER TABLE recordings RENAME TO old_recordings;
+                 CREATE TABLE recordings(camera NUMERIC,path TEXT PRIMARY KEY,start_time,end_time,bytes);
+                 INSERT INTO recordings SELECT * FROM old_recordings",
+                "UPDATE recordings SET path=upper(path)",
+            ] {
+                let (_temp, cfg, store, db) = setup()?;
+                events::prepare(&db, &cfg, &store, 100)?;
+                db.execute_batch("DROP TABLE kestrel_objects; DROP TABLE recordings;
+                    CREATE TABLE recordings(camera, path TEXT COLLATE NOCASE, start_time,end_time,bytes);")?;
+                let stage = store.media.join("continuous-01-1-00000000.part");
+                fs::write(&stage, b"clip")?;
+                Stage::open(&store, "01", &stage)?.publish(&db, &store, 1., 2.)?;
+                if replay {
+                    db.execute_batch("UPDATE kestrel_continuous_clips SET state=2")?;
+                }
+                db.execute_batch(conflict)?;
+                let before = counts(&db)?;
+                if replay {
+                    recover_expiry(&db, &store, || false, || Ok(()))?;
+                } else {
+                    assert_eq!(expire(&db, &store, "01", 60.)?.processed, 0, "{conflict}");
+                }
+                assert_eq!(fs::read(stage.with_extension("mp4"))?, b"clip");
+                assert_eq!(counts(&db)?, before);
+                let state: u8 = db.query_one(
+                    "SELECT state FROM kestrel_continuous_clips WHERE typeof(path)='text'", [], |r| r.get(0))?;
+                assert_eq!(state, if replay { 2 } else { 1 });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_publication_requires_one_exact_recording_and_journal_entry() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        db.execute_batch(
+            "DROP TABLE kestrel_objects; DROP TABLE recordings;
+            CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path,start_time,end_time,bytes);",
+        )?;
+        let (_, file) = claim(&db, &store, 0)?;
+        for conflict in [
+            "UPDATE recordings SET camera=upper(camera)",
+            "INSERT INTO recordings SELECT 'other',path,start_time,end_time,bytes FROM recordings",
+            "INSERT INTO kestrel_continuous_clips SELECT CAST(path AS BLOB),camera,
+                start_time,end_time,bytes,inode,modified,directory_inode,3 FROM kestrel_continuous_clips",
+        ] {
+            db.execute_batch(&format!("CREATE TEMP TRIGGER change AFTER INSERT ON kestrel_continuous_clips
+                WHEN typeof(NEW.path)='text' BEGIN {conflict}; END"))?;
+            assert!(recover(&db, &store).is_err(), "{conflict}");
+            assert_eq!(counts(&db)?, (0, 1));
+            assert_eq!(fs::read(&file)?, b"clip");
+            db.execute_batch("DROP TRIGGER change")?;
+        }
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (1, 0));
+        assert_eq!(expire(&db, &store, CAMERA, 60.)?.removed_bytes, 4);
         Ok(())
     }
 

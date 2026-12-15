@@ -579,16 +579,18 @@ impl Moment {
 /// The web query binds both camera (?2) and source (?3) before either window
 /// runs. Other streams must never extend or join this stream's events.
 pub fn motion_events_sql(scoped: bool) -> String {
-    let filter = if scoped {
-        "AND m.camera=?2 AND EXISTS (
-            SELECT 1 FROM motion_origins o WHERE o.path=m.path AND o.source=?3)
-         AND EXISTS (SELECT 1 FROM recordings r WHERE r.path=m.path AND r.camera=m.camera
-            AND r.start_time=m.start_time AND r.end_time=m.end_time)"
-    } else {
-        ""
-    };
-    grouped_motion_sql(filter)
+    grouped_motion_sql(if scoped { SCOPED_MOTION } else { "" })
 }
+
+// The cursor and event groups must agree on publication. A case-folded
+// replacement at the cut must not inherit a previous clip's strict cutoff.
+const SCOPED_MOTION: &str = "AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
+         AND typeof(m.path)='text' AND EXISTS (
+            SELECT 1 FROM motion_origins o WHERE o.path COLLATE BINARY=m.path AND typeof(o.path)='text'
+            AND o.source COLLATE BINARY=?3 AND typeof(o.source)='text')
+         AND EXISTS (SELECT 1 FROM recordings r WHERE r.path COLLATE BINARY=m.path AND typeof(r.path)='text'
+            AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
+            AND r.start_time=m.start_time AND r.end_time=m.end_time)";
 
 fn grouped_motion_sql(filter: &str) -> String {
     // A nested clip can end before an earlier one. Compare with the furthest
@@ -596,7 +598,7 @@ fn grouped_motion_sql(filter: &str) -> String {
     format!(
         "WITH cuts AS (
             SELECT camera,start_time,end_time, CASE WHEN start_time <= MAX(end_time) OVER
-                (PARTITION BY camera ORDER BY start_time,end_time DESC
+                (PARTITION BY camera COLLATE BINARY ORDER BY start_time,end_time DESC
                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
                 + 1.0 THEN 0 ELSE 1 END AS new_event
             FROM motion_clips m WHERE state=1 {filter}
@@ -605,10 +607,10 @@ fn grouped_motion_sql(filter: &str) -> String {
               AND start_time>=0 AND end_time>start_time AND end_time<=253402300800
          ), numbered AS (
             SELECT *, SUM(new_event) OVER
-                (PARTITION BY camera ORDER BY start_time RANGE UNBOUNDED PRECEDING) AS batch FROM cuts
+                (PARTITION BY camera COLLATE BINARY ORDER BY start_time RANGE UNBOUNDED PRECEDING) AS batch FROM cuts
          )
          SELECT camera, MIN(start_time) AS start_time, MAX(end_time) AS end_time
-         FROM numbered GROUP BY camera,batch"
+         FROM numbered GROUP BY camera COLLATE BINARY,batch"
     )
 }
 
@@ -1021,7 +1023,7 @@ impl Archive {
             (Some(_), Some(_)) if imported => {
                 "WHERE camera COLLATE BINARY=:camera AND typeof(camera)='text'"
             }
-            (Some(_), Some(_)) => "WHERE camera=?2",
+            (Some(_), Some(_)) => "WHERE camera COLLATE BINARY=?2",
         };
         // Old browser tabs sent an ordinal across the whole start/ID
         // group. New session keys count only indistinguishable copies.
@@ -1074,13 +1076,11 @@ impl Archive {
                     "motion_events".to_owned()
                 };
                 let check = if edge.is_some() {
-                    ",EXISTS (SELECT 1 FROM recordings r
-                         JOIN motion_clips m USING(camera,path,start_time,end_time)
-                         JOIN motion_origins o ON o.path=m.path
-                         WHERE r.camera=?2 AND o.source=?3 AND r.path=?6
-                           AND r.start_time=?4 AND r.end_time=?5 AND m.state=1)"
+                    format!(",EXISTS (SELECT 1 FROM motion_clips m WHERE state=1
+                         AND m.path COLLATE BINARY=?6 AND m.start_time=?4 AND m.end_time=?5
+                         {SCOPED_MOTION})")
                 } else {
-                    ""
+                    String::new()
                 };
                 format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time{check}
                      FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
@@ -1343,8 +1343,11 @@ impl Archive {
     ) -> Result<Option<Publication>> {
         // Check origin and publication together, including on every reopen.
         // The desktop query must also work before motion_origins exists.
+        // Keep the catalog lookup broad. A colliding journal entry must give
+        // an invalid stamp, never fall back to unjournaled playback.
         let origin = if key.source.is_some() {
-            "EXISTS(SELECT 1 FROM motion_origins o WHERE o.path=m.path AND o.source=?7)"
+            "EXISTS(SELECT 1 FROM motion_origins o WHERE o.path COLLATE BINARY=m.path
+                AND typeof(o.path)='text' AND o.source COLLATE BINARY=?7 AND typeof(o.source)='text')"
         } else {
             "?7 IS NULL"
         };
@@ -1354,9 +1357,12 @@ impl Archive {
             "NULL".into()
         };
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT state=1 AND camera=?2 AND start_time=?3 AND end_time=?4
+            "SELECT state=1 AND path COLLATE BINARY=?1 AND typeof(path)='text'
+                AND camera COLLATE BINARY=?2 AND typeof(camera)='text'
+                AND start_time=?3 AND end_time=?4
                 AND bytes=?5 AND inode=?6
-                AND EXISTS(SELECT 1 FROM recordings r WHERE r.path=m.path AND r.camera=m.camera
+                AND EXISTS(SELECT 1 FROM recordings r WHERE r.path COLLATE BINARY=m.path AND typeof(r.path)='text'
+                           AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
                 AND {origin}, {offsets}, modified
              FROM motion_clips m WHERE path=?1",
@@ -1720,7 +1726,7 @@ impl Archive {
         };
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera=?1 AND r.start_time>=?2 AND r.start_time<?3
+             WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text' AND r.start_time>=?2 AND r.start_time<?3
                AND r.end_time<=?3 AND {} {}
              ORDER BY r.start_time,r.end_time DESC,r.path LIMIT {}",
             page::VALID_BOUNDS,
@@ -2116,13 +2122,17 @@ impl Archive {
 
     fn clip_filter(&self, published_motion: bool) -> &'static str {
         if self.stream.is_some() {
-            "AND EXISTS (SELECT 1 FROM motion_clips m JOIN motion_origins o ON o.path=m.path
-                WHERE m.path=r.path AND m.camera=r.camera AND m.state=1 AND o.source=:source
+            "AND EXISTS (SELECT 1 FROM motion_clips m JOIN motion_origins o
+                ON o.path COLLATE BINARY=m.path AND typeof(o.path)='text'
+                WHERE m.path COLLATE BINARY=r.path AND typeof(m.path)='text' AND typeof(r.path)='text'
+                AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text'
+                AND m.state=1 AND o.source COLLATE BINARY=:source AND typeof(o.source)='text'
                 AND m.start_time=r.start_time AND m.end_time=r.end_time)"
         } else if published_motion {
             // Unrelated continuous clips must not consume the candidate budget.
             "AND EXISTS (SELECT 1 FROM motion_clips m
-                WHERE m.path=r.path AND m.camera=r.camera AND m.state=1
+                WHERE m.path COLLATE BINARY=r.path AND typeof(m.path)='text' AND typeof(r.path)='text'
+                AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text' AND m.state=1
                 AND m.start_time=r.start_time AND m.end_time=r.end_time)"
         } else {
             ""
@@ -3714,6 +3724,102 @@ mod tests {
             archive.open_clip(clip)?;
             fs::write(&visible, "replacement")?;
             assert!(archive.open_clip(clip).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn motion_scope_requires_exact_paths_and_source_on_restored_catalogs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path TEXT COLLATE NOCASE PRIMARY KEY,camera TEXT COLLATE NOCASE,start_time,end_time,
+                bytes,inode,modified,state);
+             CREATE TABLE recordings(path TEXT COLLATE NOCASE PRIMARY KEY,camera TEXT COLLATE NOCASE,start_time,end_time);
+             CREATE TABLE motion_origins(path TEXT COLLATE NOCASE PRIMARY KEY,source TEXT COLLATE NOCASE);"
+        )?;
+        let path = temp.path().join("clip.mp4");
+        fs::write(&path, b"clip")?;
+        let identity = path.metadata()?;
+        let key = MotionKey {
+            path: "clip.mp4".into(),
+            camera: cam.id.clone(),
+            source: Some(stream_identity(cam)),
+        };
+        db.execute(
+            "INSERT INTO motion_clips VALUES(?1,?2,1.,2.,4,?3,?4,1)",
+            (
+                &key.path,
+                &key.camera,
+                identity.ino(),
+                format!("{}-{}", identity.mtime(), identity.mtime_nsec()),
+            ),
+        )?;
+        db.execute(
+            "INSERT INTO recordings VALUES(?1,?2,1.,2.)",
+            (&key.path, &key.camera),
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins VALUES(?1,?2)",
+            (&key.path, &key.source),
+        )?;
+        let clip = Clip {
+            path,
+            start: 1.,
+            end: 2.,
+            identity,
+            journal: Some(key),
+            stamp: PlaybackStamp::Legacy,
+            trigger_ms: Box::default(),
+            indexed: None,
+            imported_rowid: None,
+            exact_camera: false,
+            exact_index: true,
+        };
+        let check = || -> Result<_> {
+            let web = Archive::camera_events(&cfg, true, 0, 50)?;
+            // Use the index-only lookahead to check eligibility before opening media.
+            let candidate = |reader: &Archive| {
+                reader.visit_clips(
+                    cam,
+                    ClipScan {
+                        range: 1.0..2.0,
+                        grouped: false,
+                        motion: true,
+                        max_rows: Some(0),
+                    },
+                    || true,
+                    |_| {},
+                )
+            };
+            Ok((
+                web.events.len(),
+                candidate(&web)?,
+                web.check_publication(&clip, &clip.identity, export::Check::Open)
+                    .is_ok(),
+                candidate(&Archive::motion_reader(&cfg)?)?,
+            ))
+        };
+        assert_eq!(check()?, (1, true, true, true));
+        for (change, desktop) in [
+            ("UPDATE recordings SET camera=upper(camera)", false),
+            ("UPDATE motion_clips SET camera=upper(camera)", false),
+            ("UPDATE recordings SET camera=upper(camera); UPDATE motion_clips SET camera=upper(camera)", false),
+            ("UPDATE recordings SET path=upper(path)", false),
+            ("UPDATE motion_clips SET path=upper(path)", false),
+            ("UPDATE motion_origins SET path=upper(path)", true),
+            ("UPDATE motion_origins SET source=upper(source)", true),
+        ] {
+            db.execute_batch(change)?;
+            assert_eq!(check()?, (0, false, false, desktop), "{change}");
+            db.execute_batch(
+                "UPDATE recordings SET path=lower(path), camera=lower(camera);
+                 UPDATE motion_clips SET path=lower(path), camera=lower(camera);
+                 UPDATE motion_origins SET path=lower(path), source=lower(source);",
+            )?;
         }
         Ok(())
     }
