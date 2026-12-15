@@ -1396,6 +1396,32 @@ const VIDEO: &str = r#"<StreamingChannel><id>101</id><Video><videoInputChannelID
 const VIDEO_CAP: &str = r#"<StreamingChannel><Video><videoCodecType opt="H.264,H.265"/><maxFrameRate opt="500,1000,2000"/></Video></StreamingChannel>"#;
 
 #[test]
+fn a_frame_rate_edit_cannot_silently_change_a_read_only_codec() {
+    let caps = VIDEO_CAP.replace(r#"<videoCodecType opt="H.264,H.265"/>"#, "");
+    let page = parse(Section::Video, VIDEO, &caps).unwrap();
+    let mut draft = page.draft();
+    assert_eq!(draft.values, ["2000"]);
+    draft.values[0] = "1000".into();
+    let edited = page.edit(&draft).unwrap();
+    let reported = |encoding: &str| {
+        let xml = edited.replace("<videoCodecType>H.264</videoCodecType>", encoding);
+        let after = Page::parse(Section::Video, 101, [0; 32], xml, None).unwrap();
+        page.readback(&draft, &after).unwrap()
+    };
+    assert!(reported("<videoCodecType>H264</videoCodecType>").verified());
+    for encoding in [
+        "<videoCodecType>H.265</videoCodecType>",
+        "<videoCodecType>MJPEG</videoCodecType>",
+        "",
+    ] {
+        let result = reported(encoding);
+        assert!(result.timing_warning.is_none());
+        assert_eq!(result.status, Readback::Adjusted);
+        assert!(!result.verified());
+    }
+}
+
+#[test]
 fn discovery_only_offers_controls_with_patchable_source_text() {
     for value in ["&#51;0", "<![CDATA[30]]>"] {
         let encoded = IMAGE.replace(" 30 ", value);

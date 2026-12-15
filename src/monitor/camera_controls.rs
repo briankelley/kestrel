@@ -163,6 +163,21 @@ impl Encoding {
     }
 }
 
+// A closed panel cannot show the preview's restart or unknown-encoding
+// warning. Only Video pages have an expected profile codec.
+fn closed_save_outcome(
+    codec_edited: bool,
+    profile_codec: Option<&str>,
+    reported_codec: Option<&str>,
+    readback: kestrel_wall::inventory::isapi::controls::Confirmation,
+) -> Outcome {
+    if !codec_edited && readback.verified() && reported_codec == profile_codec {
+        Outcome::Saved
+    } else {
+        Outcome::WarningUnseen
+    }
+}
+
 struct Panel {
     window: glib::WeakRef<Window>,
     target: RefCell<Result<Target, &'static str>>,
@@ -696,6 +711,8 @@ impl Panel {
         self.busy(true);
         self.message("Applying changes… Wait here for confirmation. Close returns to the wall while the save continues. Ctrl+Q quits Kestrel.", false);
         let weak = Rc::downgrade(self);
+        let profile_codec = (self.section.get() == Section::Video)
+            .then(|| self.config.camera[self.index].codec.clone());
         desktop_io::save_camera(
             self.config.camera[self.index].id.clone(),
             self.section.get(),
@@ -709,11 +726,9 @@ impl Panel {
                     Err(_) => (Err(UNCONFIRMED), None),
                 };
                 let Some(panel) = weak.upgrade() else {
-                    return if !codec && matches!(answer, Ok((_, readback)) if readback.verified()) {
-                        Outcome::Saved
-                    } else {
-                        Outcome::WarningUnseen
-                    };
+                    return answer.map_or(Outcome::WarningUnseen, |(page, readback)| {
+                        closed_save_outcome(codec, profile_codec.as_deref(), page.codec(), readback)
+                    });
                 };
                 panel.saving.set(false);
                 panel.busy(false);
@@ -1131,5 +1146,47 @@ mod tests {
                 mismatch
             );
         }
+    }
+
+    #[test]
+    fn closed_video_controls_warn_unless_the_profile_codec_is_confirmed() {
+        use super::{closed_save_outcome, Outcome, Readback};
+        use kestrel_wall::inventory::isapi::controls::Confirmation;
+        let matched = Confirmation {
+            status: Readback::Verified,
+            timing_warning: None,
+        };
+        let profile = Some("h264");
+        for reported in [Some("h265"), Some("unsupported"), None] {
+            assert!(matches!(
+                closed_save_outcome(false, profile, reported, matched),
+                Outcome::WarningUnseen
+            ));
+        }
+        assert!(matches!(
+            closed_save_outcome(false, profile, profile, matched),
+            Outcome::Saved
+        ));
+        assert!(matches!(
+            closed_save_outcome(true, profile, profile, matched),
+            Outcome::WarningUnseen
+        ));
+        assert!(matches!(
+            closed_save_outcome(
+                false,
+                profile,
+                profile,
+                Confirmation {
+                    status: Readback::Unconfirmed,
+                    ..matched
+                }
+            ),
+            Outcome::WarningUnseen
+        ));
+        // Image and Motion have no codec to check.
+        assert!(matches!(
+            closed_save_outcome(false, None, None, matched),
+            Outcome::Saved
+        ));
     }
 }
