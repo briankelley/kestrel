@@ -139,10 +139,11 @@ impl Replay {
                     if let Some(parent) = w.transient_for() {parent.close();}
                 }
                 (key::s|key::S,_) if ctrl => r.close(true),
+                _ if w.focused_widget().is_some_and(|f| f.is::<gtk::Entry>()) => return glib::Propagation::Proceed,
                 (key::z|key::Z,Some(s)) if ctrl => s.editor.undo(),
                 (key::comma,Some(s)) => s.step(-1),
                 (key::period,Some(s)) => s.step(1),
-                (key::space,Some(s)) if !w.focused_widget().is_some_and(|f| f.is::<Button>()) => s.toggle(),
+                (key::space,Some(s)) if !w.focused_widget().is_some_and(|f| f.is::<gtk::ToggleButton>() || f.is::<Button>()) => s.toggle(),
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -246,6 +247,7 @@ impl Replay {
                 else {
                     return Ok(Decoded::Busy);
                 };
+                let (_, minute) = initial_frame(&frames, start, offset);
                 // Imported or unmatched footage is practice only. Do not wait
                 // on the settings pool or read anything from the profile.
                 let Some(path) = config.filter(|_| matched) else {
@@ -255,7 +257,7 @@ impl Replay {
                 // A busy settings pool is independent of a successful decode.
                 let draft = settings(active, move |active| {
                     (Config::resolve(&path).ok().as_ref() == Some(&path) && active())
-                        .then(|| Draft::load(zones::camera_path_resolved(&path, &cam)))
+                        .then(|| Draft::load_at(zones::camera_path_resolved(&path, &cam), minute))
                         .transpose()
                 });
                 Ok(Decoded::Ready(
@@ -279,11 +281,12 @@ impl Replay {
                     (false, _) => "Practice only    ·    Starts with default zones",
                 };
                 r.heading.set_text(&format!("{stamp}    ·    {mode}"));
+                let (nearest, _) = initial_frame(&frames, start, offset);
                 let session = Session::new(&r, frames, start, motion, draft.is_none());
                 r.state.hide();
                 r.body.pack_start(&session.view, true, true, 0);
                 session.view.show_all();
-                session.begin(&name, offset, draft.unwrap_or_default());
+                session.begin(&name, nearest, draft.unwrap_or_default());
                 r.session.replace(Some(session));
             },
         );
@@ -422,22 +425,12 @@ impl Session {
         s
     }
 
-    fn begin(&self, name: &str, offset: f64, draft: Draft) {
+    fn begin(&self, name: &str, nearest: usize, draft: Draft) {
         self.editor.recorded(
             name,
             draft,
             self.frames.iter().filter_map(|f| f.sample.as_ref()),
         );
-        let nearest = self
-            .frames
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                (a.offset - offset)
-                    .abs()
-                    .total_cmp(&(b.offset - offset).abs())
-            })
-            .map_or(0, |(i, _)| i);
         if nearest == 0 {
             self.show()
         } else {
@@ -538,6 +531,43 @@ impl Session {
         });
         self.timer.replace(Some(timer));
     }
+}
+
+// Sampled footage can straddle a schedule boundary. Use the actual
+// displayed frame, including the same rounding as the visible timestamp.
+fn initial_frame(frames: &[Frame], start: f64, offset: f64) -> (usize, Option<u16>) {
+    let nearest = frames
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.offset - offset)
+                .abs()
+                .total_cmp(&(b.offset - offset).abs())
+        })
+        .map_or(0, |(i, _)| i);
+    let minute = frames.get(nearest).and_then(|frame| {
+        let (seconds, _) = timeline::timestamp_parts(start + frame.offset);
+        glib::DateTime::from_unix_local(seconds)
+            .ok()
+            .map(|t| (t.hour() * 60 + t.minute()) as u16)
+    });
+    (nearest, minute)
+}
+
+#[test]
+fn recorded_motion_period_tracks_the_displayed_frame_at_dusk() {
+    let start = glib::DateTime::from_local(2026, 1, 15, 17, 59, 59.)
+        .unwrap()
+        .to_unix() as f64;
+    let frame = |offset| Frame {
+        offset,
+        jpeg: vec![],
+        aspect: 1.,
+        sample: None,
+    };
+    let frames = [frame(0.50), frame(0.999_9)];
+    assert_eq!(initial_frame(&frames, start, 0.55), (0, Some(17 * 60 + 59)));
+    assert_eq!(initial_frame(&frames, start, 0.95), (1, Some(18 * 60)));
 }
 
 fn sample_delay(start: f64, next: f64, elapsed: Duration) -> Duration {

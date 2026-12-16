@@ -82,8 +82,7 @@ impl CompiledMask {
                 active += 1;
             }
         }
-        // Even a tiny watch zone can trigger. Round a quarter of its area up.
-        let threshold = settings.threshold().min(active.div_ceil(4).max(1));
+        let threshold = settings.effective_threshold(active);
         Self { watched, threshold }
     }
 

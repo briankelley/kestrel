@@ -1,5 +1,5 @@
 //! Camera-local motion settings. Coordinates refer to the full, unzoomed frame.
-use crate::model::Camera;
+use crate::{hours, model::Camera};
 use anyhow::{ensure, Context, Result};
 use nix::{
     fcntl::{renameat2, OFlag, RenameFlags, AT_FDCWD},
@@ -20,7 +20,10 @@ use std::{
 pub const WIDTH: usize = 160;
 pub const HEIGHT: usize = 90;
 const FORMAT: &str = "kestrel-motion-zones-v1";
+const SCHEDULED_FORMAT: &str = "kestrel-motion-zones-v2";
 const MAX_BYTES: u64 = 64 * 1024;
+// Two complete legacy rules plus the extra TOML prefix on each night zone.
+const MAX_PAIR_BYTES: u64 = 2 * MAX_BYTES + 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +98,11 @@ impl Settings {
         mask
     }
 
+    /// Even a tiny watch zone can trigger. Round a quarter of its area up.
+    pub fn effective_threshold(&self, watched: usize) -> usize {
+        self.threshold().min(watched.div_ceil(4).max(1))
+    }
+
     /// Changed pixels needed in a sample. Preserve the original 35 at 50.
     pub fn threshold(&self) -> usize {
         let remaining = usize::from(100u8.saturating_sub(self.sensitivity));
@@ -145,11 +153,79 @@ pub fn camera_path_resolved(config: &Path, cam: &Camera) -> PathBuf {
     resolved_path(config, &format!("{}-{}", cam.id, &digest[..32]))
 }
 
+/// A camera has one all-day rule until the operator explicitly adds a
+/// night rule. Save the pair together so two editors cannot mix revisions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub day: Settings,
+    pub night: Option<Night>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Night {
+    #[serde(with = "hours::clock")]
+    pub start: u16,
+    #[serde(with = "hours::clock")]
+    pub end: u16,
+    pub settings: Settings,
+}
+
+impl Night {
+    pub fn includes(&self, minute: u16) -> bool {
+        hours::includes(self.start, self.end, minute)
+    }
+}
+
+impl Profile {
+    pub fn validate(&self) -> Result<()> {
+        self.day.validate()?;
+        if let Some(night) = &self.night {
+            ensure!(
+                night.start < hours::DAY && night.end < hours::DAY && night.start != night.end,
+                "Choose distinct night start and end times"
+            );
+            night.settings.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn at(&self, minute: u16) -> &Settings {
+        self.night
+            .as_ref()
+            .filter(|n| n.includes(minute))
+            .map_or(&self.day, |n| &n.settings)
+    }
+
+    fn byte_limit(&self) -> u64 {
+        if self.night.is_some() {
+            MAX_PAIR_BYTES
+        } else {
+            MAX_BYTES
+        }
+    }
+
+    fn format(&self) -> &'static str {
+        if self.night.is_some() {
+            SCHEDULED_FORMAT
+        } else {
+            FORMAT
+        }
+    }
+}
+
+impl From<Settings> for Profile {
+    fn from(day: Settings) -> Self {
+        Self { day, night: None }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     format: String,
     settings: Settings,
+    night: Option<Night>,
 }
 
 // Pin the directory throughout a save, including creation of the temporary file.
@@ -220,11 +296,11 @@ fn pinned(dir: &File, path: &Path) -> Result<PathBuf> {
     )
 }
 
-fn read(path: &Path) -> Result<Option<(Settings, File)>> {
+fn read(path: &Path) -> Result<Option<(Profile, File)>> {
     read_with_links(path, 1)
 }
 
-fn read_with_links(path: &Path, links: u64) -> Result<Option<(Settings, File)>> {
+fn read_with_links(path: &Path, links: u64) -> Result<Option<(Profile, File)>> {
     let result = File::options()
         .read(true)
         .write(links == 2)
@@ -244,7 +320,7 @@ fn read_with_links(path: &Path, links: u64) -> Result<Option<(Settings, File)>> 
 
 fn contents(file: &File) -> Result<Vec<u8>> {
     let size = file.metadata()?.len();
-    ensure!(size <= MAX_BYTES, "Motion settings file is too large");
+    ensure!(size <= MAX_PAIR_BYTES, "Motion settings file is too large");
     let mut bytes = vec![0; size as usize];
     file.read_exact_at(&mut bytes, 0)?;
     ensure!(
@@ -254,14 +330,25 @@ fn contents(file: &File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Result<Settings> {
+fn decode(bytes: &[u8]) -> Result<Profile> {
     let text = std::str::from_utf8(bytes).context("Invalid motion settings file")?;
     // Never include an excerpt of unknown file contents in diagnostics.
     let doc: Document =
         toml::from_str(text).map_err(|_| anyhow::anyhow!("Invalid motion settings file"))?;
-    ensure!(doc.format == FORMAT, "Unknown motion settings format");
-    doc.settings.validate()?;
-    Ok(doc.settings)
+    let profile = Profile {
+        day: doc.settings,
+        night: doc.night,
+    };
+    ensure!(
+        doc.format == profile.format(),
+        "Unknown motion settings format"
+    );
+    ensure!(
+        text.len() as u64 <= profile.byte_limit(),
+        "Motion settings file is too large"
+    );
+    profile.validate()?;
+    Ok(profile)
 }
 
 /// Retry contention and directory switches without installing a default
@@ -275,16 +362,16 @@ pub fn busy(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
 }
 
-pub fn load(path: &Path) -> Result<Settings> {
+pub fn load_profile(path: &Path) -> Result<Profile> {
     load_with(path, read)
 }
 
 fn load_with(
     path: &Path,
-    read_file: impl FnOnce(&Path) -> Result<Option<(Settings, File)>>,
-) -> Result<Settings> {
+    read_file: impl FnOnce(&Path) -> Result<Option<(Profile, File)>>,
+) -> Result<Profile> {
     let Some(dir) = directory(path, false)? else {
-        return Ok(Settings::default());
+        return Ok(Profile::default());
     };
     // A recorder reload keeps the last accepted mask on errors and retries.
     // Do not block its other cameras behind a potentially slow disk sync.
@@ -372,7 +459,7 @@ fn stage(target: &Path) -> io::Result<tempfile::NamedTempFile> {
 // the displaced settings are the ones accepted by the editor.
 fn guard_path(
     previous: &Path,
-    original: &Settings,
+    original: &Profile,
     checked: &File,
     draft: &File,
 ) -> Result<PathBuf> {
@@ -468,7 +555,7 @@ fn swap(target: &Path, other: &Path) -> nix::Result<()> {
 fn exchange(
     tmp: tempfile::NamedTempFile,
     target: &Path,
-    original: &Settings,
+    original: &Profile,
     checked: &File,
 ) -> Result<bool> {
     exchange_with_cleanup(
@@ -485,7 +572,7 @@ fn exchange(
 fn exchange_with_cleanup(
     mut tmp: tempfile::NamedTempFile,
     target: &Path,
-    original: &Settings,
+    original: &Profile,
     checked: &File,
     cleanup: impl FnOnce(&Path) -> io::Result<()>,
     before_validation: impl FnOnce() -> io::Result<()>,
@@ -590,6 +677,16 @@ fn rollback(
     Ok(())
 }
 
+/// Single-rule clients must not mistake a schedule for an all-day rule.
+pub fn load(path: &Path) -> Result<Settings> {
+    let profile = load_profile(path)?;
+    ensure!(
+        profile.night.is_none(),
+        "Open the day and night rules in the desktop viewer"
+    );
+    Ok(profile.day)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum SaveOutcome {
@@ -618,7 +715,7 @@ impl std::error::Error for UnconfirmedSave {}
 
 impl UnconfirmedSave {
     /// Retry only the sync and verification, never the write.
-    pub fn recheck(&self, path: &Path, settings: &Settings) -> Result<SaveOutcome> {
+    pub fn recheck(&self, path: &Path, settings: &Profile) -> Result<SaveOutcome> {
         self.dir.try_lock().context("Motion settings are busy")?;
         let _lock = DirectoryLock(&self.dir);
         confirm(path, &self.dir, &self.published, settings, File::sync_all)
@@ -626,13 +723,21 @@ impl UnconfirmedSave {
 }
 
 pub fn save_checked(path: &Path, original: &Settings, settings: &Settings) -> Result<SaveOutcome> {
+    save_profile_checked(path, &original.clone().into(), &settings.clone().into())
+}
+
+pub fn save_profile_checked(
+    path: &Path,
+    original: &Profile,
+    settings: &Profile,
+) -> Result<SaveOutcome> {
     save_with_sync(path, original, settings, File::sync_all)
 }
 
 fn save_with_sync(
     path: &Path,
-    original: &Settings,
-    settings: &Settings,
+    original: &Profile,
+    settings: &Profile,
     sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
     publish(path, original, settings, sync_directory).map(|(outcome, _)| outcome)
@@ -642,25 +747,38 @@ fn save_with_sync(
 /// unsynced publication can then be retried without replacing that file.
 pub fn save_tracked(
     path: &Path,
-    original: &Settings,
-    settings: &Settings,
+    original: &Profile,
+    settings: &Profile,
 ) -> Result<(SaveOutcome, Option<UnconfirmedSave>)> {
     publish(path, original, settings, File::sync_all)
 }
 
 fn publish(
     path: &Path,
-    original: &Settings,
-    settings: &Settings,
+    original: &Profile,
+    settings: &Profile,
     sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<(SaveOutcome, Option<UnconfirmedSave>)> {
     settings.validate()?;
+    if settings.night.is_some() {
+        // Clearing the night checkbox must leave a writable legacy rule.
+        let standalone = Document {
+            format: FORMAT.to_owned(),
+            settings: settings.day.clone(),
+            night: None,
+        };
+        ensure!(
+            toml::to_string(&standalone)?.len() as u64 <= MAX_BYTES,
+            "Reduce the day rule to fit a single motion profile"
+        );
+    }
     let text = toml::to_string(&Document {
-        format: FORMAT.to_owned(),
-        settings: settings.clone(),
+        format: settings.format().to_owned(),
+        settings: settings.day.clone(),
+        night: settings.night.clone(),
     })?;
     ensure!(
-        text.len() as u64 <= MAX_BYTES,
+        text.len() as u64 <= settings.byte_limit(),
         "Motion settings file is too large"
     );
     let dir = directory(path, true)?.context("Missing motion settings directory")?;
@@ -691,7 +809,7 @@ fn publish(
     if current
         .as_ref()
         .map(|(s, _)| s)
-        .unwrap_or(&Settings::default())
+        .unwrap_or(&Profile::default())
         != original
         || !active_directory(path, &dir)
     {
@@ -734,7 +852,7 @@ fn confirm(
     path: &Path,
     dir: &File,
     published: &File,
-    settings: &Settings,
+    settings: &Profile,
     mut sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<SaveOutcome> {
     // Sync both the rename and the sidecar directory entry, even on a
@@ -773,6 +891,156 @@ fn confirm(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn pair() -> Profile {
+        Profile {
+            day: Settings::default(),
+            night: Some(Night {
+                start: 18 * 60 + 30,
+                end: 6 * 60,
+                settings: Settings {
+                    sensitivity: 80,
+                    zones: vec![strip(0.5, 0.5, false)],
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn local_boundaries_are_start_inclusive_and_end_exclusive() {
+        let mut profile = pair();
+        for (minute, expected) in [
+            (0, 80),
+            (359, 80),
+            (360, 50),
+            (1109, 50),
+            (1110, 80),
+            (1439, 80),
+        ] {
+            assert_eq!(profile.at(minute).sensitivity, expected);
+        }
+        let rule = profile.night.as_mut().unwrap();
+        rule.start = 60;
+        rule.end = 90;
+        assert!(!rule.includes(59));
+        assert!(rule.includes(60));
+        assert!(!rule.includes(90));
+    }
+
+    #[test]
+    fn schedules_save_and_conflict_as_a_unit_and_leave_single_rule_files_compatible() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let original = Settings::default();
+        save(&path, &original)?;
+        let single = fs::read_to_string(&path)?;
+        assert!(single.contains(FORMAT) && !single.contains("night"));
+        let base = load_profile(&path)?;
+        let profile = pair();
+        assert_eq!(
+            save_profile_checked(&path, &base, &profile)?,
+            SaveOutcome::Saved
+        );
+        assert_eq!(load_profile(&path)?, profile);
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("18:30") && text.contains("06:00"));
+        assert!(load(&path).is_err());
+        assert_eq!(
+            save_checked(&path, &original, &original)?,
+            SaveOutcome::Conflict
+        );
+        let mut changed = profile.clone();
+        changed.night.as_mut().unwrap().settings.sensitivity = 10;
+        assert_eq!(
+            save_profile_checked(&path, &profile, &changed)?,
+            SaveOutcome::Saved
+        );
+        assert_eq!(
+            save_profile_checked(&path, &profile, &base)?,
+            SaveOutcome::Conflict
+        );
+        assert_eq!(load_profile(&path)?, changed);
+        assert_eq!(
+            save_profile_checked(&path, &changed, &base)?,
+            SaveOutcome::Saved
+        );
+        assert_eq!(fs::read_to_string(&path)?, single);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scheduled_day_rule_must_still_fit_on_its_own() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let mut both = pair();
+        both.day.zones = vec![strip(0., 0.5, false); 1200];
+        assert!(save_profile_checked(&path, &Profile::default(), &both).is_err());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_single_rule_can_be_duplicated_for_night() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let day = Settings {
+            zones: vec![strip(0., 0.5, false); 530],
+            ..Settings::default()
+        };
+        save(&path, &day)?;
+        let base = load_profile(&path)?;
+        let mut both = base.clone();
+        both.night = Some(Night {
+            start: 1200,
+            end: 360,
+            settings: day.clone(),
+        });
+        assert_eq!(
+            save_profile_checked(&path, &base, &both)?,
+            SaveOutcome::Saved
+        );
+        assert!(path.metadata()?.len() > MAX_BYTES);
+        assert_eq!(load_profile(&path)?, both);
+        let mut too_large = both.clone();
+        too_large.day.zones = vec![strip(0., 0.5, false); 3000];
+        assert!(save_profile_checked(&path, &both, &too_large).is_err());
+        assert_eq!(load_profile(&path)?, both);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_schedules_cannot_replace_either_rule() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let profile = pair();
+        let base = Profile::default();
+        assert_eq!(
+            save_profile_checked(&path, &base, &profile)?,
+            SaveOutcome::Saved
+        );
+        let valid = fs::read_to_string(&path)?;
+        for bad in [
+            valid.replace("18:30", "24:15"),
+            valid.replace("18:30", "06:00"),
+            valid.replace(SCHEDULED_FORMAT, FORMAT),
+            valid.replace("18:30", "private-value"),
+        ] {
+            fs::write(&path, &bad)?;
+            assert!(!load_profile(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("private-value"));
+            assert!(save_profile_checked(&path, &profile, &base).is_err());
+            assert_eq!(fs::read_to_string(&path)?, bad);
+        }
+        fs::write(&path, &valid)?;
+        let mut invalid = pair();
+        invalid.night.as_mut().unwrap().settings.sensitivity = 0;
+        assert!(save_profile_checked(&path, &profile, &invalid).is_err());
+        assert_eq!(load_profile(&path)?, profile);
+        Ok(())
+    }
 
     fn save(path: &Path, settings: &Settings) -> Result<()> {
         let original = load(path)?;
@@ -858,8 +1126,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let parent = dir.path().join("new-profile");
         let path = settings_path(&parent.join("cameras.toml"), "gate");
-        let baseline = Settings::default();
-        assert!(save_checked(&path, &baseline, &baseline).is_err());
+        let baseline = Profile::default();
+        assert!(save_checked(&path, &baseline.day, &baseline.day).is_err());
         assert!(save_tracked(&path, &baseline, &baseline).is_err());
         assert!(!parent.exists());
         fs::create_dir(&parent)?;
@@ -868,7 +1136,7 @@ mod tests {
             SaveOutcome::Saved
         );
         assert_eq!(
-            save_checked(&path, &baseline, &baseline)?,
+            save_checked(&path, &baseline.day, &baseline.day)?,
             SaveOutcome::Saved
         );
         Ok(())
@@ -1012,7 +1280,7 @@ mod tests {
         assert!(exchange_with_cleanup(
             tmp,
             &target,
-            &original,
+            &original.clone().into(),
             &checked,
             |_| { Err(io::ErrorKind::PermissionDenied.into()) },
             || Ok(()),
@@ -1059,12 +1327,13 @@ mod tests {
         Err(io::Error::other("Expected descriptor exhaustion"))
     }
 
-    fn interrupt(path: &Path) -> Result<(Settings, File, PathBuf, PathBuf)> {
+    fn interrupt(path: &Path) -> Result<(Profile, File, PathBuf, PathBuf)> {
         interrupt_with(path, false)
     }
 
-    fn interrupt_with(path: &Path, shortage: bool) -> Result<(Settings, File, PathBuf, PathBuf)> {
-        let original = Settings {
+    fn interrupt_with(path: &Path, shortage: bool) -> Result<(Profile, File, PathBuf, PathBuf)> {
+        let mut original = pair();
+        original.day = Settings {
             zones: vec![Zone {
                 x: 0.,
                 y: 0.,
@@ -1074,7 +1343,10 @@ mod tests {
             }],
             ..Settings::default()
         };
-        save(path, &original)?;
+        assert_eq!(
+            save_profile_checked(path, &Profile::default(), &original)?,
+            SaveOutcome::Saved
+        );
         let (_, checked) = read(path)?.unwrap();
         let replacement = path.with_extension("replacement");
         save(&replacement, &Settings::default())?;
@@ -1123,7 +1395,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("gate.toml");
         let (original, checked, previous, pending) = interrupt_with(&path, true)?;
-        assert_eq!(load(&path)?, original);
+        assert_eq!(load_profile(&path)?, original);
         assert!(same_file(&path, &checked));
         assert!(!pending.exists() && !previous.exists());
         Ok(())
@@ -1168,16 +1440,18 @@ mod tests {
         assert!(busy(&load(&path).unwrap_err()));
         assert!(same_file(&previous, &checked));
         drop(reader);
-        assert_eq!(load(&path)?, original);
+        assert_eq!(load_profile(&path)?, original);
+        assert!(load(&path).is_err());
         let mut sample = crate::changes::Sample::default();
         sample.current[0] = 1;
         sample.previous[0] = 1;
-        assert!(sample.score(&load(&path)?).triggered);
+        assert!(sample.score(load_profile(&path)?.at(720)).triggered);
+        assert!(!sample.score(load_profile(&path)?.at(0)).triggered);
         assert!(!sample.score(&Settings::default()).triggered);
         assert!(same_file(&path, &checked));
         assert!(!pending.exists() && !previous.exists());
         assert_eq!(
-            save_checked(&path, &original, &Settings::default())?,
+            save_profile_checked(&path, &original, &Profile::default())?,
             SaveOutcome::Saved
         );
         Ok(())
@@ -1191,21 +1465,19 @@ mod tests {
             let (original, checked, previous, pending) = interrupt(&path)?;
             let mut baseline = original.clone();
             if stale {
-                baseline.sensitivity += 1;
+                baseline.day.sensitivity += 1;
             }
-            let draft = Settings {
-                sensitivity: 91,
-                ..original.clone()
-            };
-            let outcome = save_checked(&path, &baseline, &draft)?;
+            let mut draft = original.clone();
+            draft.day.sensitivity = 91;
+            let outcome = save_profile_checked(&path, &baseline, &draft)?;
             assert!(!pending.exists() && !previous.exists());
             if stale {
                 assert_eq!(outcome, SaveOutcome::Conflict);
                 assert!(same_file(&path, &checked));
-                assert_eq!(load(&path)?, original);
+                assert_eq!(load_profile(&path)?, original);
             } else {
                 assert_eq!(outcome, SaveOutcome::Saved);
-                assert_eq!(load(&path)?, draft);
+                assert_eq!(load_profile(&path)?, draft);
             }
         }
         Ok(())
@@ -1228,7 +1500,7 @@ mod tests {
             let replaced = if replace_old { &previous } else { &path };
             let draft = File::open(&pending)?;
             assert!(recover(&lock, &path, || Ok(fs::rename(&other, replaced)?)).is_err());
-            assert_eq!(read(replaced)?.unwrap().0, replacement);
+            assert_eq!(read(replaced)?.unwrap().0, replacement.into());
             assert!(same_file(&pending, &draft));
             if replace_old {
                 assert!(same_file(&path, &draft));
@@ -1287,7 +1559,7 @@ mod tests {
                     .collect::<io::Result<Vec<_>>>()?)
             };
             let files = before()?;
-            assert!(load(&path).is_err(), "{case}");
+            assert!(load_profile(&path).is_err(), "{case}");
             assert_eq!(before()?, files);
         }
         Ok(())
@@ -1306,7 +1578,7 @@ mod tests {
             // A privileged process can bypass the test's denial of read access.
             return Ok(());
         }
-        let result = exchange(stage(&path)?, &path, &original, &checked);
+        let result = exchange(stage(&path)?, &path, &original.clone().into(), &checked);
         checked.set_permissions(fs::Permissions::from_mode(0o600))?;
         let error = result.unwrap_err().downcast::<io::Error>()?;
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -1390,21 +1662,26 @@ mod tests {
         let parent = tmp.path().metadata()?.ino();
         for original in [&base, &changed] {
             let mut calls = 0;
-            let outcome = save_with_sync(&path, original, &changed, |dir| {
-                calls += 1;
-                if dir.metadata()?.ino() == parent {
-                    Err(io::Error::other("parent sync failed"))
-                } else {
-                    Ok(())
-                }
-            })?;
+            let outcome = save_with_sync(
+                &path,
+                &original.clone().into(),
+                &changed.clone().into(),
+                |dir| {
+                    calls += 1;
+                    if dir.metadata()?.ino() == parent {
+                        Err(io::Error::other("parent sync failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
             assert_eq!(calls, 2);
             assert_eq!(outcome, SaveOutcome::VisibleNotSynced);
             assert_eq!(load(&path)?, changed);
         }
         let folder = path.parent().unwrap();
         let moved = tmp.path().join("old");
-        let outcome = save_with_sync(&path, &changed, &base, |_| {
+        let outcome = save_with_sync(&path, &changed.clone().into(), &base.clone().into(), |_| {
             if !moved.exists() {
                 fs::rename(folder, &moved)?;
                 fs::create_dir(folder)?;
@@ -1451,26 +1728,44 @@ mod tests {
         };
         save(&path, &original)?;
         let mut held = Vec::new();
-        let result = save_with_sync(&path, &original, &submitted, |folder| {
-            folder.sync_all()?;
-            exhaust(folder, &mut held)
-        });
+        let result = save_with_sync(
+            &path,
+            &original.into(),
+            &submitted.clone().into(),
+            |folder| {
+                folder.sync_all()?;
+                exhaust(folder, &mut held)
+            },
+        );
         drop(held);
         assert_eq!(load(&path)?, submitted);
         let receipt = result.unwrap_err().downcast::<UnconfirmedSave>()?;
         let published = File::open(&path)?;
         let locked = File::open(dir.path())?;
         locked.lock()?;
-        assert!(busy(&receipt.recheck(&path, &submitted).unwrap_err()));
+        assert!(busy(
+            &receipt
+                .recheck(&path, &submitted.clone().into())
+                .unwrap_err()
+        ));
         drop(locked);
-        assert_eq!(receipt.recheck(&path, &submitted)?, SaveOutcome::Saved);
+        assert_eq!(
+            receipt.recheck(&path, &submitted.clone().into())?,
+            SaveOutcome::Saved
+        );
         assert!(same_file(&path, &published));
         let bytes = fs::read(&path)?;
         fs::write(&path, b"invalid replacement")?;
-        assert_eq!(receipt.recheck(&path, &submitted)?, SaveOutcome::Conflict);
+        assert_eq!(
+            receipt.recheck(&path, &submitted.clone().into())?,
+            SaveOutcome::Conflict
+        );
         fs::write(&path, bytes)?;
         save(&path, &submitted)?;
-        assert_eq!(receipt.recheck(&path, &submitted)?, SaveOutcome::Conflict);
+        assert_eq!(
+            receipt.recheck(&path, &submitted.clone().into())?,
+            SaveOutcome::Conflict
+        );
         assert_eq!(load(&path)?, submitted);
         Ok(())
     }
@@ -1486,7 +1781,7 @@ mod tests {
         fs::copy(&path, &copy)?;
         swap(&path, &copy)?;
         let (actual, observed) = read(&path)?.unwrap();
-        assert_eq!(actual, settings);
+        assert_eq!(actual, Profile::from(settings));
         swap(&path, &copy)?;
         assert!(check_identity(&path, &published)?);
         assert!(!matches_observed(&path, &published, &observed)?);
@@ -1514,12 +1809,17 @@ mod tests {
             if existing {
                 save(&path, &original)?;
             }
-            let outcome = save_with_sync(&path, &original, &submitted, |_| {
-                let file = File::open(&path)?;
-                fs::copy(&backup, &path)?;
-                assert!(same_file(&path, &file));
-                Ok(())
-            })?;
+            let outcome = save_with_sync(
+                &path,
+                &original.clone().into(),
+                &submitted.clone().into(),
+                |_| {
+                    let file = File::open(&path)?;
+                    fs::copy(&backup, &path)?;
+                    assert!(same_file(&path, &file));
+                    Ok(())
+                },
+            )?;
             assert_eq!(outcome, SaveOutcome::Conflict);
             assert_eq!(load(&path)?, restored);
         }
@@ -1532,12 +1832,17 @@ mod tests {
         let path = tmp.path().join("gate.toml");
         let other = tmp.path().join("other");
         let settings = Settings::default();
-        let outcome = save_with_sync(&path, &settings, &settings, |_| {
-            if !other.exists() {
-                fs::hard_link(&path, &other)?;
-            }
-            Ok(())
-        })?;
+        let outcome = save_with_sync(
+            &path,
+            &settings.clone().into(),
+            &settings.clone().into(),
+            |_| {
+                if !other.exists() {
+                    fs::hard_link(&path, &other)?;
+                }
+                Ok(())
+            },
+        )?;
         assert_eq!(outcome, SaveOutcome::Conflict);
         assert!(load(&path).is_err());
         fs::remove_file(&other)?;
@@ -1592,12 +1897,17 @@ mod tests {
             ..base.clone()
         };
         let mut inherited = None;
-        let outcome = save_with_sync(&path, &base, &changed, |dir| {
-            if inherited.is_none() {
-                inherited = Some(dir.try_clone()?);
-            }
-            dir.sync_all()
-        })?;
+        let outcome = save_with_sync(
+            &path,
+            &base.clone().into(),
+            &changed.clone().into(),
+            |dir| {
+                if inherited.is_none() {
+                    inherited = Some(dir.try_clone()?);
+                }
+                dir.sync_all()
+            },
+        )?;
         assert_eq!(outcome, SaveOutcome::Saved);
         assert!(inherited.is_some());
         assert_eq!(load(&path)?, changed);
@@ -1613,14 +1923,15 @@ mod tests {
             sensitivity: 90,
             ..base.clone()
         };
-        let (outcome, receipt) = publish(&path, &base, &changed, |_| {
-            Err(io::Error::other("synthetic sync failure"))
-        })?;
+        let (outcome, receipt) =
+            publish(&path, &base.clone().into(), &changed.clone().into(), |_| {
+                Err(io::Error::other("synthetic sync failure"))
+            })?;
         assert_eq!(outcome, SaveOutcome::VisibleNotSynced);
         assert_eq!(load(&path)?, changed);
         let visible = File::open(&path)?;
         assert_eq!(
-            receipt.unwrap().recheck(&path, &changed)?,
+            receipt.unwrap().recheck(&path, &changed.clone().into())?,
             SaveOutcome::Saved
         );
         assert!(same_file(&path, &visible));

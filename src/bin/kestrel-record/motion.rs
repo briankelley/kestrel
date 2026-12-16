@@ -40,10 +40,77 @@ const INVALID_FRAME: gst::BufferFlags = gst::BufferFlags::CORRUPTED.union(gst::B
 const MAX_WAITING: usize = 4;
 const WRITER_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Keep the validated pair with the camera, across capture reconnects.
+// A malformed replacement must not freeze the schedule on the last rule.
+#[derive(Default)]
+pub(super) struct Rules {
+    profile: zones::Profile,
+    minute: Option<u16>,
+    pub(super) invalid: bool,
+}
+
+impl Rules {
+    pub(super) fn active(&self) -> &Settings {
+        self.minute
+            .map_or(&self.profile.day, |minute| self.profile.at(minute))
+    }
+
+    #[cfg(test)]
+    pub(super) fn reload(
+        &mut self,
+        path: &Path,
+        camera: &str,
+        minute: Option<u16>,
+        motion: Option<&Motion>,
+    ) {
+        self.update(Some(zones::load_profile(path)), camera, minute, motion);
+    }
+
+    pub(super) fn update(
+        &mut self,
+        result: Option<Result<zones::Profile>>,
+        camera: &str,
+        minute: Option<u16>,
+        motion: Option<&Motion>,
+    ) {
+        // If the clock is temporarily unavailable, keep the last local
+        // minute. Use the day rule until the first successful clock read.
+        let minute = minute.or(self.minute);
+        let before = self.minute;
+        let mut clock_only = minute != before;
+        self.minute = minute;
+        match result {
+            Some(Ok(profile)) => {
+                // A simultaneous edit elsewhere in the schedule must not
+                // interrupt a qualifying pair across this boundary.
+                clock_only &= before.zip(minute).is_some_and(|(from, to)| {
+                    self.profile.at(from) == profile.at(from)
+                        && self.profile.at(to) == profile.at(to)
+                });
+                self.profile = profile;
+                self.invalid = false;
+            }
+            None => {}
+            Some(Err(_)) => {
+                if !self.invalid {
+                    eprintln!("{camera}: invalid motion settings, keeping previous rules");
+                }
+                self.invalid = true;
+            }
+        }
+        if let Some(motion) = motion {
+            motion.configure(self.active(), clock_only);
+        }
+    }
+}
+
 struct Detector {
     previous: Vec<u8>,
     changes: Sample,
     comparisons: u8,
+    // A clock switch can discard a motion comparison without changing
+    // the camera's cadence or restarting its warmup allowance.
+    cadence_samples: u8,
     comparison_id: u64,
     interval: Option<Duration>,
     cadence: Option<Duration>,
@@ -63,6 +130,7 @@ impl Default for Detector {
             previous: Vec::new(),
             changes: Sample::default(),
             comparisons: 0,
+            cadence_samples: 0,
             comparison_id: 0,
             interval: None,
             cadence: None,
@@ -78,13 +146,30 @@ impl Default for Detector {
 }
 
 impl Detector {
-    fn configure(&mut self, settings: Settings) {
-        if settings == self.settings {
+    fn configure(&mut self, settings: &Settings, clock_only: bool) {
+        if settings == &self.settings {
             return;
         }
-        self.mask = CompiledMask::new(&settings);
-        self.settings = settings;
-        self.reset_comparisons();
+        let mask = CompiledMask::new(settings);
+        if clock_only {
+            // The video is continuous. Keep the baseline and at most the
+            // last qualifying comparison, never a completed sample from
+            // the old period. Leave the raw change maps intact for drafts.
+            self.comparisons = u8::from(self.comparisons > 0 && self.can_carry(&mask));
+        } else {
+            self.reset_comparisons();
+        }
+        self.mask = mask;
+        self.settings.clone_from(settings);
+    }
+
+    fn can_carry(&self, mask: &CompiledMask) -> bool {
+        // The last comparison must qualify under each complete rule. The
+        // watched areas can differ, even when both see the same movement.
+        // The next frame still needs to pass the incoming rule as usual.
+        let old = self.mask.score(&self.changes);
+        let new = mask.score(&self.changes);
+        old.changed >= old.threshold && new.changed >= new.threshold
     }
 
     fn reset_comparisons(&mut self) {
@@ -92,6 +177,7 @@ impl Detector {
         self.previous.clear();
         self.changes = Sample::default();
         self.comparisons = 0;
+        self.cadence_samples = 0;
         self.cadence = None;
         self.variable = false;
     }
@@ -119,8 +205,8 @@ impl Detector {
     fn period(&self) -> Duration {
         // Drop-only caps set a ceiling. Until a slow cadence settles,
         // allow a camera at the supported floor plus RTSP jitter.
-        let learning_slow =
-            self.comparisons == 0 && self.cadence.is_some_and(|gap| gap > Duration::from_secs(3));
+        let learning_slow = self.cadence_samples == 0
+            && self.cadence.is_some_and(|gap| gap > Duration::from_secs(3));
         if self.variable || learning_slow {
             return MAX_INTERVAL;
         }
@@ -249,7 +335,7 @@ impl Detector {
             let variable = self.cadence.is_some_and(|previous| {
                 let was_slow = previous > period + tolerance;
                 (self.variable && (slow || was_slow))
-                    || (was_slow && !steady && self.comparisons < 2)
+                    || (was_slow && !steady && self.cadence_samples < 2)
             });
             if time < last || gap > MAX_INTERVAL + tolerance {
                 self.reset_comparisons();
@@ -273,6 +359,7 @@ impl Detector {
         }
         self.previous.copy_from_slice(frame);
         self.comparisons = (self.comparisons + 1).min(2);
+        self.cadence_samples = (self.cadence_samples + 1).min(2);
         // A live editor may read the same pair many times. Number comparisons
         // once at detection, with a shared counter across camera reconnects.
         static NEXT_ID: LazyLock<AtomicU64> =
@@ -455,7 +542,7 @@ impl Motion {
     ) -> Result<Self> {
         let buffers = Buffers::attach(writer, stem)?;
         let mut d = Detector::default();
-        d.configure(settings.clone());
+        d.configure(settings, false);
         let detector = Arc::new(Mutex::new(d));
         Detector::attach(sink, detector.clone())?;
         Ok(Self {
@@ -465,9 +552,9 @@ impl Motion {
         })
     }
 
-    pub fn configure(&self, settings: &Settings) {
+    fn configure(&self, settings: &Settings, clock_only: bool) {
         if let Ok(mut d) = self.detector.lock() {
-            d.configure(settings.clone());
+            d.configure(settings, clock_only);
         }
     }
 
@@ -820,7 +907,7 @@ mod tests {
         patch[35..].fill(33); // just below the contrast cutoff
         let observe =
             |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, secs(time));
-        motion.configure(&excluded);
+        motion.configure(&excluded, false);
         assert!(motion.sample().is_none());
         observe(&dark, 0.);
         observe(&patch, 1.);
@@ -840,9 +927,9 @@ mod tests {
         assert_eq!(&sample.current[..6], &[255, 255, 255, 255, 7, 0]);
         assert_eq!(sample.current, sample.previous);
         assert!(motion.detector.lock().unwrap().hits.is_empty());
-        motion.configure(&excluded);
+        motion.configure(&excluded, false);
         assert_eq!(motion.sample(), Some(sample));
-        motion.configure(&all);
+        motion.configure(&all, false);
         assert!(motion.sample().is_none());
         observe(&patch, 3.);
         observe(&dark, 4.);
@@ -850,9 +937,307 @@ mod tests {
         assert!(motion.detector.lock().unwrap().hits.is_empty());
         observe(&patch, 5.);
         assert!(motion.sample().unwrap().score(&all).triggered);
-        motion.configure(&excluded);
+        motion.configure(&excluded, false);
         assert!(motion.sample().is_none());
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(5.)]);
+    }
+
+    fn scheduled_fixture() -> Result<(tempfile::TempDir, PathBuf, zones::Profile)> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture.toml");
+        let half = |x, sensitivity| Settings {
+            sensitivity,
+            zones: vec![zones::Zone {
+                x,
+                y: 0.,
+                w: 0.5,
+                h: 1.,
+                exclude: false,
+            }],
+        };
+        let profile = zones::Profile {
+            day: half(0., 50),
+            night: Some(zones::Night {
+                start: 18 * 60,
+                end: 6 * 60,
+                settings: half(0.5, 100),
+            }),
+        };
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &profile)?,
+            zones::SaveOutcome::Saved
+        );
+        Ok((dir, path, profile))
+    }
+
+    #[test]
+    fn scheduled_switch_rechecks_the_prior_comparison_under_each_rule() -> Result<()> {
+        let (_dir, path, original) = scheduled_fixture()?;
+        let mut profile = original.clone();
+        // Day watches the left half at 35 pixels, Night the whole frame at one.
+        profile.night.as_mut().unwrap().settings.zones.clear();
+        assert_eq!(
+            zones::save_profile_checked(&path, &original, &profile)?,
+            zones::SaveOutcome::Saved
+        );
+
+        for (before, after, left, right, expected) in [
+            (1079, 1080, 35, 0, true),  // A pulse at dusk.
+            (359, 360, 35, 0, true),    // The same pulse at dawn.
+            (1079, 1080, 34, 1, false), // The old threshold was not met.
+            (1079, 1080, 0, 35, false), // Night cannot inherit ignored pixels.
+            (359, 360, 34, 35, false),  // The incoming day rule requires 35 on the left.
+        ] {
+            let mut rules = Rules::default();
+            let motion = synthetic();
+            let dark = [0; PIXELS];
+            let mut pulse = dark;
+            pulse[..left].fill(255);
+            let x = zones::WIDTH / 2;
+            pulse[x..x + right].fill(255);
+            rules.reload(&path, "fixture", Some(before), Some(&motion));
+            let observe =
+                |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, secs(time));
+            observe(&dark, 0.);
+            observe(&pulse, 1.);
+            rules.reload(&path, "fixture", Some(after), Some(&motion));
+            assert!(motion.sample().is_none());
+            observe(&dark, 2.);
+            let hits = motion.detector.lock().unwrap().hits.clone();
+            assert_eq!(
+                hits.len(),
+                usize::from(expected),
+                "minute {after}, {left}/{right}"
+            );
+            if expected {
+                assert_eq!(hits, [secs(2.)]);
+                assert!(motion.sample().unwrap().score(rules.active()).triggered);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_morning_cutoff_does_not_break_the_evening_transition() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let motion = synthetic();
+        rules.reload(&path, "fixture", Some(1079), Some(&motion));
+        let dark = [0; PIXELS];
+        let mut pulse = dark;
+        pulse[..35].fill(255);
+        pulse[zones::WIDTH / 2] = 255;
+        let observe = |frame: &[u8], at| motion.detector.lock().unwrap().observe(frame, secs(at));
+        observe(&dark, 0.);
+        observe(&pulse, 1.);
+        let mut changed = profile.clone();
+        changed.night.as_mut().unwrap().end += 10;
+        assert_eq!(
+            zones::save_profile_checked(&path, &profile, &changed)?,
+            zones::SaveOutcome::Saved
+        );
+        rules.reload(&path, "fixture", Some(1080), Some(&motion));
+        observe(&dark, 2.);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_switch_preserves_a_pulse_qualifying_in_both_distinct_zones() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let night = &profile.night.as_ref().unwrap().settings;
+        // Day watches the left half, night watches the right. A pulse can
+        // satisfy each rule independently without any shared pixels.
+        for (before, after) in [(1079, 1080), (359, 360)] {
+            for (left, right) in [(35, 1), (34, 1), (35, 0), (0, 1)] {
+                let mut rules = Rules::default();
+                let motion = synthetic();
+                let dark = [0; PIXELS];
+                let mut pulse = dark;
+                pulse[..left].fill(255);
+                let x = zones::WIDTH / 2;
+                pulse[x..x + right].fill(255);
+                let mut pair = Sample::default();
+                assert!(pair.advance(&dark, &pulse));
+                assert!(pair.advance(&pulse, &dark));
+                let both = pair.score(&profile.day).triggered && pair.score(night).triggered;
+                assert_eq!(both, left >= 35 && right >= 1);
+
+                rules.reload(&path, "fixture", Some(before), Some(&motion));
+                let observe =
+                    |frame: &[u8], time| motion.detector.lock().unwrap().observe(frame, secs(time));
+                observe(&dark, 0.);
+                observe(&pulse, 1.);
+                rules.reload(&path, "fixture", Some(after), Some(&motion));
+                assert!(motion.sample().is_none());
+                observe(&dark, 2.);
+                let hits = motion.detector.lock().unwrap().hits.clone();
+                assert_eq!(
+                    hits.len(),
+                    usize::from(both),
+                    "minute {after}, {left}/{right}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_masks_and_thresholds_change_without_dropping_queued_motion() -> Result<()> {
+        let (_dir, path, _) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let mut motion = synthetic();
+        motion.waiting.push_back(pending(5.)?);
+        let observe = |time, left, right| {
+            let mut frame = [0; PIXELS];
+            frame[..left].fill(255);
+            let x = zones::WIDTH / 2;
+            frame[x..x + right].fill(255);
+            motion.detector.lock().unwrap().observe(&frame, secs(time));
+        };
+
+        // Day requires 35 pixels on the left. Ignore the right half.
+        rules.reload(&path, "fixture", Some(18 * 60 - 1), Some(&motion));
+        observe(0., 0, 0);
+        observe(1., 0, 35);
+        observe(2., 0, 0);
+        observe(3., 34, 0);
+        observe(4., 0, 0);
+        assert!(motion.detector.lock().unwrap().hits.is_empty());
+        observe(5., 35, 0);
+        observe(6., 0, 0);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.)]);
+        let last = motion.last_motion();
+
+        // A left-only change at 6 s and a right-only change at 7 s
+        // cannot combine to trigger either rule. Night qualifies at 8 s.
+        rules.reload(&path, "fixture", Some(18 * 60), Some(&motion));
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.last_motion(), last);
+        observe(7., 0, 1);
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(6.)]);
+        observe(8., 0, 0);
+        assert!(motion.sample().unwrap().score(rules.active()).triggered);
+        observe(9., 35, 0);
+        observe(10., 0, 0);
+        observe(11., 0, 1);
+        rules.reload(&path, "fixture", Some(0), Some(&motion));
+        observe(12., 0, 0);
+        assert_eq!(
+            motion.detector.lock().unwrap().hits,
+            [secs(6.), secs(8.), secs(12.)]
+        );
+
+        rules.reload(&path, "fixture", Some(6 * 60), Some(&motion));
+        assert!(motion.sample().is_none());
+        assert!(motion.pending());
+        let mut marks = None;
+        motion.flush_to(false, |segment, _| {
+            marks = segment.triggers.unwrap().packed();
+            Ok(None)
+        })?;
+        assert_eq!(
+            marks,
+            Some([1000u32, 3000, 7000].map(u32::to_le_bytes).concat())
+        );
+        assert!(!motion.pending());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_edits_keep_the_last_complete_schedule_through_reconnects() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let night = &profile.night.as_ref().unwrap().settings;
+        rules.reload(&path, "fixture", None, None);
+        assert_eq!(rules.active(), &profile.day);
+
+        let saved = std::fs::read_to_string(&path)?;
+        let mut edited: toml::Value = toml::from_str(&saved)?;
+        edited["settings"]["sensitivity"] = 80.into();
+        edited["night"]["settings"]["sensitivity"] = 101.into();
+        std::fs::write(&path, toml::to_string(&edited)?)?;
+        let mut cold = Rules::default();
+        cold.reload(&path, "fixture", Some(0), None);
+        assert!(cold.invalid);
+        assert_eq!(cold.active(), &Settings::default());
+
+        let motion = synthetic();
+        for (time, expected) in [
+            (Some(18 * 60 - 1), &profile.day),
+            (Some(18 * 60), night),
+            (None, night),
+            (Some(6 * 60 - 1), night),
+            (Some(6 * 60), &profile.day),
+        ] {
+            // Select the right rule even when reconnecting, then check
+            // that the running detector also follows the retained pair.
+            rules.reload(&path, "fixture", time, None);
+            assert!(rules.invalid);
+            assert_eq!(rules.active(), expected);
+            rules.reload(&path, "fixture", time, Some(&motion));
+            assert_eq!(&motion.detector.lock().unwrap().settings, expected);
+        }
+        std::fs::write(&path, saved)?;
+        rules.reload(&path, "fixture", Some(0), None);
+        assert!(!rules.invalid);
+        assert_eq!(rules.active(), night);
+        Ok(())
+    }
+
+    #[test]
+    fn only_changes_to_the_effective_rule_restart_comparisons() -> Result<()> {
+        let (_dir, path, profile) = scheduled_fixture()?;
+        let mut rules = Rules::default();
+        let motion = synthetic();
+        let mut refresh = |minute| rules.reload(&path, "fixture", Some(minute), Some(&motion));
+        let observe = |time, value| {
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[value; PIXELS], secs(time));
+        };
+        refresh(12 * 60);
+        observe(0., 0);
+        observe(1., 255);
+        let mut edited = profile.clone();
+        edited.night.as_mut().unwrap().settings.sensitivity = 65;
+        assert_eq!(
+            zones::save_profile_checked(&path, &profile, &edited)?,
+            zones::SaveOutcome::Saved
+        );
+        refresh(12 * 60);
+        observe(2., 0);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
+        let sample = motion.numbered_sample().unwrap();
+        refresh(12 * 60);
+        assert_eq!(motion.numbered_sample(), Some(sample));
+
+        // Move the start time across the current minute while running.
+        let mut moved = edited.clone();
+        moved.night.as_mut().unwrap().start = 11 * 60;
+        assert_eq!(
+            zones::save_profile_checked(&path, &edited, &moved)?,
+            zones::SaveOutcome::Saved
+        );
+        refresh(12 * 60);
+        assert!(motion.sample().is_none());
+        assert_eq!(motion.detector.lock().unwrap().settings.sensitivity, 65);
+        observe(3., 255);
+        observe(4., 0);
+        assert!(motion.sample().is_none());
+        observe(5., 255);
+        assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.), secs(5.)]);
+        let single: zones::Profile = moved.night.as_ref().unwrap().settings.clone().into();
+        assert_eq!(
+            zones::save_profile_checked(&path, &moved, &single)?,
+            zones::SaveOutcome::Saved
+        );
+        refresh(6 * 60);
+        assert!(motion.sample().is_some());
+        Ok(())
     }
 
     #[test]
@@ -965,6 +1350,29 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_switch_preserves_slow_cadence_but_does_not_bridge_a_pause() {
+        for last in [255, 0] {
+            let mut d = Detector {
+                interval: Some(secs(1. / 3.)),
+                ..Default::default()
+            };
+            for (n, v) in [0, 255, 0, last].into_iter().enumerate() {
+                d.observe(&[v; PIXELS], secs(5. * n as f64));
+            }
+            let hits = d.hits.clone();
+            let night = Settings {
+                sensitivity: 80,
+                ..Settings::default()
+            };
+            d.configure(&night, true);
+            assert_eq!(d.period(), secs(5.));
+            d.observe(&[255 - last; PIXELS], secs(24.));
+            assert_eq!(d.hits, hits);
+            assert_eq!(d.comparisons, 0);
+        }
+    }
+
+    #[test]
     fn expiring_the_preview_does_not_interrupt_slow_camera_detection() {
         let motion = synthetic();
         motion.detector.lock().unwrap().interval = Some(secs(3.));
@@ -1040,7 +1448,7 @@ mod tests {
             },
         ] {
             let mut detector = Detector::default();
-            detector.configure(settings.clone());
+            detector.configure(&settings, false);
             let watched = settings.mask();
             let active = watched.iter().filter(|&&on| on).count();
             let threshold = settings.threshold().min(active.div_ceil(4).max(1));
@@ -1602,17 +2010,20 @@ mod tests {
             h: 0.5,
             exclude: false,
         };
-        d.configure(Settings {
-            zones: vec![
-                top.clone(),
-                zones::Zone {
-                    w: 0.5,
-                    exclude: true,
-                    ..top
-                },
-            ],
-            ..Default::default()
-        });
+        d.configure(
+            &Settings {
+                zones: vec![
+                    top.clone(),
+                    zones::Zone {
+                        w: 0.5,
+                        exclude: true,
+                        ..top
+                    },
+                ],
+                ..Default::default()
+            },
+            false,
+        );
         let mut frame = vec![0; PIXELS];
         for i in 0..3 {
             frame[..80].fill(if i == 1 { 255 } else { 0 });
@@ -1624,7 +2035,7 @@ mod tests {
         d.observe(&frame, secs(3.));
         frame[80..160].fill(0);
         d.observe(&frame, secs(4.));
-        d.configure(Settings::default());
+        d.configure(&Settings::default(), false);
         assert_eq!(d.hits, [secs(4.)]);
         assert_eq!(d.comparisons, 0);
     }
