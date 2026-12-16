@@ -590,7 +590,8 @@ pub(super) fn active_hold(tx: &Transaction<'_>, path: &str) -> Result<bool> {
     Ok(has_table(tx, "kestrel_bookmarks")? && tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.kestrel_protected p
            JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
-           JOIN main.recordings r ON r.path=p.path AND r.camera=b.camera
+           JOIN main.recordings r ON r.path=p.path AND r.camera COLLATE BINARY=b.camera
+             AND typeof(r.camera)='text' AND typeof(b.camera)='text'
            WHERE p.path=?1 AND b.protected=1 AND b.start_time<b.end_time
              AND typeof(b.start_time) IN ('integer','real') AND typeof(b.end_time) IN ('integer','real')
              AND b.start_time<r.end_time AND b.end_time>r.start_time)",
