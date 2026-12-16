@@ -60,11 +60,13 @@ pub(super) fn file_id(camera: &str) -> Cow<'_, str> {
 // Path equality alone also accepts duplicate separators and . components.
 fn target(store: &Store, path: &str, camera: &str) -> Option<PathBuf> {
     let name = Path::new(path).file_name()?.to_str()?;
-    let rest = name.strip_prefix("continuous-")?.strip_suffix(".mp4")?;
+    let stem = name.strip_suffix(".mp4")?;
+    let rest = stem.strip_prefix("continuous-")?;
     let (rest, index) = rest.rsplit_once('-')?;
     let (id, stamp) = rest.rsplit_once('-')?;
     (store.root.join(name).as_os_str() == path
-        && name.len() <= 255
+        // Even after a rename, replay must inspect the longer staging name.
+        && stem.len() + ".part".len() <= 255
         // Existing journals can contain a longer literal ID if the
         // timestamp and sequence number happened to leave enough room.
         && (id == camera || id == file_id(camera))
@@ -841,9 +843,36 @@ mod tests {
     }
 
     #[test]
+    fn oversized_legacy_stage_does_not_block_other_continuous_replays() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let (stage, _) = claim(&db, &store, 0)?;
+        let seal = seal::create(&File::open(&stage)?, &stage.metadata()?)?;
+        // A restored final name fits, but the corresponding .part does not.
+        let camera = "x".repeat(255 - "continuous--1-00000000.mp4".len());
+        let name = format!("continuous-{camera}-1-00000000.mp4");
+        let final_path = store.root.join(name);
+        fs::rename(&stage, &final_path)?;
+        db.execute(
+            "UPDATE kestrel_continuous_pending SET camera=?1,path=?2,modified=?3",
+            (&camera, final_path.to_str().unwrap(), seal),
+        )?;
+        let (_, ready) = claim(&db, &store, 1)?;
+        drop(db);
+        for _ in 0..2 {
+            let db = store.open_index()?;
+            recover(&db, &store)?;
+            assert_eq!(counts(&db)?, (1, 1));
+            assert_eq!(fs::read(&final_path)?, b"clip");
+            assert_eq!(fs::read(&ready)?, b"clip");
+            assert!(has_pending(&db, final_path.to_str().unwrap())?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn long_ids_survive_continuous_publication_and_recovery() -> Result<()> {
         let (_temp, _cfg, store, db) = setup()?;
-        let camera = "x".repeat(212);
+        let camera = "x".repeat(254 - "continuous--1-00000000.mp4".len());
         let label = file_id(&camera);
         let name = format!("continuous-{label}-{}-{}.part", u128::MAX, u32::MAX);
         assert!(name.len() <= 255);
