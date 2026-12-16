@@ -507,7 +507,9 @@ mod tests {
             };
             assert_eq!(save()?.alerts, original.alerts);
             // Clearing a visible alert must not clear a temporarily absent one.
-            monitor.borrow().restore(&[], None, Notifications::default());
+            monitor
+                .borrow()
+                .restore(&[], None, Notifications::default());
             assert_eq!(save()?.alerts, ["missing"]);
             if !early_swap {
                 swap(false);
