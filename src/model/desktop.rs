@@ -209,8 +209,9 @@ impl Archive {
         } else {
             "start_time>?2 ORDER BY start_time,end_time DESC,path"
         };
+        let scope = self.camera_match(camera);
         let mut query = self.search.prepare_cached(&format!(
-            "SELECT path,start_time,end_time FROM recordings r WHERE camera=?1 AND {VALID_BOUNDS} AND {side}"
+            "SELECT path,start_time,end_time FROM recordings r WHERE {scope} AND {VALID_BOUNDS} AND {side}"
         ))?;
         let mut rows = query.query((&camera.id, at))?;
         while let Some(row) = rows.next()? {
@@ -857,6 +858,42 @@ mod tests {
         assert!(Archive::stream_reader(&cfg, 0)?
             .desktop_read(|| false, |_| Ok(()))
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn import_camera_scope_applies_before_day_and_gap_file_probes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        cfg.camera[1].id = "GATE".into();
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE,start_time,end_time);
+             INSERT INTO recordings VALUES ('GATE','A.mp4',100,200);",
+        )?;
+        std::fs::write(dir.path().join("A.mp4"), b"other camera")?;
+        let archive = Archive::imported_reader(&cfg)?;
+        let cam = &cfg.camera[0];
+        // A denied row must not reach the per-candidate callback, even
+        // when its file would fail a later membership check.
+        let calls = Cell::new(0);
+        let active = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        assert!(archive.first_in_hour(cam, 100., 200., active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 90., false, active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 210., true, active)?.is_none());
+        assert_eq!(calls.get(), 3);
+
+        // The actual gate file is missing. Its catalog row must never
+        // validate the other camera's file with a case-equivalent path.
+        db.execute("INSERT INTO recordings VALUES ('gate','a.mp4',100,200)", [])?;
+        assert!(archive.first_in_hour(cam, 100., 200., active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 90., false, active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 210., true, active)?.is_none());
         Ok(())
     }
 

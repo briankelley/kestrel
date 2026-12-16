@@ -767,7 +767,8 @@ impl Archive {
                 .iter()
                 .filter(|cam| {
                     // Numeric affinity may also equate IDs like 01 and 1.
-                    let number = cam.id.parse::<f64>().ok().filter(|n| n.is_finite());
+                    // Distinct exponents can also overflow to the same infinity.
+                    let number = cam.id.parse::<f64>().ok();
                     !native
                         && cfg.camera.iter().any(|other| {
                             cam.id != other.id
@@ -3406,6 +3407,32 @@ mod tests {
             assert!(local.open_clip(granted).is_err());
             assert!(local.recheck_publication(granted).is_err());
             assert!(Archive::imported_reader(&cfg)?.open_clip(granted).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overflowed_import_ids_cannot_share_a_numeric_recording() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        cfg.camera[0].id = "1e999".into();
+        cfg.camera[1].id = "2e999".into();
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera NUMERIC,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('1e999','first.mp4',0,10);",
+        )?;
+        let reader = Archive::imported_reader(&cfg)?;
+        for cam in &cfg.camera[..2] {
+            let scan = ClipScan {
+                range: 0.0..10.0,
+                grouped: false,
+                motion: false,
+                max_rows: Some(0),
+            };
+            assert!(!reader.visit_clips(cam, scan, || true, |_| {})?);
         }
         Ok(())
     }

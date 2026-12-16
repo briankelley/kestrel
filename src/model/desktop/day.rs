@@ -58,9 +58,10 @@ impl Archive {
         let Some(journal) = self.clip_journal(camera)? else {
             return Ok(None);
         };
+        let scope = self.camera_match(camera);
         let mut query = self.search.prepare_cached(&format!(
             "SELECT path,start_time,end_time FROM recordings r
-             WHERE camera=?1 AND end_time>?2 AND start_time<?3 AND {VALID_BOUNDS}
+             WHERE {scope} AND end_time>?2 AND start_time<?3 AND {VALID_BOUNDS}
              ORDER BY start_time,end_time DESC,path",
         ))?;
         let mut rows = query.query((&camera.id, at, until))?;

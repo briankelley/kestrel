@@ -112,7 +112,12 @@ impl Reader {
         let mut cfg = cfg.clone();
         cfg.username.clear();
         cfg.password.clear();
-        cfg.camera.clear();
+        // An imported catalog may equate two distinct profile IDs. Keep
+        // every ID so a private reader applies the same scope as the list.
+        for camera in &mut cfg.camera {
+            camera.name = String::new();
+            camera.url = String::new();
+        }
         let slots = self
             .private_slots
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
@@ -699,6 +704,52 @@ mod tests {
         let index = Index::new(archive);
         assert!(!index.same_archive(&Index::new(Archive::open(&cfg)?)));
         Ok(())
+    }
+
+    #[test]
+    fn private_import_camera_scope_preserves_only_unambiguous_aliases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        rusqlite::Connection::open(temp.path().join("index.db"))?.execute_batch(
+            "DROP TABLE recordings;
+             CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('GATE','first.mp4',10,14);",
+        )?;
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            for expected in [1, 0] {
+                let index = Index::new(Archive::open(&cfg)?);
+                let cam = cfg.camera[0].clone();
+                let (tx, rx) = oneshot::channel();
+                reader.request_private(
+                    &index,
+                    &cfg,
+                    Duration::from_secs(2),
+                    move |db, active| {
+                        // Count SQL candidates independently of file availability.
+                        let mut rows = 0;
+                        db.visit_recordings_bounded(
+                            &cam,
+                            10.0..14.,
+                            active,
+                            |_| {
+                                rows += 1;
+                                true
+                            },
+                            |_| {},
+                        )?;
+                        Ok(rows)
+                    },
+                    move |result| {
+                        let _ = tx.send(result);
+                    },
+                );
+                assert_eq!(ctx.block_on(rx)?, Some(expected));
+                cfg.camera[1].id = "GATE".into();
+            }
+            Ok(())
+        })?
     }
 
     #[test]
