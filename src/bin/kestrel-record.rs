@@ -900,7 +900,7 @@ impl Source {
         }
     }
 
-    fn reload(&mut self, refresh: bool, minute: Option<u16>) -> bool {
+    fn reload(&mut self, refresh: bool, minute: impl FnOnce() -> Option<u16>) -> bool {
         let Some(reader) = self.reader.as_mut() else {
             return true;
         };
@@ -924,7 +924,7 @@ impl Source {
             self.rules.update(
                 result,
                 &self.cam.id,
-                minute,
+                minute(),
                 self.feed.as_ref().and_then(|f| f.motion.as_ref()),
             );
         }
@@ -1030,7 +1030,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        // Poll the clock only on a motion refresh or reconnect. Cameras
+        // Read the clock only when updating motion rules. Cameras
         // on this tick must agree even if the minute changes in the loop.
         let minute = LazyCell::new(hours::local_minute);
         for s in &mut sources {
@@ -1051,7 +1051,7 @@ fn main() -> Result<()> {
             }
             let connecting =
                 s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
-            if cfg.motion_only && !s.reload(refresh || connecting, *minute) {
+            if cfg.motion_only && !s.reload(refresh || connecting, || *minute) {
                 continue;
             }
             if connecting {
@@ -1249,39 +1249,44 @@ mod tests {
         let finish = |source: &mut Source| {
             let until = Instant::now() + Duration::from_secs(2);
             while source.reader.as_ref().unwrap().pending {
-                source.reload(false, Some(0));
+                source.reload(false, || Some(0));
                 assert!(Instant::now() < until);
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        assert!(!slow.reload(true, Some(0)));
+        assert!(!slow.reload(true, || Some(0)));
         attempts.recv_timeout(Duration::from_secs(2))?;
-        assert!(!peer.reload(true, Some(0)));
+        assert!(!peer.reload(true, || Some(0)));
         finish(&mut peer);
         assert_eq!(peer.rules.active().sensitivity, 78);
-        assert!(!slow.reload(true, Some(0)));
+        assert!(!slow.reload(true, || Some(0)));
         for failed in [1, 0] {
             release.send(failed)?;
             finish(&mut slow);
-            assert!(!slow.reload(false, Some(0)));
+            assert!(!slow.reload(false, || Some(0)));
             assert!(slow.status().invalid_zones);
-            assert!(peer.reload(false, Some(0)));
-            assert!(!slow.reload(true, Some(0)));
+            let mut clock_read = false;
+            assert!(peer.reload(false, || {
+                clock_read = true;
+                Some(0)
+            }));
+            assert!(!clock_read);
+            assert!(!slow.reload(true, || Some(0)));
             attempts.recv_timeout(Duration::from_secs(2))?;
         }
         release.send(21)?;
         finish(&mut slow);
-        assert!(slow.reload(true, Some(0)));
+        assert!(slow.reload(true, || Some(0)));
         attempts.recv_timeout(Duration::from_secs(2))?;
         for _ in 0..100 {
-            assert!(slow.reload(true, Some(0)));
+            assert!(slow.reload(true, || Some(0)));
             assert_eq!(slow.rules.active().sensitivity, 21);
         }
         release.send(0)?;
         finish(&mut slow);
         assert!(slow.rules.invalid && attempts.try_recv().is_err());
         assert_eq!(slow.rules.active().sensitivity, 21);
-        assert!(slow.reload(true, Some(0)));
+        assert!(slow.reload(true, || Some(0)));
         release.send(37)?;
         finish(&mut slow);
         assert!(!slow.rules.invalid);

@@ -108,6 +108,9 @@ struct Detector {
     previous: Vec<u8>,
     changes: Sample,
     comparisons: u8,
+    // A clock switch can discard a motion comparison without changing
+    // the camera's cadence or restarting its warmup allowance.
+    cadence_samples: u8,
     comparison_id: u64,
     interval: Option<Duration>,
     cadence: Option<Duration>,
@@ -127,6 +130,7 @@ impl Default for Detector {
             previous: Vec::new(),
             changes: Sample::default(),
             comparisons: 0,
+            cadence_samples: 0,
             comparison_id: 0,
             interval: None,
             cadence: None,
@@ -173,6 +177,7 @@ impl Detector {
         self.previous.clear();
         self.changes = Sample::default();
         self.comparisons = 0;
+        self.cadence_samples = 0;
         self.cadence = None;
         self.variable = false;
     }
@@ -200,8 +205,8 @@ impl Detector {
     fn period(&self) -> Duration {
         // Drop-only caps set a ceiling. Until a slow cadence settles,
         // allow a camera at the supported floor plus RTSP jitter.
-        let learning_slow =
-            self.comparisons == 0 && self.cadence.is_some_and(|gap| gap > Duration::from_secs(3));
+        let learning_slow = self.cadence_samples == 0
+            && self.cadence.is_some_and(|gap| gap > Duration::from_secs(3));
         if self.variable || learning_slow {
             return MAX_INTERVAL;
         }
@@ -330,7 +335,7 @@ impl Detector {
             let variable = self.cadence.is_some_and(|previous| {
                 let was_slow = previous > period + tolerance;
                 (self.variable && (slow || was_slow))
-                    || (was_slow && !steady && self.comparisons < 2)
+                    || (was_slow && !steady && self.cadence_samples < 2)
             });
             if time < last || gap > MAX_INTERVAL + tolerance {
                 self.reset_comparisons();
@@ -354,6 +359,7 @@ impl Detector {
         }
         self.previous.copy_from_slice(frame);
         self.comparisons = (self.comparisons + 1).min(2);
+        self.cadence_samples = (self.cadence_samples + 1).min(2);
         // A live editor may read the same pair many times. Number comparisons
         // once at detection, with a shared counter across camera reconnects.
         static NEXT_ID: LazyLock<AtomicU64> =
@@ -1339,6 +1345,29 @@ mod tests {
             }
             assert_eq!(d.hits.back(), Some(&secs(period * 3.)));
             d.observe(&[0; PIXELS], secs(period * 4. + 4.));
+            assert_eq!(d.comparisons, 0);
+        }
+    }
+
+    #[test]
+    fn scheduled_switch_preserves_slow_cadence_but_does_not_bridge_a_pause() {
+        for last in [255, 0] {
+            let mut d = Detector {
+                interval: Some(secs(1. / 3.)),
+                ..Default::default()
+            };
+            for (n, v) in [0, 255, 0, last].into_iter().enumerate() {
+                d.observe(&[v; PIXELS], secs(5. * n as f64));
+            }
+            let hits = d.hits.clone();
+            let night = Settings {
+                sensitivity: 80,
+                ..Settings::default()
+            };
+            d.configure(&night, true);
+            assert_eq!(d.period(), secs(5.));
+            d.observe(&[255 - last; PIXELS], secs(24.));
+            assert_eq!(d.hits, hits);
             assert_eq!(d.comparisons, 0);
         }
     }
