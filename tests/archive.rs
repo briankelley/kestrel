@@ -127,6 +127,56 @@ fn event_uses_overlapping_clips_and_resolves_thumbnail() {
     assert!(a.sample_file(&cfg.camera[1]).is_err());
 }
 
+fn case_sensitive_cameras() -> anyhow::Result<(TempDir, Config)> {
+    let (temp, mut cfg) = fixture();
+    cfg.camera[1].id = "GATE".into();
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DROP TABLE recordings;
+         DROP TABLE event;
+         CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE,start_time,end_time);
+         CREATE TABLE event(id,camera TEXT COLLATE NOCASE,label,start_time,end_time);
+         INSERT INTO recordings VALUES
+           ('gate','second.mp4',100,110),
+           ('GATE','first.mp4',105,120);
+         INSERT INTO event VALUES
+           ('one','gate','car',100,120),
+           ('two','GATE','car',105,120);",
+    )?;
+    Ok((temp, cfg))
+}
+
+#[test]
+fn native_motion_selection_respects_case_before_grouping() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,start_time,end_time,state);
+         INSERT INTO motion_clips SELECT camera,start_time,end_time,1 FROM recordings;",
+    )?;
+    let selected = Archive::desktop(&cfg, true, false, Some(0))?;
+    assert_eq!(selected.events.len(), 1);
+    assert_eq!(
+        (selected.events[0].camera, selected.events[0].end),
+        (0, 110)
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_keeps_listings_and_groups_separate() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    for footage in [false, true] {
+        let selected = Archive::desktop(&cfg, false, footage, Some(0))?;
+        assert_eq!(selected.events.len(), 1);
+        assert_eq!(selected.events[0].camera, 0);
+    }
+    let all = Archive::footage(&cfg, false)?;
+    assert_eq!(all.events.len(), 2);
+    assert_eq!((all.events[1].camera, all.events[1].end), (0, 110));
+    Ok(())
+}
+
 #[test]
 fn tied_clips_keep_the_same_order_across_index_upgrades() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();

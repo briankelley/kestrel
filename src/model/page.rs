@@ -781,6 +781,20 @@ mod tests {
             )?;
             assert!(present()?);
         }
+        // The neighboring clip keeps the page populated. A second stream
+        // claiming this exact edge must still invalidate its strict cutoff.
+        db.execute_batch(
+            "ALTER TABLE motion_origins RENAME TO original;
+             CREATE TABLE motion_origins AS SELECT * FROM original;
+             INSERT INTO motion_origins VALUES('clip','other stream');",
+        )?;
+        assert!(!present()?);
+        db.execute_batch(
+            "UPDATE motion_origins SET path=CAST(path AS BLOB) WHERE source='other stream'",
+        )?;
+        assert!(!present()?);
+        db.execute_batch("DELETE FROM motion_origins WHERE typeof(path)='blob'")?;
+        assert!(present()?);
         Ok(())
     }
 

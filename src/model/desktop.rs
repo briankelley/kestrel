@@ -1,6 +1,6 @@
 //! Desktop archive queries use the workstation's local civil clock.
 mod day;
-use super::{page::VALID_BOUNDS, Archive, Camera, Clip, ClipScan, Event};
+use super::{page::VALID_BOUNDS, Archive, Camera, Clip, ClipScan, Event, CAMERA_MATCH};
 use anyhow::{ensure, Result};
 pub use day::{Coverage, RecordingDay};
 use glib::{DateTime, TimeType, TimeZone};
@@ -73,11 +73,9 @@ impl Archive {
                 capped = true;
             }
         };
-        let scope = if selected.is_some() {
-            "AND camera=?1"
-        } else {
-            ""
-        };
+        let scope = selected
+            .map(|_| format!("AND {CAMERA_MATCH}"))
+            .unwrap_or_default();
         let mut stmt = self.db.prepare(&format!(
             "SELECT camera,start_time,end_time FROM motion_clips
              WHERE state=1 {scope} ORDER BY end_time DESC"
