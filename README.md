@@ -47,7 +47,7 @@ Zoom follows the pointer in both the grid and full screen. Drag a magnified pict
 
 | Control | Action |
 | --- | --- |
-| Click a tile | Open that camera full screen or return to the grid |
+| Click a tile | Open the camera full screen from the window, or switch between focus and the grid in full screen |
 | Scroll up / down | Zoom the camera under the pointer in or out (1× to 8×) |
 | Drag a zoomed picture | Pan without switching views or interrupting playback |
 | + / − / Backspace on a focused live camera | Zoom in, zoom out or reset to the full picture |
@@ -91,7 +91,7 @@ Choose **Settings → Recording setup** to check the recording disk or prepare a
 1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
 2. Choose **Motion only** or **Continuous**. For motion, you can opt into automatic deletion after 1 to 8,760 hours. The editor defaults to motion with deletion off for a new store.
 3. Choose **Check folder** to review the policy. A new location uses the detected filesystem UUID when available. An existing disk check stays in place. Even without a UUID, setup pins the selected folder with a saved directory identity.
-4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording leaves retention off.
+4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording schedules no new deletions. Restarting can still finish previously committed deletions.
 
 For manual setup, set `store` to a dedicated absolute directory on a disk with space for video. Before running `--check-store`, create the directory on the intended disk. It must be owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
@@ -227,7 +227,7 @@ Motion mode requires a private runtime directory on tmpfs with enough space for 
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
-Automatic deletion is opt-in. To expire eligible motion clips after three days, set both `motion_only = true` and `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+Automatic deletion is off by default. In motion mode, `retention_hours` accepts 1 to 8,760 hours and applies across the store. To expire eligible motion clips after three days, set both `motion_only = true` and `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
 
 Turning off automatic deletion stops new claims. Kestrel finishes an interrupted motion deletion only when the recording still matches the clip version and cutoff saved in `kestrel_motion_expiry`. It holds corrected entries, malformed rows and older deletion requests without that evidence for inspection. Indexed clips still count toward the budget.
 
@@ -261,7 +261,9 @@ Use a cleanly stopped Frigate database or an offline SQLite backup. Run the impo
 python3 tools/import-frigate.py /path/to/frigate.db /path/to/archive.db
 ```
 
-Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. Restart Kestrel after refreshing the snapshot.
+Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. IDs must match exactly, including case and leading zeros. Restart Kestrel after refreshing the snapshot.
+
+For thumbnails, use regular files under `<camera ID>/<event ID>.webp`. Kestrel skips links inside the thumbnail directory and images larger than 4 MiB or 4,194,304 pixels. An unavailable thumbnail leaves the event in the list.
 
 If the database names recordings through another absolute path, such as a symlink to your recordings folder, supply both paths at import. You can also use an existing snapshot as the source and write a new one.
 

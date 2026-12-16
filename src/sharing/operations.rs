@@ -133,7 +133,7 @@ impl KeyOutput {
         let original = original.clone();
         let output = self.clone();
         move || {
-            active_config(&config, &original).is_ok_and(|cfg| cfg == original)
+            active_config(&config, scope(&original)).is_ok_and(|cfg| cfg == original)
                 && output.active()
                 && output.capture()
         }
@@ -238,17 +238,16 @@ fn key_path(config: &Path, cfg: &Config, account: &str) -> Result<Arc<KeyOutput>
 
 const RELOAD: &str = "Camera configuration changed or unavailable. Reopen the viewer.";
 
-fn active_config(path: &Path, cfg: &Config) -> Result<Config> {
+pub(super) fn scope(cfg: &Config) -> Option<[u8; 32]> {
+    accounts::viewer_revision(cfg, []).ok()
+}
+
+fn active_config(path: &Path, expected: Option<[u8; 32]>) -> Result<Config> {
     if path.canonicalize().map_err(|_| RELOAD)? != path {
         return Err(RELOAD);
     }
     let disk = accounts::load_resolved(path).map_err(|_| RELOAD)?;
-    if !disk
-        .camera
-        .iter()
-        .map(|c| (&c.id, &c.name, &c.url))
-        .eq(cfg.camera.iter().map(|c| (&c.id, &c.name, &c.url)))
-    {
+    if expected.is_none() || scope(&disk) != expected {
         return Err(RELOAD);
     }
     Ok(disk)
@@ -281,7 +280,7 @@ fn run_with_receipt(
 ) -> std::result::Result<Outcome, String> {
     perform(
         config,
-        cfg,
+        scope(cfg),
         action,
         &tokio::sync::Semaphore::new(1),
         deliver,
@@ -290,7 +289,7 @@ fn run_with_receipt(
 
 pub(super) fn perform(
     config: &Path,
-    cfg: &Config,
+    expected: Option<[u8; 32]>,
     action: Action,
     reload: &tokio::sync::Semaphore,
     deliver: impl FnOnce(&Receipt),
@@ -299,7 +298,7 @@ pub(super) fn perform(
     let dir = accounts::resolved_directory(config);
     // A missing or edited configuration prevents granting access, but it
     // should never trap a selected account. Read it only after revocation.
-    let disk = || active_config(config, cfg);
+    let disk = || active_config(config, expected);
     let mut saved = None;
     let receipt = match action {
         Action::Refresh => {
@@ -395,7 +394,7 @@ mod tests {
             name: "viewer".into(),
             rights: ["door".into(), String::new(), String::new()],
         };
-        let result = perform(&path, &cfg, issue, &reload, |_| {
+        let result = perform(&path, scope(&cfg), issue, &reload, |_| {
             assert_eq!(reload.available_permits(), 0);
         })
         .unwrap();
@@ -413,15 +412,19 @@ mod tests {
             rights: ["door".into(), String::new(), String::new()],
         };
         let mut users = Vec::new();
-        let created = perform(&path, &cfg, issue, &pending, |receipt| {
+        let created = perform(&path, scope(&cfg), issue, &pending, |receipt| {
             receipt.reconcile(&mut users, Some("viewer"))
         })
         .unwrap();
         assert!(created.users.is_err());
         let expected = users[0].clone();
-        let done = perform(&path, &cfg, Action::Revoke(expected), &pending, |receipt| {
-            receipt.reconcile(&mut users, None)
-        })
+        let done = perform(
+            &path,
+            scope(&cfg),
+            Action::Revoke(expected),
+            &pending,
+            |receipt| receipt.reconcile(&mut users, None),
+        )
         .unwrap();
         assert!(done.users.is_err());
         assert!(users.is_empty());
@@ -777,6 +780,43 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(!accounts::directory(&other).exists());
+    }
+
+    #[test]
+    fn changing_only_the_archive_blocks_grants_but_keeps_checked_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, cfg) = example(temp.path());
+        let issue = |name: &str| Action::Issue {
+            name: name.into(),
+            rights: [String::new(), "door".into(), String::new()],
+        };
+        let account = run(&path, &cfg, issue("reader"))
+            .unwrap()
+            .users
+            .unwrap()
+            .remove(0);
+        let changed = format!(
+            "store='{}'\n{}",
+            temp.path().join("another").display(),
+            fs::read_to_string(&path).unwrap()
+        );
+        fs::write(&path, changed).unwrap();
+        let current = Config::load(&path).unwrap();
+        assert!(current.camera == cfg.camera && current.store != cfg.store);
+        assert!(matches!(run(&path, &cfg, issue("other")), Err(e) if e == RELOAD));
+        let update = Action::Update {
+            account: account.clone(),
+            rights: ["door".into(), "door".into(), String::new()],
+        };
+        assert!(matches!(run(&path, &cfg, update), Err(e) if e == RELOAD));
+        assert!(run(&path, &cfg, Action::Refresh).is_err());
+        let revoked = run(&path, &cfg, Action::Revoke(account)).unwrap();
+        assert!(matches!(revoked.receipt, Some(Receipt::Revoked(..))));
+        assert!(revoked.users.is_err());
+        assert!(accounts::list(&current, &accounts::directory(&path))
+            .unwrap()
+            .is_empty());
+        assert!(run(&path, &current, issue("other")).is_ok());
     }
 
     #[test]
