@@ -89,7 +89,7 @@ const SECTIONS: [Section; 6] = [
         &[
             ("Toggle full screen", "F11"),
             ("Exit full screen / back", "Esc"),
-            ("Wall settings", "Ctrl + ,"),
+            ("Settings", "Ctrl + ,"),
             ("Keyboard shortcuts", "F1 / ?"),
             ("Quit Kestrel", "Ctrl + Q"),
         ],

@@ -71,6 +71,16 @@ button.attention { background:#392922; border-color:#8a5632; }
 .draft-preview.triggered .dim { color:#81ebc1; }
 .draft-preview checkbutton label { color:#c2ccd8; font-size:13px; }
 .zone-panel scrolledwindow, .zone-panel viewport { background:#15191f; border:none; }
+.zone-panel spinbutton { background:#1e242c; border:1px solid #394250; border-radius:6px; color:#ecf0f6; box-shadow:none; }
+.zone-panel spinbutton entry { color:#ecf0f6; background:transparent; padding:2px 6px; }
+.zone-panel spinbutton button { color:#81ebc1; padding:5px 6px; }
+.zone-panel spinbutton button:hover { background:#2b3541; }
+.zone-panel spinbutton:disabled entry, .zone-panel spinbutton button:disabled { color:#8692a3; }
+.zone-panel spinbutton:focus { border-color:#81ebc1; }
+.zone-panel checkbutton check { background:#1b232c; border:1px solid #526573; border-radius:4px; color:#11231d; }
+.zone-panel checkbutton check:checked { background:#7ce6bb; border-color:#8cf2cb; }
+.zone-days button { min-width:20px; padding:5px 3px; }
+.zone-days button:checked { color:#81ebc1; background:#193a32; border-color:#378d73; }
 .zone-panel.compact { padding:10px 16px; }
 .app-header.compact { padding:0 8px; }
 .app-header.compact button.tab { padding:7px 9px; }
@@ -116,6 +126,9 @@ button.preferences { padding:2px 6px; font-size:13px; }
 .wall-settings checkbutton { color:#e9eef5; padding:4px 0; }
 .wall-settings checkbutton:disabled { color:#98a5b4; }
 .wall-settings button:focus, button.preferences:focus { border-color:#81ebc1; }
+.camera-policies scrollbar, .camera-policies scrollbar trough { background:#15191f; border:none; }
+.camera-policies scrollbar slider { background:#465463; border-radius:6px; }
+.camera-policies scrollbar slider:hover { background:#70869a; }
 .setup list { background:#11151b; }
 .setup list row { padding:6px 12px; }
 .setup .evtitle { color:#ccd5e2; font-size:14px; }
@@ -168,3 +181,17 @@ menu { border:1px solid #455161; padding:4px; }
 menu menuitem { padding:5px 7px; border-radius:4px; }
 menu menuitem:hover { color:#91f5d2; background:#214c40; }
 menu menuitem:disabled { color:#8997a8; }
+.app-footer button.strip-action { font-size:13px; color:#c5d1de; padding:2px 5px; }
+.app-footer button.strip-ready { color:#81ebc1; }
+.app-footer button.strip-action.signal { color:#ffcc83; }
+progressbar.capacity trough, progressbar.capacity progress { min-height:5px; border:0; border-radius:3px; }
+progressbar.capacity trough { min-width:82px; background:#35404c; }
+progressbar.capacity progress { background:#73dbb4; }
+.wall-settings .side-tab { padding:10px 12px; }
+.wall-settings button.setup-link { padding:12px 14px; border-radius:8px; background:#1b222b; border:1px solid #303a45; }
+.wall-settings button.setup-link:hover { background:#222e39; border-color:#5d7b80; }
+.wall-settings button.setup-link:disabled { opacity:0.56; }
+.wall-settings button.setup-link .evtitle { color:#e8edf4; font-size:14px; }
+.wall-settings button.setup-link .dim { color:#a4b2c3; font-weight:400; }
+.wall-settings button.setup-link:focus { border-color:#81ebc1; }
+.wall-settings spinbutton, .wall-settings spinbutton entry {color:#f0f4fa;background:#111821;}

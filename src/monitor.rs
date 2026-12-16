@@ -16,6 +16,7 @@ use std::{
 mod alerts;
 pub(crate) mod camera_controls;
 mod devices;
+pub mod footer;
 mod health;
 mod history;
 mod notifications;
@@ -52,6 +53,8 @@ pub struct Monitor {
     report: Report,
 }
 
+const REPORT_LIFETIME: Duration = Duration::from_secs(3);
+
 struct Report {
     received: Instant,
     snapshot: Option<Snapshot>,
@@ -66,7 +69,7 @@ impl Report {
         }
         // A pending send can wait behind a full queue while GTK is busy.
         // Never restart the freshness period when the UI eventually reads it.
-        if now.saturating_duration_since(self.received) >= Duration::from_secs(3) {
+        if now.saturating_duration_since(self.received) >= REPORT_LIFETIME {
             self.snapshot = None;
             return true;
         }
@@ -193,6 +196,7 @@ fn storage_text(storage: Option<Storage>) -> String {
 impl Monitor {
     pub fn new(path: &Path, cfg: &Config, samples: bool) -> Self {
         let recording = !samples && cfg.store.is_some();
+        let has_motion = cfg.any_motion();
         let button = if recording {
             button("bell", "", "Recorder and alerts  (A)    /    Cameras  (I)")
         } else {
@@ -218,7 +222,7 @@ impl Monitor {
         let stack = gtk::Stack::new();
         let content = col(9);
         let streams = streams::Streams::new(path, cfg, samples, &panel);
-        let alerts = (recording && cfg.motion_only).then(|| alerts::Alerts::new(cfg));
+        let alerts = (recording && has_motion).then(|| alerts::Alerts::new(cfg));
         if recording {
             stack.add_named(&content, "recorder");
             if let Some(a) = &alerts {
@@ -293,7 +297,7 @@ impl Monitor {
         let columns = row(12);
         columns.pack_start(&field("Camera", 17), true, true, 0);
         columns.add(&field("Status", 14));
-        if cfg.motion_only {
+        if has_motion {
             columns.add(&field("Last motion", 12));
             columns.add(&field("Alert", 5));
         }
@@ -301,7 +305,7 @@ impl Monitor {
         class(&columns, "status-head");
         content.add(&columns);
         let list = col(0);
-        let scroll = panel_scroll(&panel, if cfg.motion_only { 320 } else { 390 });
+        let scroll = panel_scroll(&panel, if has_motion { 320 } else { 390 });
         scroll.add(&list);
         content.pack_start(&scroll, true, true, 0);
         let mut rows = Vec::new();
@@ -327,13 +331,21 @@ impl Monitor {
                     }
                 });
             }
-            if cfg.motion_only {
+            if has_motion {
                 line.add(&last);
                 alert.set_tooltip_text(Some(&format!("Highlight motion on {}", cam.name)));
                 alert.set_halign(Align::Center);
                 let cell = col(0);
                 cell.set_width_request(42);
-                cell.add(&alert);
+                if cfg.is_motion(&cam.id) {
+                    cell.add(&alert);
+                } else {
+                    // Keep the hidden preference so switching back to motion
+                    // restores the operator's previous alert selection.
+                    let inactive = label("—", "dim");
+                    inactive.set_tooltip_text(Some("Continuous recording has no motion alerts."));
+                    cell.add(&inactive);
+                }
                 line.add(&cell);
             }
             let history = crate::widgets::button("events", "", &format!("Review {}", cam.name));
@@ -690,6 +702,7 @@ mod tests {
                 cameras: Vec::new(),
                 pending: 1,
                 storage: None,
+                paused: None,
             }),
         };
         let mut cached = report(start);

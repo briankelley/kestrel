@@ -75,6 +75,7 @@ pub enum Setting {
     Profile,
     Camera(String, kestrel_wall::inventory::isapi::controls::Section),
     Recording,
+    Detection(u32),
     Login,
     Zones(std::path::PathBuf),
 }
@@ -146,6 +147,10 @@ pub enum Outcome {
 impl Saves {
     fn complete(&mut self, setting: Setting, result: Outcome) {
         self.pending -= 1;
+        self.record(setting, result);
+    }
+
+    fn record(&mut self, setting: Setting, result: Outcome) {
         if matches!(setting, Setting::Profile | Setting::Recording) {
             self.profile_revision = self.profile_revision.wrapping_add(1);
         }
@@ -234,6 +239,22 @@ fn save_job<T: Send + 'static>(
             }
             state.complete(setting, outcome);
         });
+    });
+}
+
+// A delayed recorder reply settles an already dispatched save. Updating
+// its warning must not finish another setting's active write.
+pub fn settled(setting: Setting, outcome: Outcome) {
+    SAVES.with_borrow_mut(|state| state.record(setting, outcome));
+}
+
+// A definitive rejection or connection failure can arrive while Settings
+// is hidden. Acknowledge only this camera when its message is visible.
+pub fn saw_detection_failure(camera: u32) {
+    SAVES.with_borrow_mut(|state| {
+        if !state.closing {
+            state.unseen.remove(&Setting::Detection(camera));
+        }
     });
 }
 
@@ -479,6 +500,37 @@ mod tests {
             SAVES.set(Saves::default());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn delayed_detection_reply_updates_only_its_own_warning() {
+        SAVES.set(Saves {
+            pending: 2,
+            ..Saves::default()
+        });
+        SAVES.with_borrow_mut(|state| state.complete(Setting::Detection(1), Outcome::WarningShown));
+        assert!(!unconfirmed());
+        settled(Setting::Detection(1), Outcome::WarningUnseen);
+        settled(Setting::Detection(1), Outcome::WarningShown);
+        assert!(unconfirmed());
+        settled(Setting::Detection(0), Outcome::Saved);
+        assert!(unconfirmed());
+        settled(Setting::Detection(1), Outcome::Saved);
+        assert!(!unconfirmed());
+        assert!(saving());
+        SAVES.with_borrow_mut(|state| {
+            state.closing = true;
+            state.complete(Setting::Detection(2), Outcome::WarningUnseen);
+        });
+        assert!(!saving());
+        assert!(unconfirmed());
+        settled(Setting::Detection(2), Outcome::WarningShown);
+        assert!(unconfirmed());
+        settled(Setting::Detection(2), Outcome::Saved);
+        assert!(!unconfirmed());
+        settled(Setting::Detection(2), Outcome::WarningShown);
+        assert!(unconfirmed());
+        SAVES.set(Saves::default());
     }
 
     #[test]

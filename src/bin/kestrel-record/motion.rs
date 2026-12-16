@@ -4,8 +4,11 @@ use super::{buffer::Buffers, publish::Publisher, Camera};
 use anyhow::{ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{
-    changes::{CompiledMask, Sample},
-    model::MAX_MARKS,
+    changes::{CompiledMask, Sample, Tracker},
+    model::{
+        recording::{DEFAULT_POST, DEFAULT_PRE},
+        RecordingPolicy, MAX_MARKS,
+    },
     stream,
     zones::{self, Settings},
 };
@@ -15,15 +18,14 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
 const MAX_INTERVAL: Duration = Duration::from_secs(30);
-const BEFORE: Duration = Duration::from_secs(5);
-const AFTER: Duration = Duration::from_secs(10);
+
 const PIXELS: usize = zones::WIDTH * zones::HEIGHT;
 const SAMPLE_LIFETIME: Duration = Duration::from_secs(2);
 // Two B pictures and their reference may leave the decoder together.
@@ -116,11 +118,14 @@ struct Detector {
     cadence: Option<Duration>,
     variable: bool,
     hits: VecDeque<Duration>,
+    before: Duration,
+    after: Duration,
     last_frame: Option<Instant>,
     analyzed_through: Option<Duration>,
     last_motion: Option<(u64, u64)>,
     settings: Settings,
     mask: CompiledMask,
+    tracker: Tracker,
 }
 
 impl Default for Detector {
@@ -136,10 +141,13 @@ impl Default for Detector {
             cadence: None,
             variable: false,
             hits: VecDeque::new(),
+            before: Duration::from_secs(u64::from(DEFAULT_PRE)),
+            after: Duration::from_secs(u64::from(DEFAULT_POST)),
             last_frame: None,
             analyzed_through: None,
             last_motion: None,
             mask: CompiledMask::new(&settings),
+            tracker: Tracker::default(),
             settings,
         }
     }
@@ -151,7 +159,8 @@ impl Detector {
             return;
         }
         let mask = CompiledMask::new(settings);
-        if clock_only {
+        self.tracker.reset();
+        if clock_only && !settings.advanced() && !self.settings.advanced() {
             // The video is continuous. Keep the baseline and at most the
             // last qualifying comparison, never a completed sample from
             // the old period. Leave the raw change maps intact for drafts.
@@ -178,6 +187,8 @@ impl Detector {
         self.changes = Sample::default();
         self.comparisons = 0;
         self.cadence_samples = 0;
+        self.comparison_id = 0;
+        self.tracker.reset();
         self.cadence = None;
         self.variable = false;
     }
@@ -360,12 +371,10 @@ impl Detector {
         self.previous.copy_from_slice(frame);
         self.comparisons = (self.comparisons + 1).min(2);
         self.cadence_samples = (self.cadence_samples + 1).min(2);
-        // A live editor may read the same pair many times. Number comparisons
-        // once at detection, with a shared counter across camera reconnects.
-        static NEXT_ID: LazyLock<AtomicU64> =
-            LazyLock::new(|| AtomicU64::new(glib::monotonic_time() as u64));
-        self.comparison_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if self.comparisons == 2 && self.mask.score(&self.changes).triggered {
+        // Count quiet pairs too. A polling editor must see every pair in
+        // this stream before crediting an uninterrupted duration.
+        self.comparison_id = kestrel_wall::activity::next_comparison(self.comparison_id);
+        if self.qualified(time) {
             self.hits.push_back(time);
             self.last_motion = Some((super::now() as u64, glib::monotonic_time() as u64));
             if self.hits.len() > MAX_MARKS {
@@ -374,9 +383,18 @@ impl Detector {
         }
     }
 
+    fn qualified(&mut self, time: Duration) -> bool {
+        self.comparisons == 2
+            && self
+                .tracker
+                .observe(&self.mask, &self.changes, time)
+                .score
+                .triggered
+    }
+
     fn overlaps(&self, start: Duration, end: Duration) -> bool {
-        let earliest = start.saturating_sub(AFTER);
-        let latest = end + BEFORE;
+        let earliest = start.saturating_sub(self.after);
+        let latest = end.saturating_add(self.before);
         self.hits.iter().any(|&t| t >= earliest && t <= latest)
     }
 }
@@ -522,7 +540,9 @@ impl Pending {
         }
         Ok((
             hit,
-            detector.analyzed_through.is_some_and(|t| t > end + BEFORE),
+            detector
+                .analyzed_through
+                .is_some_and(|t| t > end.saturating_add(detector.before)),
         ))
     }
 }
@@ -552,6 +572,15 @@ impl Motion {
         })
     }
 
+    // Set once when this stream starts. Stored alongside the observations
+    // so selection and the decoder watermark use the exact same interval.
+    pub(super) fn configure_buffer(&mut self, policy: RecordingPolicy) {
+        if let Ok(mut detector) = self.detector.lock() {
+            detector.before = Duration::from_secs(policy.pre_trigger_seconds.into());
+            detector.after = Duration::from_secs(policy.post_trigger_seconds.into());
+        }
+    }
+
     fn configure(&self, settings: &Settings, clock_only: bool) {
         if let Ok(mut d) = self.detector.lock() {
             d.configure(settings, clock_only);
@@ -560,15 +589,18 @@ impl Motion {
 
     #[cfg(test)]
     fn sample(&self) -> Option<Sample> {
-        self.numbered_sample().map(|(_, sample)| sample)
+        self.timed_sample().map(|(_, _, sample)| sample)
     }
 
-    pub fn numbered_sample(&self) -> Option<(u64, Sample)> {
+    pub fn timed_sample(&self) -> Option<(u64, Duration, Sample)> {
         let d = self.detector.lock().ok()?;
         // Expire the editor's view only. Slow cameras must still trigger
         // on consecutive changes even when frames arrive seconds apart.
-        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME)
-            .then_some((d.comparison_id, d.changes))
+        (d.comparisons == 2 && d.last_frame?.elapsed() <= SAMPLE_LIFETIME).then_some((
+            d.comparison_id,
+            d.analyzed_through?,
+            d.changes,
+        ))
     }
 
     fn take_closed(&self, path: &Path) -> Result<(File, PathBuf)> {
@@ -580,12 +612,14 @@ impl Motion {
             .context("Missing motion fragment")
     }
 
-    pub fn full(&self) -> bool {
-        self.waiting.len() >= MAX_WAITING
+    pub fn full(&self) -> Result<bool> {
+        Ok(self.waiting.len() >= self.waiting_limit()?)
     }
 
-    pub fn drain_slot_occupied(&self) -> bool {
-        self.waiting.len() > MAX_WAITING
+    pub fn drain_slot_occupied(&self) -> Result<bool> {
+        // Avoid locking the detector on every bus message below the
+        // minimum bound. Extended pre-roll has its own normal capacity.
+        Ok(self.waiting.len() > MAX_WAITING && self.waiting.len() > self.waiting_limit()?)
     }
 
     pub fn discard_closed(&self, path: &Path) -> Result<()> {
@@ -594,14 +628,26 @@ impl Motion {
         self.take_closed(path).map(drop)
     }
 
+    fn waiting_limit(&self) -> Result<usize> {
+        let detector = self
+            .detector
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Motion detector failed"))?;
+        // Keep the normal backlog bound, allowing one extra buffer per
+        // five seconds of requested pre-roll. Tmpfs reservation still applies.
+        let extra = detector.before.as_secs().saturating_sub(DEFAULT_PRE.into());
+        Ok(MAX_WAITING + usize::try_from(extra.div_ceil(5))?)
+    }
+
     pub fn push(
         &mut self,
         start: Duration,
         duration: Duration,
         mut segment: Segment,
     ) -> Result<()> {
+        let limit = self.waiting_limit()?;
         ensure!(
-            !self.drain_slot_occupied(),
+            self.waiting.len() <= limit,
             "Motion drain slot already occupied"
         );
         let (file, name) = self.take_closed(&segment.path)?;
@@ -616,7 +662,7 @@ impl Motion {
         // The poller initiates a drain at the normal bound.
         // Reserve exactly one extra slot for the close that caused it,
         // and only when that fragment is already selected for publication.
-        if !self.full() || pending.select(&self.detector)?.0 {
+        if self.waiting.len() < limit || pending.select(&self.detector)?.0 {
             self.waiting.push_back(pending);
         }
         Ok(())
@@ -637,6 +683,10 @@ impl Motion {
 
     pub fn accept(&self, message: &gst::MessageRef) -> bool {
         self.buffers.accept(message)
+    }
+
+    pub fn reserve_refused(&self) -> bool {
+        self.buffers.reserve_refused()
     }
 
     pub fn cut_off(&self) -> bool {
@@ -892,6 +942,7 @@ mod tests {
         let motion = synthetic();
         let excluded = Settings {
             zones: vec![zones::Zone {
+                sensitivity: None,
                 x: 0.,
                 y: 0.,
                 w: 0.5,
@@ -946,8 +997,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("fixture.toml");
         let half = |x, sensitivity| Settings {
+            filters: Default::default(),
             sensitivity,
             zones: vec![zones::Zone {
+                sensitivity: None,
                 x,
                 y: 0.,
                 w: 0.5,
@@ -956,6 +1009,7 @@ mod tests {
             }],
         };
         let profile = zones::Profile {
+            windows: vec![],
             day: half(0., 50),
             night: Some(zones::Night {
                 start: 18 * 60,
@@ -968,6 +1022,70 @@ mod tests {
             zones::SaveOutcome::Saved
         );
         Ok((dir, path, profile))
+    }
+
+    #[test]
+    fn weekly_rule_uses_running_time_and_keeps_earned_hits_across_resets() -> Result<()> {
+        let (_dir, path, original) = scheduled_fixture()?;
+        let mut profile = original.clone();
+        let mut custom = original.day.clone();
+        custom.zones[0].sensitivity = Some(100);
+        custom.filters = zones::Filters {
+            minimum_ms: 500,
+            minimum_area: 3,
+            suppress_flashes: true,
+        };
+        profile.windows.push(zones::Window {
+            days: 1 << 5,
+            start: 0,
+            end: 0,
+            settings: custom.clone(),
+        });
+        assert_eq!(
+            zones::save_profile_checked(&path, &original, &profile)?,
+            zones::SaveOutcome::Saved
+        );
+        let m = synthetic();
+        let mut rules = Rules::default();
+        rules.reload(
+            &path,
+            "sample",
+            Some(5 * kestrel_wall::hours::DAY),
+            Some(&m),
+        );
+        assert_eq!(rules.active(), &custom);
+        let dark = vec![0; PIXELS];
+        let mut patch = dark.clone();
+        patch[..3].fill(64);
+        {
+            let mut d = m.detector.lock().unwrap();
+            for (time, frame) in [(0., &dark), (0.2, &patch), (0.4, &dark), (0.8, &patch)] {
+                d.observe(frame, secs(time));
+            }
+            assert!(d.hits.is_empty());
+            d.observe(&dark, secs(0.9));
+            assert_eq!(d.hits, [secs(0.9)]);
+            d.reset_comparisons();
+            for (time, frame) in [(1., &patch), (1.2, &dark), (1.6, &patch)] {
+                d.observe(frame, secs(time));
+            }
+            assert_eq!(d.hits, [secs(0.9)]);
+            d.observe(&vec![255; PIXELS], secs(2.1));
+            assert_eq!(d.hits, [secs(0.9)]);
+        }
+        rules.reload(
+            &path,
+            "sample",
+            Some(6 * kestrel_wall::hours::DAY + 720),
+            Some(&m),
+        );
+        assert_eq!(rules.active(), &original.day);
+        let mut d = m.detector.lock().unwrap();
+        for (time, frame) in [(2.2, &dark), (2.5, &patch), (3., &dark)] {
+            d.observe(frame, secs(time));
+        }
+        assert_eq!(d.hits, [secs(0.9)]);
+        Ok(())
     }
 
     #[test]
@@ -1211,9 +1329,9 @@ mod tests {
         refresh(12 * 60);
         observe(2., 0);
         assert_eq!(motion.detector.lock().unwrap().hits, [secs(2.)]);
-        let sample = motion.numbered_sample().unwrap();
+        let sample = motion.timed_sample().unwrap();
         refresh(12 * 60);
-        assert_eq!(motion.numbered_sample(), Some(sample));
+        assert_eq!(motion.timed_sample(), Some(sample));
 
         // Move the start time across the current minute while running.
         let mut moved = edited.clone();
@@ -1241,6 +1359,34 @@ mod tests {
     }
 
     #[test]
+    fn timed_comparisons_match_the_running_time_of_a_sustained_hit() {
+        let m = synthetic();
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 650;
+        m.configure(&settings, false);
+        let mut previous = None;
+        for i in 0..=4 {
+            let at = Duration::from_millis(i * 333);
+            let frame = if i % 2 == 0 { 0 } else { 255 };
+            m.detector.lock().unwrap().observe(&[frame; PIXELS], at);
+            if i < 2 {
+                assert!(m.timed_sample().is_none());
+                continue;
+            }
+            let (id, running, _) = m.timed_sample().unwrap();
+            assert_eq!(running, at);
+            if let Some(last) = previous {
+                assert!(kestrel_wall::activity::consecutive(last, id));
+            }
+            previous = Some(id);
+        }
+        assert_eq!(
+            m.detector.lock().unwrap().hits,
+            [Duration::from_millis(1332)]
+        );
+    }
+
+    #[test]
     fn same_picture_only_advances_the_number_on_a_new_comparison() {
         let sample = |m: &Motion, start: usize| {
             for frame in start..3 {
@@ -1249,12 +1395,13 @@ mod tests {
                     .unwrap()
                     .observe(&[0; PIXELS], secs(frame as f64));
             }
-            m.numbered_sample().unwrap()
+            m.timed_sample().unwrap()
         };
         let first = synthetic();
-        let (id, mask) = sample(&first, 0);
-        assert_eq!(first.numbered_sample(), Some((id, mask)));
-        let (next, unchanged) = sample(&first, 2);
+        let (id, at, mask) = sample(&first, 0);
+        assert_eq!(at, secs(2.));
+        assert_eq!(first.timed_sample(), Some((id, at, mask)));
+        let (next, _, unchanged) = sample(&first, 2);
         assert_eq!(mask, unchanged);
         assert_ne!(id, next);
         assert_ne!(next, sample(&synthetic(), 0).0);
@@ -1423,11 +1570,14 @@ mod tests {
         for settings in [
             Settings::default(),
             Settings {
+                filters: Default::default(),
                 zones: vec![],
                 sensitivity: 1,
             },
             Settings {
+                filters: Default::default(),
                 zones: vec![zones::Zone {
+                    sensitivity: None,
                     x: 0.,
                     y: 0.,
                     w: 7. / zones::WIDTH as f64,
@@ -1437,7 +1587,9 @@ mod tests {
                 sensitivity: 50,
             },
             Settings {
+                filters: Default::default(),
                 zones: vec![zones::Zone {
+                    sensitivity: None,
                     x: 0.75,
                     y: 0.,
                     w: 0.25,
@@ -1694,6 +1846,16 @@ mod tests {
         }
         let mut bad = feed(&cfg.camera[0], "earlier")?;
         let mut peer = feed(&cfg.camera[1], "peer")?;
+        // An incomplete local fragment cannot end the shared writer. Even
+        // with no queued clip, reserve pressure must stay recoverable.
+        let mut exhausted = feed(&cfg.camera[0], "exhausted")?;
+        let motion = synthetic();
+        motion.buffers.simulate_reserve_refusal();
+        exhausted.motion = Some(motion);
+        assert_eq!(exhausted.poll(&output, &cfg.camera[0])?, State::Closed);
+        assert_eq!(output.pause(), Some(kestrel_wall::activity::Pause::Buffer));
+        assert!(!output.failed() && !stop.load(Ordering::Relaxed));
+        drop(exhausted);
         let bus = bad.pipeline.bus().unwrap();
         for (name, start, end) in [
             ("unreadable", Some(0), Some(1_000_000_000)),
@@ -1918,6 +2080,43 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_uses_its_configured_roll_for_selection_and_waiting() -> Result<()> {
+        let mut m = synthetic();
+        let mut policy =
+            super::super::Config::load(Path::new("cameras.example.toml"))?.recording_default();
+        policy.pre_trigger_seconds = 30;
+        policy.post_trigger_seconds = 60;
+        m.configure_buffer(policy);
+        assert_eq!(m.waiting_limit()?, MAX_WAITING + 5);
+        for n in 0..=4 {
+            m.waiting.push_back(pending(n as f64 * 10.)?);
+        }
+        m.detector.lock().unwrap().analyzed_through = Some(secs(40.));
+        m.flush_to(false, |_, _| anyhow::bail!("No motion yet"))?;
+        assert_eq!(m.waiting.len(), 5);
+        m.detector.lock().unwrap().hits.push_back(secs(40.));
+        let mut saves = Vec::new();
+        m.flush_to(false, |clip, _| {
+            saves.push(clip.start);
+            Ok(None)
+        })?;
+        assert_eq!(saves, [100., 110., 120., 130., 140.]);
+        {
+            let d = m.detector.lock().unwrap();
+            assert!(d.overlaps(secs(100.), secs(110.)));
+            assert!(!d.overlaps(secs(100.1), secs(110.)));
+        }
+        policy.pre_trigger_seconds = 0;
+        policy.post_trigger_seconds = 0;
+        m.configure_buffer(policy);
+        let d = m.detector.lock().unwrap();
+        assert!(!d.overlaps(secs(25.), secs(39.99)));
+        assert!(d.overlaps(secs(35.), secs(45.)));
+        assert!(!d.overlaps(secs(40.01), secs(55.)));
+        Ok(())
+    }
+
+    #[test]
     fn a_selected_clip_survives_backpressure_and_drain_until_accepted() -> Result<()> {
         let selected = pending(20.)?;
         let fd = selected.file.as_raw_fd();
@@ -1964,6 +2163,11 @@ mod tests {
 
     #[test]
     fn persistent_backpressure_is_bounded_and_never_reports_a_clean_drain() -> Result<()> {
+        check_drain_capacity(DEFAULT_PRE, MAX_WAITING)?;
+        check_drain_capacity(30, MAX_WAITING + 5)
+    }
+
+    fn check_drain_capacity(pre: u8, limit: usize) -> Result<()> {
         let mut clip = pending(0.)?;
         clip.retry_since = Some(Instant::now() - WRITER_TIMEOUT);
         let mut motion = Motion {
@@ -1976,22 +2180,35 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("backlog timed out"));
         assert!(motion.pending());
-        for i in 1..MAX_WAITING {
-            motion.waiting.push_back(pending(i as f64)?);
+        let mut policy =
+            super::super::Config::load(Path::new("cameras.example.toml"))?.recording_default();
+        policy.pre_trigger_seconds = pre;
+        motion.configure_buffer(policy);
+        for i in 1..limit {
+            assert!(!motion.full()? && !motion.drain_slot_occupied()?);
+            let clip = pending(i as f64 * 10.)?;
+            motion.buffers.files.lock().unwrap().insert(
+                clip.segment.path.clone(),
+                (clip.file, clip.segment.path.clone()),
+            );
+            motion.push(clip.start, secs(10.), clip.segment)?;
         }
-        for (time, count) in [(50., 0), (60., 1), (70., 1)] {
+        assert!(motion.full()?);
+        // Only one selected close may use the slot beyond normal pre-roll.
+        for (offset, count, occupied) in [(0., 0, false), (10., 1, false), (20., 1, true)] {
+            let time = limit as f64 * 10. + offset;
             let clip = pending(time)?;
             motion.buffers.files.lock().unwrap().insert(
                 clip.segment.path.clone(),
                 (clip.file, clip.segment.path.clone()),
             );
-            if time >= 60. {
+            if offset > 0. {
                 motion.detector.lock().unwrap().hits.push_back(secs(time));
             }
-            let occupied = motion.drain_slot_occupied();
+            assert_eq!(motion.drain_slot_occupied()?, occupied);
             let result = motion.push(secs(time), secs(10.), clip.segment);
             assert_eq!(result.is_err(), occupied);
-            assert_eq!(motion.waiting.len(), MAX_WAITING + count);
+            assert_eq!(motion.waiting.len(), limit + count);
             assert_eq!(
                 motion.buffers.files.lock().unwrap().len(),
                 usize::from(occupied)
@@ -2004,6 +2221,7 @@ mod tests {
     fn exclusion_wins_and_edits_keep_prior_hits() {
         let mut d = Detector::default();
         let top = zones::Zone {
+            sensitivity: None,
             x: 0.,
             y: 0.,
             w: 1.,

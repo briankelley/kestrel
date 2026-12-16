@@ -1,6 +1,7 @@
 use kestrel_wall::model;
 mod desktop_io;
 mod monitor;
+mod recording_settings;
 mod review;
 mod session;
 mod settings;
@@ -22,9 +23,6 @@ use wall::Wall;
 use widgets::*;
 
 const NARROW_HEADER: i32 = 1080;
-const WALL_HINTS: &str =
-    "Click for full screen   /   Scroll to zoom   /   Right-click for zones   /   Esc  Back";
-
 #[derive(Clone, Copy, PartialEq)]
 enum ScreenMode {
     Window,
@@ -255,7 +253,7 @@ fn main() -> anyhow::Result<()> {
     top.add(&wall.arrange.button);
     let replay = review::Replay::new(&window, (!samples).then(|| path.clone()));
     top.add(&replay.button);
-    let motion = !samples && cfg.store.is_some() && cfg.motion_only;
+    let motion = !samples && cfg.store.is_some() && cfg.any_motion();
     let monitor = {
         let panel = monitor::Monitor::new(&path, &cfg, samples);
         top.add(&panel.button);
@@ -340,31 +338,23 @@ fn main() -> anyhow::Result<()> {
     bottom.add(&wall.status);
     bottom.add(&divider());
     bottom.add(&wall.mode);
-    spacer(&bottom);
-    let hints = label(WALL_HINTS, "foot");
-    hints.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let footer = monitor::footer::Footer::attach(&bottom, &cfg, samples, &monitor);
     {
-        let hints = hints.clone();
-        {
-            let hints = hints.clone();
-            let tabs = tabs.clone();
-            let panel_button = monitor.borrow().button.clone();
-            wall.arrange.bar.connect_visible_notify(move |bar| {
-                tabs.set_sensitive(!bar.is_visible());
-                panel_button.set_sensitive(!bar.is_visible());
-                hints.set_text(if bar.is_visible() {
-                    "← →  Browse   /   Space or number  Pick   /   Ctrl+Z  Undo   /   Enter  Done   /   Esc  Cancel"
-                } else { WALL_HINTS });
-            });
-        }
-        wall.editor.panel.connect_visible_notify(move |panel| {
-            tabs.set_sensitive(!panel.is_visible());
-            hints.set_text(if panel.is_visible() {
-                "Click a zone to edit     /     Right-click to remove     /     Ctrl+Z  Undo     /     Esc  Back"
-            } else { WALL_HINTS });
+        let panel_button = monitor.borrow().button.clone();
+        let tabs = tabs.clone();
+        wall.arrange.bar.connect_visible_notify(move |bar| {
+            tabs.set_sensitive(!bar.is_visible());
+            panel_button.set_sensitive(!bar.is_visible());
         });
     }
-    bottom.add(&hints);
+    wall.editor
+        .panel
+        .connect_visible_notify(move |panel| tabs.set_sensitive(!panel.is_visible()));
+    let mode = wall.mode.clone();
+    bottom.connect_size_allocate(move |bar, area| {
+        mode.set_visible(area.width() >= 1250);
+        bar.set_spacing(if area.width() < 1160 { 6 } else { 13 });
+    });
     let unsaved = label("View not saved", "zone-warning");
     unsaved.set_no_show_all(true);
     unsaved.set_tooltip_text(Some("Check view.toml for errors or changes from another viewer. Your current choices will last for this session."));
@@ -376,26 +366,6 @@ fn main() -> anyhow::Result<()> {
     } else {
         settings::Profile::Custom
     };
-    let config = cfg.clone();
-    let camera_file = path.clone();
-    let appearance = Rc::new(settings::Appearance::default());
-    let preferences_button = settings::control(
-        &window,
-        &wall,
-        profile,
-        appearance.clone(),
-        move |window, section| {
-            setup::open(&options.path, window, &camera_file, &config, section);
-        },
-    );
-    for panel in [&wall.arrange.bar, &wall.editor.panel] {
-        let b = preferences_button.clone();
-        panel.connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
-    }
-    bottom.add(&preferences_button);
-    let guide = shortcuts::Shortcuts::new(&window);
-    bottom.add(&guide.button);
-    root.pack_end(&bottom, false, false, 0);
     let toggle = {
         let screen = screen.clone();
         let wall = wall.clone();
@@ -423,6 +393,11 @@ fn main() -> anyhow::Result<()> {
         Rc::new(
             move |page: &str, from_recorder: Option<(usize, Option<i64>)>| {
                 let show_events = page != "live";
+                // A delayed recorder action can outlive the button that
+                // opened it. Never hide an active wall edit behind review.
+                if show_events && (wall.arranging() || wall.editing()) {
+                    return;
+                }
                 test.set_visible(show_events);
                 test.set_sensitive(false);
                 active(&recordings, page == "recordings");
@@ -447,14 +422,12 @@ fn main() -> anyhow::Result<()> {
                         review.leave();
                         library.enter(camera, from_recorder.is_some(), None);
                     }
-                    hints.set_text("Click or Space  Play / pause     /     Scroll to zoom     /     ← →  Seek 10s     /     Esc  Back");
                     wall.nav.hide();
                     wall.layout_button.hide();
                     wall.arrange.button.hide();
                 } else {
                     review.leave();
                     library.leave();
-                    hints.set_text(WALL_HINTS);
                     wall.select(wall.focus.get());
                 }
             },
@@ -462,14 +435,18 @@ fn main() -> anyhow::Result<()> {
     };
     {
         let open = navigate.clone();
-        let page = if cfg.motion_only {
-            "review"
-        } else {
-            "recordings"
-        };
-        monitor
-            .borrow()
-            .connect_history(move |i, at| open(page, Some((i, at))));
+        let config = cfg.clone();
+        monitor.borrow().connect_history(move |i, at| {
+            let Some(camera) = config.camera.get(i) else {
+                return;
+            };
+            let page = if config.is_motion(&camera.id) {
+                "review"
+            } else {
+                "recordings"
+            };
+            open(page, Some((i, at)));
+        });
     }
     {
         let open = navigate.clone();
@@ -479,6 +456,57 @@ fn main() -> anyhow::Result<()> {
             wall.select(Some(i));
         });
     }
+    let latest = navigate.clone();
+    footer.connect(move |i, t| latest("review", Some((i, Some(t)))));
+    let config = cfg.clone();
+    let camera_file = path.clone();
+    let guide = shortcuts::Shortcuts::new(&window);
+    let help = guide.clone();
+    let go = navigate.clone();
+    let current = Rc::downgrade(&wall);
+    let status = Rc::downgrade(&monitor);
+    let web = sharing.as_ref().map(Rc::downgrade);
+    let appearance = Rc::new(settings::Appearance::default());
+    let preferences_button = settings::control(
+        &window,
+        &wall,
+        profile,
+        cfg.clone(),
+        appearance.clone(),
+        move |window, route| {
+            use settings::Route::*;
+            match route {
+                Setup(section) => {
+                    setup::open(&options.path, window, &camera_file, &config, section)
+                }
+                Devices(i) => monitor::camera_controls::request(window, &camera_file, &config, i),
+                Zones(i) => {
+                    if let Some(wall) = current.upgrade() {
+                        go("live", None);
+                        wall.edit(i);
+                    }
+                }
+                Streams | Alerts => {
+                    if let Some(m) = status.upgrade() {
+                        m.borrow().show(matches!(route, Streams));
+                    }
+                }
+                Web => {
+                    if let Some(panel) = web.as_ref().and_then(|p| p.upgrade()) {
+                        panel.show();
+                    }
+                }
+                Shortcuts => help.show(),
+            }
+        },
+    );
+    for panel in [&wall.arrange.bar, &wall.editor.panel] {
+        let b = preferences_button.clone();
+        panel.connect_visible_notify(move |panel| b.set_sensitive(!panel.is_visible()));
+    }
+    bottom.add(&preferences_button);
+    bottom.add(&guide.button);
+    root.pack_end(&bottom, false, false, 0);
     let set_page = Rc::new(move |page: &str| navigate(page, None));
     let set = set_page.clone();
     live.connect_clicked(move |_| set("live"));
@@ -718,6 +746,9 @@ fn main() -> anyhow::Result<()> {
         glib::Propagation::Stop
     });
     let autosave = settings.clone();
+    let mut last_health = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or_else(std::time::Instant::now);
     let mut last_check = std::time::Instant::now();
     let wa = wall.clone();
     let status = monitor.clone();
@@ -751,6 +782,10 @@ fn main() -> anyhow::Result<()> {
         }
         wa.tick();
         status.borrow_mut().tick(&wa);
+        if last_health.elapsed() >= std::time::Duration::from_millis(800) {
+            last_health = std::time::Instant::now();
+            footer.refresh(&status.borrow(), bottom.allocated_width());
+        }
         progress.tick();
         r.tick();
         lib.tick();

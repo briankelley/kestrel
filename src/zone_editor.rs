@@ -4,12 +4,14 @@ use crate::{
     desktop_io::{self, Outcome},
     widgets::*,
 };
+mod filters;
 mod history;
 mod interaction;
 mod labels;
 mod period;
 mod preview;
 mod trail;
+mod weekly;
 use gtk::{cairo, gdk, gdk::keys::constants as key, prelude::*, Button, Label};
 use history::{Change, Slider};
 use interaction::{Corner, Drag, Tool};
@@ -94,6 +96,7 @@ fn rect((x, y): Point, (u, v): Point, exclude: bool) -> Zone {
         w: (u - x).abs(),
         h: (v - y).abs(),
         exclude,
+        sensitivity: None,
     }
 }
 
@@ -106,6 +109,7 @@ pub(crate) struct Draft {
     path: PathBuf,
     original: zones::Profile,
     period: period::Period,
+    weekly: weekly::Weekly,
     settings: Settings,
     history: Vec<Change>,
     slider: Slider,
@@ -120,7 +124,7 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub(crate) fn load(path: PathBuf) -> anyhow::Result<Self> {
-        Self::load_at(path, kestrel_wall::hours::local_minute())
+        Self::load_at(path, kestrel_wall::hours::local_week_minute())
     }
 
     pub(crate) fn load_at(path: PathBuf, minute: Option<u16>) -> anyhow::Result<Self> {
@@ -213,6 +217,7 @@ impl Draft {
             // newly visible settings and still detect another writer.
             if let Ok(profile) = self.profile() {
                 self.original = profile;
+                self.weekly_saved();
             }
         }
     }
@@ -336,9 +341,13 @@ pub struct Editor {
     clear: Button,
     summary: Label,
     feedback: Label,
+    description: Label,
+    motion: Rc<Cell<bool>>,
     sensitivity: gtk::Scale,
     trigger: Label,
     period: period::Controls,
+    weekly: weekly::Controls,
+    filters: filters::Controls,
     controls: gtk::ScrolledWindow,
     test: Preview,
     draft: RefCell<Draft>,
@@ -427,6 +436,7 @@ impl Editor {
         let body = col(10);
         controls.add(&body);
         panel.pack_start(&controls, true, true, 0);
+        let weekly = weekly::Controls::new(&body);
         let period = period::Controls::new(&body);
         let hint = copy("", "zone-copy");
         body.add(&hint);
@@ -454,7 +464,7 @@ impl Editor {
         let undo = button(
             "undo",
             "Undo",
-            "Undo last zone or sensitivity change  (Ctrl+Z)",
+            "Undo last zone, sensitivity or filter change  (Ctrl+Z)",
         );
         let clear = button("clear", "Clear all", "Restore full-frame detection");
         actions.add(&undo);
@@ -463,7 +473,7 @@ impl Editor {
         body.add(&actions);
         body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let line = row(8);
-        line.add(&label("Sensitivity", "evtitle"));
+        line.add(&label("Default sensitivity", "evtitle"));
         spacer(&line);
         let value = label("", "zone-camera");
         line.add(&value);
@@ -481,6 +491,7 @@ impl Editor {
         sensitivity.set_tooltip_text(Some(
             "Higher values detect smaller changes. Use ← and → to adjust.",
         ));
+        let filters = filters::Controls::new(&body);
         let test = Preview::new(next, sample);
         body.add(&test.panel);
         body.pack_start(&col(0), true, true, 0);
@@ -499,12 +510,15 @@ impl Editor {
             "zone-copy",
         );
         body.add(&description);
+        let live_description = description.clone();
+        let live_motion = Rc::new(Cell::new(motion));
+        let current_motion = live_motion.clone();
         panel.connect_size_allocate(move |panel, rect| {
             let small = rect.height() < 600;
             panel.set_spacing(if small { 6 } else { 10 });
             body.set_spacing(if small { 6 } else { 10 });
             explanation.set_visible(!small);
-            description.set_visible(!small || sample || !motion);
+            description.set_visible(!small || sample || !current_motion.get());
             if small {
                 class(panel, "compact")
             } else {
@@ -551,9 +565,13 @@ impl Editor {
             clear,
             summary,
             feedback,
+            description: live_description,
+            motion: live_motion,
             sensitivity,
             trigger,
             period,
+            weekly,
+            filters,
             controls,
             test,
             draft: RefCell::new(Draft::default()),
@@ -567,6 +585,8 @@ impl Editor {
             sample,
         });
         e.connect_period();
+        e.connect_weekly();
+        e.connect_filters();
         let cancel = e.cancel.clone();
         close.connect_clicked(move |_| cancel.emit_clicked());
         let weak = Rc::downgrade(&e);
@@ -696,6 +716,19 @@ impl Editor {
         e
     }
 
+    pub fn live_mode(&self, motion: bool) {
+        if !self.sample {
+            self.motion.set(motion);
+            self.description
+                .set_visible(self.panel.allocated_height() >= 600 || !motion);
+            self.description.set_text(if motion {
+                "Saves take effect in a few seconds. Clips keep the full picture."
+            } else {
+                "Continuous recording. Saved zones apply in motion mode."
+            });
+        }
+    }
+
     pub fn open(
         self: &Rc<Self>,
         name: &str,
@@ -762,21 +795,31 @@ impl Editor {
         &self,
         name: &str,
         draft: Draft,
-        samples: impl Iterator<Item = &'a kestrel_wall::changes::Sample>,
+        samples: impl Iterator<
+            Item = (
+                std::time::Duration,
+                Option<&'a kestrel_wall::changes::Sample>,
+            ),
+        >,
     ) {
         self.test.recorded(samples, draft.baseline());
         self.begin(name, draft, None);
     }
 
-    pub fn replay_frame(&self, aspect: f64, sample: Option<kestrel_wall::changes::Sample>) {
-        self.test.show_sample(sample);
+    pub fn replay_frame(
+        &self,
+        index: usize,
+        aspect: f64,
+        sample: Option<kestrel_wall::changes::Sample>,
+    ) {
+        self.test.show_sample(index, sample);
         self.set_aspect(Some(aspect));
         self.update_test();
         self.surface.queue_draw();
     }
 
-    pub fn draft_mask(&self) -> Rc<kestrel_wall::changes::CompiledMask> {
-        self.test.mask(&self.draft.borrow().preview())
+    pub fn next_hit(&self, index: usize) -> Option<usize> {
+        self.test.next_hit(&self.draft.borrow().preview(), index)
     }
 
     pub fn paint_still(&self, cr: &cairo::Context, image: &gtk::gdk_pixbuf::Pixbuf) {
@@ -793,6 +836,7 @@ impl Editor {
     }
 
     fn begin(&self, name: &str, draft: Draft, aspect: Option<f64>) {
+        self.weekly.restore(&draft);
         self.period.restore(&draft);
         let checking = draft.confirmation.is_some();
         let sensitivity = draft.settings.sensitivity;
@@ -882,9 +926,11 @@ impl Editor {
         saved: impl FnOnce() + 'static,
         publish: impl FnOnce(Publication) -> SaveResult + Send + 'static,
     ) {
-        if self.sample
-            || self.busy()
-            || !self.save.is_sensitive()
+        if self.sample || self.busy() {
+            return;
+        }
+        self.filters.commit_entry();
+        if !self.save.is_sensitive()
             || (self.aspect.get().is_none() && self.draft.borrow().needs_image())
         {
             return;
@@ -967,6 +1013,7 @@ impl Editor {
                         }
                     }
                     Err(error) => {
+                        let oversized = error.is::<zones::ProfileTooLarge>();
                         if let Ok(receipt) = error.downcast::<Arc<zones::UnconfirmedSave>>() {
                             editor.draft.borrow_mut().confirmation = Some(receipt);
                         }
@@ -982,8 +1029,13 @@ impl Editor {
                         }
                         editor.refresh();
                         let d = editor.draft.borrow();
+                        let message = if oversized {
+                            "Motion profile too large. Reduce the number of zones or rules before saving."
+                        } else {
+                            "Could not save zones. Check the settings directory."
+                        };
                         editor.feedback.set_text(&save_feedback(
-                            "Could not save zones. Check the settings directory.",
+                            message,
                             d.outcome,
                             d.sync_retry.is_some(),
                         ));
@@ -998,8 +1050,13 @@ impl Editor {
 
     pub fn set_aspect(&self, aspect: Option<f64>) {
         if self.aspect.replace(aspect) != aspect {
-            self.draft.borrow_mut().drag = None;
-            self.refresh();
+            if self.draft.borrow_mut().drag.take().is_some() {
+                self.refresh();
+            } else if !self.busy() {
+                // A picture change does not change the selected rule or Watch.
+                // Reloading its spin buttons would discard uncommitted text.
+                self.refresh_picture(&self.draft.borrow());
+            }
         }
         if self.test.poll() {
             self.update_test();
@@ -1034,6 +1091,8 @@ impl Editor {
             self.watch.upcast_ref(),
             self.ignore.upcast_ref(),
             self.edit.upcast_ref(),
+            self.weekly.add.upcast_ref(),
+            self.weekly.remove.upcast_ref(),
         ]
         .into_iter()
         .chain(self.period.focus_controls())
@@ -1154,7 +1213,8 @@ impl Editor {
             accessible.set_name(&name);
         }
         self.period.update(&d);
-        let coverage = self.update_summary(&d.settings);
+        self.weekly.update(&d);
+        self.filters.update(&d);
         self.update_undo();
         self.clear
             .set_sensitive(d.drag.is_none() && !zones.is_empty());
@@ -1168,6 +1228,16 @@ impl Editor {
             self.surface.queue_draw();
             return;
         }
+        self.refresh_picture(&d);
+    }
+
+    fn refresh_picture(&self, d: &Draft) {
+        if d.confirmation.is_some() {
+            // Keep Check save visible while updating only the image.
+            self.surface.queue_draw();
+            return;
+        }
+        let coverage = self.update_summary(&d.settings);
         let warning = if d.invalid_file {
             "The saved file is unreadable. It will be preserved."
         } else if self.aspect.get().is_none() && d.needs_image() {
@@ -1176,6 +1246,8 @@ impl Editor {
             problem
         } else if coverage == 0. {
             "Leave some of the picture active."
+        } else if d.settings.filters.minimum_area > 0 && d.settings.validate().is_err() {
+            "Reduce the size filter or watch a larger connected area."
         } else {
             ""
         };
@@ -1191,10 +1263,25 @@ impl Editor {
     fn update_summary(&self, settings: &Settings) -> f64 {
         let zones = &settings.zones;
         let included = zones.iter().filter(|z| !z.exclude).count();
-        let watched = self.test.mask(settings).watched_pixels();
-        let pixels = settings.effective_threshold(watched);
-        let unit = if pixels == 1 { "pixel" } else { "pixels" };
-        let threshold = format!("{pixels} changed {unit} · 2 checks");
+        let mask = self.test.mask(settings);
+        let watched = mask.watched_pixels();
+        let selected = self
+            .draft
+            .borrow()
+            .selected
+            .filter(|&i| zones.get(i).is_some_and(|z| z.sensitivity.is_some()));
+        let threshold = match mask.group_threshold(selected) {
+            Some(pixels) => {
+                let unit = if pixels == 1 { "pixel" } else { "pixels" };
+                if selected.is_some() {
+                    format!("This Watch · {pixels} {unit} · 2 checks")
+                } else {
+                    format!("{pixels} changed {unit} · 2 checks")
+                }
+            }
+            None if selected.is_some() || watched == 0 => "No active pixels here.".to_owned(),
+            None => "Select a Watch to see its threshold.".to_owned(),
+        };
         if self.trigger.text().as_str() != threshold {
             self.trigger.set_text(&threshold);
         }
@@ -1293,6 +1380,65 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn mixed_wall_compact_editor_uses_selected_recording_mode() {
+        gtk::init().unwrap();
+        let editor = Editor::new(false, false);
+        editor.panel.show();
+        let allocate = |height| {
+            editor
+                .panel
+                .size_allocate(&gtk::Allocation::new(0, 0, 370, height))
+        };
+        allocate(550);
+        assert!(editor.description.is_visible());
+        editor.live_mode(true);
+        assert!(!editor.description.is_visible());
+        allocate(650);
+        assert!(editor.description.is_visible());
+        allocate(550);
+        assert!(!editor.description.is_visible());
+        editor.live_mode(false);
+        assert!(editor.description.is_visible());
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn picture_changes_preserve_the_unconfirmed_save_notice() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        gtk::init()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gate.toml");
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 77;
+        let (saved, receipt) = draft.snapshot()?.save_tracked()?;
+        assert_eq!(saved, SaveOutcome::Saved);
+        let published = path.metadata()?.ino();
+        // Keep the same receipt the editor gets on a failed final read.
+        // The picture may disappear or reconnect before Check save.
+        draft.confirmation = receipt;
+        let editor = Editor::new(false, true);
+        editor.begin("Gate", draft, Some(16. / 9.));
+        editor.checking_save(true);
+        let notice = editor.feedback.text();
+        assert!(notice.contains("Check save"));
+        for aspect in [None, Some(4. / 3.), Some(16. / 9.), None] {
+            editor.set_aspect(aspect);
+            assert!(editor.feedback.is_visible());
+            assert_eq!(editor.feedback.text(), notice);
+            assert_eq!(editor.save.label().as_deref(), Some("Check save"));
+            assert!(editor.save.is_sensitive() && !editor.controls.is_sensitive());
+        }
+        assert_eq!(
+            editor.draft.borrow().snapshot()?.save()?,
+            SaveOutcome::Saved
+        );
+        assert_eq!(path.metadata()?.ino(), published);
+        editor.close();
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a private GTK display"]
     fn sample_editor_never_reads_or_recovers_live_settings() -> anyhow::Result<()> {
         use sha2::{Digest, Sha256};
@@ -1343,11 +1489,13 @@ mod tests {
 
     fn scheduled() -> zones::Profile {
         zones::Profile {
+            windows: Vec::new(),
             day: Settings::default(),
             night: Some(zones::Night {
                 start: 20 * 60 + 30,
                 end: 5 * 60 + 15,
                 settings: Settings {
+                    filters: Default::default(),
                     sensitivity: 27,
                     zones: vec![rect((0., 0.), (0.5, 1.), false)],
                 },
@@ -1487,6 +1635,39 @@ mod tests {
         editor.sensitivity.set_value(77.);
         assert!(editor.save.is_sensitive());
         editor.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn oversized_downgrade_explains_what_to_reduce() -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+        gtk::init().unwrap();
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let mut profile = zones::Profile::default();
+        profile.day.zones = vec![rect((0., 0.), (0.5, 1.), false); 1200];
+        profile.day.filters.minimum_ms = 100;
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &profile)?,
+            SaveOutcome::Saved
+        );
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.filters.minimum_ms = 0;
+        let editor = Editor::new(false, true);
+        editor.begin("Test", draft, Some(1.));
+        editor.commit(|| ());
+        let start = Instant::now();
+        while editor.busy() && start.elapsed() < Duration::from_secs(5) {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let feedback = editor.feedback.text();
+        assert!(
+            feedback.contains("too large") && feedback.contains("zones"),
+            "{feedback}"
+        );
+        assert_eq!(zones::load_profile(&path)?, profile);
         Ok(())
     }
 

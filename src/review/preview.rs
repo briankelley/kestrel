@@ -371,7 +371,9 @@ impl Scan {
                 // A switch to continuous recording can leave an empty motion
                 // index. Prefer existing imported events on first entry only.
                 if !footage
-                    && !cfg.motion_only
+                    && !camera
+                        .and_then(|i| cfg.camera.get(i))
+                        .map_or_else(|| cfg.any_motion(), |cam| cfg.is_motion(&cam.id))
                     && selected.is_none()
                     && use_native
                     && imported
@@ -983,6 +985,11 @@ mod tests {
         assert!(scan(&cfg, None)?.use_native);
         assert!(!scan(&cfg, Some(false))?.use_native);
         db.execute_batch("UPDATE motion_events SET camera='garage'")?;
+        let mut policy = cfg.recording_default();
+        policy.mode = kestrel_wall::model::RecordingMode::Motion;
+        cfg.recording.insert("garage".to_owned(), policy);
+        assert!(scan(&cfg, None)?.use_native);
+        assert!(wait_for_scan(&cfg, false, None, Some(1))?.use_native);
         let scoped = wait_for_scan(&cfg, false, None, Some(0))?;
         assert!(!scoped.use_native);
         assert_eq!(scoped.archive.unwrap().events[0].label, "person");
