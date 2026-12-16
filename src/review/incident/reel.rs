@@ -219,6 +219,9 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
             || stat.st_nlink != 1
             || !(stage.removable(name) || stage.partial_intact(name, *dev, *ino))
         {
+            // A failed watch check may have drained the event. A later
+            // cleanup must not interpret the empty queue as permission.
+            stage.cleanup_only = None;
             return Err(WRITE);
         }
         unlinkat(
@@ -685,6 +688,31 @@ mod tests {
                 // Cancellation halfway through a retry leaves a fresh,
                 // unsealed report. The old report cannot own this name.
                 stage.create("manifest.json").unwrap();
+                assert!(stage.cleanup());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_preserves_an_edited_partial_report() -> anyhow::Result<()> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        for edited in [true, false] {
+            let mut stage = Stage::new(File::open(root.path())?).unwrap();
+            stage.create(FILE).unwrap();
+            let mut report = stage.create("manifest.json").unwrap();
+            report.write_all(b"prefix")?;
+            drop(report);
+            let path = stage.location().unwrap().join("manifest.json");
+            if edited {
+                fs::write(&path, b"edited")?;
+                assert!(matches!(omit(&mut stage, 0, SPACE), Err(WRITE)));
+                assert!(!stage.cleanup());
+                assert_eq!(fs::read(path)?, b"edited");
+            } else {
+                omit(&mut stage, 0, SPACE).unwrap();
+                assert!(!path.exists());
                 assert!(stage.cleanup());
             }
         }
