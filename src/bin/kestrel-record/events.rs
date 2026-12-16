@@ -1,6 +1,6 @@
 //! Journal motion clips separately. Retention can only touch files this writer
 //! published and whose names, sizes, filesystem identities and contents still match.
-use super::{motion::Segment, seal, Camera, Config, Store};
+use super::{motion::Segment, seal, store::PathKey, Camera, Config, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::model::{stream_identity, MAX_MARKS};
 use nix::{
@@ -26,7 +26,8 @@ pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) 
     store.verify_catalog(cfg, db)?;
     super::continuous::recover_for(db, store, !cfg.motion_only)?;
     let has_journal: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='motion_clips')",
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                       WHERE type='table' AND name='motion_clips' COLLATE NOCASE)",
         [],
         |row| row.get(0),
     )?;
@@ -78,6 +79,21 @@ fn origins_schema(db: &Connection) -> rusqlite::Result<Option<String>> {
     )?
     .query_row([], |r| r.get(0))
     .optional()
+}
+
+// CREATE TABLE IF NOT EXISTS accepts an existing view. A view can synthesize
+// a matching claim from the journal itself and fail on DELETE only after the
+// unlink. Check all participating tables in the transaction that uses them.
+fn require_motion_tables(tx: &Transaction<'_>) -> Result<()> {
+    let valid: bool = tx
+        .prepare_cached(
+            "SELECT count(*)=5 FROM main.sqlite_schema WHERE type='table'
+             AND name COLLATE NOCASE IN ('recordings','motion_clips','motion_origins',
+                                          'motion_disputes','kestrel_motion_expiry')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    ensure!(valid, "Invalid motion journal tables. Preserving files");
+    Ok(())
 }
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -211,8 +227,16 @@ pub(super) fn save_from(
     let path = destination.to_str().context("Invalid store path")?;
     // Old clips have no origin. Never infer their identity from whatever
     // stream happens to be configured when the recorder is upgraded.
-    let tx = db.unchecked_transaction()?;
+    // Take the writer lock before reading the journal. Upgrading a read
+    // transaction can return SQLITE_BUSY without waiting for the other writer.
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
+    require_motion_tables(&tx)?;
+    ensure!(!Version::disputed(&tx, path)?, "Disputed motion path");
+    ensure!(
+        origin(&tx, path)? == PathKey::Vacant,
+        "Motion stream binding already exists"
+    );
     let source = stream_identity(camera);
     let mut intent = Intent {
         camera: camera.id.clone(),
@@ -226,8 +250,10 @@ pub(super) fn save_from(
         stamp,
     };
     intent.stamp = intent.bind(path, &source);
+    // Override any ON CONFLICT REPLACE in a restored schema. Even an
+    // insert at a fresh path must never erase a different clip's evidence.
     let inserted = tx.execute(
-        "INSERT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
+        "INSERT OR ABORT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
          VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
         (
             path,
@@ -246,18 +272,18 @@ pub(super) fn save_from(
     let bound = if origins_schema(&tx)?.as_deref() == Some(ORIGINS) {
         intent.marks = seg.triggers.as_ref().and_then(|window| window.packed());
         tx.execute(
-            "INSERT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
+            "INSERT OR ABORT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
             (path, &source, &intent.marks),
         )?
     } else {
         tx.execute(
-            "INSERT INTO main.motion_origins(path,source) VALUES(?1,?2)",
+            "INSERT OR ABORT INTO main.motion_origins(path,source) VALUES(?1,?2)",
             (path, &source),
         )?
     };
     ensure!(bound == 1, "Motion stream binding insert suppressed");
     ensure!(
-        Intent::read(&tx, path, 0)? == intent,
+        origin(&tx, path)? == PathKey::Exact && Intent::read(&tx, path, 0)? == intent,
         "Motion intent changed during staging"
     );
     tx.commit()?;
@@ -405,13 +431,20 @@ fn remove_indexed(tx: &Transaction<'_>, path: &str) -> Result<u64> {
     Ok(version.bytes)
 }
 
+fn origin(db: &Connection, path: &str) -> rusqlite::Result<PathKey> {
+    PathKey::lookup(db, "motion_origins", path)
+}
+
 fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
     // An older writer may have created a clip without an origin row.
     tx.execute(
         "DELETE FROM main.kestrel_motion_expiry WHERE path=?1",
         [path],
     )?;
-    tx.execute("DELETE FROM motion_origins WHERE path=?1", [path])?;
+    tx.execute(
+        "DELETE FROM main.motion_origins WHERE path COLLATE BINARY=?1",
+        [path],
+    )?;
     let cleared = tx.execute(
         "DELETE FROM motion_clips WHERE path=?1
          AND NOT EXISTS(SELECT 1 FROM motion_origins WHERE path=?1)",
@@ -426,7 +459,7 @@ fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(
-        cleared == 1 && gone,
+        cleared == 1 && gone && origin(tx, path)? == PathKey::Vacant,
         "Motion journal deletion suppressed or reversed"
     );
     Ok(())
@@ -478,7 +511,8 @@ impl Version {
     }
 
     // Keep conflicting spellings in the lookup. A restored table can
-    // change collation or lose its primary key, including on replay.
+    // change collation or lose its primary key, including on replay. Probe
+    // BLOB aliases as in store::indexed, but never accept one as a key.
     fn unique(mut rows: rusqlite::Rows<'_>, path: &str) -> rusqlite::Result<Option<Self>> {
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -497,9 +531,9 @@ impl Version {
     fn load(db: &Connection, table: &str, path: &str) -> rusqlite::Result<Option<Self>> {
         let mut stmt = db.prepare_cached(&format!(
             "SELECT camera,start_time,end_time,bytes,inode,modified,state,path
-             FROM main.{table} WHERE path=?1 LIMIT 2"
+             FROM main.{table} WHERE path IN (?1,?2,CAST(?1 AS BLOB)) LIMIT 2"
         ))?;
-        let rows = stmt.query([path])?;
+        let rows = stmt.query((path, path.as_bytes()))?;
         Self::unique(rows, path)
     }
 
@@ -507,21 +541,31 @@ impl Version {
         crate::store::indexed(db, path, &self.camera, self.start, self.end, self.bytes)
     }
 
-    fn pending(tx: &Transaction<'_>, path: &str) -> rusqlite::Result<bool> {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.kestrel_motion_expiry WHERE path=?1)",
-            [path],
-            |row| row.get(0),
-        )
+    fn pending(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+        db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_motion_expiry
+                           WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
+        )?
+        .query_row((path, path.as_bytes()), |row| row.get(0))
+    }
+
+    // Restoring a journal or a claim must never override an unresolved
+    // dispute, including when its path was restored as binary data.
+    fn disputed(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+        db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.motion_disputes
+                           WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
+        )?
+        .query_row((path, path.as_bytes()), |row| row.get(0))
     }
 
     fn claimed(&self, tx: &Transaction<'_>, path: &str) -> Result<bool> {
         let mut stmt = tx.prepare_cached(
             "SELECT camera,start_time,end_time,bytes,inode,modified,state,
-                    CASE WHEN typeof(cutoff)='real' AND end_time<cutoff AND cutoff<=?2 THEN path END
-             FROM main.kestrel_motion_expiry WHERE path=?1 LIMIT 2",
+                    CASE WHEN typeof(cutoff)='real' AND end_time<cutoff AND cutoff<=?3 THEN path END
+             FROM main.kestrel_motion_expiry WHERE path IN (?1,?2,CAST(?1 AS BLOB)) LIMIT 2",
         )?;
-        let claim = Self::unique(stmt.query((path, f64::MAX))?, path)?;
+        let claim = Self::unique(stmt.query((path, path.as_bytes(), f64::MAX))?, path)?;
         Ok(claim.as_ref() == Some(self))
     }
 
@@ -532,7 +576,7 @@ impl Version {
         );
         self.state = 2;
         let inserted = tx.execute(
-            "INSERT INTO main.kestrel_motion_expiry
+            "INSERT OR ABORT INTO main.kestrel_motion_expiry
              (path,camera,start_time,end_time,bytes,inode,modified,state,cutoff)
              VALUES(?1,?2,?3,?4,?5,?6,?7,2,?8)",
             (
@@ -556,12 +600,18 @@ impl Version {
 fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     let original =
         Version::load(&tx, "motion_clips", path)?.context("Missing motion dispute intent")?;
+    // A restored unique index can conflict on a different clip. Never
+    // replace its dispute. Keep our original journal for a later replay.
     let preserved = tx.execute(
-        "INSERT OR REPLACE INTO motion_disputes(path,camera,start_time,end_time,bytes,inode,modified,state)
-         SELECT path,camera,start_time,end_time,bytes,inode,modified,state FROM motion_clips WHERE path=?1",
+        "INSERT INTO motion_disputes(path,camera,start_time,end_time,bytes,inode,modified,state)
+         SELECT path,camera,start_time,end_time,bytes,inode,modified,state FROM motion_clips WHERE path=?1
+         ON CONFLICT DO NOTHING",
         [path],
     )?;
-    ensure!(preserved == 1, "Motion dispute insert suppressed");
+    if preserved == 0 {
+        return Ok(Outcome::Held);
+    }
+    ensure!(preserved == 1, "Ambiguous motion dispute");
     let removed = remove_indexed(&tx, path)?;
     clear_journal(&tx, path)?;
     ensure!(
@@ -639,6 +689,8 @@ impl Intent {
         (pending == self.bind(path, self.source.as_deref()?)).then_some(self)
     }
 
+    // A restored journal can use NOCASE even when origins use BINARY.
+    // Check both paths against the requested spelling, including after triggers.
     fn read(tx: &Transaction<'_>, path: &str, state: u8) -> rusqlite::Result<Self> {
         let marks = if origins_schema(tx)?.as_deref() == Some(ORIGINS) {
             "o.kestrel_trigger_ms"
@@ -650,8 +702,8 @@ impl Intent {
                 "SELECT m.camera,m.start_time,m.end_time,o.source,
                CASE WHEN typeof({marks})='blob' AND length({marks})<=?3 THEN {marks} END,
                m.bytes,m.inode,m.modified,{marks} IS NOT NULL
-             FROM motion_clips m LEFT JOIN main.motion_origins o ON m.path=o.path
-             WHERE m.path=?1 AND m.state=?2"
+             FROM motion_clips m LEFT JOIN main.motion_origins o ON m.path=o.path COLLATE BINARY
+             WHERE m.path=?1 AND m.path=?1 COLLATE BINARY AND m.state=?2"
             ),
             (path, state, 4 * MAX_MARKS),
             |r| {
@@ -706,10 +758,13 @@ fn finish_while(
         running()
     };
     verify()?;
+    require_motion_tables(&tx)?;
     let Some(version) = Version::load(&tx, "motion_clips", path)? else {
         return Ok(Outcome::Held);
     };
     if version.state == 1
+        || Version::disputed(&tx, path)?
+        || origin(&tx, path)? == PathKey::Ambiguous
         || (version.state == 2 && !version.claimed(&tx, path)?)
         || (version.state == 0 && Version::pending(&tx, path)?)
     {
@@ -838,13 +893,13 @@ fn finish_while(
         // A trigger can rewrite both rows to agree on the wrong time range,
         // or remove the stream binding. Compare to the original intent.
         let inserted = tx.execute(
-            "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
+            "INSERT OR ABORT INTO recordings(camera,path,start_time,end_time,bytes)
              SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
             [path],
         )?;
         ensure!(inserted == 1, "Motion recording insert suppressed");
         let published = tx.execute(
-            "UPDATE motion_clips SET state=1,modified=?2 WHERE path=?1 AND state=0",
+            "UPDATE OR ABORT motion_clips SET state=1,modified=?2 WHERE path=?1 AND state=0",
             (path, stamp),
         )?;
         ensure!(published == 1, "Motion publication suppressed");
@@ -853,6 +908,7 @@ fn finish_while(
         ensure!(
             crate::store::indexed(&tx, path, &intent.camera, intent.start, intent.end, bytes)?
                 == Some(true)
+                && origin(&tx, path)? != PathKey::Ambiguous
                 && Intent::read(&tx, path, 1)? == intent,
             "Motion recording changed during publication"
         );
@@ -1141,11 +1197,8 @@ impl Retention {
         let mut held = false;
         {
             let mut query = db.prepare_cached(
-                "SELECT camera,start_time,end_time,bytes,inode,modified,state,path
-                 FROM motion_clips WHERE state=1 AND end_time>=?1
-                 AND end_time<?2
-                 AND NOT EXISTS (SELECT 1 FROM main.kestrel_motion_expiry claim
-                                 WHERE claim.path=motion_clips.path)
+                "SELECT path FROM main.motion_clips
+                 WHERE state=1 AND end_time>=?1 AND end_time<?2
                  ORDER BY end_time",
             )?;
             let mut rows = query.query((from, cutoff))?;
@@ -1154,15 +1207,24 @@ impl Retention {
                 if stopped(0) {
                     return Ok(Batch::default());
                 }
-                let (Ok(path), Some(version)) = (row.get_ref(7)?.as_str(), Version::read(row))
-                else {
+                let Ok(path) = row.get_ref(0)?.as_str() else {
                     held = true;
                     continue;
                 };
-                if !matches!(local_name(&store.root, path), Ok(Some(_))) {
+                // Pending or ambiguous paths must not fill the batch ahead
+                // of eligible clips. Recheck both under the writer lock.
+                if !matches!(local_name(&store.root, path), Ok(Some(_)))
+                    || Version::pending(db, path)?
+                    || Version::disputed(db, path)?
+                    || origin(db, path)? == PathKey::Ambiguous
+                {
                     held = true;
                     continue;
                 }
+                let Some(version) = Version::load(db, "motion_clips", path)? else {
+                    held = true;
+                    continue;
+                };
                 batch.push((path.to_owned(), version));
             }
         }
@@ -1176,17 +1238,22 @@ impl Retention {
             // eligibility after the update, before committing any authority.
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
             store.check_catalog(&tx)?;
+            require_motion_tables(&tx)?;
             let Some(mut original) = Version::load(&tx, "motion_clips", path)? else {
                 continue;
             };
-            if &original != expected || Version::pending(&tx, path)? {
+            if &original != expected
+                || Version::pending(&tx, path)?
+                || Version::disputed(&tx, path)?
+                || origin(&tx, path)? == PathKey::Ambiguous
+            {
                 held = true;
                 continue;
             }
             let (end, stamp) = (expected.end, &expected.stamp);
             original.claim(&tx, path, cutoff)?;
             let changed = tx.execute(
-                "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
+                "UPDATE OR ABORT motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
                 (path, end, stamp),
             )?;
             let eligible: bool = tx.query_row(
@@ -1198,6 +1265,7 @@ impl Retention {
             ensure!(
                 changed == 1
                     && eligible
+                    && origin(&tx, path)? != PathKey::Ambiguous
                     && original.claimed(&tx, path)?
                     && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original),
                 "Motion journal changed during expiry"
@@ -1492,6 +1560,15 @@ mod tests {
 
     #[test]
     fn continuous_startup_replays_pending_work_without_new_expiry() -> Result<()> {
+        continuous_replay(false)
+    }
+
+    #[test]
+    fn continuous_startup_replays_a_mixed_case_motion_journal() -> Result<()> {
+        continuous_replay(true)
+    }
+
+    fn continuous_replay(restored: bool) -> Result<()> {
         use super::super::Output;
         use std::sync::{atomic::AtomicBool, Arc};
 
@@ -1519,6 +1596,12 @@ mod tests {
         persist_claims(&db)?;
         let orphan = store.root.join("motion-orphan.part");
         fs::write(&orphan, b"partial")?;
+        if restored {
+            db.execute_batch(
+                "ALTER TABLE motion_clips RENAME TO restored;
+                 ALTER TABLE restored RENAME TO Motion_Clips;",
+            )?;
+        }
         drop(db);
 
         cfg.motion_only = false;
@@ -1665,20 +1748,36 @@ mod tests {
     #[test]
     fn outstanding_claims_cannot_fill_the_retention_batch() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
-        for i in 0..32 {
+        for i in 0..128 {
             let path = store.root.join(format!("motion-held-{i}.mp4"));
             db.execute(
                 "INSERT INTO motion_clips VALUES(?1,'sim',0,1,1,1,'0-0:sha256:'||lower(hex(zeroblob(32))),1)",
                 [path.to_str().unwrap()],
             )?;
         }
-        db.execute("INSERT INTO kestrel_motion_expiry SELECT path,camera,start_time,end_time,bytes,inode,modified,2,20 FROM motion_clips",[])?;
+        // Full batches of pending text keys, pending BLOB keys, duplicate
+        // journals and disputes must leave the next eligible clip reachable.
+        db.execute_batch(
+            "INSERT INTO kestrel_motion_expiry
+             SELECT path,camera,start_time,end_time,bytes,inode,modified,2,20
+             FROM motion_clips WHERE rowid<=64;
+             UPDATE kestrel_motion_expiry SET path=CAST(path AS BLOB) WHERE rowid>32;
+             INSERT INTO motion_disputes SELECT * FROM motion_clips WHERE rowid>96;
+             INSERT INTO motion_clips
+             SELECT CAST(path AS BLOB),camera,start_time,end_time,bytes,inode,modified,state
+             FROM motion_clips WHERE rowid BETWEEN 65 AND 96;",
+        )?;
         save(&db, &store, &cfg.camera[0], &source(temp.path(), 5)?)?;
         assert_eq!(expire(&db, &store, 20.)?, 1);
         assert_eq!(
             db.query_one("SELECT count(*) FROM kestrel_motion_expiry", [], |r| r
                 .get::<_, u32>(0))?,
-            32
+            64
+        );
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_clips", [], |r| r
+                .get::<_, u32>(0))?,
+            160
         );
         Ok(())
     }
@@ -1967,6 +2066,12 @@ mod tests {
                 "gate",
                 "TEXT",
                 "INSERT INTO recordings SELECT * FROM recordings",
+                2,
+            ),
+            (
+                "gate",
+                "TEXT",
+                "INSERT INTO recordings SELECT camera,CAST(path AS BLOB),start_time,end_time,bytes FROM recordings",
                 2,
             ),
         ] {
@@ -2497,6 +2602,301 @@ mod tests {
                 b"motion"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_honors_the_busy_handler_before_reading_journal_state() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (temp, cfg, store, mut db) = setup()?;
+        let blocker = Connection::open(store.root.join("index.db"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        // A read-to-write upgrade can skip the busy handler altogether.
+        // Observe the first retry opportunity without relying on a timer.
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        db.busy_handler(Some(|_| {
+            BUSY.store(true, Ordering::Relaxed);
+            false
+        }))?;
+        let error = save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(BUSY.load(Ordering::Relaxed));
+        assert_eq!(fs::read(store.media.join("motion-clip-0.part"))?, b"motion");
+        blocker.execute_batch("ROLLBACK")?;
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_cannot_displace_another_clips_dispute() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "CREATE UNIQUE INDEX one_per_camera ON motion_disputes(camera);
+             INSERT INTO motion_disputes SELECT * FROM motion_clips WHERE start_time=0;",
+        )?;
+        let changed = store.media.join("motion-clip-1.mp4");
+        fs::write(&changed, b"replacement")?;
+        expire(&db, &store, 10.)?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        expire(&db, &store, 10.)?;
+        assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        assert_eq!(fs::read(changed)?, b"replacement");
+        assert!(!store.media.join("motion-clip-2.mp4").exists());
+        assert_eq!(
+            db.query_one("SELECT start_time FROM motion_disputes", [], |r| r
+                .get::<_, f64>(0))?,
+            0.
+        );
+        db.execute_batch("DROP INDEX one_per_camera")?;
+        recover(&db, &store)?;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_disputes", [], |r| r
+                .get::<_, u32>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_journal_cannot_borrow_a_differently_spelled_origin() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY COLLATE NOCASE, camera,
+                 start_time, end_time, bytes, inode, modified, state);",
+        )?;
+        tables(&db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER move_binding AFTER INSERT ON recordings BEGIN
+                 UPDATE motion_origins SET path=upper(path);
+             END;",
+        )?;
+        // The write must roll back to a replayable, bound intent.
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        db.execute_batch(
+            "DROP TRIGGER move_binding;
+             CREATE TEMP TRIGGER move_both AFTER INSERT ON recordings BEGIN
+                 UPDATE motion_clips SET path=upper(path);
+                 UPDATE motion_origins SET path=upper(path);
+             END;",
+        )?;
+        assert!(recover(&db, &store).is_err());
+        db.execute_batch(
+            "DROP TRIGGER move_both;
+             UPDATE motion_origins SET path=upper(path);",
+        )?;
+        drop(db);
+        let path = store.root.join("motion-clip-0.mp4");
+        for _ in 0..2 {
+            let db = store.open_index()?;
+            assert_eq!(prepare(&db, &cfg, &store, 100)?, 94);
+            assert_eq!(
+                db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                    .get::<_, u32>(0))?,
+                0
+            );
+            assert_eq!(fs::read(&path)?, b"motion");
+        }
+        let db = store.open_index()?;
+        db.execute(
+            "UPDATE motion_origins SET path=?1",
+            [path.to_str().unwrap()],
+        )?;
+        assert_eq!(prepare(&db, &cfg, &store, 100)?, 100);
+        assert_eq!(
+            db.query_one("SELECT path FROM recordings", [], |r| r.get::<_, String>(0))?,
+            path.to_str().unwrap()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_in_origins_hold_expiry_and_replay() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch("CREATE TABLE motion_origins(path TEXT COLLATE NOCASE,source TEXT)")?;
+        tables(&db)?;
+        for i in 0..4 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time=0;
+             INSERT INTO motion_origins SELECT CAST(path AS BLOB),'other' FROM motion_clips WHERE start_time=0;
+             INSERT INTO motion_origins SELECT upper(path),'sibling' FROM motion_clips WHERE start_time=1;
+             DELETE FROM motion_origins WHERE path IN (SELECT path FROM motion_clips WHERE start_time=2);
+             INSERT INTO motion_origins SELECT upper(path),'alias' FROM motion_clips WHERE start_time=2;",
+        )?;
+        persist_claims(&db)?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        assert_eq!(expire(&db, &store, 10.)?, 1);
+        for i in 0..3 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        assert!(!store.media.join("motion-clip-3.mp4").exists());
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_origins", [], |r| r
+                .get::<_, u32>(0))?,
+            5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_cannot_replace_a_different_stream_binding() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE motion_origins(path TEXT PRIMARY KEY,
+                 source TEXT UNIQUE ON CONFLICT REPLACE)",
+        )?;
+        tables(&db)?;
+        save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 1)?).is_err());
+        let bound = db.query_one("SELECT path FROM motion_origins", [], |r| {
+            r.get::<_, String>(0)
+        })?;
+        assert_eq!(Path::new(&bound), store.root.join("motion-clip-0.mp4"));
+        assert_eq!(fs::read(bound)?, b"motion");
+        assert_eq!(fs::read(store.media.join("motion-clip-1.part"))?, b"motion");
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_prevent_staging_over_a_binary_binding() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        let path = store.root.join("motion-clip-0.mp4");
+        db.execute(
+            "INSERT INTO motion_origins(path,source) VALUES(?1,'old')",
+            [path.as_os_str().as_encoded_bytes()],
+        )?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        recover(&db, &store)?;
+        assert!(!path.exists());
+        assert_eq!(fs::read(path.with_extension("part"))?, b"motion");
+        assert_eq!(
+            db.query_one("SELECT source FROM motion_origins", [], |r| r
+                .get::<_, String>(0))?,
+            "old"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_disputes_block_new_expiry_and_replay() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..5 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time<2;
+             INSERT INTO motion_disputes
+             SELECT path,camera,start_time,end_time,bytes,inode,modified,2
+             FROM motion_clips WHERE start_time<4;
+             UPDATE motion_disputes SET path=CAST(path AS BLOB) WHERE start_time IN (1,3);",
+        )?;
+        persist_claims(&db)?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        let expired = expire(&db, &store, 10.)?;
+        for i in 0..4 {
+            let file = store.media.join(format!("motion-clip-{i}.mp4"));
+            assert!(file.exists(), "lost disputed clip {i}");
+            assert_eq!(fs::read(file)?, b"motion");
+        }
+        assert_eq!(expired, 1);
+        assert!(!store.media.join("motion-clip-4.mp4").exists());
+        let counts: (u32, u32, u32, u32) = db.query_one(
+            "SELECT (SELECT count(*) FROM recordings), (SELECT count(*) FROM motion_clips),
+                    (SELECT count(*) FROM kestrel_motion_expiry), (SELECT count(*) FROM motion_disputes)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(counts, (4, 4, 2, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn restored_views_cannot_authorize_expiry_replay() -> Result<()> {
+        for table in [
+            "kestrel_motion_expiry",
+            "recordings",
+            "motion_clips",
+            "motion_disputes",
+            "motion_origins",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch("UPDATE motion_clips SET state=2")?;
+            if table == "kestrel_motion_expiry" {
+                db.execute_batch(
+                    "DROP TABLE kestrel_motion_expiry;
+                     CREATE VIEW Kestrel_Motion_Expiry AS
+                     SELECT *,end_time+1 AS cutoff FROM motion_clips WHERE state=2;",
+                )?;
+                init(&db)?;
+            } else {
+                persist_claims(&db)?;
+                db.execute_batch(&format!(
+                    "ALTER TABLE {table} RENAME TO original;
+                     CREATE VIEW {table} AS SELECT * FROM original;"
+                ))?;
+            }
+            let result = recover(&db, &store);
+            let file = store.media.join("motion-clip-0.mp4");
+            assert!(file.exists(), "lost footage with {table} view: {result:?}");
+            assert_eq!(fs::read(file)?, b"motion");
+            assert!(result.is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_holds_blob_aliases_even_with_text_primary_keys() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch("UPDATE motion_clips SET state=2")?;
+        persist_claims(&db)?;
+        db.execute_batch(
+            "INSERT INTO motion_clips
+             SELECT CAST(path AS BLOB),camera,start_time,end_time,bytes,inode,modified,state
+             FROM motion_clips WHERE start_time=0;
+             INSERT INTO kestrel_motion_expiry
+             SELECT CAST(path AS BLOB),camera,start_time,end_time,bytes,inode,modified,state,cutoff
+             FROM kestrel_motion_expiry WHERE start_time=1;",
+        )?;
+        assert_eq!(recover(&db, &store)?, 0);
+        for i in 0..2 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        assert!(!store.media.join("motion-clip-2.mp4").exists());
+        let counts: (u32, u32, u32) = db.query_one(
+            "SELECT (SELECT count(*) FROM recordings), (SELECT count(*) FROM motion_clips),
+                    (SELECT count(*) FROM kestrel_motion_expiry)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(counts, (2, 3, 3));
         Ok(())
     }
 

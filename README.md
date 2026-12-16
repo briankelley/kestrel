@@ -61,9 +61,11 @@ Set `store` to a dedicated absolute directory on a disk with space for video. Le
 KESTREL_LIMIT_GIB=30 kestrel-record
 ```
 
-The recorder copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. It never deletes older footage. Reopen Recordings to refresh the list.
+The recorder copies compressed H.264 or H.265 video into MP4 segments of roughly ten seconds, split at keyframes. It indexes finished files in SQLite. Set the budget in GiB. The default is 30 GiB. The recorder stops when the indexed size reaches the budget or free space falls below 10 GiB. Checks are periodic and in-progress segments can take it over the budget. Reopen Recordings to refresh the list.
 
-This is an early build. Test on your cameras before relying on it for coverage. There is no automatic retention, audio recording, or native event detection yet. A viewer and recorder running together each open a connection per camera.
+Automatic deletion is off by default. In motion mode (`motion_only = true`), setting `retention_hours` to a value from 1 to 8760 permanently deletes eligible motion clips older than that limit across the store. Continuous recordings and imported media are excluded. Omit `retention_hours` to stop scheduling deletions. On restart, the recorder can still finish deletions already committed to the journal, even after switching to continuous mode.
+
+This is an early build. Test on your cameras before relying on it for coverage. Audio recording is unavailable. A viewer and recorder running together each open a connection per camera.
 
 ## Review a Frigate archive
 
