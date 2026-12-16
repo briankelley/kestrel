@@ -58,6 +58,15 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    // A timeout or cancellation can complete the GTK task while its worker
+    // still holds the reply waker for the test's private context.
+    #[cfg(test)]
+    pub(super) fn watch_publication(&self) -> std::sync::mpsc::Receiver<bool> {
+        let (signal, sent) = std::sync::mpsc::sync_channel(1);
+        self.published.replace(Some(signal));
+        sent
+    }
+
     pub fn cancel(&self) {
         if let Some(task) = self.pending.take() {
             task.abort();
@@ -796,8 +805,7 @@ mod tests {
                 let (tx, rx) = oneshot::channel();
                 let (begin, begun) = sync_channel(1);
                 let (release, waiting) = sync_channel(1);
-                let (signal, sent) = sync_channel(1);
-                reader.published.replace(Some(signal));
+                let sent = reader.watch_publication();
                 reader.request_private_timed(
                     &index,
                     &cfg,
@@ -881,6 +889,7 @@ mod tests {
             let (started, running) = sync_channel(1);
             let (release, wait) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
+            let sent = reader.watch_publication();
             reader.request_private_timed(
                 &index,
                 &cfg,
@@ -914,6 +923,7 @@ mod tests {
             fs::rename(temp.path().join("index.db"), temp.path().join("old.db"))?;
             fixture(temp.path())?;
             assert!(index.identity.reopen_desktop(&cfg).is_err());
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }
@@ -955,6 +965,7 @@ mod tests {
             let (release, wait) = sync_channel(1);
             let (finished, observed) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
+            let sent = reader.watch_publication();
             reader.request_private(
                 &index,
                 &cfg,
@@ -975,6 +986,7 @@ mod tests {
             assert_eq!(ctx.block_on(rx)?, None);
             release.send(())?;
             assert!(!observed.recv_timeout(Duration::from_secs(2))?);
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }
@@ -996,6 +1008,7 @@ mod tests {
                 let replies = replies.clone();
                 move |result| replies.borrow_mut().push(result)
             };
+            let sent = reader.watch_publication();
             reader.request_private(
                 &index,
                 &cfg,
@@ -1044,6 +1057,7 @@ mod tests {
                 (true, false)
             );
             assert_eq!(jobs.try_iter().collect::<Vec<_>>(), [4]);
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }

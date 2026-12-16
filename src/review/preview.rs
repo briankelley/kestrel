@@ -1123,7 +1123,7 @@ pub(super) mod tests {
                 pipeline.set_state(gst::State::Playing)?;
                 blocked.recv_timeout(Duration::from_secs(2))?;
                 let pin = Arc::new(tempfile::tempfile()?);
-                stalled.push((release, Arc::downgrade(&pin)));
+                stalled.push((release, Arc::downgrade(&pin), reader.watch_publication()));
                 let (tx, rx) = oneshot::channel();
                 reader.request_private_timed(
                     &index,
@@ -1154,7 +1154,7 @@ pub(super) mod tests {
             assert_eq!(ctx.block_on(rx)?, Some(42));
             assert_eq!(results, [Ok(Some(())), Err(glib::FutureWithTimeoutError)]);
             assert_eq!(STOP.available_permits(), 0);
-            for (release, pin) in stalled {
+            for (release, pin, sent) in stalled {
                 assert!(pin.upgrade().is_some());
                 release.send(())?;
                 let until = deadline();
@@ -1162,6 +1162,8 @@ pub(super) mod tests {
                     assert!(Instant::now() < until);
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                // The pin can drop before the timed-out reader sends its reply.
+                sent.recv_timeout(Duration::from_secs(2))?;
             }
             Ok(())
         })?
