@@ -111,8 +111,9 @@ impl Archive {
             let list = vec!["?"; cameras.len()].join(",");
             let mut query = self.db.prepare_cached(&format!(
                 "SELECT camera,start_time,end_time FROM recordings r
-                 WHERE end_time>? AND start_time<? AND camera IN ({list}) AND {VALID_BOUNDS}
-                 ORDER BY camera,start_time",
+                 WHERE end_time>? AND start_time<? AND camera COLLATE BINARY IN ({list})
+                   AND typeof(camera)='text' AND {VALID_BOUNDS}
+                 ORDER BY camera COLLATE BINARY,start_time",
             ))?;
             let mut args: Vec<&dyn ToSql> = vec![&first.start, &last.end];
             args.extend(cameras.iter().map(|id| id as &dyn ToSql));

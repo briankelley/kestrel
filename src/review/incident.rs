@@ -481,7 +481,7 @@ impl Spec {
                     control,
                     reserve,
                 )?;
-                stage.seal_media(&name, &output, bytes, &part.digest, control)?;
+                stage.seal_media(&name, &output.file, bytes, &part.digest, control)?;
             }
             let chapters = selection.chapters();
             state.clips.store(chapters.len(), Ordering::Relaxed);

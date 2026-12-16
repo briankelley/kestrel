@@ -521,12 +521,18 @@ impl Monitor {
             });
         }
     }
-    pub fn enabled(&self) -> Vec<String> {
-        self.rows
-            .iter()
-            .filter(|r| r.alert.is_active())
-            .map(|r| r.key.clone())
-            .collect()
+    // Only displayed streams can be deselected. Keep absent keys in their
+    // original positions so opening a shorter profile does not cause a write.
+    pub fn enabled(&self, previous: &[String]) -> Vec<String> {
+        let mut keys = previous.to_vec();
+        for row in &self.rows {
+            if !row.alert.is_active() {
+                keys.retain(|key| key != &row.key);
+            } else if !keys.contains(&row.key) {
+                keys.push(row.key.clone());
+            }
+        }
+        keys
     }
     pub fn alert_hours(&self) -> Option<AlertHours> {
         self.schedule.as_deref().map(schedule::Controls::hours)

@@ -51,7 +51,7 @@ Zoom follows the pointer in both the grid and full screen. Drag a magnified pict
 
 | Control | Action |
 | --- | --- |
-| Click a tile | Open that camera full screen or return to the grid |
+| Click a tile | Open the camera full screen from the window, or switch between focus and the grid in full screen |
 | Scroll up / down | Zoom the camera under the pointer in or out (1× to 8×) |
 | Drag a zoomed picture | Pan without switching views or interrupting playback |
 | + / − / Backspace on a focused live camera | Zoom in, zoom out or reset to the full picture |
@@ -254,7 +254,7 @@ Motion mode requires a private runtime directory on tmpfs with enough space for 
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
-Automatic deletion is opt-in. The folder default expires only motion clips. Each per-camera override replaces that default and can also expire eligible continuous recordings. Omit `retention_hours` in a policy to disable automatic deletion for that policy. Omitting it at the top level leaves explicit camera deadlines in effect. Kestrel verifies file identity and protection before deleting. Imported media, unverified continuous files and protected clips are excluded.
+Automatic deletion is opt-in. The folder default expires only motion clips. For a three-day limit, set `motion_only = true` and `retention_hours = 72` before the first camera. The allowed range is 1 to 8,760 hours. Each per-camera override replaces that default and can also expire eligible continuous recordings. Omit `retention_hours` in a policy to disable automatic deletion for that policy. Omitting it at the top level leaves explicit camera deadlines in effect. Kestrel verifies file identity and protection before deleting. Imported media, unverified continuous files and protected clips are excluded.
 
 Turning off automatic deletion stops new claims. Kestrel finishes an interrupted motion deletion only when the recording still matches the clip version and cutoff saved in `kestrel_motion_expiry`. It holds corrected entries, malformed rows and older deletion requests without that evidence for inspection. Indexed clips still count toward the budget.
 
@@ -292,7 +292,9 @@ Use a cleanly stopped Frigate database or an offline SQLite backup. Run the impo
 python3 tools/import-frigate.py /path/to/frigate.db /path/to/archive.db
 ```
 
-Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. Restart Kestrel after refreshing the snapshot.
+Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. IDs must match exactly, including case and leading zeros. Restart Kestrel after refreshing the snapshot.
+
+For thumbnails, use regular files under `<camera ID>/<event ID>.webp`. Kestrel skips links inside the thumbnail directory and images larger than 4 MiB or 4,194,304 pixels. An unavailable thumbnail leaves the event in the list.
 
 If the database names recordings through another absolute path, such as a symlink to your recordings folder, supply both paths at import. You can also use an existing snapshot as the source and write a new one.
 

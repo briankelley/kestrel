@@ -95,7 +95,7 @@ pub(super) fn compile(
     state.control.check()?;
     let mut file = match stage.create(FILE) {
         Err(SPACE) => return Ok(Presentation::unavailable(SPACE)),
-        other => other?,
+        other => other?.file,
     };
     let index = stage.created.len() - 1;
     let result = render(stage, cameras, chapters, state, &file, reserve).and_then(|rendered| {
@@ -118,7 +118,17 @@ pub(super) fn compile(
         })?;
         Ok(rendered)
     });
-    state.control.check()?;
+    // GStreamer writes directly to the descriptor, outside StageFile.
+    // A failed render may leave a nonempty movie. Bind cleanup to the
+    // file as the encoder left it, without authorizing publication.
+    let active = state.control.check();
+    if result.is_err() || active.is_err() {
+        let changes = Stage::watch(&file)?;
+        let info = file.metadata().map_err(|_| WRITE)?;
+        stage.partial.remove(FILE);
+        stage.cleanup_only = Some((FILE.to_owned(), info, changes));
+    }
+    active?;
     match result {
         Ok((frames, duration_seconds, cuts)) => {
             // Seal the descriptor supplied to the encoder before opening
@@ -207,7 +217,7 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
         .map_err(|_| WRITE)?;
         if (stat.st_dev, stat.st_ino) != (*dev, *ino)
             || stat.st_nlink != 1
-            || (stage.sealed.contains_key(name) && !stage.intact(name))
+            || !(stage.removable(name) || stage.partial_intact(name, *dev, *ino))
         {
             return Err(WRITE);
         }
@@ -220,6 +230,7 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
         // A retry may recreate these names. A partial replacement must
         // never inherit the identity from a previously completed report.
         stage.sealed.remove(name);
+        stage.partial.remove(name);
         stage.created.pop();
     }
     Ok(Presentation::unavailable(reason))
@@ -604,10 +615,11 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut stage = Stage::new(File::open(root.path())?).unwrap();
         let original = stage.create("000001.mp4").unwrap();
-        original.set_len(7)?;
+        original.file.set_len(7)?;
+        stage.seal("000001.mp4", &original.file).unwrap();
         let movie = stage.create(FILE).unwrap();
         let control = Arc::new(Control::default());
-        let writer = Encoder::new(&movie, &control, 0).unwrap();
+        let writer = Encoder::new(&movie.file, &control, 0).unwrap();
         for (element, error) in [
             ("encoder", RENDER),
             ("muxer", RENDER),
@@ -643,7 +655,7 @@ mod tests {
         assert!(missing.video.is_none());
         assert_eq!(missing.unavailable, Some(RENDER));
         assert_eq!(stage.created.len(), 1);
-        assert_eq!(original.metadata()?.len(), 7);
+        assert_eq!(original.file.metadata()?.len(), 7);
         assert!(!stage.location().unwrap().join(FILE).exists());
         assert!(stage.cleanup());
         Ok(())
@@ -656,8 +668,8 @@ mod tests {
             let mut stage = Stage::new(File::open(root.path())?).unwrap();
             for name in ["000001.mp4", FILE, "manifest.json", "index.html"] {
                 let file = stage.create(name).unwrap();
-                file.set_len(10)?;
-                stage.seal(name, &file).unwrap();
+                file.file.set_len(10)?;
+                stage.seal(name, &file.file).unwrap();
             }
             let path = stage.location().unwrap().join(FILE);
             if edited {

@@ -4,7 +4,10 @@ use super::reader::Index;
 use crate::model::{Archive, Camera, Config, DesktopFilter, Event};
 use gst::prelude::*;
 use gtk::{gdk_pixbuf::Pixbuf, prelude::*};
-use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
+use nix::{
+    fcntl::{openat, OFlag},
+    sys::stat::Mode,
+};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -201,7 +204,7 @@ impl ImportedThumbnails {
         let root = path.canonicalize().ok()?;
         let directory = File::options()
             .read(true)
-            .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
+            .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_PATH).bits())
             .open(&root)
             .ok()?;
         Some(Self {
@@ -223,10 +226,25 @@ impl ImportedThumbnails {
             return None;
         }
         let relative = path.strip_prefix(&self.root).ok()?;
-        let how = OpenHow::new()
-            .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
-        let file = File::from(openat2(&self.directory, relative, how).ok()?);
+        // An event has exactly two normal components. Resolve each
+        // against its pinned parent, without following links or opening
+        // devices and pipes for reading.
+        use std::path::Component::Normal;
+        let mut parts = relative.components();
+        let (Some(Normal(camera)), Some(Normal(name)), None) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let dir = openat(
+            &self.directory,
+            camera,
+            flags | OFlag::O_DIRECTORY,
+            Mode::empty(),
+        )
+        .ok()?;
+        let file = File::from(openat(&dir, name, flags, Mode::empty()).ok()?);
         let info = file.metadata().ok()?;
         if !info.is_file() || !(1..=MAX_ENCODED).contains(&info.len()) {
             return None;
@@ -760,7 +778,7 @@ impl Previews {
 pub(super) mod tests {
     use super::*;
     use anyhow::{ensure, Result};
-    use std::{fs, path::Path};
+    use std::{fs, os::unix::fs::symlink, path::Path};
 
     fn receive(delivery: Delivery) -> Result<Thumbnail, oneshot::error::RecvError> {
         glib::MainContext::new()
@@ -836,6 +854,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn event_images_require_a_real_camera_directory_and_regular_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("thumbs");
+        let camera = root.join("gate");
+        fs::create_dir_all(&camera)?;
+        let outside = temp.path().join("image.webp");
+        let source = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 112, 56).unwrap();
+        source.fill(0x112233aa);
+        source.savev(&outside, "png", &[])?;
+        let reader = ImportedThumbnails::open(&root).unwrap();
+        let path = camera.join("image.webp");
+        symlink(&outside, &path)?;
+        assert!(reader.load(&path).is_none());
+        assert!(reader.load(&root.join("../image.webp")).is_none());
+        symlink(temp.path(), root.join("other"))?;
+        assert!(reader.load(&root.join("other/image.webp")).is_none());
+        fs::remove_file(&path)?;
+        nix::unistd::mkfifo(&path, Mode::S_IRWXU)?;
+        assert!(reader.load(&path).is_none());
+        fs::remove_file(&path)?;
+        fs::copy(&outside, &path)?;
+        let picture = reader.load(&path).unwrap().pixbuf();
+        assert_eq!(
+            (picture.width(), picture.height(), picture.has_alpha()),
+            (56, 28, true)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn thumbnail_roots_cannot_block_a_scan_on_a_pipe() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("previews");
@@ -872,7 +920,8 @@ pub(super) mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("thumbs");
         fs::create_dir(&root)?;
-        let file = root.join("thumb.webp");
+        let file = root.join("gate/thumb.webp");
+        fs::create_dir(root.join("gate"))?;
         let pinned = ImportedThumbnails::open(&root).unwrap();
         let source = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 16, 16).unwrap();
         source.fill(0xff0000ff);
@@ -885,6 +934,7 @@ pub(super) mod tests {
         descriptor.set_len(normal)?;
         fs::rename(&root, temp.path().join("old"))?;
         fs::create_dir(&root)?;
+        fs::create_dir(root.join("gate"))?;
         source.fill(0xffff00ff);
         source.savev(&file, "png", &[])?;
         assert!(pinned.load(&file).is_none());
