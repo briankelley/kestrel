@@ -2217,8 +2217,8 @@ mod tests {
     #[test]
     fn imported_detections_in_the_same_second_retain_their_own_selection() {
         let first = Event {
-            id: Some("guest".into()),
             row: None,
+            id: Some("guest".into()),
             camera: 1,
             label: "person".into(),
             start: 100,
@@ -2573,8 +2573,8 @@ mod tests {
     #[test]
     fn recordings_refresh_tracks_its_camera_and_five_minute_bucket() {
         let event = |start: i64, camera| Event {
-            id: None,
             row: None,
+            id: None,
             camera,
             label: "footage".into(),
             start,
@@ -2598,8 +2598,8 @@ mod tests {
     #[test]
     fn refreshing_retains_the_same_event_across_page_boundaries() {
         let selected = Event {
-            id: None,
             row: None,
+            id: None,
             camera: 2,
             label: "motion".into(),
             start: 1234,

@@ -7,7 +7,7 @@ data="${XDG_DATA_HOME:-$HOME/.local/share}"
 desktop="$data/applications/kestrel.desktop"
 cargo build --release --locked --target-dir target
 install -d "$bin" "$data/applications"
-programs=(kestrel kestrel-record)
+programs=(kestrel kestrel-record kestrel-web)
 stage=$(mktemp -d "$bin/.kestrel.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 for program in "${programs[@]}"; do

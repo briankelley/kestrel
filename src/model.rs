@@ -11,7 +11,7 @@ mod page;
 mod preview;
 pub use desktop::{Coverage, DesktopFilter, Overview, RecordingDay};
 pub use marks::{MARKED_ORIGINS, MAX_MARKS};
-pub use page::{EventKey, EventPage};
+pub use page::{ClipKey, EventKey, EventPage, Timeline};
 pub use preview::PreviewFrame;
 use std::{
     fs::{File, Metadata},
@@ -285,7 +285,7 @@ pub fn layout(n: usize, balanced: bool) -> Vec<(i32, i32, i32, i32)> {
 pub struct Event {
     /// Imported detections can share the same camera, label and second.
     pub id: Option<String>,
-    /// Position within tied imported page results. The first row is implicit.
+    /// Distinguish repeated copies of the same imported detection.
     pub row: Option<i64>,
     pub camera: usize,
     pub label: String,
@@ -309,6 +309,27 @@ pub struct Clip {
     trigger_ms: Box<[u32]>,
     // Non-journaled recordings still require exact catalog membership on reopen.
     indexed: Option<(bool, String, String)>,
+}
+
+/// Keep the version verified at open with its descriptor. A later read of
+/// the descriptor's metadata alone could describe an unverified edit.
+pub struct PlaybackFile {
+    file: File,
+    identity: Metadata,
+}
+
+impl PlaybackFile {
+    pub fn checked_parts(&self) -> Result<(&File, &Metadata)> {
+        ensure!(
+            seal::unchanged(&self.identity, &self.file.metadata()?),
+            "Recording changed after verification"
+        );
+        Ok((&self.file, &self.identity))
+    }
+
+    pub fn into_file(self) -> File {
+        self.file
+    }
 }
 
 impl Clip {
@@ -403,6 +424,9 @@ pub struct Archive {
     directory: File,
     identity: ArchiveIdentity,
     motion_listing: bool,
+    // Only a still-published edge authorizes the exact native tuple cutoff.
+    // Check it in the same SQLite snapshot as the browser's event list.
+    native_edge_present: bool,
     playback_cache: PlaybackCache,
     canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
@@ -422,25 +446,52 @@ enum Scope<'a> {
         camera: usize,
         limit: usize,
         page: &'a EventPage,
+        comparison: bool,
     },
 }
 
 /// One browser-local time converted to an absolute instant by the caller.
 /// Bound the search window independently of the length of a motion event.
 #[derive(Clone, Copy)]
-pub struct Moment(i64);
+pub struct Moment(f64, Option<(f64, f64)>);
 
 impl Moment {
-    const RADIUS: i64 = 1800;
+    const RADIUS: f64 = 1800.;
 
     pub fn new(seconds: i64) -> Option<Self> {
-        (0..=253_402_300_799)
+        Self::precise(seconds as f64)
+    }
+
+    pub fn precise(seconds: f64) -> Option<Self> {
+        Self::search(seconds, false)
+    }
+
+    pub fn search(seconds: f64, imported: bool) -> Option<Self> {
+        let first = if imported { -62_135_596_800.0 } else { 0.0 };
+        (first..253_402_300_800.0)
             .contains(&seconds)
-            .then_some(Self(seconds))
+            .then_some(Self(seconds, None))
+    }
+
+    /// Compare and Follow operate on an existing recording. Imported
+    /// playback accepts the full JavaScript Date range, even where the
+    /// civil calendar used for manually entering a Jump cannot represent it.
+    pub fn playhead(seconds: f64, imported: bool) -> Option<Self> {
+        if imported {
+            (-8_640_000_000_000.0..8_640_000_000_000.0)
+                .contains(&seconds)
+                .then_some(Self(seconds, None))
+        } else {
+            Self::precise(seconds)
+        }
+    }
+
+    pub fn following(self, target: &Clip) -> Self {
+        Self(self.0, Some((target.start, target.end)))
     }
 
     pub fn distance(self, clip: &Clip) -> f64 {
-        let when = self.0 as f64;
+        let when = self.0;
         (clip.start - when).max(when - clip.end).max(0.)
     }
 }
@@ -470,15 +521,21 @@ fn origin_match(source: &str, path_bytes: Option<&str>) -> String {
 /// runs. Other streams must never extend or join this stream's events.
 pub fn motion_events_sql(scoped: bool) -> String {
     let filter = if scoped {
-        format!("AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
-         AND typeof(m.path)='text' AND {}
-         AND EXISTS (SELECT 1 FROM recordings r WHERE r.path COLLATE BINARY=m.path AND typeof(r.path)='text'
-            AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
-            AND r.start_time=m.start_time AND r.end_time=m.end_time)", origin_match("?3", None))
+        scoped_motion()
     } else {
         String::new()
     };
     grouped_motion_sql(&filter)
+}
+
+// The cursor and event groups must agree on publication. A case-folded
+// replacement at the cut must not inherit a previous clip's strict cutoff.
+fn scoped_motion() -> String {
+    format!("AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
+         AND typeof(m.path)='text' AND {}
+         AND EXISTS (SELECT 1 FROM recordings r WHERE r.path COLLATE BINARY=m.path AND typeof(r.path)='text'
+            AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
+            AND r.start_time=m.start_time AND r.end_time=m.end_time)", origin_match("?3", None))
 }
 
 fn grouped_motion_sql(filter: &str) -> String {
@@ -659,6 +716,7 @@ impl Archive {
                 catalog: (info.dev(), info.ino()),
             },
             motion_listing: native,
+            native_edge_present: false,
             stream: None,
             events: Vec::new(),
             overview: Overview::default(),
@@ -765,6 +823,29 @@ impl Archive {
                 camera,
                 limit,
                 page,
+                comparison: false,
+            },
+            None,
+        )
+    }
+
+    /// Reserve only events that overlap a recording covering this playhead.
+    /// The ordinary camera, metadata, time and candidate bounds still apply.
+    pub fn imported_comparison_events(
+        cfg: &Config,
+        camera: usize,
+        limit: usize,
+        at: Moment,
+    ) -> Result<Self> {
+        Self::read(
+            cfg,
+            false,
+            Listing::Imported,
+            Scope::Web {
+                camera,
+                limit,
+                page: &EventPage::Near(at),
+                comparison: true,
             },
             None,
         )
@@ -815,13 +896,16 @@ impl Archive {
     ) -> Result<Self> {
         // Stream grouped desktop rows once. Build all selector choices but
         // only materialize the first 5,000 matching events and thumbnails.
-        let (selected, limit, page, desktop_filter) = match scope {
-            Scope::Desktop(camera, filter) => (camera, None, &EventPage::Latest, Some(filter)),
+        let (selected, limit, page, desktop_filter, comparison) = match scope {
+            Scope::Desktop(camera, filter) => {
+                (camera, None, &EventPage::Latest, Some(filter), false)
+            }
             Scope::Web {
                 camera,
                 limit,
                 page,
-            } => (Some(camera), Some(limit), page, None),
+                comparison,
+            } => (Some(camera), Some(limit), page, None, comparison),
         };
         let camera = selected
             .map(|i| cfg.camera.get(i).context("Missing camera"))
@@ -846,10 +930,15 @@ impl Archive {
             .thumbnails
             .as_ref()
             .filter(|_| desktop_filter.is_some() && matches!(listing, Listing::Imported));
-        // Omitting LIMIT lets SQLite stream a sorted desktop result without
-        // maintaining an unbounded top-N index. The web has its own limit.
-        let imported_page = limit.is_some() && matches!(listing, Listing::Imported);
-        let cap = if limit.is_some() && !imported_page {
+        // Imported text can be much larger than the page itself. Stream
+        // the sort with file-backed spill instead of retaining a top-N
+        // index of arbitrary strings. Count only rows we actually decode.
+        let imported = matches!(listing, Listing::Imported);
+        let imported_page = imported && limit.is_some();
+        if imported_page {
+            archive.db.pragma_update(None, "temp_store", "FILE")?;
+        }
+        let cap = if limit.is_some() && !imported {
             "LIMIT ?1"
         } else {
             ""
@@ -862,8 +951,37 @@ impl Archive {
         let scope = camera
             .map(|_| format!("AND {CAMERA_MATCH}"))
             .unwrap_or_default();
-        let imported = matches!(listing, Listing::Imported);
+        // Old browser tabs sent an ordinal across the whole start/ID
+        // group. New session keys count only indistinguishable copies.
+        // Compute the old ordinal only for those inline requests.
+        let (legacy_key, legacy_sort) = if imported_page
+            && page.boundary().is_some_and(|key| key.details.is_none())
+        {
+            (",ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY ORDER BY end_time,label COLLATE BINARY) AS legacy_position","legacy_position")
+        } else {
+            ("", "end_time")
+        };
         let (window, priority, direction) = page.sql(imported);
+        let edge = if native { page.edge() } else { None };
+        // Rank eligible event windows by their latest covering recording
+        // before applying the event budget. Detections ending at the cut
+        // do not cover a clip starting there, except for point detections.
+        let (cover, rank, eligible, order) = if comparison {
+            (
+                format!("WITH covering AS MATERIALIZED (
+                    SELECT DISTINCT r.start_time,r.end_time FROM recordings r
+                    WHERE r.camera COLLATE BINARY=:camera AND typeof(r.camera)='text'
+                      AND r.start_time<=:at AND r.end_time>:at AND {} AND {}
+                )", page::IMPORTED_BOUNDS, page::VALID_PATH),
+                ",(SELECT MAX(c.start_time) FROM covering c
+                    WHERE c.start_time<=e.end_time AND (e.start_time=e.end_time OR c.start_time<e.end_time)
+                      AND c.end_time>e.start_time) AS latest",
+                "AND latest IS NOT NULL",
+                "latest DESC,",
+            )
+        } else {
+            (String::new(), "", "", "")
+        };
         let sql = match listing {
             Listing::Motion => {
                 let source = if archive.stream.is_some() {
@@ -882,8 +1000,15 @@ impl Archive {
                 } else {
                     "motion_events".to_owned()
                 };
-                format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time
-                 FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
+                let check = if edge.is_some() {
+                    format!(",EXISTS (SELECT 1 FROM motion_clips m WHERE state=1
+                         AND m.path COLLATE BINARY=?6 AND m.start_time=?4 AND m.end_time=?5
+                         {})", scoped_motion())
+                } else {
+                    String::new()
+                };
+                format!("SELECT camera,'motion',start_time,end_time,NULL,end_time-start_time{check}
+                     FROM {source} {filter} {window} ORDER BY {priority} start_time {direction} {cap}")
             }
             Listing::Footage => {
                 // SQLite casts truncate toward zero. Floor the bucket for
@@ -891,26 +1016,28 @@ impl Archive {
                 format!("SELECT camera,'footage',MIN(start_time),MAX(end_time),NULL,MAX(end_time)-MIN(start_time)
                  FROM recordings r WHERE {} {scope}
                  GROUP BY camera COLLATE BINARY, CAST(start_time/300 AS INTEGER)-(start_time<300*CAST(start_time/300 AS INTEGER))
-                 ORDER BY MIN(start_time) DESC", page::VALID_BOUNDS)
+                 ORDER BY MIN(start_time) DESC {cap}", page::VALID_BOUNDS)
             }
-            // Imported views and WITHOUT ROWID tables need not have a physical
-            // key. Number peers before applying the page boundary. Only fully
-            // indistinguishable copies may swap positions in this ordering.
+            // Even a view or WITHOUT ROWID source has a stable content
+            // key. Only indistinguishable duplicates need a position.
+            // Exclude events the browser cannot render before ordering.
+            // Within Date's range every integer also survives an f64 cursor.
             Listing::Imported if imported_page => format!(
-                "SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1)
-                 FROM (SELECT camera,label,CAST(start_time AS REAL) AS start_time,
-                    COALESCE(end_time,start_time+10) AS end_time,id,
-                    ROW_NUMBER() OVER (PARTITION BY CAST(start_time AS REAL),id COLLATE BINARY
-                        ORDER BY end_time,label COLLATE BINARY) AS position
+                "{cover} SELECT camera,label,start_time,end_time,id,end_time-start_time,NULLIF(position,1) {rank}
+                 FROM (SELECT camera,label,start_time,COALESCE(end_time,start_time+10) AS end_time,id,
+                    ROW_NUMBER() OVER (PARTITION BY start_time,id COLLATE BINARY,
+                        COALESCE(end_time,start_time+10),label COLLATE BINARY) AS position {legacy_key}
                     FROM event {filter}
                     AND typeof(start_time) IN ('integer','real')
                     AND typeof(end_time) IN ('integer','real','null')
                     AND (end_time IS NULL OR end_time>=start_time)
+                    AND start_time>=-8640000000000 AND COALESCE(end_time,start_time+10)<=8640000000000
                     AND typeof(id) IN ('text','null') AND typeof(label)='text')
-                 WHERE 1 {window} ORDER BY {priority} start_time {direction},
-                    id COLLATE BINARY {direction},position {direction}"),
-            Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10)
-             FROM event {filter} ORDER BY start_time DESC,id DESC")
+                 e WHERE 1 {window} {eligible} ORDER BY {order} {priority} start_time {direction},
+                    id COLLATE BINARY {direction},{legacy_sort} {direction},
+                    label COLLATE BINARY {direction},position {direction}"),
+            Listing::Imported => format!("SELECT camera,label,start_time,COALESCE(end_time,start_time+10),id,COALESCE(end_time-start_time,10),NULL
+             FROM event {filter} ORDER BY start_time DESC, id DESC")
         };
         let mut scan = desktop_filter
             .map(|filter| desktop::Scan::new(filter, glib::TimeZone::local()))
@@ -930,19 +1057,40 @@ impl Archive {
             let at = page.moment();
             if let Some(when) = &at {
                 args.push(&when.0);
+                if imported {
+                    if let Some((start, end)) = &when.1 {
+                        args.push(start);
+                        args.push(end);
+                    }
+                }
             }
             if let Some(key) = page.boundary() {
-                args.push(&key.start);
+                if let Some((start, end, path)) = edge {
+                    args.push(start);
+                    args.push(end);
+                    args.push(path);
+                } else {
+                    args.push(&key.start);
+                }
                 if imported {
                     args.push(&key.id);
+                    if let Some((end, label)) = &key.details {
+                        args.push(end);
+                        args.push(label);
+                    }
                     args.push(&key.row);
                 }
             }
             let mut rows = stmt.query(args.as_slice())?;
+            // Charge bytes before copying a single ID or label. On
+            // exhaustion fail the request, never return a false boundary.
+            let mut metadata_left = page::MAX_IMPORTED_TEXT;
             let mut inspected = 0;
             while limit.is_none_or(|cap| archive.events.len() < cap) {
                 let Some(r) = rows.next()? else { break };
                 if imported_page {
+                    // SQLite text may still contain invalid UTF-8. Allow
+                    // the usual lookahead row but bound rejected rows too.
                     ensure!(
                         inspected <= page::MAX_CANDIDATES,
                         "Imported event scan budget exhausted"
@@ -956,7 +1104,7 @@ impl Archive {
                     r.get_ref(1)?.as_str(),
                     r.get::<_, f64>(2),
                     r.get::<_, f64>(3),
-                    r.get::<_, Option<String>>(4),
+                    r.get_ref(4)?.as_str_or_null(),
                     r.get::<_, f64>(5),
                 ) else {
                     continue;
@@ -971,15 +1119,23 @@ impl Archive {
                     {
                         continue;
                     }
+                    if imported_page {
+                        metadata_left = metadata_left
+                            .checked_sub(label.len() + id.map_or(0, str::len))
+                            .context("Imported event metadata exceeds page budget")?;
+                    }
                     // This is a logical filename only. The preview worker performs
                     // the sole lookup beneath the directory pinned before this scan.
-                    let thumbnail = thumbs.zip(id.as_ref()).and_then(|(base, id)| {
+                    let thumbnail = thumbs.zip(id).and_then(|(base, id)| {
                         (!id.is_empty() && id.len() <= 250 && !id.contains(['/', '\0']))
                             .then(|| base.join(key).join(format!("{id}.webp")))
                     });
+                    if edge.is_some() && archive.events.is_empty() {
+                        archive.native_edge_present = r.get(6)?;
+                    }
                     archive.events.push(Event {
-                        id,
-                        row: if imported_page { r.get(6)? } else { None },
+                        id: id.map(str::to_owned),
+                        row: if imported { r.get(6)? } else { None },
                         camera,
                         label: label.to_owned(),
                         exact_start: start,
@@ -1211,7 +1367,10 @@ impl Archive {
                 && now.dev() == original.dev()
                 && now.ino() == original.ino()
                 && now.len() == original.len()
-                && now.modified()? == original.modified()?,
+                && now.modified()? == original.modified()?
+                // Native desktop reads may span a rename. Browser handles
+                // bind the listed ctime even for metadata-only journals.
+                && ((self.identity.native && self.stream.is_none()) || seal::unchanged(original, &now)),
             "Recording changed after lookup"
         );
         Ok((file, now))
@@ -1225,22 +1384,47 @@ impl Archive {
     /// Thumbnail and frame lookups can stop between checksum blocks even
     /// while working outside a desktop query.
     pub fn open_clip_active(&self, clip: &Clip, active: impl Fn() -> bool) -> Result<File> {
+        self.open_clip_cached(clip, &self.playback_cache, active)
+    }
+
+    /// Share only verified checksums between successive short-lived readers.
+    /// Each open still pins the archive and verifies the current publication.
+    pub fn open_clip_cached(
+        &self,
+        clip: &Clip,
+        cache: &PlaybackCache,
+        active: impl Fn() -> bool,
+    ) -> Result<File> {
+        self.open_clip_versioned(clip, cache, active)
+            .map(PlaybackFile::into_file)
+    }
+
+    /// Carry the exact verified version through staging for conversion.
+    pub fn open_clip_versioned(
+        &self,
+        clip: &Clip,
+        cache: &PlaybackCache,
+        active: impl Fn() -> bool,
+    ) -> Result<PlaybackFile> {
         let running = || active() && !self.canceled.as_ref().is_some_and(|cancel| cancel());
-        ensure!(running(), "Recording check canceled");
+        ensure!(running(), "Playback canceled");
         let (file, now) = self.open_candidate(clip)?;
         if let Some((_, stamp)) = &clip.journal {
             ensure!(self.identity.native, "Native archive required");
             // Only hash the requested file, never every match in an event
             // or a day. Check publication again after potentially slow I/O.
-            self.playback_cache.verify(&file, &now, stamp, running)?;
+            cache.verify(&file, &now, stamp, running)?;
         }
         self.check_publication(clip, &now)?;
         ensure!(
             seal::unchanged(&now, &file.metadata()?),
             "Recording changed while opening"
         );
-        ensure!(running(), "Recording check canceled");
-        Ok(file)
+        ensure!(running(), "Playback canceled");
+        Ok(PlaybackFile {
+            file,
+            identity: now,
+        })
     }
 
     // A disputed path is not a legacy continuous recording, even after
@@ -1279,11 +1463,10 @@ impl Archive {
                             |r| r.get::<_, bool>(0)
                         )?)
                     && self.db.query_row(
-                        &format!(
-                            "SELECT EXISTS(SELECT 1 FROM recordings WHERE {CAMERA_MATCH}
-                            AND path COLLATE BINARY=?2 AND typeof(path)='text'
-                            AND start_time=?3 AND end_time=?4)"
-                        ),
+                        "SELECT EXISTS(SELECT 1 FROM recordings
+                     WHERE camera COLLATE BINARY=?1 AND typeof(camera)='text'
+                     AND path COLLATE BINARY=?2 AND typeof(path)='text'
+                     AND start_time=?3 AND end_time=?4)",
                         (camera, path, clip.start, clip.end),
                         |row| row.get::<_, bool>(0),
                     )?,
@@ -1351,7 +1534,7 @@ impl Archive {
         };
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE {CAMERA_MATCH} AND r.start_time>=?2 AND r.start_time<?3
+             WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text' AND r.start_time>=?2 AND r.start_time<?3
                AND r.end_time<=?3 AND {} {}
              ORDER BY r.start_time,r.end_time DESC,r.path LIMIT {}",
             page::VALID_BOUNDS,
@@ -1559,9 +1742,10 @@ impl Archive {
             .unwrap_or_default();
         let mut query = self.db.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE {CAMERA_MATCH} AND {lower} AND r.start_time<?3 AND {} {filter}
+             WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text' AND {lower} AND r.start_time<?3 AND {} AND {} {filter}
              ORDER BY r.start_time,r.end_time DESC,r.path {cap}",
-            page::VALID_BOUNDS
+            page::VALID_BOUNDS,
+            page::VALID_PATH
         ))?;
         let mut rows = match &self.stream {
             Some(stream) => query.query((&cam.id, from, to, &stream.source))?,
@@ -1652,7 +1836,7 @@ impl Archive {
             return Ok(None);
         };
         let identity = file.metadata()?;
-        if !identity.is_file() {
+        if !identity.is_file() || identity.len() == 0 {
             return Ok(None);
         }
         let mut clip = Clip {
@@ -1691,25 +1875,49 @@ impl Archive {
         self.sample_file_if_indexed(cam)?.context("Sample missing")
     }
 
-    /// Returns None only when the camera has no eligible index row.
-    /// Propagate errors opening or verifying an indexed recording.
+    /// None means no eligible recording matched this camera. Verification
+    /// failures on indexed candidates remain distinct from an empty result.
     pub fn sample_file_if_indexed(&self, cam: &Camera) -> Result<Option<File>> {
-        let t: Option<i64> = self.db.query_row(
-            &format!(
-                "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
-             WHERE {CAMERA_MATCH} AND end_time-start_time>8 AND {}",
-                page::VALID_BOUNDS
-            ),
-            [&cam.id],
-            |r| r.get(0),
-        )?;
-        let Some(t) = t else { return Ok(None) };
-        let clip = self
-            .clips(cam, t, t.saturating_add(2))?
-            .into_iter()
-            .rfind(|clip| clip.end - clip.start > 8.)
-            .context("Sample missing")?;
-        self.open_clip(&clip).map(Some)
+        Ok(self.sample_if_indexed(cam)?.map(PlaybackFile::into_file))
+    }
+
+    /// Keep the verified version until an offline preview is sealed.
+    pub fn sample_versioned(&self, cam: &Camera) -> Result<PlaybackFile> {
+        self.sample_if_indexed(cam)?.context("Sample missing")
+    }
+
+    fn sample_if_indexed(&self, cam: &Camera) -> Result<Option<PlaybackFile>> {
+        // Missing files can cover an arbitrarily long run at the end of an
+        // imported archive. Bound file probes while retaining camera scope,
+        // journal checks and descriptor pinning for every candidate.
+        let Some(journal) = self.clip_journal(cam)? else {
+            return Ok(None);
+        };
+        let mut query = self.search.prepare_cached(&format!(
+            "SELECT r.path,r.start_time,r.end_time FROM recordings r
+             WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'
+               AND r.end_time-r.start_time>8
+               AND {} AND {} {}
+             ORDER BY r.start_time DESC,r.end_time DESC,r.path COLLATE BINARY LIMIT 64",
+            page::VALID_PATH,
+            page::VALID_BOUNDS,
+            self.clip_filter(journal && self.motion_listing),
+        ))?;
+        let mut rows = match &self.stream {
+            Some(stream) => query.query((&cam.id, &stream.source))?,
+            None => query.query([&cam.id])?,
+        };
+        let mut indexed = false;
+        while let Some(row) = rows.next()? {
+            indexed = true;
+            if let Some(clip) = self.checked_clip(cam, journal, self.motion_listing, row)? {
+                if let Ok(file) = self.open_clip_versioned(&clip, &self.playback_cache, || true) {
+                    return Ok(Some(file));
+                }
+            }
+        }
+        ensure!(!indexed, "Sample missing");
+        Ok(None)
     }
 }
 
@@ -2010,6 +2218,48 @@ mod tests {
     }
 
     #[test]
+    fn sample_selection_bypasses_missing_files_but_bounds_older_probes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera NUMERIC COLLATE NOCASE,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('gate','older.mp4',100,110),
+              ('gate','latest.mp4',200,210);",
+        )?;
+        let older = temp.path().join("older.mp4");
+        let latest = temp.path().join("latest.mp4");
+        fs::write(temp.path().join("unrelated.mp4"), b"wrong camera")?;
+        fs::write(&older, b"older")?;
+        let reader = Archive::imported_reader(&cfg)?;
+        let sample = || reader.sample_file(&cfg.camera[0]);
+        let pinned = sample()?;
+        db.execute_batch(
+            "INSERT INTO recordings VALUES ('GATE','unrelated.mp4',300,310),
+                ('1','unrelated.mp4',300,310);",
+        )?;
+        // A numeric column can coerce the distinct ID '01' into the number
+        // 1 even under BINARY collation. Never grant a sample on that match.
+        let mut numeric = cfg.camera[0].clone();
+        numeric.id = "01".into();
+        assert!(reader.sample_file(&numeric).is_err());
+        assert_eq!(io::read_to_string(sample()?)?, "older");
+        fs::remove_file(older)?;
+        assert_eq!(io::read_to_string(pinned)?, "older");
+        assert!(sample().is_err());
+        fs::write(&latest, b"restored")?;
+        assert_eq!(io::read_to_string(sample()?)?, "restored");
+        db.execute_batch(
+            "WITH RECURSIVE more(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM more WHERE i<64)
+             INSERT INTO recordings SELECT 'gate','missing',300+i,310+i FROM more;",
+        )?;
+        assert!(sample().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn imported_ties_page_in_both_directions_one_detection_at_a_time() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -2036,7 +2286,7 @@ mod tests {
                 };
                 assert!(labels.len() < expected.len());
                 labels.push(event.label.clone());
-                let key = serde_json::from_slice(&serde_json::to_vec(&EventKey::from(event))?)?;
+                let key = EventKey::from(event);
                 page = if newer {
                     EventPage::Newer(key)
                 } else {
@@ -2078,6 +2328,13 @@ mod tests {
         }
         db.execute(
             "UPDATE recordings SET end_time=30 WHERE path='missing.mp4'",
+            [],
+        )?;
+        // The same missing key only consumes one slot, even when repeated
+        // by an import. Distinct intervals must still exhaust the budget.
+        assert_eq!(read(None)?[0].1.start, 10.);
+        db.execute(
+            "UPDATE recordings SET start_time=11+rowid/1000.0 WHERE path='missing.mp4'",
             [],
         )?;
         assert!(matches!(read(None), Err(e) if e.to_string().contains("Too many unavailable")));
@@ -2521,9 +2778,9 @@ mod tests {
         let cam = &cfg.camera[0];
         let db = Connection::open(temp.path().join("index.db"))?;
         db.execute_batch(
-            "CREATE TABLE motion_clips(path TEXT COLLATE NOCASE PRIMARY KEY,camera,start_time,end_time,
+            "CREATE TABLE motion_clips(path TEXT COLLATE NOCASE PRIMARY KEY,camera TEXT COLLATE NOCASE,start_time,end_time,
                 bytes,inode,modified,state);
-             CREATE TABLE recordings(path TEXT COLLATE NOCASE PRIMARY KEY,camera,start_time,end_time);
+             CREATE TABLE recordings(path TEXT COLLATE NOCASE PRIMARY KEY,camera TEXT COLLATE NOCASE,start_time,end_time);
              CREATE TABLE motion_origins(path TEXT COLLATE NOCASE PRIMARY KEY,source TEXT COLLATE NOCASE);"
         )?;
         let path = temp.path().join("clip.mp4");
@@ -2585,6 +2842,9 @@ mod tests {
         };
         assert_eq!(check()?, (1, true, true, true));
         for (change, desktop) in [
+            ("UPDATE recordings SET camera=upper(camera)", false),
+            ("UPDATE motion_clips SET camera=upper(camera)", false),
+            ("UPDATE recordings SET camera=upper(camera); UPDATE motion_clips SET camera=upper(camera)", false),
             ("UPDATE recordings SET path=upper(path)", false),
             ("UPDATE motion_clips SET path=upper(path)", false),
             ("UPDATE motion_origins SET path=upper(path)", true),
@@ -2593,8 +2853,8 @@ mod tests {
             db.execute_batch(change)?;
             assert_eq!(check()?, (0, false, false, desktop), "{change}");
             db.execute_batch(
-                "UPDATE recordings SET path=lower(path);
-                 UPDATE motion_clips SET path=lower(path);
+                "UPDATE recordings SET path=lower(path), camera=lower(camera);
+                 UPDATE motion_clips SET path=lower(path), camera=lower(camera);
                  UPDATE motion_origins SET path=lower(path), source=lower(source);",
             )?;
         }
@@ -2747,6 +3007,19 @@ mod tests {
         assert_eq!(io::read_to_string(reader.open_clip(&found)?)?, "first.mp4");
         assert!(reader.clip_at(gate, 110., || true)?.is_none());
         assert!(reader.clip_at(replacement, 100., || true).is_err());
+        // A legacy journal has no digest. A handle issued before an in-place
+        // rewrite must fail even when the writer restores its mtime.
+        let path = temp.path().join("first.mp4");
+        let modified = path.metadata()?.modified()?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "other.mp4")?;
+        File::open(path)?.set_modified(modified)?;
+        assert!(reader.open_clip(&found).is_err());
+        assert!(web
+            .follow_page_clips(gate, 0, Moment::new(100).unwrap(), 512, &found, || true)?
+            .is_empty());
+        let found = reader.clip_at(gate, 100.25, || true)?.unwrap();
+        assert!(reader.open_clip(&found).is_ok());
         db.execute(
             "UPDATE motion_origins SET source=?1 WHERE path='first.mp4'",
             [stream_identity(replacement)],

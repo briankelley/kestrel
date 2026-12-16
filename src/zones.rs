@@ -697,6 +697,18 @@ pub enum SaveOutcome {
     VisibleNotSynced,
 }
 
+/// Serialization exceeded the profile limit before touching the destination.
+#[derive(Debug)]
+pub struct ProfileTooLarge(&'static str);
+
+impl std::fmt::Display for ProfileTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ProfileTooLarge {}
+
 /// Keep both published identities pinned without holding the directory lock
 /// while the editor is waiting to retry a failed sync or final read.
 #[derive(Debug)]
@@ -769,7 +781,7 @@ fn publish(
         };
         ensure!(
             toml::to_string(&standalone)?.len() as u64 <= MAX_BYTES,
-            "Reduce the day rule to fit a single motion profile"
+            ProfileTooLarge("Reduce the day rule to fit a single motion profile")
         );
     }
     let text = toml::to_string(&Document {
@@ -779,7 +791,7 @@ fn publish(
     })?;
     ensure!(
         text.len() as u64 <= settings.byte_limit(),
-        "Motion settings file is too large"
+        ProfileTooLarge("Motion settings file is too large")
     );
     let dir = directory(path, true)?.context("Missing motion settings directory")?;
     match dir.try_lock() {

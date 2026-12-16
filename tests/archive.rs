@@ -16,7 +16,7 @@ fn fixture() -> (TempDir, Config) {
     fs::create_dir(&root).unwrap();
     fs::create_dir_all(thumbs.join("gate")).unwrap();
     fs::write(thumbs.join("gate/event1.webp"), []).unwrap();
-    fs::write(root.join("first.mp4"), []).unwrap();
+    fs::write(root.join("first.mp4"), b"original").unwrap();
     fs::write(root.join("second.mp4"), b"second").unwrap();
     let index = root.join("index.db");
     let db = Connection::open(&index).unwrap();
@@ -147,6 +147,23 @@ fn case_sensitive_cameras() -> anyhow::Result<(TempDir, Config)> {
 }
 
 #[test]
+fn native_motion_selection_respects_case_before_grouping() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,start_time,end_time,state);
+         INSERT INTO motion_clips SELECT camera,start_time,end_time,1 FROM recordings;",
+    )?;
+    let selected = Archive::desktop(&cfg, true, false, Some(0))?;
+    assert_eq!(selected.events.len(), 1);
+    assert_eq!(
+        (selected.events[0].camera, selected.events[0].end),
+        (0, 110)
+    );
+    Ok(())
+}
+
+#[test]
 fn imported_camera_scope_keeps_listings_and_groups_separate() -> anyhow::Result<()> {
     let (_temp, cfg) = case_sensitive_cameras()?;
     for footage in [false, true] {
@@ -167,12 +184,15 @@ fn imported_camera_scope_applies_before_candidate_limits() -> anyhow::Result<()>
     db.execute_batch(
         "DELETE FROM recordings;
          WITH RECURSIVE busy(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM busy WHERE n<1025)
-         INSERT INTO recordings SELECT 'GATE','missing.mp4',100,110 FROM busy;",
+         INSERT INTO recordings SELECT 'GATE','missing-'||n||'.mp4',100,110 FROM busy;",
     )?;
     let page = Archive::camera_events(&cfg, false, 0, 1)?;
     let cam = &cfg.camera[0];
     assert!(page.page_clips(cam, 0, None, 1, || true)?.is_empty());
     assert!(page.comparison_clips(cam, 105., || true)?.is_empty());
+    assert!(page
+        .imported_comparison(cam, 0, Moment::new(105).unwrap(), || true)?
+        .is_none());
     Ok(())
 }
 
@@ -243,7 +263,7 @@ fn tied_clips_keep_the_same_order_across_index_upgrades() -> anyhow::Result<()> 
     let (_temp, cfg) = fixture();
     let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
     for (path, end) in [("short.mp4", 305.), ("z.mp4", 315.), ("a.mp4", 315.)] {
-        fs::write(cfg.recordings.as_ref().unwrap().join(path), [])?;
+        fs::write(cfg.recordings.as_ref().unwrap().join(path), b"tied")?;
         db.execute(
             "INSERT INTO recordings VALUES('gate',?1,302.1,?2)",
             (path, end),
@@ -365,8 +385,12 @@ fn older_dates_and_labels_remain_searchable_after_the_desktop_limit() -> anyhow:
     )?;
     let m = cfg.store.as_ref().unwrap().join("first.mp4").metadata()?;
     db.execute(
-        "UPDATE motion_clips SET inode=?1,modified=?2 WHERE path='first.mp4'",
-        (m.ino(), format!("{}-{}", m.mtime(), m.mtime_nsec())),
+        "UPDATE motion_clips SET inode=?1,modified=?2,bytes=?3 WHERE path='first.mp4'",
+        (
+            m.ino(),
+            format!("{}-{}", m.mtime(), m.mtime_nsec()),
+            m.len(),
+        ),
     )?;
     for (native, footage) in [(false, false), (true, false), (true, true), (false, true)] {
         let all = Archive::desktop(&cfg, native, footage, None)?;
@@ -507,6 +531,42 @@ fn dense_pages_stop_after_the_nearest_verified_candidates() -> anyhow::Result<()
 }
 
 #[test]
+fn timed_pages_keep_clips_for_selected_events_after_the_fiftieth() -> anyhow::Result<()> {
+    let (_temp, cfg) = fixture();
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DELETE FROM event; DELETE FROM recordings;
+         WITH RECURSIVE times(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM times WHERE n<51)
+         INSERT INTO event SELECT printf('%04d',n),'gate','person',10,30 FROM times;
+         INSERT INTO recordings VALUES ('gate','first.mp4',10,11),('gate','second.mp4',11,12);",
+    )?;
+    let at = Moment::new(10);
+    let page = Archive::camera_events_near(&cfg, false, 0, 1024, at)?;
+    let cam = &cfg.camera[0];
+    let clips = page.page_clips(cam, 0, at, 512, || true)?;
+    assert_eq!(clips.len(), 100);
+    for (i, pair) in clips.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!((pair[0].0, pair[1].0), (i, i));
+        assert_eq!((pair[0].1.start, pair[1].1.start), (10., 11.));
+    }
+    // A full event selection remains useful if the remaining work budget
+    // runs out scanning rows for events already excluded from this page.
+    db.execute_batch(
+        "WITH RECURSIVE times(n) AS (VALUES(52) UNION ALL SELECT n+1 FROM times WHERE n<1024)
+         INSERT INTO event SELECT printf('%04d',n),'gate','person',10,30 FROM times;",
+    )?;
+    let page = Archive::camera_events_near(&cfg, false, 0, 1024, at)?;
+    let visits = std::cell::Cell::new(0);
+    let clips = page.page_clips(cam, 0, at, 512, || {
+        visits.set(visits.get() + 1);
+        true
+    })?;
+    assert_eq!(clips.len(), 50);
+    assert!(visits.get() <= 1026);
+    Ok(())
+}
+
+#[test]
 fn nontext_paths_do_not_hide_playable_candidates() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
     let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
@@ -564,8 +624,12 @@ fn missing_candidates_cannot_publish_a_false_page_boundary_or_gap() -> anyhow::R
         [kestrel_wall::model::stream_identity(cam)],
     )?;
     let stream = Archive::stream_reader(&cfg, 0)?;
-    let result = stream.clip_at(cam, 1800., || true);
-    assert!(matches!(result, Err(error) if error.to_string().contains("Too many unavailable")));
+    for result in [
+        stream.clip_at(cam, 1800., || true),
+        stream.verified_clip_at(cam, 1800., || true),
+    ] {
+        assert!(matches!(result, Err(error) if error.to_string().contains("Too many unavailable")));
+    }
     let desktop = Archive::imported_reader(&cfg)?;
     assert!(desktop.clip_at(cam, 1800., || true)?.is_some());
     Ok(())
@@ -658,7 +722,10 @@ fn compare_at_the_exact_cut_rejects_gaps_and_skips_missing_overlaps() -> anyhow:
            ('gate','missing.mp4',301.75,330),
            ('garage','second.mp4',302.2,340)",
     )?;
-    fs::write(cfg.recordings.as_ref().unwrap().join("overlap.mp4"), [])?;
+    fs::write(
+        cfg.recordings.as_ref().unwrap().join("overlap.mp4"),
+        b"overlapping",
+    )?;
     let camera = &cfg.camera[0];
     for archive in [
         Archive::motion_reader(&cfg)?,
@@ -683,5 +750,33 @@ fn compare_at_the_exact_cut_rejects_gaps_and_skips_missing_overlaps() -> anyhow:
     let stream = Archive::stream_reader(&cfg, 0)?;
     assert!(stream.clip_at(camera, 302.1, || true)?.is_none());
     assert!(stream.clip_at(&cfg.camera[1], 320., || true).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_inline_ordinals_cross_ties_with_different_end_times() -> anyhow::Result<()> {
+    use kestrel_wall::model::{EventKey, EventPage};
+    let (_temp, cfg) = fixture();
+    Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+        "DELETE FROM event;
+         INSERT INTO event VALUES
+            ('x','gate','same',10,20),('x','gate','same',10,30),
+            ('other','gate','same',11,40);",
+    )?;
+    let inline = |row| EventKey {
+        start: 10.,
+        id: Some("x".into()),
+        row,
+        details: None,
+        clip: None,
+    };
+    let list = |page| Archive::camera_event_page(&cfg, false, 0, 50, &page);
+    let older = list(EventPage::Older(inline(Some(2))))?;
+    assert_eq!(older.events.len(), 1);
+    assert_eq!(older.events[0].exact_end, 20.);
+    let newer = list(EventPage::Newer(inline(None)))?;
+    assert_eq!(newer.events.len(), 2);
+    assert!(newer.events.iter().any(|e| e.exact_end == 30.));
+    assert!(!newer.events.iter().any(|e| e.exact_end == 20.));
     Ok(())
 }
