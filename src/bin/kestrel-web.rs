@@ -320,6 +320,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     res
 }
 
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(2);
 // Login checks include an optional wait for the account watcher. Keep
 // them separate from the requests made by already signed-in browsers.
@@ -411,6 +412,20 @@ async fn authenticate(
         )
     });
     let headers = app.origin.session(req.headers(), clip)?;
+    // A client can pause after the headers while its grant is revoked.
+    // Finish receiving the bounded draft or search before consulting the
+    // session and launch location. Keep GET and range requests streaming.
+    if matches!(*req.method(), Method::PUT | Method::POST) {
+        let body = std::mem::take(req.body_mut());
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(10),
+            axum::body::to_bytes(body, MAX_REQUEST_BYTES),
+        )
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        *req.body_mut() = bytes.into();
+    }
     let terminal = app.access.terminal_grant();
     let deadline = Instant::now() + ACCOUNT_TIMEOUT;
     let (profile, catalog) = account_before(&SESSION_CHECKS, deadline, move || {
@@ -1092,7 +1107,7 @@ fn routes(app: Shared) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .merge(private)
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -1177,6 +1192,12 @@ async fn accepted_connections_expire_stalled_writes() -> Result<()> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--kestrel-live-preview")])
+    {
+        return preview::live::child();
+    }
     let Some(args) = Args::parse(std::env::args().skip(1))? else {
         println!("{HELP}");
         return Ok(());

@@ -127,6 +127,137 @@ fn event_uses_overlapping_clips_and_resolves_thumbnail() {
     assert!(a.sample_file(&cfg.camera[1]).is_err());
 }
 
+fn case_sensitive_cameras() -> anyhow::Result<(TempDir, Config)> {
+    let (temp, mut cfg) = fixture();
+    cfg.camera[1].id = "GATE".into();
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DROP TABLE recordings;
+         DROP TABLE event;
+         CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE,start_time,end_time);
+         CREATE TABLE event(id,camera TEXT COLLATE NOCASE,label,start_time,end_time);
+         INSERT INTO recordings VALUES
+           ('gate','second.mp4',100,110),
+           ('GATE','first.mp4',105,120);
+         INSERT INTO event VALUES
+           ('one','gate','car',100,120),
+           ('two','GATE','car',105,120);",
+    )?;
+    Ok((temp, cfg))
+}
+
+#[test]
+fn native_motion_selection_respects_case_before_grouping() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,start_time,end_time,state);
+         INSERT INTO motion_clips SELECT camera,start_time,end_time,1 FROM recordings;",
+    )?;
+    let selected = Archive::desktop(&cfg, true, false, Some(0))?;
+    assert_eq!(selected.events.len(), 1);
+    assert_eq!(
+        (selected.events[0].camera, selected.events[0].end),
+        (0, 110)
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_keeps_listings_and_groups_separate() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    for footage in [false, true] {
+        let selected = Archive::desktop(&cfg, false, footage, Some(0))?;
+        assert_eq!(selected.events.len(), 1);
+        assert_eq!(selected.events[0].camera, 0);
+    }
+    let all = Archive::footage(&cfg, false)?;
+    assert_eq!(all.events.len(), 2);
+    assert_eq!((all.events[1].camera, all.events[1].end), (0, 110));
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_applies_before_candidate_limits() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DELETE FROM recordings;
+         WITH RECURSIVE busy(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM busy WHERE n<1025)
+         INSERT INTO recordings SELECT 'GATE','missing-'||n||'.mp4',100,110 FROM busy;",
+    )?;
+    let page = Archive::camera_events(&cfg, false, 0, 1)?;
+    let cam = &cfg.camera[0];
+    assert!(page.page_clips(cam, 0, None, 1, || true)?.is_empty());
+    assert!(page.comparison_clips(cam, 105., || true)?.is_empty());
+    assert!(page
+        .imported_comparison(cam, 0, Moment::new(105).unwrap(), || true)?
+        .is_none());
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_preserves_exact_ids_across_queries() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    let cam = &cfg.camera[0];
+    let page = Archive::camera_events(&cfg, false, 0, 1)?;
+    let clips = page.page_clips(cam, 0, None, 1, || true)?;
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].1.start, 100.);
+    assert_eq!(page.clips(cam, 100, 120)?.len(), 1);
+    assert!(page.clip_at(cam, 115., || true)?.is_none());
+    assert!(page.adjacent_clip(cam, 101., false, || true)?.is_none());
+    assert!(page.first_in_hour(cam, 115., 120., || true)?.is_none());
+    assert_eq!(std::io::read_to_string(page.sample_file(cam)?)?, "second");
+
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    let clip = &clips[0].1;
+    page.open_clip(clip)?;
+    db.execute("UPDATE recordings SET camera='GATE'", [])?;
+    assert!(page.open_clip(clip).is_err());
+    assert!(page.recheck_publication(clip).is_err());
+    db.execute("UPDATE recordings SET camera='gate',path='SECOND.mp4'", [])?;
+    assert!(page.open_clip(clip).is_err());
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_rejects_numeric_coercion() -> anyhow::Result<()> {
+    let (_temp, mut cfg) = fixture();
+    cfg.camera[0].id = "01".into();
+    let cam = &cfg.camera[0];
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DROP TABLE recordings;
+         CREATE TABLE recordings(camera NUMERIC,path,start_time,end_time);
+         INSERT INTO recordings VALUES (1,'first.mp4',100,110);",
+    )?;
+    let reader = Archive::imported_reader(&cfg)?;
+    let date = glib::DateTime::from_unix_local(100)?.format("%F")?;
+    let day = reader.recording_day(std::slice::from_ref(&cam.id), &date, || true)?;
+    assert!(day.cameras[0].iter().all(|cell| cell.seconds == 0.));
+    assert!(reader.clips(cam, 100, 110)?.is_empty());
+    assert!(reader.sample_file(cam).is_err());
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_accepts_numeric_text_verbatim() -> anyhow::Result<()> {
+    let (_temp, mut cfg) = fixture();
+    cfg.camera[0].id = "01".into();
+    let cam = &cfg.camera[0];
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DROP TABLE recordings;
+         CREATE TABLE recordings(camera TEXT,path,start_time,end_time);
+         INSERT INTO recordings VALUES ('01','second.mp4',100,110),('1','first.mp4',100,110);",
+    )?;
+    let reader = Archive::imported_reader(&cfg)?;
+    assert_eq!(reader.clips(cam, 100, 110)?.len(), 1);
+    assert_eq!(std::io::read_to_string(reader.sample_file(cam)?)?, "second");
+    Ok(())
+}
+
 #[test]
 fn tied_clips_keep_the_same_order_across_index_upgrades() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
@@ -432,6 +563,26 @@ fn timed_pages_keep_clips_for_selected_events_after_the_fiftieth() -> anyhow::Re
     })?;
     assert_eq!(clips.len(), 50);
     assert!(visits.get() <= 1026);
+    Ok(())
+}
+
+#[test]
+fn nontext_paths_do_not_hide_playable_candidates() -> anyhow::Result<()> {
+    let (_temp, cfg) = fixture();
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DELETE FROM event; DELETE FROM recordings;
+         INSERT INTO event VALUES ('e','gate','person',0,3600);
+         WITH RECURSIVE times(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM times WHERE n<1024)
+         INSERT INTO recordings SELECT 'gate',NULL,n,3600 FROM times;
+         INSERT INTO recordings VALUES('gate',X'00',1200,3600),('gate','second.mp4',0,3600);",
+    )?;
+    for at in [None, Moment::new(1800)] {
+        let page = Archive::camera_events_near(&cfg, false, 0, 50, at)?;
+        let clips = page.page_clips(&cfg.camera[0], 0, at, 512, || true)?;
+        assert_eq!(clips.len(), 1);
+        assert!(clips[0].1.path.ends_with("second.mp4"));
+    }
     Ok(())
 }
 

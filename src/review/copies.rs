@@ -350,6 +350,11 @@ impl Copies {
     }
 
     pub fn tick(&self) {
+        // The closing dialog obscures the status strip. Leave the result
+        // for shutdown, or the next heartbeat if closing is cancelled.
+        if crate::desktop_io::closing() {
+            return;
+        }
         let Some((status, still)) = self.job.borrow().as_ref().map(|j| (j.status(), j.still))
         else {
             return;

@@ -11,6 +11,7 @@ use nix::{
         openat, openat2, renameat2, AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, AT_FDCWD,
     },
     sys::{
+        inotify::{AddWatchFlags as Watch, InitFlags, Inotify},
         stat::{fstatat, mkdirat, Mode},
         statvfs::fstatvfs,
     },
@@ -29,11 +30,13 @@ use std::{
     thread::{self, JoinHandle},
 };
 use still::Still;
+use tokio::sync::Semaphore;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const CANCELLED: &str = "Copy cancelled";
 const SOURCE: &str = "The recording changed or expired. Refresh the archive and try again.";
 const DESTINATION: &str = "Choose a writable local folder without symbolic links.";
+const STORAGE_CHANGED: &str = "Recording storage changed. Reopen the viewer before saving a copy.";
 const PRIVATE: &str = "Choose a folder outside the recording and configuration folders.";
 const WRITE: &str = "Could not save the copy. Check the destination and available space.";
 const SPACE: &str = "There is not enough free space for this copy.";
@@ -73,10 +76,15 @@ impl std::ops::Deref for Bundle {
     }
 }
 
+// A filesystem call can outlive the dialog and its timeout. Keep the
+// permit on the worker, including after its receiver has been dropped.
+static LOCATION_CHECKS: Semaphore = Semaphore::const_new(4);
+
 impl Bundle {
     pub(super) async fn verify_location(&self, slow: impl FnOnce()) -> Result<()> {
         let check = self.clone();
         Self::check_location(
+            &LOCATION_CHECKS,
             std::time::Duration::from_secs(4),
             move || check.verified(),
             slow,
@@ -85,6 +93,7 @@ impl Bundle {
     }
 
     async fn check_location(
+        slots: &'static Semaphore,
         timeout: std::time::Duration,
         verify: impl FnOnce() -> bool + Send + 'static,
         slow: impl FnOnce(),
@@ -92,17 +101,22 @@ impl Bundle {
         use std::time::Instant;
         const TIMEOUT: &str = "Folder check timed out. Try checking the location again.";
         let deadline = Instant::now() + timeout;
-        let mut task = gtk::gio::spawn_blocking(move || (verify(), Instant::now()));
-        match glib::future_with_timeout(timeout, &mut task).await {
+        let slot = slots
+            .try_acquire()
+            .map_err(|_| "Other folder checks are still running. Try again later.")?;
+        let task = gtk::gio::spawn_blocking(move || {
+            let _slot = slot;
+            (verify(), Instant::now())
+        });
+        match glib::future_with_timeout(timeout, task).await {
             // GTK can see both futures ready when it resumes processing.
             Ok(Ok((_, completed))) if completed >= deadline => Err(TIMEOUT),
             Ok(Ok((true, _))) => Ok(()),
             Ok(_) => Err("Could not verify the saved folder. Check the destination."),
             Err(_) => {
-                // Report the timeout now, keeping the button occupied until
-                // the filesystem returns. Never use a late result.
+                // The receiver is gone. A late result cannot reach the
+                // controller or keep Show location disabled for a new copy.
                 slow();
-                let _ = task.await;
                 Err(TIMEOUT)
             }
         }
@@ -111,6 +125,14 @@ impl Bundle {
     fn verified(&self) -> bool {
         open_folder(&self.path).is_ok_and(|folder| same(&folder, &self.pin))
     }
+    #[cfg(test)]
+    pub(super) fn pinned_fixture(path: PathBuf) -> Self {
+        Self {
+            pin: Arc::new(open_folder(&path).unwrap()),
+            path,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn fixture(path: PathBuf) -> Self {
         Self {
@@ -127,6 +149,8 @@ struct Control {
     result: OnceLock<Status>,
     #[cfg(test)]
     lead_frames: AtomicU64,
+    #[cfg(test)]
+    cleanup_budget: Option<std::time::Duration>,
     #[cfg(test)]
     available: Option<fn(&Control, &File, usize) -> u64>,
 }
@@ -367,6 +391,20 @@ impl Request {
         if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
             return Err(DESTINATION);
         }
+        // Recording setup may have selected a new store since launch.
+        // A new folder has no recorder marker yet. Do not use the old
+        // exclusions or space reserve until the viewer reloads the profile.
+        let current = kestrel_wall::accounts::load_resolved(&self.config_path)
+            .map_err(|_| STORAGE_CHANGED)?;
+        for (saved, running) in [
+            (&current.store, &self.config.store),
+            (&current.recordings, &self.config.recordings),
+            (&current.thumbnails, &self.config.thumbnails),
+        ] {
+            if saved.is_some() && saved != running {
+                return Err(STORAGE_CHANGED);
+            }
+        }
         let dir = open_folder(path)?;
         let destination = VolumePath::read(&dir)?;
         destination.check_recorders(&dir, path)?;
@@ -519,7 +557,7 @@ impl Request {
         stage: &mut Stage,
         reserve: u64,
     ) -> Result<()> {
-        let mut index = IndexFile::new(stage)?;
+        let mut index = stage.create("index.txt")?;
         if reserve != 0 {
             control.space(&index.file, self.total, self.clips.len(), reserve)?;
         }
@@ -550,7 +588,7 @@ impl Request {
                 control,
                 reserve,
             )?;
-            stage.seal_media(&name, &output, bytes, &digest, control)?;
+            stage.seal_media(&name, &output.file, bytes, &digest, control)?;
             if reserve != 0 {
                 control.space(
                     &index.file,
@@ -586,7 +624,7 @@ impl Request {
             )
             .map_err(|_| WRITE)?;
         }
-        index.finish(stage, control)
+        index.finish_index(stage, control)
     }
 
     fn publish(
@@ -662,35 +700,45 @@ impl Request {
     }
 }
 
-// Keep a digest of the text we actually wrote, independent of what a
-// different process might leave at the same descriptor before readback.
-struct IndexFile {
-    file: File,
+// A cancellation can bypass seal_media after any successful short write.
+// Keep an independent receipt for just those bytes, including the index.
+#[derive(Default)]
+struct Prefix {
     hash: Sha256,
     bytes: u64,
 }
 
-impl IndexFile {
-    fn new(stage: &mut Stage) -> Result<Self> {
-        Ok(Self {
-            file: stage.create("index.txt")?,
-            hash: Sha256::new(),
-            bytes: 0,
-        })
-    }
-
-    fn finish(self, stage: &mut Stage, control: &Control) -> Result<()> {
-        self.file.sync_all().map_err(|_| WRITE)?;
-        let digest = format!("{:x}", self.hash.finalize());
-        stage.seal_media("index.txt", &self.file, self.bytes, &digest, control)
+impl Prefix {
+    fn digest(&self) -> String {
+        format!("{:x}", self.hash.clone().finalize())
     }
 }
 
-impl Write for IndexFile {
+struct StageFile {
+    file: File,
+    prefix: std::rc::Rc<std::cell::RefCell<Prefix>>,
+}
+
+impl StageFile {
+    fn finish_index(self, stage: &mut Stage, control: &Control) -> Result<()> {
+        self.file.sync_all().map_err(|_| WRITE)?;
+        let prefix = self.prefix.borrow();
+        stage.seal_media(
+            "index.txt",
+            &self.file,
+            prefix.bytes,
+            &prefix.digest(),
+            control,
+        )
+    }
+}
+
+impl Write for StageFile {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let n = self.file.write(bytes)?;
-        self.hash.update(&bytes[..n]);
-        self.bytes += n as u64;
+        let mut prefix = self.prefix.borrow_mut();
+        prefix.hash.update(&bytes[..n]);
+        prefix.bytes += n as u64;
         Ok(n)
     }
 
@@ -715,13 +763,12 @@ fn source(archive: &Archive, clip: &Clip, control: &Control) -> Result<File> {
 
 fn copy_clip(
     input: &mut File,
-    output: &mut File,
+    output: &mut StageFile,
     buffer: &mut [u8],
     mut left: u64,
     control: &Control,
     reserve: u64,
 ) -> Result<String> {
-    let mut hash = Sha256::new();
     while left != 0 {
         control.check()?;
         let n = left.min(buffer.len() as u64) as usize;
@@ -731,11 +778,10 @@ fn copy_clip(
         // A source read can stall while other writers consume space. Check
         // immediately before each bounded write to a shared recording disk.
         if reserve != 0 {
-            control.space(output, left, 1, reserve)?;
+            control.space(&output.file, left, 1, reserve)?;
         }
         control.check()?;
         output.write_all(&buffer[..n]).map_err(|_| WRITE)?;
-        hash.update(&buffer[..n]);
         control.copied.fetch_add(n as u64, Ordering::Relaxed);
         left -= n as u64;
     }
@@ -743,8 +789,8 @@ fn copy_clip(
         return Err(control.source_error());
     }
     control.check()?;
-    output.sync_all().map_err(|_| WRITE)?;
-    Ok(format!("{:x}", hash.finalize()))
+    output.file.sync_all().map_err(|_| WRITE)?;
+    Ok(output.prefix.borrow().digest())
 }
 
 fn utc(seconds: f64) -> Result<String> {
@@ -924,15 +970,6 @@ fn same(left: &File, right: &File) -> bool {
     matches!((left.metadata(), right.metadata()), (Ok(a), Ok(b)) if (a.dev(),a.ino()) == (b.dev(), b.ino()))
 }
 
-// An interrupted readback can authorize cleanup only. Keep the open
-// descriptor and intended digest separate from publication seals.
-struct Interrupted {
-    name: String,
-    file: File,
-    identity: std::fs::Metadata,
-    digest: String,
-}
-
 // Hold both directory descriptors through publication. All generated names
 // have a single component. Never remove a replacement directory recursively.
 struct Stage {
@@ -942,8 +979,10 @@ struct Stage {
     created: Vec<(String, u64, u64)>,
     #[cfg(test)]
     fail_create: Option<(&'static str, Errno)>,
+    partial: std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<Prefix>>>,
     sealed: std::collections::HashMap<String, Option<std::fs::Metadata>>,
-    interrupted: Option<Interrupted>,
+    // Completing a cancelled readback can authorize cleanup only.
+    cleanup_only: Option<(String, std::fs::Metadata, Inotify)>,
     finished: bool,
 }
 
@@ -1005,8 +1044,9 @@ impl Stage {
             created: Vec::new(),
             #[cfg(test)]
             fail_create: None,
+            partial: Default::default(),
             sealed: Default::default(),
-            interrupted: None,
+            cleanup_only: None,
             finished: false,
         })
     }
@@ -1019,7 +1059,7 @@ impl Stage {
         Ok(())
     }
 
-    fn create(&mut self, name: &str) -> Result<File> {
+    fn create(&mut self, name: &str) -> Result<StageFile> {
         let flags =
             OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_RDWR | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
         let create = || {
@@ -1042,10 +1082,14 @@ impl Stage {
         let info = file.metadata().map_err(|_| WRITE)?;
         self.created.push((name.to_owned(), info.dev(), info.ino()));
         Self::private(&file, 0o600)?;
-        Ok(file)
+        let prefix = std::rc::Rc::default();
+        self.partial
+            .insert(name.to_owned(), std::rc::Rc::clone(&prefix));
+        Ok(StageFile { file, prefix })
     }
 
     fn seal(&mut self, name: &str, file: &File) -> Result<()> {
+        self.partial.remove(name);
         let info = file.metadata().map_err(|_| WRITE)?;
         if info.len() == 0 || !info.is_file() || info.nlink() != 1 {
             return Err(WRITE);
@@ -1064,28 +1108,37 @@ impl Stage {
     ) -> Result<()> {
         // A failed content check disputes ownership even if the inode
         // still matches. Neither publication nor cleanup may claim it.
+        self.partial.remove(name);
         self.sealed.insert(name.to_owned(), None);
         let info = file.metadata().map_err(|_| WRITE)?;
         if !info.is_file() || info.nlink() != 1 || info.len() != bytes {
             return Err(WRITE);
         }
-        let interrupted = std::cell::Cell::new(false);
-        let hash = kestrel_wall::seal::sha256_while(file, &info, || {
-            let running = control.check().is_ok();
-            interrupted.set(!running);
-            running
-        });
-        if interrupted.get() {
-            self.interrupted = file.try_clone().ok().map(|file| Interrupted {
-                name: name.to_owned(),
-                file,
-                identity: info,
-                digest: digest.to_owned(),
-            });
-            return Err(CANCELLED);
+        // Never restart a checksum for cleanup. After cancellation give the
+        // current pass at most one second more, checked between bounded
+        // reads and after the final read (a filesystem call can stall).
+        let budget = std::time::Duration::from_secs(1);
+        #[cfg(test)]
+        let budget = control.cleanup_budget.unwrap_or(budget);
+        let cancelled = std::cell::OnceCell::new();
+        let within_budget = || {
+            if control.check().is_ok() {
+                return true;
+            }
+            // Keep observing the file until unlink. Same-tick edits after
+            // this pass must not inherit its permission to clean up.
+            let (start, changes) =
+                cancelled.get_or_init(|| (std::time::Instant::now(), Self::watch(file)));
+            changes.is_ok() && start.elapsed() < budget
+        };
+        let hash = kestrel_wall::seal::sha256_while(file, &info, within_budget)
+            .map_err(|_| control.check().err().unwrap_or(WRITE))?;
+        if !within_budget() || hash != digest {
+            return Err(control.check().err().unwrap_or(WRITE));
         }
-        if hash.map_err(|_| WRITE)? != digest {
-            return Err(WRITE);
+        if let Some((_, changes)) = cancelled.into_inner() {
+            self.cleanup_only = Some((name.to_owned(), info, changes?));
+            return Err(CANCELLED);
         }
         self.sealed.insert(name.to_owned(), Some(info));
         control.check()
@@ -1106,33 +1159,44 @@ impl Stage {
     }
 
     fn removable(&self, name: &str) -> bool {
-        if !self.sealed.contains_key(name) || self.intact(name) {
+        if self.intact(name) {
             return true;
         }
-        // Metadata alone cannot detect an edit made before readback.
-        // Verify only the interrupted file, then recheck its directory entry.
-        self.interrupted.as_ref().is_some_and(|pending| {
-            pending.name == name
-                && self.unchanged(name, &pending.identity)
-                && kestrel_wall::seal::sha256_while(&pending.file, &pending.identity, || true)
-                    .is_ok_and(|digest| digest == pending.digest)
-                && self.unchanged(name, &pending.identity)
-        })
+        self.cleanup_only
+            .as_ref()
+            .is_some_and(|(file, identity, changes)| {
+                file == name
+                    && self.unchanged(name, identity)
+                    && matches!(changes.read_events(), Err(Errno::EAGAIN))
+            })
     }
 
     fn in_place(&self) -> bool {
         Self::open(&self.parent, &self.name).is_ok_and(|d| same(&d, &self.dir))
     }
 
-    fn publish(
-        &mut self,
-        folder: &str,
-        control: &Control,
-        verify: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        if !self.in_place() {
-            return Err(DESTINATION);
-        }
+    // A same-size write within one filesystem clock tick can leave the
+    // same timestamps. Observe writes via the pinned file or directory.
+    fn watch(file: &File) -> Result<Inotify> {
+        let watch =
+            Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK).map_err(|_| WRITE)?;
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        watch
+            .add_watch(
+                path.as_str(),
+                Watch::IN_MODIFY
+                    | Watch::IN_ATTRIB
+                    | Watch::IN_MOVE
+                    | Watch::IN_CREATE
+                    | Watch::IN_DELETE
+                    | Watch::IN_DELETE_SELF
+                    | Watch::IN_MOVE_SELF,
+            )
+            .map_err(|_| WRITE)?;
+        Ok(watch)
+    }
+
+    fn check_entries(&self, control: &Control) -> Result<()> {
         for (name, _, _) in &self.created {
             control.check()?;
             if !self.intact(name) {
@@ -1153,9 +1217,37 @@ impl Stage {
         if entries.next().is_some() {
             return Err(WRITE);
         }
-        control.check()?;
-        verify()?;
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        folder: &str,
+        control: &Control,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if !self.in_place() {
+            return Err(DESTINATION);
+        }
+        let changes = Self::watch(&self.dir)?;
+        // Reading the bookmark generation can block. Both an extra entry
+        // and an edit to an existing file leave the directory inode intact.
+        let checked = self
+            .check_entries(control)
+            .and_then(|()| control.check())
+            .and_then(|()| verify())
+            .and_then(|()| self.check_entries(control));
+        let in_place = self.in_place();
+        // Check even after failure. A write or a lost notification stream
+        // disputes ownership for cleanup as well as publication.
+        if !matches!(changes.read_events(), Err(Errno::EAGAIN)) {
+            for seal in self.sealed.values_mut() {
+                *seal = None;
+            }
+            return Err(WRITE);
+        }
+        checked?;
+        if !in_place {
             return Err(WRITE);
         }
         // A slow final space or identity check can outlive a cancellation.
@@ -1185,6 +1277,36 @@ impl Stage {
             .then_some(path)
     }
 
+    fn partial_intact(&self, name: &str, dev: u64, ino: u64) -> bool {
+        let Some(prefix) = self.partial.get(name) else {
+            return false;
+        };
+        let prefix = prefix.borrow();
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+        let Ok(fd) = openat(self.dir.as_ref(), name, flags, Mode::empty()) else {
+            return false;
+        };
+        let file = File::from(fd);
+        let Ok(info) = file.metadata() else {
+            return false;
+        };
+        if !info.is_file()
+            || info.nlink() != 1
+            || (info.dev(), info.ino(), info.len()) != (dev, ino, prefix.bytes)
+        {
+            return false;
+        }
+        if prefix.bytes != 0
+            && !kestrel_wall::seal::sha256_while(&file, &info, || true)
+                .is_ok_and(|hash| hash == prefix.digest())
+        {
+            return false;
+        }
+        let path = PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd())).join(name);
+        path.symlink_metadata()
+            .is_ok_and(|now| kestrel_wall::seal::unchanged(&info, &now))
+    }
+
     fn cleanup(&mut self) -> bool {
         if std::mem::replace(&mut self.finished, true) {
             return true;
@@ -1198,7 +1320,10 @@ impl Stage {
                 name.as_str(),
                 AtFlags::AT_SYMLINK_NOFOLLOW,
             ) {
-                Ok(stat) if (stat.st_dev, stat.st_ino) == (*dev, *ino) && self.removable(name) => {
+                Ok(stat)
+                    if (stat.st_dev, stat.st_ino) == (*dev, *ino)
+                        && (self.removable(name) || self.partial_intact(name, *dev, *ino)) =>
+                {
                     clean &= unlinkat(self.dir.as_ref(), name.as_str(), UnlinkatFlags::NoRemoveDir)
                         .is_ok();
                 }
@@ -1369,16 +1494,41 @@ mod tests {
     }
 
     #[test]
-    fn a_clipped_pts_cannot_make_a_distant_picture_acceptable() {
+    fn still_saves_the_original_slow_frame_covering_the_playhead() {
         let (f, _, _) = jpeg_fixture(1);
         let mut request = f.request(true);
         request.clips.truncate(1);
-        request
-            .select_frame(&f.config.camera[0], 0.75, false)
-            .unwrap();
-        assert_eq!(request.save(&ample()), Err(still::DECODE));
-        assert!(f.empty());
+        for start in [0., 1.] {
+            request
+                .select_frame(&f.config.camera[0], start + 0.75, false)
+                .unwrap();
+            let Status::Complete(path) = request.save(&ample()).unwrap() else {
+                panic!()
+            };
+            let index = fs::read_to_string(path.join("index.txt")).unwrap();
+            assert!(index.contains(&format!(
+                "Time  {}",
+                still::timestamp(1.25 + start).unwrap()
+            )));
+            assert!(path.join("frame.jpg").is_file());
+        }
     }
+
+    #[test]
+    fn a_clipped_pts_cannot_make_a_finished_picture_acceptable() {
+        let (f, _, _) = jpeg_fixture(5);
+        let mut request = f.request(true);
+        request.clips.truncate(1);
+        // The index extends to 2.25 s, but the last frame ends at 2.0 s.
+        for offset in [2., 2.1] {
+            request
+                .select_frame(&f.config.camera[0], offset, false)
+                .unwrap();
+            assert_eq!(request.save(&ample()), Err(still::DECODE));
+            assert!(f.empty());
+        }
+    }
+
     #[test]
     fn still_export_uses_original_pts_in_large_imports() {
         let (f, source, _) = jpeg_fixture(5);
@@ -1721,7 +1871,8 @@ mod tests {
         });
         let fixture = Fixture::new();
         let mut input = File::open(fixture.config.store.unwrap().join("private-1.mp4")).unwrap();
-        let mut output = tempfile::tempfile().unwrap();
+        let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+        let mut output = stage.create("000001.mp4").unwrap();
         assert_eq!(
             copy_clip(
                 &mut input,
@@ -1733,7 +1884,7 @@ mod tests {
             ),
             Err(SPACE)
         );
-        assert_eq!(output.metadata().unwrap().len(), 2);
+        assert_eq!(output.file.metadata().unwrap().len(), 2);
     }
 
     #[test]
@@ -1787,6 +1938,33 @@ mod tests {
             64 << 30
         });
         assert_eq!(fixture.request(false).save(&control), Err(WRITE));
+        assert!(fixture.empty());
+    }
+
+    #[test]
+    fn an_import_viewer_cannot_export_into_a_newly_configured_store() {
+        let fixture = Fixture::new();
+        let request = Request {
+            still: None,
+            config: Config::load(&fixture.path).unwrap(),
+            config_path: fixture.path.clone(),
+            native: false,
+            id: "gate-1".into(),
+            clips: Vec::new(),
+            destination: fixture.destination.clone(),
+            total: 0,
+        };
+        let new_profile = format!(
+            "store='{}'\n{}",
+            fixture.destination.display(),
+            fs::read_to_string(&fixture.path).unwrap()
+        );
+        fs::write(&fixture.path, new_profile).unwrap();
+        assert_eq!(
+            Config::load(&fixture.path).unwrap().store.as_ref(),
+            Some(&fixture.destination)
+        );
+        assert_eq!(request.parent().unwrap_err(), STORAGE_CHANGED);
         assert!(fixture.empty());
     }
 
@@ -1897,6 +2075,58 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_readback_never_restarts_after_the_cleanup_deadline() {
+        let fixture = Fixture::new();
+        let mut control = ample();
+        control.cleanup_budget = Some(Duration::ZERO);
+        control.available = Some(|control, file, _| {
+            let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+            // Cancel immediately before the last file is sealed. With no
+            // budget left, even a small correct file must not be claimed.
+            if path.ends_with("index.txt") && control.copied.load(Ordering::Relaxed) == 8 {
+                control.cancelled.store(true, Ordering::Relaxed);
+            }
+            64 << 30
+        });
+        let result = fixture.request(true).save(&control);
+        let Ok(Status::CleanupFailed(Some(path))) = result else {
+            panic!("{result:?}");
+        };
+        assert!(path.join("index.txt").is_file());
+        assert!(!path.join("000001.mp4").exists());
+        assert!(!path.join("000002.mp4").exists());
+        assert_eq!(fs::read_dir(&fixture.destination).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_bookmark_callback_cannot_publish_changed_or_extra_files() {
+        for (edit, reject) in [(false, false), (true, false), (true, true)] {
+            let fixture = Fixture::new();
+            let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+            let name = "000001.mp4";
+            let mut file = stage.create(name).unwrap();
+            file.write_all(b"source").unwrap();
+            stage.seal(name, &file.file).unwrap();
+            let changed =
+                fixture
+                    .destination
+                    .join(&stage.name)
+                    .join(if edit { name } else { "extra" });
+            let result = stage.publish("bundle", &ample(), || {
+                fs::write(&changed, b"edited").unwrap();
+                if reject {
+                    return Err(SOURCE);
+                }
+                Ok(())
+            });
+            assert_eq!(result, Err(WRITE));
+            assert!(!fixture.destination.join("bundle").exists());
+            assert!(!stage.cleanup());
+            assert_eq!(fs::read(changed).unwrap(), b"edited");
+        }
+    }
+
+    #[test]
     fn a_cancelled_readback_only_cleans_the_unchanged_staged_payload() {
         for change in ["none", "edit", "replace"] {
             let fixture = Fixture::new();
@@ -1909,7 +2139,7 @@ mod tests {
             let control = ample();
             control.cancelled.store(true, Ordering::Relaxed);
             assert_eq!(
-                stage.seal_media(name, &file, 6, &digest, &control),
+                stage.seal_media(name, &file.file, 6, &digest, &control),
                 Err(CANCELLED)
             );
             // Even restarting the operation must never turn the cleanup
@@ -1927,6 +2157,58 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_writes_clean_only_the_bytes_we_wrote() {
+        for name in [
+            "000001.mp4",
+            "frame.jpg",
+            "index.txt",
+            "manifest.json",
+            "index.html",
+        ] {
+            for edited in [false, true] {
+                let fixture = Fixture::new();
+                let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+                let mut file = stage.create(name).unwrap();
+                file.write_all(b"prefix").unwrap();
+                let path = fixture.destination.join(&stage.name).join(name);
+                if edited {
+                    fs::write(&path, b"edited").unwrap();
+                }
+                // A cancellation or failed write returns before seal_media.
+                drop(file);
+                assert_eq!(stage.cleanup(), !edited, "{name}");
+                if edited {
+                    assert_eq!(fs::read(path).unwrap(), b"edited");
+                } else {
+                    assert!(fixture.empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_readback_can_clean_untouched_output_only() {
+        for name in ["000001.mp4", "frame.jpg", "index.txt"] {
+            let fixture = Fixture::new();
+            let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
+            let mut file = stage.create(name).unwrap();
+            let bytes = vec![7; 130_000];
+            file.write_all(&bytes).unwrap();
+            file.file.sync_all().unwrap();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let control = ample();
+            control.cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(
+                stage.seal_media(name, &file.file, bytes.len() as u64, &digest, &control),
+                Err(CANCELLED)
+            );
+            assert_eq!(stage.publish("bundle", &control, || Ok(())), Err(CANCELLED));
+            assert!(stage.cleanup(), "{name}");
+            assert!(fixture.empty());
+        }
+    }
+
+    #[test]
     fn a_cancelled_checksum_cannot_authorize_deleting_an_edit() {
         let fixture = Fixture::new();
         let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
@@ -1939,7 +2221,7 @@ mod tests {
         let control = ample();
         control.cancelled.store(true, Ordering::Relaxed);
         assert_eq!(
-            stage.seal_media(name, &file, 6, &digest, &control),
+            stage.seal_media(name, &file.file, 6, &digest, &control),
             Err(CANCELLED)
         );
         assert!(!stage.cleanup());
@@ -1953,12 +2235,12 @@ mod tests {
             let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
             let mut file = stage.create(name).unwrap();
             file.write_all(b"source").unwrap();
-            file.sync_all().unwrap();
+            file.file.sync_all().unwrap();
             let digest = format!("{:x}", Sha256::digest(b"source"));
             let path = fixture.destination.join(&stage.name).join(name);
             fs::write(&path, b"edited").unwrap();
             assert_eq!(
-                stage.seal_media(name, &file, 6, &digest, &ample()),
+                stage.seal_media(name, &file.file, 6, &digest, &ample()),
                 Err(WRITE)
             );
             assert_eq!(stage.publish("bundle", &ample(), || Ok(())), Err(WRITE));
@@ -2006,6 +2288,44 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_location_check_releases_the_caller_before_the_disk() {
+        use std::sync::mpsc;
+        static SLOTS: Semaphore = Semaphore::const_new(2);
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let (release, waiting) = mpsc::channel();
+                    let blocked = Bundle::check_location(
+                        &SLOTS,
+                        Duration::from_millis(30),
+                        move || waiting.recv_timeout(Duration::from_secs(3)).is_ok(),
+                        || {},
+                    )
+                    .await;
+                    assert!(blocked.unwrap_err().contains("timed out"));
+                    assert!(
+                        Bundle::check_location(&SLOTS, Duration::from_secs(2), || true, || {})
+                            .await
+                            .is_ok()
+                    );
+                    assert_eq!(SLOTS.available_permits(), 1);
+                    let _last = SLOTS.try_acquire().unwrap();
+                    assert!(
+                        Bundle::check_location(&SLOTS, Duration::from_secs(2), || true, || {})
+                            .await
+                            .unwrap_err()
+                            .contains("still running")
+                    );
+                    // A stale success on the slow disk can arrive only after the
+                    // healthy disk has been checked.
+                    assert!(release.send(()).is_ok());
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn late_folder_success_stays_a_timeout_after_the_worker_finishes() {
         use std::sync::mpsc;
         let context = glib::MainContext::new();
@@ -2014,13 +2334,19 @@ mod tests {
                 context.block_on(async {
                     let (release, waiting) = mpsc::channel();
                     let late = Bundle::check_location(
+                        &LOCATION_CHECKS,
                         Duration::from_millis(30),
                         move || waiting.recv_timeout(Duration::from_secs(3)).is_ok(),
                         || release.send(()).unwrap(),
                     )
                     .await;
-                    let invalid =
-                        Bundle::check_location(Duration::from_secs(3), || false, || {}).await;
+                    let invalid = Bundle::check_location(
+                        &LOCATION_CHECKS,
+                        Duration::from_secs(3),
+                        || false,
+                        || {},
+                    )
+                    .await;
                     assert!(late.unwrap_err().contains("timed out"));
                     assert!(invalid.unwrap_err().contains("Could not verify"));
                 })
@@ -2034,6 +2360,7 @@ mod tests {
         context
             .with_thread_default(|| {
                 let task = context.spawn_local(Bundle::check_location(
+                    &LOCATION_CHECKS,
                     Duration::from_millis(30),
                     || {
                         thread::sleep(Duration::from_millis(60));
@@ -2100,9 +2427,9 @@ mod tests {
     fn an_unexpected_file_is_neither_published_nor_removed() {
         let fixture = Fixture::new();
         let mut stage = Stage::new(File::open(&fixture.destination).unwrap()).unwrap();
-        let mut index = IndexFile::new(&mut stage).unwrap();
+        let mut index = stage.create("index.txt").unwrap();
         index.write_all(b"index").unwrap();
-        index.finish(&mut stage, &ample()).unwrap();
+        index.finish_index(&mut stage, &ample()).unwrap();
         let dir = fixture.destination.join(&stage.name);
         fs::write(dir.join("unexpected"), b"private").unwrap();
         assert_eq!(stage.publish("bundle", &ample(), || Ok(())), Err(WRITE));

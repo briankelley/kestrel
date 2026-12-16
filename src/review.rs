@@ -127,13 +127,14 @@ fn refreshed_position(events: &[Event], visible: &[usize], selected: &Event) -> 
                 return Some(position);
             }
         } else if event.exact_start == selected.exact_start {
-            // A repeated imported ID can identify multiple detections. Use
-            // the end only to break otherwise identical ties. A unique row
-            // may grow, but never guess between multiple changed candidates.
+            // A reused import ID with no row identity may be the surviving
+            // peer of a deleted detection. Require both exact endpoints.
             if event.exact_end == selected.exact_end {
                 return Some(position);
             }
-            ambiguous |= found.replace(position).is_some();
+            if selected.id.is_none() || selected.row.is_some() {
+                ambiguous |= found.replace(position).is_some();
+            }
         }
     }
     found.filter(|_| !ambiguous)
@@ -283,6 +284,38 @@ fn next_unseen(
     })
 }
 
+#[derive(Debug, PartialEq)]
+enum Transition<T> {
+    Open(usize, f64, T),
+    // Automatic motion playback exhausted its loaded clips. Start a
+    // fresh window at the end of the last segment actually played.
+    Advance(f64),
+}
+
+// The same bounded list serves explicit seeks and automatic transitions.
+fn open_transition<T>(
+    preferred: (usize, f64),
+    covered: Option<f64>,
+    intervals: impl Iterator<Item = (f64, f64)>,
+    mut open: impl FnMut(usize) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Transition<T>> {
+    let (index, offset) = preferred;
+    if let Some(file) = open(index)? {
+        return Ok(Transition::Open(index, offset, file));
+    }
+    if let Some(cut) = covered {
+        for (i, (start, end)) in intervals.enumerate().skip(index + 1) {
+            if end > cut {
+                if let Some(file) = open(i)? {
+                    return Ok(Transition::Open(i, (cut - start).max(0.), file));
+                }
+            }
+        }
+        return Ok(Transition::Advance(cut));
+    }
+    anyhow::bail!("Recording unavailable")
+}
+
 struct Playback {
     // A comparison keeps the original selection without copying a long
     // event, even when the user visits several other cameras.
@@ -293,6 +326,7 @@ struct Playback {
     zoom: Zoom,
     seek: Option<f64>,
     trim_seek: bool,
+    advancing: bool,
     paused: bool,
     finished: bool,
 }
@@ -311,6 +345,7 @@ impl Playback {
     // A GL redraw of a paused sample must return to its exact presentation
     // timestamp. A later scrub supersedes both the time and the trim flag.
     fn queue_seek(&mut self, target: Option<f64>, trim: bool) {
+        self.advancing = false;
         self.seek = target;
         self.trim_seek = trim;
     }
@@ -321,11 +356,10 @@ impl Playback {
             .map(|target| (target, std::mem::take(&mut self.trim_seek)))
     }
 
-    fn next_clip(&self, alternate: bool) -> Option<(usize, f64)> {
-        // A comparison deliberately opens the most recent covering segment.
-        // If it was nested, an earlier segment may still have an unseen tail.
-        // Only rescan this short window, never a whole multi-hour event.
-        let rest = if alternate { 0 } else { self.active + 1 };
+    fn next_clip(&self, rescan: bool) -> Option<(usize, f64)> {
+        // A comparison or motion mark can select a nested segment. Revisit
+        // earlier tails only in bounded comparison and native motion windows.
+        let rest = if rescan { 0 } else { self.active + 1 };
         let intervals = self.clips[rest..].iter().map(|clip| (clip.start, clip.end));
         let (delta, offset) = next_unseen(intervals, self.clips[self.active].end)?;
         Some((rest + delta, offset))
@@ -626,6 +660,7 @@ impl Review {
                 zoom: Zoom::default(),
                 seek: None,
                 trim_seek: false,
+                advancing: false,
                 paused: true,
                 finished: false,
             }),
@@ -881,6 +916,22 @@ impl Review {
         if filters.native == Some(true) && !self.source.set_active_id(Some("native")) {
             self.source.append(Some("native"), "Kestrel");
             self.source.set_active_id(Some("native"));
+        }
+        // Changing cameras can clear both filters. Reflect the request
+        // even if the scan later times out and only Retry remains.
+        for (combo, value, day) in [
+            (&self.days, &filters.day, true),
+            (&self.kind, &filters.kind, false),
+        ] {
+            if let Some(id) = value {
+                if !combo.set_active_id(Some(id)) {
+                    let display = if day { date_label(id) } else { title(id) };
+                    combo.append(Some(id), &display);
+                    combo.set_active_id(Some(id));
+                }
+            } else {
+                combo.set_active(Some(0));
+            }
         }
         self.hours.set_active(Some(filters.hour.unwrap_or(0)));
         self.updating.set(false);
@@ -1549,9 +1600,10 @@ impl Review {
             drop(p);
             self.show_clip(i, offset);
         } else if p.finished {
-            if let Some((index, offset)) = p.next_clip(false) {
+            if let Some((index, offset)) = p.next_clip(self.native_motion()) {
+                let cut = self.native_motion().then_some(p.clips[p.active].end);
                 drop(p);
-                self.show_clip(index, offset);
+                self.open_segment(index, offset, cut);
             }
         }
         true
@@ -1567,6 +1619,9 @@ impl Review {
         }
     }
     fn show_clip(&self, i: usize, offset: f64) {
+        self.open_segment(i, offset, None);
+    }
+    fn open_segment(&self, i: usize, offset: f64, covered: Option<f64>) {
         self.deferred_decoder.set(false);
         self.frames.clear();
         let old = self.player.borrow_mut().feed.take();
@@ -1576,7 +1631,7 @@ impl Review {
         }
         let db = self.archive.borrow();
         let Some(a) = db.as_ref() else { return };
-        let clip = {
+        let clips = {
             let mut p = self.player.borrow_mut();
             p.active = i;
             p.finished = false;
@@ -1587,7 +1642,8 @@ impl Review {
             if self.clip_list.get() == ClipList::Refreshing {
                 return;
             }
-            p.clips[i].clone()
+            p.advancing = covered.is_some();
+            p.clips.clone()
         };
         let weak = self.weak.clone();
         self.reader.request_private(
@@ -1595,15 +1651,57 @@ impl Review {
             &self.cfg,
             std::time::Duration::from_secs(10),
             move |archive, active| {
-                archive
-                    .open_clip_active(&clip, active)
-                    .map(PlaybackFile::inspect)
+                open_transition(
+                    (i, offset),
+                    covered,
+                    clips.iter().map(|clip| (clip.start, clip.end)),
+                    |index| {
+                        anyhow::ensure!(active(), "Playback canceled");
+                        Ok(archive
+                            .open_clip_active(&clips[index], active)
+                            .map(PlaybackFile::inspect)
+                            .ok())
+                    },
+                )
             },
-            move |file| {
-                if let Some(review) = weak.upgrade() {
-                    let offset = review.player.borrow().seek.unwrap_or(offset);
-                    review.start_clip(i, offset, file);
-                }
+            move |result| {
+                let Some(review) = weak.upgrade() else { return };
+                let (index, target, file) = match result {
+                    Some(Transition::Open(index, target, file)) => (index, target, file),
+                    Some(Transition::Advance(at)) if review.player.borrow().advancing => {
+                        // A pending scrub owns the next read. The provisional
+                        // segment has no decoder, even for a same-clip seek.
+                        review.player.borrow_mut().finished = true;
+                        if review.event_bar.seeking() || review.timeline.dragging() {
+                            return;
+                        }
+                        if let Some(event) = review.event_bar.current().filter(|e| at < e.exact_end)
+                        {
+                            review.shift_window(event, at, false, true);
+                            return;
+                        }
+                        review.blank("Cannot open video");
+                        return;
+                    }
+                    _ => {
+                        review.blank("Cannot open video");
+                        return;
+                    }
+                };
+                // A scrub on the provisional clip supersedes automatic
+                // advance, even when it requests the same offset.
+                let player = review.player.borrow();
+                let target = if index == i {
+                    player.seek.unwrap_or(target)
+                } else if player.advancing {
+                    target
+                } else {
+                    drop(player);
+                    review.blank("Cannot open video");
+                    return;
+                };
+                drop(player);
+                review.start_clip(index, target, Some(file));
             },
         );
     }
@@ -1979,9 +2077,13 @@ impl Review {
         }
         match health {
             Health::Ended => {
-                if let Some((index, offset)) = p.next_clip(self.compare.alternate(p.camera)) {
+                let motion = self.native_motion() && !self.comparing();
+                if let Some((index, offset)) =
+                    p.next_clip(motion || self.compare.alternate(p.camera))
+                {
+                    let cut = motion.then_some(p.clips[p.active].end);
                     drop(p);
-                    self.show_clip(index, offset);
+                    self.open_segment(index, offset, cut);
                 } else if let Some(event) = self
                     .event_bar
                     .current()
@@ -2021,8 +2123,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_retired_window_tail_allows_automatic_playback_to_continue() {
+        let tail = [(580., 590.), (590., 600.)];
+        let transition = |cut| {
+            open_transition((1, 0.), cut, tail.into_iter(), |i| {
+                assert_eq!(i, 1);
+                Ok(None::<()>)
+            })
+        };
+        assert!(transition(None).is_err());
+        assert_eq!(transition(Some(590.)).unwrap(), Transition::Advance(590.));
+        assert!(
+            open_transition::<()>((1, 0.), Some(590.), tail.into_iter(), |_| {
+                anyhow::bail!("Playback canceled")
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn only_automatic_motion_playback_skips_a_retired_segment() -> anyhow::Result<()> {
+        let clips = [(0., 10.), (8., 15.), (9., 10.), (9.5, 16.), (25., 30.)];
+        let advance = |end, missing| {
+            open_transition((1, 2.), end, clips.into_iter(), |i| {
+                assert_ne!(i, 2, "already covered");
+                Ok((i != 1 && i != missing).then_some(i))
+            })
+        };
+        assert!(advance(None, 0).is_err());
+        assert_eq!(advance(Some(10.), 0)?, Transition::Open(3, 0.5, 3));
+        assert_eq!(advance(Some(10.), 3)?, Transition::Open(4, 0., 4));
+        Ok(())
+    }
+
+    #[test]
     fn playback_skips_overlaps_and_can_seek_both_ways_across_gaps() {
         let parts = [(10., 20.), (11., 12.), (18., 23.), (35., 39.), (36., 37.)];
+        // A mark in the nested [11,12) clip must return to the outer tail.
+        assert_eq!(next_unseen(parts.into_iter(), 12.), Some((0, 2.)));
         assert_eq!(next_unseen(parts[1..].iter().copied(), 20.), Some((1, 2.)));
         assert_eq!(next_unseen(parts[3..].iter().copied(), 23.), Some((0, 0.)));
         assert_eq!(next_unseen(parts[4..].iter().copied(), 39.), None);
@@ -2144,10 +2282,7 @@ mod tests {
         repeated[1].exact_start = 100.5;
         repeated[2].label = "car".into();
         repeated[3].exact_end += 1.;
-        assert_eq!(
-            refreshed_position(&repeated, &[0, 1, 2, 3], &second),
-            Some(3)
-        );
+        assert_eq!(refreshed_position(&repeated, &[0, 1, 2, 3], &second), None);
         repeated.push(second.clone());
         assert_eq!(
             refreshed_position(&repeated, &[0, 1, 2, 3, 4], &second),
@@ -2235,6 +2370,15 @@ mod tests {
         assert_eq!(review.event_bar.scale.adjustment().upper(), 7200.);
         assert_eq!(review.timeline.duration(), 600.);
         review.toggle();
+        // A segment retired after discovery must not hide the next
+        // window. Hold all decoder slots and exercise the real reader.
+        db.execute("DELETE FROM recordings WHERE start_time=590", [])?;
+        review.open_segment(59, 0., Some(590.));
+        wait(&|| review.event_bar.scale.value() == 600.)?;
+        assert!(review.player.borrow().paused);
+        db.execute("INSERT INTO recordings VALUES('gate','a.mp4',590,600)", [])?;
+        review.shift_window(review.event_bar.current().unwrap(), 0., false, false);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
         let seek = |when: f64| {
             review
                 .event_bar
@@ -2374,6 +2518,19 @@ mod tests {
         assert!(review.player.borrow().clips.is_empty());
         assert!(review.list.selected_row().is_none());
         assert!(review.name.text().contains("expired"));
+        // Inspect immediately, before any worker result can reach GTK.
+        let mut filters = review.filters();
+        filters.day = Some("2025-10-01".into());
+        filters.kind = Some("person".into());
+        review.scan(filters, false);
+        assert_eq!(review.days.active_id().as_deref(), Some("2025-10-01"));
+        assert_eq!(review.kind.active_id().as_deref(), Some("person"));
+        wait(&|| review.scanning.borrow().is_none())?;
+        let mut filters = review.filters();
+        filters.day = None;
+        filters.kind = None;
+        review.scan(filters, false);
+        assert!(review.days.active_id().is_none() && review.kind.active_id().is_none());
         review.leave();
         assert!(review.event_bar.current().is_none());
         Ok(())

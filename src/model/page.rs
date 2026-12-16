@@ -204,7 +204,15 @@ impl EventPage {
                              (:start,:tie IS NOT NULL,COALESCE(:tie,''),COALESCE(:row,1))"
                     )
                 } else if self.edge().is_some() {
-                    format!("AND start_time {op} pivot")
+                    // Native groups are disjoint. Retention can change a
+                    // group's start or split it even when the edge expires.
+                    // Keep all groups on this side of the recording time,
+                    // including any group still spanning the cut.
+                    if matches!(self, Self::Newer(_)) {
+                        "AND end_time > ?4".to_owned()
+                    } else {
+                        "AND start_time <= ?4".to_owned()
+                    }
                 } else {
                     format!("AND start_time {op} :start")
                 };
@@ -494,27 +502,34 @@ impl Archive {
         // If the boundary event was removed, the first remaining event
         // must still start at its own edge, without a foreign clip filter.
         let resume = if let PageDetail::Timeline(page) = detail {
-            page.boundary()
-                .filter(|key| {
-                    self.events.first().is_some_and(|event| {
-                        if self.identity.native {
-                            // Native groups have a unique start. Their end
-                            // can move as adjacent recordings are published.
-                            return event.exact_start == self.native_resume.unwrap_or(key.start);
-                        }
-                        event.exact_start == key.start
-                            && event.id == key.id
-                            && event.row == key.row
-                            && key.details.as_ref().is_some_and(|(end, label)| {
-                                event.exact_end == *end && event.label == *label
-                            })
-                    })
-                })
-                .and_then(|key| key.clip.as_ref()?.edge.as_ref())
+            page.boundary().and_then(|key| {
+                let edge = key.clip.as_ref()?.edge.as_ref()?;
+                let event = self.events.first()?;
+                let same = if self.identity.native {
+                    event.exact_start <= edge.start && edge.start < event.exact_end
+                } else {
+                    event.exact_start == key.start
+                        && event.id == key.id
+                        && event.row == key.row
+                        && key.details.as_ref().is_some_and(|(end, label)| {
+                            event.exact_end == *end && event.label == *label
+                        })
+                };
+                same.then_some(edge)
+            })
         } else {
             None
         };
-        let boundary = if let Some(key) = resume {
+        let boundary = if let Some(key) =
+            resume.filter(|_| self.identity.native && !self.native_edge_present)
+        {
+            // The clip is gone, but a surviving group can still span its
+            // time. Include all ties without imposing a stale end or path
+            // on another recording, and do not repeat the opposite side.
+            let op = if forwards { ">=" } else { "<=" };
+            args.push(key.start.into());
+            format!("AND (w.pos<>0 OR r.start_time {op} ?)")
+        } else if let Some(key) = resume {
             let op = match (forwards, key.inclusive) {
                 (true, false) => ">",
                 (true, true) => ">=",
@@ -714,6 +729,76 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_page_requires_the_exact_published_edge_on_a_restored_index() -> Result<()> {
+        use crate::model::{stream_identity, Config};
+        let root = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+        cfg.store = Some(root.path().to_owned());
+        let db = rusqlite::Connection::open(root.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE PRIMARY KEY,start_time,end_time);
+             CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE PRIMARY KEY,start_time,end_time,state);
+             CREATE TABLE motion_origins(path TEXT COLLATE NOCASE PRIMARY KEY,source TEXT COLLATE NOCASE);
+             INSERT INTO recordings VALUES('gate','clip',10,20),('gate','other',15,25);
+             INSERT INTO motion_clips SELECT *,1 FROM recordings;",
+        )?;
+        db.execute(
+            "INSERT INTO motion_origins SELECT path,? FROM recordings",
+            [stream_identity(&cfg.camera[0])],
+        )?;
+        let mut key = EventKey::from(Moment::new(10).unwrap());
+        key.clip = Some(ClipKey::after(ClipEdge {
+            start: 10.,
+            end: 20.,
+            path: "clip".into(),
+            inclusive: false,
+        }));
+        let page = EventPage::Newer(key);
+        let present = || -> Result<bool> {
+            let result = Archive::camera_event_page(&cfg, true, 0, 50, &page)?;
+            assert_eq!(result.events.len(), 1);
+            Ok(result.native_edge_present)
+        };
+        assert!(present()?);
+        for change in [
+            "UPDATE recordings SET path='CLIP' WHERE path='clip';
+             UPDATE motion_clips SET path='CLIP' WHERE path='clip';
+             UPDATE motion_origins SET path='CLIP' WHERE path='clip'",
+            "UPDATE motion_clips SET camera='GATE' WHERE path='clip'",
+            "UPDATE recordings SET camera='GATE' WHERE path='clip'",
+            "UPDATE motion_origins SET path='CLIP' WHERE path='clip'",
+            "UPDATE motion_clips SET path='CLIP' WHERE path='clip'",
+            "UPDATE motion_origins SET source=upper(source) WHERE path='clip'",
+        ] {
+            db.execute_batch("BEGIN")?;
+            db.execute_batch(change)?;
+            db.execute_batch("COMMIT")?;
+            assert!(!present()?, "{change}");
+            db.execute_batch(
+                "UPDATE recordings SET camera='gate',path='clip' WHERE path='clip';
+                 UPDATE motion_clips SET camera='gate',path='clip' WHERE path='clip';
+                 UPDATE motion_origins SET path='clip',source=lower(source) WHERE path='clip'",
+            )?;
+            assert!(present()?);
+        }
+        // The neighboring clip keeps the page populated. A second stream
+        // claiming this exact edge must still invalidate its strict cutoff.
+        db.execute_batch(
+            "ALTER TABLE motion_origins RENAME TO original;
+             CREATE TABLE motion_origins AS SELECT * FROM original;
+             INSERT INTO motion_origins VALUES('clip','other stream');",
+        )?;
+        assert!(!present()?);
+        db.execute_batch(
+            "UPDATE motion_origins SET path=CAST(path AS BLOB) WHERE source='other stream'",
+        )?;
+        assert!(!present()?);
+        db.execute_batch("DELETE FROM motion_origins WHERE typeof(path)='blob'")?;
+        assert!(present()?);
+        Ok(())
+    }
 
     #[test]
     fn oversized_sort_input_is_stopped_inside_sqlite() -> Result<()> {

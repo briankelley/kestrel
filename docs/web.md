@@ -117,7 +117,11 @@ By default, small tiles use compact previews and larger tiles and focused camera
 
 ### Recorded video
 
-When the profile has a recording store, **Live** previews wait for the matching recorder to report that camera is watching for motion or recording. If that camera stalls, reconnects, rejects the login or loses recorder status, Kestrel closes its browser stream and waits at least ten seconds before another attempt. Stopping the recorder or pausing capture also pauses the affected previews. Other healthy cameras keep streaming. Muting alerts has no effect. The check gives recording priority during recovery, but a camera that evicts its existing connection when another opens can still interrupt capture. Leave Live off for cameras with no spare connection. Profiles without a recording store do not require a recorder.
+When the profile has a recording store, **Live** previews wait for the matching recorder to report that camera is watching for motion or recording. If that camera stalls, reconnects, rejects the login or loses recorder status, Kestrel closes its browser stream and waits at least ten seconds before another attempt. Stopping the recorder or pausing capture also pauses the affected previews. Other healthy cameras keep streaming.
+
+For these profiles each active camera has its own preview process. The companion checks the recorder again before every new camera connection. If a preview stops responding for eight seconds, the companion stops that process and waits for it to exit before allowing another attempt. An unknown result can delay reconnecting for five minutes to avoid repeated login failures. Other browser sessions and the recorder stay open. Each active camera can use its own GPU context. A camera may take longer to free a connection at its end.
+
+Muting alerts has no effect. The check gives recording priority during recovery, but a camera that evicts its existing connection when another opens can still interrupt capture. Leave Live off for cameras with no spare connection. Profiles without a recording store do not require a recorder.
 
 Playback first tries the original MP4. If the browser cannot decode it, Kestrel can produce an H.264 copy in memory, one conversion at a time. Input clips are limited to 30 seconds and 128 MiB for conversion, and the output limit is 16 MiB. Hardware codecs are preferred when available. A small cache supports seeking. **Download** keeps the original file. Nothing is transcoded in the recording store.
 

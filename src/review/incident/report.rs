@@ -143,14 +143,15 @@ fn write_parts(
     for part in parts {
         for block in part.chunks(256 << 10) {
             control.check()?;
-            control.space(&target, left, 1, reserve)?;
+            control.space(&target.file, left, 1, reserve)?;
             control.check()?;
             target.write_all(block).map_err(write_error)?;
             left -= block.len() as u64;
         }
     }
-    target.sync_all().map_err(write_error)?;
-    stage.seal(name, &target)
+    target.file.sync_all().map_err(write_error)?;
+    let prefix = target.prefix.borrow();
+    stage.seal_media(name, &target.file, prefix.bytes, &prefix.digest(), control)
 }
 
 pub(super) fn write(

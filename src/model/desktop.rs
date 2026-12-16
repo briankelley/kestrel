@@ -1,11 +1,10 @@
 //! Desktop archive queries use the workstation's local civil clock.
 mod day;
-use super::{page::VALID_BOUNDS, Archive, Camera, Clip, Event};
+use super::{page::VALID_BOUNDS, Archive, Camera, Clip, ClipScan, Event};
 use anyhow::{ensure, Result};
 pub use day::{Coverage, RecordingDay};
 use glib::{DateTime, TimeType, TimeZone};
 use std::{
-    cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -87,7 +86,7 @@ impl Archive {
             }
         };
         let scope = if selected.is_some() {
-            "AND m.camera=?1"
+            "AND m.camera COLLATE BINARY=?1 AND typeof(m.camera)='text'"
         } else {
             ""
         };
@@ -101,12 +100,18 @@ impl Archive {
         // camera, losing valid labels on unrelated clips.
         let annotated=format!("SELECT m.camera,m.start_time,m.end_time,o.person,o.vehicle,o.animal
              FROM motion_clips m LEFT JOIN kestrel_objects o
-             ON m.path=o.path AND m.camera=o.camera AND m.modified=o.stamp AND m.start_time=o.start_time
+             ON m.path COLLATE BINARY=o.path AND typeof(m.path)='text' AND typeof(o.path)='text'
+               AND m.camera COLLATE BINARY=o.camera AND typeof(o.camera)='text'
+               AND m.modified COLLATE BINARY=o.stamp AND typeof(m.modified)='text' AND typeof(o.stamp)='text'
+               AND m.start_time=o.start_time
                AND m.end_time=o.end_time AND m.bytes=o.bytes AND m.inode=o.inode
-               AND EXISTS (SELECT 1 FROM recordings r JOIN motion_origins x ON r.path=x.path
-                           WHERE r.path=m.path AND r.camera=m.camera AND r.start_time=m.start_time
+               AND EXISTS (SELECT 1 FROM recordings r JOIN motion_origins x ON r.path COLLATE BINARY=x.path
+                           WHERE typeof(r.path)='text' AND typeof(x.path)='text'
+                             AND r.path COLLATE BINARY=m.path AND r.camera COLLATE BINARY=m.camera
+                             AND typeof(r.camera)='text' AND r.start_time=m.start_time
                              AND r.end_time=m.end_time AND r.bytes=m.bytes
-                             AND x.source=o.source AND x.kestrel_trigger_ms=o.trigger_ms)
+                             AND x.source COLLATE BINARY=o.source AND typeof(x.source)='text'
+                             AND typeof(o.source)='text' AND x.kestrel_trigger_ms=o.trigger_ms)
              WHERE m.state=1 {scope}
                AND typeof(m.start_time) IN ('integer','real')
                AND typeof(m.end_time) IN ('integer','real')
@@ -204,8 +209,9 @@ impl Archive {
         } else {
             "start_time>?2 ORDER BY start_time,end_time DESC,path"
         };
+        let scope = self.camera_match(camera);
         let mut query = self.search.prepare_cached(&format!(
-            "SELECT path,start_time,end_time FROM recordings r WHERE camera=?1 AND {VALID_BOUNDS} AND {side}"
+            "SELECT path,start_time,end_time FROM recordings r WHERE {scope} AND {VALID_BOUNDS} AND {side}"
         ))?;
         let mut rows = query.query((&camera.id, at))?;
         while let Some(row) = rows.next()? {
@@ -264,34 +270,40 @@ impl Archive {
         ensure!(at.is_finite() && active(), "Invalid comparison request");
         let mut clips = Vec::new();
         // Bound even a malformed import containing many coincident rows.
-        const MAX_ROWS: usize = 512;
-        let rows = Cell::new(0);
-        let scan = self.visit_clips(
-            cam,
-            at - 30.0..at + 30.0,
-            false,
-            false,
-            || {
-                rows.set(rows.get() + 1);
-                rows.get() <= MAX_ROWS && active()
-            },
-            |clip| clips.push(clip),
-        );
+        let scan = ClipScan {
+            range: at - 30.0..at + 30.0,
+            grouped: false,
+            motion: false,
+            max_rows: Some(512),
+        };
+        let truncated = self.visit_clips(cam, scan, &active, |clip| clips.push(clip))?;
         // Only reaching the row budget permits this fallback. I/O errors,
         // cancellation and changes since discovery must still abort.
-        if let Some(target) = wanted.filter(|_| rows.get() > MAX_ROWS) {
+        if let Some(target) = wanted {
+            ensure!(active(), "Time search canceled");
+            if !truncated {
+                ensure!(
+                    clips
+                        .iter()
+                        .any(|clip| clip.end == target.end && clip.same_recording(target)),
+                    super::LookupFailure::ClipGone
+                );
+            }
             if let Err(error) = self.open_clip_active(target, &active) {
                 ensure!(active(), "Time search canceled");
-                // The file can disappear before its publication is checked.
-                // Keep permission, I/O and SQLite errors distinct.
+                // Only proven expiry can advance a bookmark to its next
+                // overlap. Do not hide I/O errors or a changed archive.
                 if error.downcast_ref() == Some(&nix::errno::Errno::ENOENT) {
                     return Err(super::LookupFailure::ClipGone.into());
                 }
                 return Err(error);
             }
-            return Ok(vec![target.clone()]);
+            if truncated {
+                return Ok(vec![target.clone()]);
+            }
+        } else {
+            ensure!(!truncated, "Too many comparison recordings");
         }
-        scan?;
         Ok(clips)
     }
 }
@@ -552,6 +564,7 @@ impl<'a> Scan<'a> {
 mod tests {
     use super::super::Config;
     use super::*;
+    use std::cell::Cell;
     use std::path::Path;
 
     fn unix(text: &str) -> i64 {
@@ -606,11 +619,11 @@ mod tests {
         let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
         cfg.store = Some(dir.path().to_owned());
         let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
-        db.execute_batch("CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state,path,modified,bytes,inode);
+        db.execute_batch("CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,start_time REAL,end_time REAL,state,path TEXT COLLATE NOCASE,modified,bytes,inode);
             INSERT INTO motion_clips VALUES('gate',1,2,1,'a','v1',10,44);
-            CREATE TABLE motion_origins(path,source,kestrel_trigger_ms);
+            CREATE TABLE motion_origins(path,source TEXT COLLATE NOCASE,kestrel_trigger_ms);
             INSERT INTO motion_origins VALUES('a','stream',x'00000000');
-            CREATE TABLE recordings(path,camera,start_time,end_time,bytes);
+            CREATE TABLE recordings(path TEXT COLLATE NOCASE,camera TEXT COLLATE NOCASE,start_time,end_time,bytes);
             INSERT INTO recordings VALUES('a','gate',1,2,10);
             CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms);
             INSERT INTO kestrel_objects VALUES('gate',1,'a','v1',83,0,0,2,10,44,'stream',x'00000000');")?;
@@ -630,6 +643,12 @@ mod tests {
         };
         assert_eq!(events("person")?, 1);
         for change in [
+            "UPDATE kestrel_objects SET camera='Gate'",
+            "UPDATE kestrel_objects SET path='A'",
+            "UPDATE recordings SET camera='GATE'",
+            "UPDATE recordings SET path='A'",
+            "UPDATE motion_origins SET path='A'",
+            "UPDATE motion_origins SET source='STREAM'",
             "UPDATE recordings SET end_time=3",
             "UPDATE recordings SET end_time=3; UPDATE motion_clips SET end_time=3",
             "UPDATE recordings SET bytes=12; UPDATE motion_clips SET bytes=12",
@@ -644,11 +663,24 @@ mod tests {
             assert_eq!(events("person")?, 0, "{change}");
             assert_eq!(events("motion")?, 1, "{change}");
             db.execute_batch(
-                "UPDATE recordings SET bytes=10,end_time=2;
+                "UPDATE recordings SET camera='gate',path='a',bytes=10,end_time=2;
               UPDATE motion_clips SET bytes=10,inode=44,end_time=2;
-              UPDATE motion_origins SET source='stream',kestrel_trigger_ms=x'00000000';
-              UPDATE kestrel_objects SET end_time=2;",
+              UPDATE motion_origins SET path='a',source='stream',kestrel_trigger_ms=x'00000000';
+              UPDATE kestrel_objects SET camera='gate',path='a',end_time=2;",
             )?;
+        }
+        cfg.camera.push(Camera {
+            id: "Gate".into(),
+            ..cfg.camera[0].clone()
+        });
+        db.execute_batch("INSERT INTO motion_clips VALUES('Gate',5,6,1,'b','v2',10,45)")?;
+        for drop_labels in [false, true] {
+            if drop_labels {
+                db.execute_batch("DROP TABLE kestrel_objects")?;
+            }
+            let scoped = Archive::desktop(&cfg, true, false, Some(0))?;
+            assert_eq!(scoped.events.len(), 1);
+            assert_eq!(scoped.events[0].camera, 0);
         }
         Ok(())
     }
@@ -826,6 +858,65 @@ mod tests {
         assert!(Archive::stream_reader(&cfg, 0)?
             .desktop_read(|| false, |_| Ok(()))
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn import_camera_scope_applies_before_day_and_gap_file_probes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        cfg.camera[1].id = "GATE".into();
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE,start_time,end_time);
+             INSERT INTO recordings VALUES ('GATE','A.mp4',100,200);",
+        )?;
+        std::fs::write(dir.path().join("A.mp4"), b"other camera")?;
+        let archive = Archive::imported_reader(&cfg)?;
+        let cam = &cfg.camera[0];
+        // A denied row must not reach the per-candidate callback, even
+        // when its file would fail a later membership check.
+        let calls = Cell::new(0);
+        let active = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        assert!(archive.first_in_hour(cam, 100., 200., active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 90., false, active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 210., true, active)?.is_none());
+        assert_eq!(calls.get(), 3);
+
+        // The actual gate file is missing. Its catalog row must never
+        // validate the other camera's file with a case-equivalent path.
+        db.execute("INSERT INTO recordings VALUES ('gate','a.mp4',100,200)", [])?;
+        assert!(archive.first_in_hour(cam, 100., 200., active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 90., false, active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 210., true, active)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_rechecks_the_exact_selected_interval_on_short_scans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let cam = &cfg.camera[0];
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera,path,start_time REAL,end_time REAL);
+             INSERT INTO recordings VALUES ('gate','ok.mp4',99,105),('gate','ok.mp4',105,110);",
+        )?;
+        std::fs::write(dir.path().join("ok.mp4"), b"fixture")?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let target = &archive.comparison_clips(cam, 100., || true)?[0];
+        let read = || archive.comparison_clips_for(cam, 100., target, || true);
+        assert_eq!(read()?.len(), 2);
+        db.execute("UPDATE recordings SET end_time=104 WHERE start_time=99", [])?;
+        assert!(read().is_err());
+        db.execute("DELETE FROM recordings WHERE start_time=99", [])?;
+        assert!(read().is_err());
         Ok(())
     }
 

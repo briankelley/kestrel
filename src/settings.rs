@@ -9,6 +9,7 @@ use crate::{
     widgets::*,
 };
 use gtk::{gdk, prelude::*, Button, CheckButton, Window};
+pub(crate) use startup::check_program_folder;
 use startup::Login;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -284,7 +285,6 @@ pub enum Route {
     Devices(usize),
     Streams,
     Zones(usize),
-    Recording,
     Alerts,
     Web,
     Shortcuts,
@@ -510,7 +510,7 @@ fn show(
         pages.action(
             &devices,
             "Camera setup",
-            "Add cameras or edit names, stream addresses and codecs",
+            "Add cameras or edit names, video formats and pixel shape",
             || Route::Setup(Section::Cameras),
         );
         let capture = pages.page("recording", "save", "Recording");
@@ -519,7 +519,7 @@ fn show(
                 &capture,
                 "Per-camera recording",
                 "Motion or continuous capture, retention and trigger buffers",
-                || Route::Recording,
+                || Route::Setup(Section::PerCamera),
             )
             .set_sensitive(cfg.store.is_some());
         pages.action(

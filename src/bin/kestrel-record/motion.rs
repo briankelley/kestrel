@@ -110,6 +110,9 @@ struct Detector {
     previous: Vec<u8>,
     changes: Sample,
     comparisons: u8,
+    // A clock switch can discard a motion comparison without changing
+    // the camera's cadence or restarting its warmup allowance.
+    cadence_samples: u8,
     comparison_id: u64,
     interval: Option<Duration>,
     cadence: Option<Duration>,
@@ -132,6 +135,7 @@ impl Default for Detector {
             previous: Vec::new(),
             changes: Sample::default(),
             comparisons: 0,
+            cadence_samples: 0,
             comparison_id: 0,
             interval: None,
             cadence: None,
@@ -182,6 +186,7 @@ impl Detector {
         self.previous.clear();
         self.changes = Sample::default();
         self.comparisons = 0;
+        self.cadence_samples = 0;
         self.comparison_id = 0;
         self.tracker.reset();
         self.cadence = None;
@@ -211,8 +216,8 @@ impl Detector {
     fn period(&self) -> Duration {
         // Drop-only caps set a ceiling. Until a slow cadence settles,
         // allow a camera at the supported floor plus RTSP jitter.
-        let learning_slow =
-            self.comparisons == 0 && self.cadence.is_some_and(|gap| gap > Duration::from_secs(3));
+        let learning_slow = self.cadence_samples == 0
+            && self.cadence.is_some_and(|gap| gap > Duration::from_secs(3));
         if self.variable || learning_slow {
             return MAX_INTERVAL;
         }
@@ -341,7 +346,7 @@ impl Detector {
             let variable = self.cadence.is_some_and(|previous| {
                 let was_slow = previous > period + tolerance;
                 (self.variable && (slow || was_slow))
-                    || (was_slow && !steady && self.comparisons < 2)
+                    || (was_slow && !steady && self.cadence_samples < 2)
             });
             if time < last || gap > MAX_INTERVAL + tolerance {
                 self.reset_comparisons();
@@ -365,6 +370,7 @@ impl Detector {
         }
         self.previous.copy_from_slice(frame);
         self.comparisons = (self.comparisons + 1).min(2);
+        self.cadence_samples = (self.cadence_samples + 1).min(2);
         // Count quiet pairs too. A polling editor must see every pair in
         // this stream before crediting an uninterrupted duration.
         self.comparison_id = kestrel_wall::activity::next_comparison(self.comparison_id);
@@ -610,6 +616,12 @@ impl Motion {
         Ok(self.waiting.len() >= self.waiting_limit()?)
     }
 
+    pub fn drain_slot_occupied(&self) -> Result<bool> {
+        // Avoid locking the detector on every bus message below the
+        // minimum bound. Extended pre-roll has its own normal capacity.
+        Ok(self.waiting.len() > MAX_WAITING && self.waiting.len() > self.waiting_limit()?)
+    }
+
     pub fn discard_closed(&self, path: &Path) -> Result<()> {
         // Drop only the matching closed anonymous file. Earlier selected
         // fragments still have to reach the publisher during this drain.
@@ -633,6 +645,11 @@ impl Motion {
         duration: Duration,
         mut segment: Segment,
     ) -> Result<()> {
+        let limit = self.waiting_limit()?;
+        ensure!(
+            self.waiting.len() <= limit,
+            "Motion drain slot already occupied"
+        );
         let (file, name) = self.take_closed(&segment.path)?;
         segment.path = name;
         let mut pending = Pending {
@@ -645,10 +662,7 @@ impl Motion {
         // The poller initiates a drain at the normal bound.
         // Reserve exactly one extra slot for the close that caused it,
         // and only when that fragment is already selected for publication.
-        let limit = self.waiting_limit()?;
-        if self.waiting.len() < limit
-            || (self.waiting.len() == limit && pending.select(&self.detector)?.0)
-        {
+        if self.waiting.len() < limit || pending.select(&self.detector)?.0 {
             self.waiting.push_back(pending);
         }
         Ok(())
@@ -1483,6 +1497,29 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_switch_preserves_slow_cadence_but_does_not_bridge_a_pause() {
+        for last in [255, 0] {
+            let mut d = Detector {
+                interval: Some(secs(1. / 3.)),
+                ..Default::default()
+            };
+            for (n, v) in [0, 255, 0, last].into_iter().enumerate() {
+                d.observe(&[v; PIXELS], secs(5. * n as f64));
+            }
+            let hits = d.hits.clone();
+            let night = Settings {
+                sensitivity: 80,
+                ..Settings::default()
+            };
+            d.configure(&night, true);
+            assert_eq!(d.period(), secs(5.));
+            d.observe(&[255 - last; PIXELS], secs(24.));
+            assert_eq!(d.hits, hits);
+            assert_eq!(d.comparisons, 0);
+        }
+    }
+
+    #[test]
     fn expiring_the_preview_does_not_interrupt_slow_camera_detection() {
         let motion = synthetic();
         motion.detector.lock().unwrap().interval = Some(secs(3.));
@@ -1704,18 +1741,23 @@ mod tests {
             // The idle appsrc supplies a real asynchronous EOS path. Drive
             // the mux notifications explicitly to model malformed clocks.
             let pipe = gst::parse::launch(
-                "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+                "appsrc is-live=true ! queue name=ingress ! fakesink name=writer sync=false async=false"
             )?.downcast::<gst::Pipeline>().unwrap();
-            let mut capture =
-                Capture::start(pipe, cam, Session::new(&store, &lock), &Settings::default())?;
+            let writer = pipe.by_name("writer").context("Missing fixture sink")?;
             let mut motion = synthetic();
             let mut clip = pending(0.)?;
             clip.segment.path = format!("{name}.part").into();
             clip.file.write_all(b"selected")?;
             motion.waiting.push_back(clip);
             motion.detector.lock().unwrap().hits.push_back(secs(2.));
-            capture.motion = Some(motion);
-            Ok(capture)
+            Capture::start_with_writer(
+                pipe,
+                cam,
+                Session::new(&store, &lock),
+                writer,
+                0,
+                Some(motion),
+            )
         };
         // Fresh encoded input can hide a detector that never delivered a picture.
         let mut stalled = feed(&cfg.camera[0], "stalled")?;
@@ -1738,7 +1780,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .hits
-                    .extend([secs(22.), secs(42.)]);
+                    .extend([secs(22.), secs(42.), secs(52.)]);
             } else {
                 motion.detector.lock().unwrap().hits.clear();
             }
@@ -1747,28 +1789,32 @@ mod tests {
                 clip.file.write_all(b"post-roll")?;
                 motion.waiting.push_back(clip);
             }
-            let mut fifth = tempfile::tempfile_in(temp.path())?;
-            fifth.write_all(b"data")?;
-            let path = format!("/proc/self/fd/{}", fifth.as_raw_fd());
-            motion
-                .buffers
-                .files
-                .lock()
-                .unwrap()
-                .insert(path.clone().into(), (fifth, "fifth.part".into()));
-            for (name, time) in [
-                ("splitmuxsink-fragment-opened", 40_u64),
-                ("splitmuxsink-fragment-closed", 50),
-            ] {
-                let fields = gst::Structure::builder(name)
-                    .field("location", &path)
-                    .field("running-time", time * 1_000_000_000)
-                    .build();
-                slow.pipeline.bus().unwrap().post(
-                    gst::message::Element::builder(fields)
-                        .src(&slow.writer)
-                        .build(),
-                )?;
+            // A burst can include the tail of the same stream. A brief
+            // writer refusal must not lose this sixth confirmed fragment.
+            for (file_name, start) in [("fifth.part", 40_u64), ("sixth.part", 50)] {
+                let mut file = tempfile::tempfile_in(temp.path())?;
+                file.write_all(file_name.as_bytes())?;
+                let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+                motion
+                    .buffers
+                    .files
+                    .lock()
+                    .unwrap()
+                    .insert(path.clone().into(), (file, file_name.into()));
+                for (name, time) in [
+                    ("splitmuxsink-fragment-opened", start),
+                    ("splitmuxsink-fragment-closed", start + 10),
+                ] {
+                    let fields = gst::Structure::builder(name)
+                        .field("location", &path)
+                        .field("running-time", time * 1_000_000_000)
+                        .build();
+                    slow.pipeline.bus().unwrap().post(
+                        gst::message::Element::builder(fields)
+                            .src(&slow.writer)
+                            .build(),
+                    )?;
+                }
             }
             let slots =
                 backlogged.then(|| (0..36).map(|_| output.occupy_slot()).collect::<Vec<_>>());
@@ -1779,11 +1825,23 @@ mod tests {
             if backlogged {
                 assert_eq!(motion.waiting.len(), MAX_WAITING + 1);
                 // The hit may leave the detector ring before the writer catches up.
-                motion.detector.lock().unwrap().hits.pop_back();
+                motion
+                    .detector
+                    .lock()
+                    .unwrap()
+                    .hits
+                    .retain(|t| *t != secs(42.));
             }
-            assert!(motion.buffers.files.lock().unwrap().is_empty());
+            assert_eq!(
+                motion.buffers.files.lock().unwrap().len(),
+                usize::from(backlogged)
+            );
             drop(slots);
-            slow.poll(&output, &cfg.camera[0])?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while slow.poll(&output, &cfg.camera[0])? != State::Closed {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
             assert!(!slow.motion.as_ref().unwrap().pending());
         }
         let mut bad = feed(&cfg.camera[0], "earlier")?;
@@ -1876,8 +1934,12 @@ mod tests {
             );
             assert_eq!(marks(name)?, 2000u32.to_le_bytes());
         }
-        assert_eq!(fs::read(store.media.join("motion-fifth.mp4"))?, b"data");
-        assert_eq!(marks("fifth")?, 2000u32.to_le_bytes());
+        for name in ["fifth", "sixth"] {
+            let path = store.media.join(format!("motion-{name}.mp4"));
+            assert!(path.is_file(), "Clean drain lost {name} motion clip");
+            assert_eq!(fs::read(path)?, format!("{name}.part").as_bytes());
+            assert_eq!(marks(name)?, 2000u32.to_le_bytes());
+        }
         assert_eq!(fs::read(store.media.join("motion-later.mp4"))?, b"data");
         // Kept only as post-roll. Distinguish no hits from missing history.
         assert!(marks("later")?.is_empty());
@@ -2101,6 +2163,11 @@ mod tests {
 
     #[test]
     fn persistent_backpressure_is_bounded_and_never_reports_a_clean_drain() -> Result<()> {
+        check_drain_capacity(DEFAULT_PRE, MAX_WAITING)?;
+        check_drain_capacity(30, MAX_WAITING + 5)
+    }
+
+    fn check_drain_capacity(pre: u8, limit: usize) -> Result<()> {
         let mut clip = pending(0.)?;
         clip.retry_since = Some(Instant::now() - WRITER_TIMEOUT);
         let mut motion = Motion {
@@ -2113,21 +2180,39 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("backlog timed out"));
         assert!(motion.pending());
-        for i in 1..MAX_WAITING {
-            motion.waiting.push_back(pending(i as f64)?);
+        let mut policy =
+            super::super::Config::load(Path::new("cameras.example.toml"))?.recording_default();
+        policy.pre_trigger_seconds = pre;
+        motion.configure_buffer(policy);
+        for i in 1..limit {
+            assert!(!motion.full()? && !motion.drain_slot_occupied()?);
+            let clip = pending(i as f64 * 10.)?;
+            motion.buffers.files.lock().unwrap().insert(
+                clip.segment.path.clone(),
+                (clip.file, clip.segment.path.clone()),
+            );
+            motion.push(clip.start, secs(10.), clip.segment)?;
         }
-        for (time, count) in [(50., 0), (60., 1), (70., 1)] {
+        assert!(motion.full()?);
+        // Only one selected close may use the slot beyond normal pre-roll.
+        for (offset, count, occupied) in [(0., 0, false), (10., 1, false), (20., 1, true)] {
+            let time = limit as f64 * 10. + offset;
             let clip = pending(time)?;
             motion.buffers.files.lock().unwrap().insert(
                 clip.segment.path.clone(),
                 (clip.file, clip.segment.path.clone()),
             );
-            if time >= 60. {
+            if offset > 0. {
                 motion.detector.lock().unwrap().hits.push_back(secs(time));
             }
-            motion.push(secs(time), secs(10.), clip.segment)?;
-            assert_eq!(motion.waiting.len(), MAX_WAITING + count);
-            assert!(motion.buffers.files.lock().unwrap().is_empty());
+            assert_eq!(motion.drain_slot_occupied()?, occupied);
+            let result = motion.push(secs(time), secs(10.), clip.segment);
+            assert_eq!(result.is_err(), occupied);
+            assert_eq!(motion.waiting.len(), limit + count);
+            assert_eq!(
+                motion.buffers.files.lock().unwrap().len(),
+                usize::from(occupied)
+            );
         }
         Ok(())
     }

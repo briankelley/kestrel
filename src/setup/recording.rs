@@ -166,19 +166,35 @@ impl Form {
     }
 }
 
-fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
-    for child in page.children() {
-        page.remove(&child);
+fn policy(page: &gtk::Box, draft: &Draft) {
+    page.add(&text(&format!("Default  ·  {}", draft.policy()), "heading"));
+    page.add(&text(
+        "Individual camera settings can override the default, including automatic deletion. Check Per-camera recording for details.",
+        "dim",
+    ));
+    if draft.hours.is_none() {
+        page.add(&text(
+            "Recovery can finish pending deletions when the recorder starts.",
+            "dim",
+        ));
     }
-    page.add(&text(&draft.policy(), "heading"));
     let path = draft.path.to_string_lossy();
     let place = text(&path, "zone-copy");
     place.set_line_wrap(false);
     place.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     place.set_tooltip_text(Some(&path));
     page.add(&place);
-    let disk = if plan.guarded() {
+}
+
+fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
+    for child in page.children() {
+        page.remove(&child);
+    }
+    policy(page, draft);
+    let disk = if plan.has_uuid() {
         "Filesystem UUID verified"
+    } else if plan.protected() {
+        "No filesystem UUID  ·  Folder identity verified"
     } else {
         "No filesystem UUID"
     };
@@ -188,7 +204,7 @@ fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
         &format!("{free:.1} GiB free  ·  10 GiB minimum  ·  {disk}"),
         if low {
             "zone-warning"
-        } else if plan.guarded() {
+        } else if plan.protected() {
             "healthy"
         } else {
             "zone-copy"
@@ -203,17 +219,20 @@ fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
     if plan.changed_folder {
         page.add(&text("Previous footage stays in its original folder. Check web access before using a different archive.", "zone-copy"));
     }
-    if !plan.guarded() {
-        page.add(&text("Without a disk ID, the recorder can write to the system disk if this drive is missing.", "zone-warning"));
+    if !plan.protected() {
+        page.add(&text("This folder has no identity check. If the drive is missing, the recorder can write to the system disk.", "zone-warning"));
     }
     if plan.new_expiry {
-        page.add(&text("On its next start the recorder can permanently delete eligible clips. Individual camera settings still apply.", "zone-warning"));
+        page.add(&text(
+            "On its next start the recorder can permanently delete eligible clips.",
+            "zone-warning",
+        ));
     }
-    let unguarded = plan.changed_folder && !plan.guarded();
-    let confirm = CheckButton::with_label(match (plan.new_expiry, unguarded) {
-        (true, true) => "Allow permanent deletion and recording without a disk ID",
+    let missing_uuid = plan.changed_folder && !plan.has_uuid();
+    let confirm = CheckButton::with_label(match (plan.new_expiry, missing_uuid) {
+        (true, true) => "Allow permanent deletion and recording without a filesystem UUID",
         (true, false) => "Allow permanent deletion of older clips",
-        _ => "Allow recording without a disk ID",
+        _ => "Allow recording without a filesystem UUID",
     });
     if plan.requires_confirmation() {
         page.add(&confirm);
@@ -222,6 +241,92 @@ fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
     }
     page.show_all();
     confirm
+}
+
+pub(super) fn review_warning(
+    parent: &Window,
+    profile: Option<&Profile>,
+    setting: crate::desktop_io::Setting,
+    revision: u64,
+) {
+    let dialog = Dialog::new();
+    let cameras = setting == crate::desktop_io::Setting::Profile;
+    dialog.set_title(if cameras {
+        "Kestrel · Check camera settings"
+    } else {
+        "Kestrel · Check recording settings"
+    });
+    dialog.set_modal(true);
+    dialog.set_transient_for(Some(parent));
+    dialog.set_destroy_with_parent(true);
+    dialog.set_position(gtk::WindowPosition::CenterOnParent);
+    dialog.set_resizable(false);
+    class(&dialog, "sharing");
+    let body = dialog.content_area();
+    body.set_spacing(12);
+    body.set_border_width(20);
+    body.set_width_request(520);
+    if cameras {
+        body.add(&text("Kestrel could not confirm the last camera setup save. Check the camera file before restarting.", "zone-warning"));
+        let summary = match profile.filter(|p| !p.is_new()) {
+            Some(profile) => {
+                let rows = profile.rows();
+                let names = rows
+                    .iter()
+                    .take(4)
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Current camera file  ·  {} cameras  ·  {names}{}",
+                    rows.len(),
+                    if rows.len() > 4 { "…" } else { "" }
+                )
+            }
+            None => "The current camera settings could not be verified.".into(),
+        };
+        body.add(&text(&summary, "zone-copy"));
+    } else {
+        body.add(&text("Kestrel could not confirm the last recording setup save. Check the camera file before restarting the recorder.", "zone-warning"));
+        match profile.and_then(Draft::recorded) {
+            Some(draft) if !draft.path.as_os_str().is_empty() => {
+                body.add(&text("Current camera file  ·  Read only", "zone-copy"));
+                policy(&body, &draft);
+            }
+            Some(_) => body.add(&text(
+                "The current file has no recording folder.",
+                "zone-copy",
+            )),
+            None => body.add(&text(
+                "The current recording settings could not be verified.",
+                "zone-copy",
+            )),
+        }
+    }
+    body.add(&text("Acknowledging clears this warning only. It does not save settings or guarantee that the file will survive a restart.", "dim"));
+    let back = dialog.add_button("Keep warning  ·  Esc", ResponseType::Cancel);
+    class(&back, "outline");
+    class(
+        &dialog.add_button("Acknowledge", ResponseType::Accept),
+        "primary",
+    );
+    dialog.connect_key_press_event(|dialog, event| {
+        use gdk::keys::constants as key;
+        if event.state().contains(gdk::ModifierType::CONTROL_MASK)
+            && matches!(event.keyval(), key::q | key::Q)
+        {
+            super::quit(dialog);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    dialog.show_all();
+    back.grab_focus();
+    if dialog.run() == ResponseType::Accept {
+        crate::desktop_io::acknowledge_profile(&setting, revision);
+    }
+    dialog.hide();
+    dialog.close();
 }
 
 pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
@@ -373,7 +478,7 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
                 next.hide();
                 close.grab_focus();
                 note.set_text(if saved == Saved::NotSynced {
-                    "Profile saved. The disk could not confirm the write. Check the file before restarting."
+                    "Kestrel could not confirm the save. The profile may contain these settings. Check the file before restarting."
                 } else {
                     class(&note, "healthy");
                     "Saved. Reopen the viewer to load the profile. The recorder and web companion read it when they next start."
@@ -385,4 +490,101 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
     }
     dialog.hide();
     dialog.close();
+}
+
+#[cfg(test)]
+pub(super) fn check_recovery() -> Result<()> {
+    check_section(super::Section::Recording)?;
+    check_section(super::Section::PerCamera)?;
+    check_section(super::Section::Cameras)
+}
+
+#[cfg(test)]
+fn check_section(section: super::Section) -> Result<()> {
+    use crate::desktop_io;
+    use std::{cell::RefCell, fs, rc::Rc, time::Duration};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("cameras.toml");
+    let camera =
+        "[[camera]]\nid='test'\nname='Test'\nurl='rtsps://example.invalid/test'\ncodec='h264'\n";
+    let write = |data: &str| -> Result<_> {
+        let tmp = tempfile::NamedTempFile::new_in(root.path())?;
+        fs::write(tmp.path(), data)?;
+        Ok(tmp)
+    };
+    write(camera)?.persist(&path)?;
+    let running = Config::load(&path)?;
+    let changed = match section {
+        super::Section::Cameras => camera.replace("name='Test'", "name='Updated'"),
+        super::Section::Recording | super::Section::PerCamera => {
+            format!("store='/archive'\nmotion_only=true\nretention_hours=48\n{camera}")
+        }
+    };
+    let new = write(&changed)?;
+    let file = path.clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let save = Dialog::new();
+    save.show_all();
+    let dismissed = save.clone();
+    glib::idle_add_local_once(move || dismissed.response(ResponseType::Cancel));
+    assert!(super::save(&save, section, true, move || {
+        wait.recv_timeout(Duration::from_secs(3))?;
+        new.persist(file)?;
+        Ok(Saved::NotSynced)
+    })
+    .is_none());
+    save.hide();
+    save.close();
+    release.send(())?;
+    while desktop_io::saving() {
+        glib::MainContext::default().iteration(true);
+    }
+    assert!(desktop_io::unconfirmed());
+    let parent = Window::new(gtk::WindowType::Toplevel);
+    let visit = |response| {
+        let seen = Rc::new(RefCell::new(String::new()));
+        let out = seen.clone();
+        let owner = parent.clone();
+        glib::timeout_add_local(Duration::from_millis(10), move || {
+            let Some(dialog) = Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<Dialog>().ok())
+                .find(|d| {
+                    d.is_visible()
+                        && d.transient_for().as_ref() == Some(&owner)
+                        && d.title().as_deref() != Some("Kestrel · Opening profile")
+                })
+            else {
+                return glib::ControlFlow::Continue;
+            };
+            let mut values = dialog.title().unwrap_or_default().to_string();
+            for child in dialog.content_area().children() {
+                if let Ok(label) = child.downcast::<gtk::Label>() {
+                    values.push_str(&label.text());
+                }
+            }
+            out.replace(values);
+            dialog.response(response);
+            glib::ControlFlow::Break
+        });
+        super::open(&path, &parent, &path, &running, section);
+        seen.take()
+    };
+    let review = visit(ResponseType::Cancel);
+    assert!(
+        match section {
+            super::Section::Recording | super::Section::PerCamera =>
+                review.contains("/archive") && review.contains("48 h"),
+            super::Section::Cameras => review.contains("Updated") && !review.contains("rtsps://"),
+        },
+        "{review}"
+    );
+    assert!(desktop_io::unconfirmed());
+    assert_eq!(visit(ResponseType::Accept), review);
+    assert!(!desktop_io::unconfirmed());
+    if !matches!(section, super::Section::PerCamera) {
+        assert_eq!(visit(ResponseType::Close), "Kestrel · Camera setup");
+    }
+    assert_eq!(fs::read_to_string(&path)?, changed);
+    Ok(())
 }

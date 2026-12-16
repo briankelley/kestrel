@@ -21,9 +21,10 @@ use preview::{Layer, Preview};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, LazyLock, Mutex},
 };
 
 type Point = (f64, f64);
@@ -133,14 +134,25 @@ impl Draft {
         // The save worker can outlive its editor. Wait here on the read
         // worker, before taking a baseline for either live or replay edits.
         let (pending, _) = PUBLISHED
-            .wait_timeout_while(PENDING.lock().unwrap(), LIMIT, |paths| {
-                paths.contains(&path)
+            .wait_timeout_while(PUBLICATIONS.lock().unwrap(), LIMIT, |paths| {
+                paths.get(&path).is_some_and(|entry| entry.writing)
             })
             .unwrap();
-        anyhow::ensure!(
-            !pending.contains(&path),
-            "Motion settings are busy. Try again shortly."
-        );
+        if let Some(entry) = pending.get(&path) {
+            anyhow::ensure!(
+                !entry.writing,
+                "Motion settings are busy. Try again shortly."
+            );
+            // Both live and replay must check the exact submitted file.
+            // Reading the visible name here could adopt a successor instead.
+            if let Some((submitted, receipt)) = &entry.unconfirmed {
+                return Ok(Self {
+                    path,
+                    confirmation: Some(receipt.clone()),
+                    ..Self::from_profile(submitted.clone(), minute)
+                });
+            }
+        }
         drop(pending);
         // A different camera or another process may own the same directory
         // lock. Both live and replay load on workers. Bound the wait so the
@@ -168,7 +180,18 @@ impl Draft {
         anyhow::ensure!(self.drag.is_none(), "Finish drawing the zone first");
         let settings = self.profile()?;
         settings.validate()?;
-        PENDING.lock().unwrap().push(self.path.clone());
+        let mut paths = PUBLICATIONS.lock().unwrap();
+        let entry = paths.entry(self.path.clone()).or_default();
+        anyhow::ensure!(!entry.writing, "Another save is in progress.");
+        if let Some((submitted, receipt)) = &entry.unconfirmed {
+            let current = self.confirmation.as_ref().or(self.sync_retry.as_ref());
+            anyhow::ensure!(
+                current.is_some_and(|r| Arc::ptr_eq(r, receipt))
+                    && (self.confirmation.is_none() || submitted == &settings),
+                "Reopen Motion zones to check the last save."
+            );
+        }
+        entry.writing = true;
         Ok(Publication {
             path: self.path.clone(),
             original: self.original.clone(),
@@ -185,8 +208,8 @@ impl Draft {
         self.confirmation = None;
         self.outcome = Some(outcome);
         // A retry may stop at the directory lock before syncing anything.
-        // Only confirmed durability clears a previous publication warning.
-        if outcome != SaveOutcome::Conflict {
+        // A conflict with a receipt means the file was checked and changed.
+        if outcome != SaveOutcome::Conflict || receipt.is_some() {
             self.sync_retry = receipt.filter(|_| outcome == SaveOutcome::VisibleNotSynced);
         }
         if outcome == SaveOutcome::VisibleNotSynced {
@@ -207,7 +230,16 @@ impl Draft {
 
 // Register before dispatch, not when the worker starts. Dropping an
 // undispatched or failed publication must wake any waiting reader too.
-static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct PublicationState {
+    writing: bool,
+    unconfirmed: Option<(zones::Profile, Arc<zones::UnconfirmedSave>)>,
+}
+
+// At most one receipt per camera in this viewer. Only the save worker
+// replaces it, before waking readers and before any GTK completion runs.
+static PUBLICATIONS: LazyLock<Mutex<HashMap<PathBuf, PublicationState>>> =
+    LazyLock::new(Mutex::default);
 static PUBLISHED: Condvar = Condvar::new();
 
 struct Publication {
@@ -218,29 +250,75 @@ struct Publication {
     sync_retry: Option<Arc<zones::UnconfirmedSave>>,
 }
 
+type SaveResult = anyhow::Result<(SaveOutcome, Option<Arc<zones::UnconfirmedSave>>)>;
+
 impl Drop for Publication {
     fn drop(&mut self) {
-        let mut paths = PENDING.lock().unwrap();
-        if let Some(index) = paths.iter().position(|path| path == &self.path) {
-            paths.swap_remove(index);
+        let mut paths = PUBLICATIONS.lock().unwrap();
+        if let Some(entry) = paths.get_mut(&self.path) {
+            entry.writing = false;
+            if entry.unconfirmed.is_none() {
+                paths.remove(&self.path);
+            }
         }
         PUBLISHED.notify_all();
     }
 }
 
 impl Publication {
-    fn save_tracked(self) -> anyhow::Result<(SaveOutcome, Option<Arc<zones::UnconfirmedSave>>)> {
+    fn retain(&self, receipt: Option<Arc<zones::UnconfirmedSave>>) {
+        let next = receipt.map(|receipt| (self.settings.clone(), receipt));
+        // Never close a displaced receipt's descriptors under the lock.
+        let previous = {
+            let mut paths = PUBLICATIONS.lock().unwrap();
+            let entry = paths.entry(self.path.clone()).or_default();
+            std::mem::replace(&mut entry.unconfirmed, next)
+        };
+        drop(previous);
+    }
+
+    fn save_tracked(self) -> SaveResult {
         if let Some(previous) = self.confirmation.as_ref().or(self.sync_retry.as_ref()) {
             let outcome = match previous.recheck(&self.path, &self.settings) {
                 Err(error) if self.confirmation.is_none() && zones::busy(&error) => {
-                    SaveOutcome::Conflict
+                    // Contention says nothing about the published file.
+                    return Ok((SaveOutcome::Conflict, None));
                 }
                 result => result?,
             };
+            if outcome != SaveOutcome::VisibleNotSynced {
+                self.retain(None);
+            }
             return Ok((outcome, Some(previous.clone())));
         }
-        let (outcome, receipt) = zones::save_tracked(&self.path, &self.original, &self.settings)?;
-        Ok((outcome, receipt.map(Arc::new)))
+        self.complete(zones::save_tracked(
+            &self.path,
+            &self.original,
+            &self.settings,
+        ))
+    }
+
+    fn complete(
+        &self,
+        result: anyhow::Result<(SaveOutcome, Option<zones::UnconfirmedSave>)>,
+    ) -> SaveResult {
+        let (outcome, receipt) = match result {
+            Err(error) => {
+                let receipt = Arc::new(error.downcast::<zones::UnconfirmedSave>()?);
+                self.retain(Some(receipt.clone()));
+                return Err(anyhow::Error::new(receipt));
+            }
+            Ok(result) => result,
+        };
+        let receipt = receipt.map(Arc::new);
+        if receipt.is_some() {
+            self.retain(
+                receipt
+                    .clone()
+                    .filter(|_| outcome == SaveOutcome::VisibleNotSynced),
+            );
+        }
+        Ok((outcome, receipt))
     }
 
     #[cfg(test)]
@@ -423,7 +501,7 @@ impl Editor {
             if sample && next.is_some() {
                 "Practice only. Changes are discarded when you close."
             } else if sample {
-                "Sample preview only. Live settings stay unchanged."
+                "Sample preview starts with default zones. Live settings stay unchanged."
             } else if motion {
                 "Saves take effect in a few seconds. Clips keep the full picture."
             } else {
@@ -663,11 +741,16 @@ impl Editor {
         self.controls.hide();
         self.retry.hide();
         self.failed_load.take();
-        if !self.sample {
-            self.cancel.set_label("Cancel");
-            self.cancel
-                .set_tooltip_text(Some("Close without saving  (Esc)"));
+        if self.sample {
+            // Even a load can repair an interrupted live exchange. Practice
+            // uses no sidecar or pending save, just like imported replay.
+            self.test.stop();
+            self.begin(name, Draft::default(), aspect);
+            return;
         }
+        self.cancel.set_label("Cancel");
+        self.cancel
+            .set_tooltip_text(Some("Close without saving  (Esc)"));
         self.feedback.set_text("Loading motion settings…");
         self.feedback.show();
         self.save.set_sensitive(false);
@@ -694,7 +777,10 @@ impl Editor {
                         return;
                     }
                 };
-                if editor.queued_enter.take() && editor.aspect.get().is_some() {
+                if editor.queued_enter.take()
+                    && draft.confirmation.is_none()
+                    && editor.aspect.get().is_some()
+                {
                     draft.add_centered();
                 }
                 editor.test.start(probe, draft.baseline());
@@ -752,6 +838,7 @@ impl Editor {
     fn begin(&self, name: &str, draft: Draft, aspect: Option<f64>) {
         self.weekly.restore(&draft);
         self.period.restore(&draft);
+        let checking = draft.confirmation.is_some();
         let sensitivity = draft.settings.sensitivity;
         *self.draft.borrow_mut() = draft;
         self.title.set_text(name);
@@ -768,7 +855,15 @@ impl Editor {
         self.surface.show();
         self.cursor.set(None);
         self.refresh();
-        self.surface.grab_focus();
+        if checking {
+            self.checking_save(true);
+            self.cancel.set_label("Close");
+            self.cancel
+                .set_tooltip_text(Some("Close this editor  (Esc)"));
+            self.save.grab_focus();
+        } else {
+            self.surface.grab_focus();
+        }
     }
 
     pub fn close(&self) {
@@ -823,6 +918,14 @@ impl Editor {
     }
 
     pub fn commit(self: &Rc<Self>, saved: impl FnOnce() + 'static) {
+        self.commit_with(saved, Publication::save_tracked);
+    }
+
+    fn commit_with(
+        self: &Rc<Self>,
+        saved: impl FnOnce() + 'static,
+        publish: impl FnOnce(Publication) -> SaveResult + Send + 'static,
+    ) {
         if self.sample || self.busy() {
             return;
         }
@@ -868,7 +971,7 @@ impl Editor {
         let weak = Rc::downgrade(self);
         desktop_io::save_for(
             desktop_io::Setting::Zones(snapshot.path.clone()),
-            move || snapshot.save_tracked(),
+            move || publish(snapshot),
             move |result| {
                 let Some(editor) = weak.upgrade().filter(|_| current.upgrade().is_some()) else {
                     return if matches!(result, Ok((SaveOutcome::Saved, _))) {
@@ -889,6 +992,8 @@ impl Editor {
                         return Outcome::Saved;
                     }
                     Ok((outcome, receipt)) => {
+                        let verified_conflict =
+                            outcome == SaveOutcome::Conflict && receipt.is_some();
                         editor.draft.borrow_mut().published(outcome, receipt);
                         if outcome == SaveOutcome::VisibleNotSynced {
                             editor.test.published(editor.draft.borrow().baseline());
@@ -900,11 +1005,17 @@ impl Editor {
                                 .set_tooltip_text(Some("Close this editor  (Esc)"));
                         }
                         editor.refresh();
+                        if verified_conflict {
+                            return Outcome::ConflictShown;
+                        }
+                        if outcome == SaveOutcome::VisibleNotSynced {
+                            return Outcome::CheckRequired;
+                        }
                     }
                     Err(error) => {
                         let oversized = error.is::<zones::ProfileTooLarge>();
-                        if let Ok(receipt) = error.downcast::<zones::UnconfirmedSave>() {
-                            editor.draft.borrow_mut().confirmation = Some(Arc::new(receipt));
+                        if let Ok(receipt) = error.downcast::<Arc<zones::UnconfirmedSave>>() {
+                            editor.draft.borrow_mut().confirmation = Some(receipt);
                         }
                         if editor.draft.borrow().confirmation.is_some() {
                             editor.checking_save(true);
@@ -914,7 +1025,7 @@ impl Editor {
                                 .set_tooltip_text(Some("Close this editor  (Esc)"));
                             editor.refresh();
                             editor.save.grab_focus();
-                            return Outcome::WarningShown;
+                            return Outcome::CheckRequired;
                         }
                         editor.refresh();
                         let d = editor.draft.borrow();
@@ -1079,14 +1190,6 @@ impl Editor {
             return;
         }
         let d = self.draft.borrow();
-        if d.confirmation.is_some() {
-            self.feedback.set_text(
-                "The changes may already be active. Choose Check save to verify them without writing again."
-            );
-            self.feedback.show();
-            self.save.set_sensitive(!self.sample);
-            return;
-        }
         let zones = &d.settings.zones;
         let tool = d.tool();
         active(&self.watch, tool == Tool::Watch);
@@ -1115,6 +1218,16 @@ impl Editor {
         self.update_undo();
         self.clear
             .set_sensitive(d.drag.is_none() && !zones.is_empty());
+        if d.confirmation.is_some() {
+            self.feedback.set_text(
+                "The changes may already be active. Choose Check save to verify them without writing again."
+            );
+            self.feedback.show();
+            self.save.set_sensitive(!self.sample);
+            self.update_test();
+            self.surface.queue_draw();
+            return;
+        }
         self.refresh_picture(&d);
     }
 
@@ -1327,6 +1440,178 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private GTK display"]
+    fn sample_editor_never_reads_or_recovers_live_settings() -> anyhow::Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::{fs, os::unix::fs::MetadataExt};
+        gtk::init()?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("live.toml");
+        let mut live = Draft::load(path.clone())?;
+        live.settings.sensitivity = 83;
+        assert_eq!(live.snapshot()?.save()?, SaveOutcome::Saved);
+        let editor = Editor::new(true, true);
+        let practice = || {
+            editor.open("Practice", path.clone(), None, Some(16. / 9.));
+            assert!(!editor.busy());
+            let draft = editor.draft.borrow();
+            assert_eq!(draft.settings, Settings::default());
+            assert!(draft.path.as_os_str().is_empty() && !draft.invalid_file);
+            assert!(!editor.save.is_sensitive());
+            drop(draft);
+            editor.close();
+        };
+        practice();
+        // Reproduce the on-disk state of an interrupted exchange, including
+        // both inode and content proofs. A normal load must recover it.
+        let key = Sha256::digest(path.file_name().unwrap().as_encoded_bytes());
+        let previous = root.path().join(format!(".kestrel-{key:x}-test.previous"));
+        fs::rename(&path, &previous)?;
+        assert_eq!(
+            Draft::load(path.clone())?.snapshot()?.save()?,
+            SaveOutcome::Saved
+        );
+        let proof = Sha256::new()
+            .chain_update(previous.file_name().unwrap().as_encoded_bytes())
+            .chain_update(previous.metadata()?.ino().to_be_bytes())
+            .chain_update(Sha256::digest(fs::read(&previous)?))
+            .chain_update(path.metadata()?.ino().to_be_bytes())
+            .chain_update(fs::read(&path)?)
+            .finalize();
+        let pending = previous.with_extension(format!("{proof:x}.pending"));
+        fs::hard_link(&path, &pending)?;
+        practice();
+        assert!(previous.exists() && pending.exists());
+        assert_eq!(path.metadata()?.nlink(), 2);
+        assert_eq!(Draft::load(path)?.settings.sensitivity, 83);
+        assert!(!previous.exists() && !pending.exists());
+        Ok(())
+    }
+
+    fn scheduled() -> zones::Profile {
+        zones::Profile {
+            windows: Vec::new(),
+            day: Settings::default(),
+            night: Some(zones::Night {
+                start: 20 * 60 + 30,
+                end: 5 * 60 + 15,
+                settings: Settings {
+                    filters: Default::default(),
+                    sensitivity: 27,
+                    zones: vec![rect((0., 0.), (0.5, 1.), false)],
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn checking_a_night_save_rejects_an_unsubmitted_day_change() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("pair.toml");
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &scheduled())?,
+            SaveOutcome::Saved
+        );
+        let mut night = Draft::load_at(path.clone(), Some(0))?;
+        night.settings.sensitivity = 41;
+        let request = night.snapshot()?;
+        let (_, receipt) = zones::save_tracked(&path, &request.original, &request.settings)?;
+        let (visible, pending) = request.complete(Ok((SaveOutcome::VisibleNotSynced, receipt)))?;
+        assert_eq!(visible, SaveOutcome::VisibleNotSynced);
+        assert!(pending.is_some());
+        drop(request);
+        let check = Draft::load_at(path.clone(), Some(0))?;
+        let mut altered = check.profile()?;
+        altered.day.sensitivity = 68;
+        let stale = Draft {
+            path: path.clone(),
+            confirmation: check.confirmation.clone(),
+            ..Draft::from_profile(altered, Some(0))
+        };
+        assert_eq!(stale.settings, check.settings);
+        assert!(stale.snapshot().is_err());
+        let day = Draft::load_at(path, Some(12 * 60))?;
+        assert_eq!(day.profile()?, night.profile()?);
+        assert_eq!(day.snapshot()?.save()?, SaveOutcome::Saved);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn replay_checks_a_dismissed_wall_save_without_rewriting_or_requiring_an_image(
+    ) -> anyhow::Result<()> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        gtk::init()?;
+        let root = tempfile::tempdir()?;
+        let wait = || {
+            let context = glib::MainContext::default();
+            while desktop_io::saving() {
+                context.iteration(true);
+            }
+        };
+        for (early, paired) in [(true, false), (false, false), (true, true), (false, true)] {
+            let path = root.path().join(format!("gate-{early}-{paired}.toml"));
+            if paired {
+                assert_eq!(
+                    zones::save_profile_checked(&path, &zones::Profile::default(), &scheduled())?,
+                    SaveOutcome::Saved
+                );
+            }
+            let live = Editor::new(false, true);
+            live.begin(
+                "Gate",
+                Draft::load_at(path.clone(), Some(12 * 60))?,
+                Some(16. / 9.),
+            );
+            live.sensitivity.set_value(82.);
+            let submitted = live.draft.borrow().profile()?;
+            live.commit_with(
+                || {},
+                move |request| {
+                    let (_, receipt) =
+                        zones::save_tracked(&request.path, &request.original, &request.settings)?;
+                    let result = if early {
+                        Err(anyhow::Error::new(receipt.unwrap()))
+                    } else {
+                        Ok((SaveOutcome::VisibleNotSynced, receipt))
+                    };
+                    request.complete(result)
+                },
+            );
+            assert!(desktop_io::saving());
+            if early {
+                live.close();
+            }
+            wait();
+            if !early {
+                live.close();
+            }
+            assert!(desktop_io::unconfirmed());
+            let pinned = fs::File::open(&path)?;
+            let replay = Editor::for_clip(false, true, &Button::new());
+            // Replay can reopen at a different period from the live wall.
+            replay.recorded(
+                "Gate",
+                Draft::load_at(path.clone(), Some(0))?,
+                std::iter::empty(),
+            );
+            assert_eq!(replay.draft.borrow().profile()?, submitted);
+            assert_eq!(replay.save.label().as_deref(), Some("Check save"));
+            assert!(replay.save.is_sensitive() && !replay.surface.is_sensitive());
+            assert_eq!(replay.sensitivity.value(), if paired { 27. } else { 82. });
+            let done = Rc::new(Cell::new(false));
+            let confirmed = done.clone();
+            replay.commit(move || confirmed.set(true));
+            wait();
+            assert!(done.get() && !desktop_io::unconfirmed());
+            assert_eq!(path.metadata()?.ino(), pinned.metadata()?.ino());
+            assert_eq!(zones::load_profile(&path)?, submitted);
+            replay.close();
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
     fn offline_retry_cannot_publish_a_new_sensitivity() -> anyhow::Result<()> {
         gtk::init()?;
         let dir = tempfile::tempdir()?;
@@ -1459,6 +1744,69 @@ mod tests {
             assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
             Ok(())
         })?
+    }
+
+    #[test]
+    fn reopening_after_an_unconfirmed_exchange_retries_only_the_published_inode(
+    ) -> anyhow::Result<()> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("live.toml");
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 83;
+        let snapshot = draft.snapshot()?;
+        let (_, receipt) = zones::save_tracked(&path, &snapshot.original, &snapshot.settings)?;
+        let (outcome, receipt) = snapshot.complete(Ok((SaveOutcome::VisibleNotSynced, receipt)))?;
+        drop(snapshot);
+        draft.published(outcome, receipt);
+        let published = fs::File::open(&path)?;
+        drop(draft);
+        let retry = Draft::load(path.clone())?;
+        assert!(!retry.needs_image());
+        assert_eq!(retry.settings.sensitivity, 83);
+        let lock = fs::File::open(root.path())?;
+        lock.lock()?;
+        assert!(zones::busy(&retry.snapshot()?.save().unwrap_err()));
+        drop(lock);
+        let retry = Draft::load(path.clone())?;
+        assert!(!retry.needs_image());
+        assert_eq!(retry.snapshot()?.save()?, SaveOutcome::Saved);
+        assert_eq!(published.metadata()?.ino(), path.metadata()?.ino());
+        assert!(Draft::load(path)?.needs_image());
+        Ok(())
+    }
+
+    #[test]
+    fn closed_before_confirmation_preserves_the_receipt_and_rejects_a_successor(
+    ) -> anyhow::Result<()> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("live.toml");
+        let mut stale = Draft::load(path.clone())?;
+        let mut draft = Draft::load(path.clone())?;
+        draft.settings.sensitivity = 65;
+        let snapshot = draft.snapshot()?;
+        drop(draft);
+        let (_, receipt) = zones::save_tracked(&path, &snapshot.original, &snapshot.settings)?;
+        let error = anyhow::Error::new(receipt.unwrap());
+        assert!(snapshot
+            .complete(Err(error))
+            .unwrap_err()
+            .is::<Arc<zones::UnconfirmedSave>>());
+        drop(snapshot);
+        stale.settings.sensitivity = 84;
+        assert!(stale.snapshot().is_err());
+        assert!(Draft::load(root.path().join("other.toml"))?.needs_image());
+        let replacement = root.path().join("replacement");
+        fs::copy(&path, &replacement)?;
+        let successor = replacement.metadata()?.ino();
+        fs::rename(&replacement, &path)?;
+        let retry = Draft::load(path.clone())?;
+        assert!(!retry.needs_image());
+        assert_eq!(retry.snapshot()?.save()?, SaveOutcome::Conflict);
+        assert_eq!(path.metadata()?.ino(), successor);
+        assert!(Draft::load(path)?.needs_image());
+        Ok(())
     }
 
     #[test]

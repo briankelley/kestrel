@@ -64,6 +64,7 @@ struct Tile {
     waiting: Label,
     sample: Option<PlaybackFile>,
     feed: Option<Feed>,
+    startup_error: Option<&'static str>,
     zoom: Zoom,
     retry: Instant,
     failures: u32,
@@ -244,6 +245,7 @@ impl Wall {
                 waiting,
                 sample: samples.get_mut(i).and_then(Option::take),
                 feed: None,
+                startup_error: None,
                 zoom: Zoom::default(),
                 retry: Instant::now(),
                 failures: 0,
@@ -316,7 +318,10 @@ impl Wall {
                         }
                     }
                     match button {
-                        1 if app.arranging() => app.pick_tile(i),
+                        1 if app.arranging() => {
+                            app.tiles.borrow()[i].shell.grab_focus();
+                            app.pick_tile(i);
+                        }
                         _ if app.arranging() || app.editing() => (),
                         1 if app.screen.mode.get() == ScreenMode::Window => {
                             app.select(Some(i));
@@ -542,6 +547,8 @@ impl Wall {
                     })
                 } else if let Some(feed) = &tile.feed {
                     feed.observation().ok_or("Starting…")
+                } else if let Some(reason) = tile.startup_error {
+                    Err(reason)
                 } else if self.sample {
                     Err("Loading…")
                 } else if tile.failures > 0 {
@@ -601,10 +608,12 @@ impl Wall {
                         t.holder.pack_start(&feed.widget, true, true, 0);
                         feed.widget.show();
                         feed.start();
+                        t.startup_error = None;
                         t.feed = Some(feed);
                     }
                     Err(error) => {
                         let (reason, delay) = start_failure(&error);
+                        t.startup_error = Some(reason);
                         t.waiting.set_text(&format!("{}   /   {reason}", cam.name));
                         t.waiting.show();
                         t.retry = Instant::now() + delay;
@@ -781,6 +790,14 @@ mod tests {
             mode: Cell::new(ScreenMode::Window),
         });
         let wall = Wall::new(cfg, vec![None, None], screen, temp.path().join("test.toml"));
+        let reason = start_failure(&anyhow::anyhow!("test plugin")).0;
+        wall.tiles.borrow_mut()[0].startup_error = Some(reason);
+        assert!(matches!(
+            wall.observations()[0],
+            Err("Missing video plugin")
+        ));
+        wall.tiles.borrow_mut()[0].startup_error = None;
+        assert!(matches!(wall.observations()[0], Err("Loading…")));
         top.add(&wall.arrange.button);
         let root = col(0);
         root.add(&top);

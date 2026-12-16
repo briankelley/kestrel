@@ -82,6 +82,9 @@ pub(super) fn repair(db: &Connection) -> Result<()> {
          ON CONFLICT(id) DO UPDATE SET generation=excluded.generation",
         [generation],
     )?;
+    // Older recorders can release the pins without retiring the newer
+    // activation. Until a fresh operator decision, protect the interval.
+    let recovered = recover_legacy_releases(&tx)?;
     // Give pre-upgrade holds an activation without disturbing their pins.
     // A failed repair rolls back the generation, activations and pins together.
     tx.execute(
@@ -93,6 +96,21 @@ pub(super) fn repair(db: &Connection) -> Result<()> {
     )?;
     protect(&tx, None)?;
     verify_activations(&tx)?;
+    if recovered {
+        // A trigger must not shrink the disputed interval, reassign it or
+        // retire an activation while we reconstruct the pins.
+        ensure!(
+            !tx.prepare(
+                "SELECT * FROM temp.kestrel_disputed_holds EXCEPT
+                 SELECT b.id,b.camera,b.start_time,b.end_time,h.activation
+                 FROM main.kestrel_bookmarks b JOIN main.kestrel_hold_tokens h
+                 ON h.bookmark_id=b.id WHERE b.protected=1"
+            )?
+            .exists([])?,
+            "Bookmark changed during recovery"
+        );
+        tx.execute("DROP TABLE temp.kestrel_disputed_holds", [])?;
+    }
     ensure!(
         !tx.prepare(
             "SELECT 1 FROM main.kestrel_bookmarks b WHERE b.protected=1
@@ -106,7 +124,39 @@ pub(super) fn repair(db: &Connection) -> Result<()> {
         "Cannot refresh bookmark generation"
     );
     tx.commit()?;
+    if recovered {
+        eprintln!("Restored disputed bookmark protection. Review protected bookmarks before releasing any holds.");
+    }
     Ok(())
+}
+
+fn recover_legacy_releases(tx: &Transaction<'_>) -> Result<bool> {
+    if !tx
+        .prepare(
+            "SELECT 1 FROM main.kestrel_hold_tokens h JOIN main.kestrel_bookmarks b
+         ON b.id=h.bookmark_id WHERE b.protected=0",
+        )?
+        .exists([])?
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "CREATE TEMP TABLE kestrel_disputed_holds AS
+         SELECT b.id,b.camera,b.start_time,b.end_time,h.activation
+         FROM main.kestrel_hold_tokens h JOIN main.kestrel_bookmarks b ON b.id=h.bookmark_id",
+        [],
+    )?;
+    // Only recover a complete, valid interval. verify_activations still
+    // rejects any orphan, malformed token or unrecovered bookmark.
+    tx.execute(
+        "UPDATE main.kestrel_bookmarks SET protected=1
+         WHERE protected=0 AND id IN (SELECT id FROM temp.kestrel_disputed_holds)
+         AND typeof(camera)='text' AND length(camera)>0
+         AND typeof(start_time) IN ('real','integer') AND typeof(end_time) IN ('real','integer')
+         AND start_time>=0 AND end_time>start_time AND end_time-start_time<=86400",
+        [],
+    )?;
+    Ok(true)
 }
 
 // If a token survives but its bookmark is missing, its interval cannot
@@ -172,7 +222,8 @@ impl PublicationHolds {
         end: f64,
     ) -> Result<Self> {
         const SCOPE: &str = "FROM main.kestrel_bookmarks b
-            WHERE protected=1 AND camera=?1 AND start_time<?3 AND end_time>?2";
+            WHERE protected=1 AND camera COLLATE BINARY=?1 AND typeof(camera)='text'
+              AND start_time<?3 AND end_time>?2";
         let range = (camera, start, end);
         if !tx.table_exists(Some("main"), "kestrel_bookmarks")?
             || !tx
@@ -208,7 +259,7 @@ impl PublicationHolds {
                      JOIN main.kestrel_hold_tokens t ON t.bookmark_id=b.id
                      WHERE p.path=?1 AND b.id=h.id AND b.protected=1
                        AND t.activation=h.activation
-                       AND b.camera=h.camera AND b.start_time=h.start_time
+                       AND b.camera COLLATE BINARY=h.camera AND b.start_time=h.start_time
                        AND b.end_time=h.end_time) LIMIT 1",
                 )?
                 .exists([path])?;
@@ -232,8 +283,11 @@ fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
     } else {
         "FROM main.kestrel_bookmarks b CROSS JOIN main.recordings r WHERE ?1 IS NULL"
     };
+    // A restored index may use NOCASE even when two configured cameras
+    // differ only in case. Never extend a bookmark to the other camera.
     let required = format!(
-        "{scope} AND b.protected=1 AND r.camera=b.camera
+        "{scope} AND b.protected=1 AND r.camera COLLATE BINARY=b.camera
+        AND typeof(r.camera)='text' AND typeof(b.camera)='text'
         AND r.end_time>b.start_time AND r.start_time<b.end_time"
     );
     let missing = format!(
@@ -264,8 +318,9 @@ fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
             "SELECT 1 FROM temp.kestrel_required_holds h
          WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
            JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
-           JOIN main.recordings r ON r.path=p.path AND r.camera=b.camera
-           WHERE p.path=h.path AND b.id=h.id AND b.protected=1 AND b.camera=h.camera
+           JOIN main.recordings r ON r.path=p.path AND r.camera COLLATE BINARY=b.camera
+             AND typeof(r.camera)='text' AND typeof(b.camera)='text'
+           WHERE p.path=h.path AND b.id=h.id AND b.protected=1 AND b.camera COLLATE BINARY=h.camera
              AND b.start_time=h.start_time AND b.end_time=h.end_time
              AND r.end_time>b.start_time AND r.start_time<b.end_time) LIMIT 1",
         )?
@@ -278,7 +333,9 @@ fn protect(tx: &Transaction<'_>, path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-const RANGE: &str = " FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera=r.camera
+const RANGE: &str =
+    " FROM main.recordings r JOIN main.kestrel_bookmarks b ON b.camera COLLATE BINARY=r.camera
+               AND typeof(r.camera)='text' AND typeof(b.camera)='text'
                WHERE b.id=?1 AND r.end_time>b.start_time AND r.start_time<b.end_time";
 
 fn overlapping(tx: &Transaction<'_>, id: i64) -> Result<Vec<String>> {
@@ -346,8 +403,10 @@ fn siblings(
         "CREATE TEMP TABLE kestrel_sibling_holds AS
          SELECT r.path,b.id,b.camera,b.start_time,b.end_time FROM
             (SELECT path,camera,start_time,end_time FROM main.recordings
-             WHERE camera=?1 AND end_time>?2 AND start_time<?3 LIMIT 10001) r
-         JOIN main.kestrel_bookmarks b ON b.camera=r.camera
+             WHERE camera COLLATE BINARY=?1 AND typeof(camera)='text'
+               AND end_time>?2 AND start_time<?3 LIMIT 10001) r
+         JOIN main.kestrel_bookmarks b ON b.camera COLLATE BINARY=r.camera
+               AND typeof(r.camera)='text' AND typeof(b.camera)='text'
          WHERE b.id IS NOT ?4 AND b.protected=1
            AND r.end_time>b.start_time AND r.start_time<b.end_time",
         (camera, start, end, except),
@@ -360,9 +419,10 @@ fn verify_siblings(tx: &Transaction<'_>) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM temp.kestrel_sibling_holds h
          WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_protected p
            JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
-           JOIN main.recordings r ON r.path=p.path AND r.camera=b.camera
+           JOIN main.recordings r ON r.path=p.path AND r.camera COLLATE BINARY=b.camera
+             AND typeof(r.camera)='text' AND typeof(b.camera)='text'
            WHERE p.path=h.path AND p.bookmark_id=h.id AND b.protected=1
-             AND b.camera=h.camera AND b.start_time=h.start_time AND b.end_time=h.end_time
+             AND b.camera COLLATE BINARY=h.camera AND b.start_time=h.start_time AND b.end_time=h.end_time
              AND r.end_time>b.start_time AND r.start_time<b.end_time))",
         [],
         |r| r.get(0),
@@ -494,7 +554,8 @@ fn edit(
                     "CREATE TEMP TABLE kestrel_sibling_holds AS
                      SELECT r.path,b.id,b.camera,b.start_time,b.end_time FROM main.kestrel_protected p
                      JOIN main.recordings r ON r.path=p.path
-                     JOIN main.kestrel_bookmarks b ON b.camera=r.camera
+                     JOIN main.kestrel_bookmarks b ON b.camera COLLATE BINARY=r.camera
+                       AND typeof(r.camera)='text' AND typeof(b.camera)='text'
                      WHERE p.bookmark_id=?1 AND b.id<>?1 AND b.protected=1
                      AND r.end_time>b.start_time AND r.start_time<b.end_time",
                     [id],
@@ -707,6 +768,63 @@ mod tests {
             generation: notebook_generation(db)?,
             activation: activation(db, id)?.unwrap(),
         })
+    }
+
+    #[test]
+    fn legacy_release_recovers_protection_and_requires_a_fresh_decision() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let stale = release(&db, 1)?;
+        let generation = notebook_generation(&db)?;
+        let before = activation(&db, 1)?;
+        db.execute_batch(
+            "UPDATE kestrel_bookmarks SET protected=0 WHERE id=1;
+             DELETE FROM kestrel_protected WHERE bookmark_id=1;",
+        )?;
+        let pins = || -> Result<_> {
+            Ok(db
+                .prepare("SELECT path FROM kestrel_protected WHERE bookmark_id=1 ORDER BY path")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        // A full disk must not turn an incomplete upgrade into permission to delete.
+        assert!(verify_activations(&db).is_err());
+        db.execute_batch(
+            "CREATE TEMP TRIGGER interrupt AFTER UPDATE OF protected ON kestrel_bookmarks
+             BEGIN UPDATE kestrel_bookmarks SET end_time=8 WHERE id=NEW.id; END;",
+        )?;
+        assert!(repair(&db).is_err());
+        assert!(pins()?.is_empty());
+        assert_eq!(notebook_generation(&db)?, generation);
+        db.execute_batch("DROP TRIGGER interrupt")?;
+        repair(&db)?;
+        assert_eq!(pins()?, ["a1", "a2"]);
+        assert_eq!(activation(&db, 1)?, before);
+        verify_activations(&db)?;
+        assert_eq!(edit(&db, &cfg, &store, stale, false)?, Answer::Changed);
+        repair(&db)?;
+        assert_eq!(pins()?, ["a1", "a2"]);
+        assert_eq!(
+            edit(&db, &cfg, &store, release(&db, 1)?, false)?,
+            Answer::Saved
+        );
+        assert!(pins()?.is_empty());
+        repair(&db)?;
+        assert!(pins()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_release_cannot_guess_a_lost_or_invalid_interval() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let before = activation(&db, 1)?;
+        db.execute_batch("UPDATE kestrel_bookmarks SET protected=0, end_time=start_time")?;
+        assert!(repair(&db).is_err());
+        db.execute_batch("DELETE FROM kestrel_bookmarks")?;
+        assert!(repair(&db).is_err());
+        assert_eq!(activation(&db, 1)?, before);
+        Ok(())
     }
 
     #[test]
@@ -927,6 +1045,39 @@ mod tests {
         assert_eq!(count()?, 2);
         Ok(())
     }
+    #[test]
+    fn restored_case_folding_cannot_pin_a_different_camera() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let token = activation(&db, 1)?.unwrap();
+        db.execute_batch(
+            "ALTER TABLE recordings RENAME TO original;
+             CREATE TABLE recordings(path TEXT PRIMARY KEY, camera TEXT COLLATE NOCASE,
+                start_time, end_time, bytes);
+             INSERT INTO recordings SELECT * FROM original;
+             DROP TABLE original;",
+        )?;
+        let pinned = |path: &str| -> Result<bool> {
+            Ok(db
+                .prepare("SELECT 1 FROM kestrel_protected WHERE path=?1")?
+                .exists([path])?)
+        };
+        for (camera, path) in [("a", "same"), ("A", "different")] {
+            let tx = db.unchecked_transaction()?;
+            let holds = PublicationHolds::capture(&tx, camera, 8., 9.)?;
+            tx.execute("INSERT INTO recordings VALUES(?1,?2,8,9,4)", (path, camera))?;
+            holds.pin(&tx, path)?;
+            tx.commit()?;
+            assert_eq!(pinned(path)?, camera == "a", "publication of {path}");
+        }
+        db.execute("DELETE FROM kestrel_protected", [])?;
+        repair(&db)?;
+        assert!(pinned("same")?);
+        assert!(!pinned("different")?);
+        assert_eq!(activation(&db, 1)?, Some(token));
+        Ok(())
+    }
+
     #[test]
     fn repair_preserves_preexisting_holds_even_when_insert_triggers_change_the_flags() -> Result<()>
     {

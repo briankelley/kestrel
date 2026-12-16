@@ -98,11 +98,18 @@ enum Mode {
     Revoke,
 }
 
+struct Replies {
+    receipt: mpsc::SyncSender<Receipt>,
+    result: mpsc::SyncSender<Result<Outcome, String>>,
+}
+
 pub struct Sharing {
     window: Window,
     web: companion::Companion,
     body: BoxUi,
     list: BoxUi,
+    create: Button,
+    refresh: Button,
     form: BoxUi,
     name: Entry,
     title: Label,
@@ -118,7 +125,7 @@ pub struct Sharing {
     key_path: RefCell<Option<PathBuf>>,
     selected: Cell<Option<usize>>,
     mode: Cell<Mode>,
-    busy: Cell<bool>,
+    refreshing: Cell<bool>,
     generation: Cell<u64>,
     checking_program: Cell<bool>,
     reload: std::sync::Arc<tokio::sync::Semaphore>,
@@ -236,6 +243,8 @@ impl Sharing {
             web,
             body,
             list,
+            create,
+            refresh,
             form,
             name,
             title,
@@ -251,7 +260,7 @@ impl Sharing {
             key_path: RefCell::default(),
             selected: Cell::default(),
             mode: Cell::default(),
-            busy: Cell::default(),
+            refreshing: Cell::default(),
             generation: Cell::default(),
             checking_program: Cell::default(),
             reload: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -283,13 +292,13 @@ impl Sharing {
             }
         });
         let weak = Rc::downgrade(&panel);
-        refresh.connect_clicked(move |_| {
+        panel.refresh.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
                 p.run(Action::Refresh)
             }
         });
         let weak = Rc::downgrade(&panel);
-        create.connect_clicked(move |_| {
+        panel.create.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
                 p.select(None);
             }
@@ -353,7 +362,7 @@ impl Sharing {
                 key::Escape => {
                     if let Some(p) = weak
                         .upgrade()
-                        .filter(|p| p.mode.get() != Mode::View && !p.busy.get())
+                        .filter(|p| p.mode.get() != Mode::View && !p.changing.get())
                     {
                         p.select(p.selected.get());
                     } else {
@@ -406,7 +415,7 @@ impl Sharing {
         self.window.present();
         // A mutation may have finished while the panel was closed. Let the
         // operator see the result before an automatic refresh replaces it.
-        if !self.busy.get() && !self.unseen_change.replace(false) {
+        if !self.changing.get() && !self.unseen_change.replace(false) && !self.refreshing.get() {
             self.run(Action::Refresh);
         }
     }
@@ -427,7 +436,9 @@ impl Sharing {
         self.selected.set(index);
         self.mode.set(Mode::View);
         self.sync_web();
-        self.edit.set_visible(selected.is_some_and(|a| a.valid));
+        self.create.set_sensitive(!self.stale.get());
+        self.edit
+            .set_visible(!self.stale.get() && selected.is_some_and(|a| a.valid));
         self.cancel.hide();
         self.saved.parent().unwrap().hide();
         self.key_path.take();
@@ -463,7 +474,9 @@ impl Sharing {
             class(&self.apply, "outline");
             self.hint
                 .set_text("Event access includes downloads. Editing zones requires Live.");
-            if account.valid {
+            if self.stale.get() {
+                self.message("Cached account. You can still revoke this exact revision. Refresh before granting access.", true);
+            } else if account.valid {
                 self.message(
                     "Editing permissions replaces the key. Revoke access to remove this account.",
                     false,
@@ -484,7 +497,7 @@ impl Sharing {
     }
 
     fn edit_permissions(&self) {
-        if self.busy.get() || self.mode.get() != Mode::View {
+        if self.changing.get() || self.stale.get() || self.mode.get() != Mode::View {
             return;
         }
         let Some(i) = self.selected.get() else { return };
@@ -534,7 +547,8 @@ impl Sharing {
             .any(|g| g.live.is_active() || g.events.is_active());
         let name = self.name.text();
         let valid = operations::valid(&name);
-        self.apply.set_sensitive(valid && eligible && changed);
+        self.apply
+            .set_sensitive(!self.stale.get() && valid && eligible && changed);
         self.hint.set_text(if !valid && !name.is_empty() {
             "Use letters, digits, dashes or underscores only."
         } else if self.mode.get() == Mode::Edit && !eligible {
@@ -557,7 +571,7 @@ impl Sharing {
     }
 
     fn apply(self: &Rc<Self>) {
-        if self.busy.get() || !self.apply.is_sensitive() {
+        if self.changing.get() || !self.apply.is_sensitive() {
             return;
         }
         let Some(i) = self.selected.get() else {
@@ -609,18 +623,44 @@ impl Sharing {
     }
 
     fn run(self: &Rc<Self>, action: Action) {
+        let Some(replies) = self.begin(&action) else {
+            return;
+        };
+        let reload = self.reload.clone();
+        // Bind edits to the same streams and archive as the open viewer.
+        // Send only a comparison value to the worker, never a login.
+        let scope = operations::scope(&self.cfg);
+        let path = self.path.clone();
+        let _ = std::thread::Builder::new()
+            .name("web-profiles".into())
+            .spawn(move || {
+                let result = operations::perform(&path, scope, action, &reload, |receipt| {
+                    let _ = replies.receipt.send(receipt.clone());
+                });
+                let _ = replies.result.send(result);
+            });
+    }
+
+    fn begin(self: &Rc<Self>, action: &Action) -> Option<Replies> {
         // The previous mutation already delivered its receipt, but its
         // reload may still own the sole reader. Preserve that generation.
-        if matches!(action, Action::Refresh) && self.reload.available_permits() == 0 {
-            return;
+        let refresh = matches!(action, Action::Refresh);
+        if refresh && self.refreshing.get() {
+            return None;
+        }
+        if refresh && self.reload.available_permits() == 0 {
+            self.message(
+                "A previous read is still pending. You can revoke a listed account.",
+                true,
+            );
+            return None;
         }
         if (self.stale.get() && !matches!(action, Action::Refresh | Action::Revoke(_)))
-            || self.busy.replace(true)
+            || self.changing.get()
         {
-            return;
+            return None;
         }
-        self.sync_web();
-        let requested = match &action {
+        let requested = match action {
             Action::Issue { name, .. } => Some(name.clone()),
             Action::Update { account, .. } => Some(account.username.clone()),
             Action::Refresh => self
@@ -629,35 +669,27 @@ impl Sharing {
                 .and_then(|i| self.users.borrow().get(i).map(|a| a.username.clone())),
             Action::Revoke(_) => None,
         };
-        let refresh = matches!(action, Action::Refresh);
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         self.changing.set(!refresh);
         self.quit_warned.set(false);
         self.pending_since
             .set((!refresh).then(std::time::Instant::now));
-        self.message("Checking local web access…", false);
+        self.refreshing.set(refresh);
+        self.refresh.set_sensitive(!refresh);
         if refresh {
+            // A slow configuration read must not trap a cached revision.
+            // Only checked revocation can proceed until a fresh list arrives.
+            self.stale.set(true);
+            self.select(self.selected.get());
             self.check_program();
-            self.form.set_sensitive(false);
         }
-        self.body.set_sensitive(false);
-        let reload = self.reload.clone();
+        self.sync_web();
+        self.message("Checking local web access…", false);
+        self.body.set_sensitive(refresh);
         self.saved.parent().unwrap().hide();
-        let mut cfg = (*self.cfg).clone();
-        cfg.username.clear();
-        cfg.password.clear();
-        let path = self.path.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let (done, receipts) = mpsc::sync_channel(1);
-        let _ = std::thread::Builder::new()
-            .name("web-profiles".into())
-            .spawn(move || {
-                let result = operations::perform(&path, &cfg, action, &reload, |receipt| {
-                    let _ = done.send(receipt.clone());
-                });
-                let _ = tx.send(result);
-            });
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(25), move || {
             let Some(panel) = weak.upgrade() else {
@@ -665,14 +697,18 @@ impl Sharing {
             };
             // A stale reload cannot restore a revoked account or change
             // which exact revision the user is about to revoke.
-            if generation != panel.generation.get()
-                || (!panel.busy.get() && panel.mode.get() == Mode::Revoke)
-            {
+            if generation != panel.generation.get() {
                 return glib::ControlFlow::Break;
+            }
+            if !panel.changing.get() && panel.mode.get() == Mode::Revoke {
+                // Cancel can still use this result. Confirmation starts a
+                // new generation and invalidates it before moving the file.
+                return glib::ControlFlow::Continue;
             }
             if let Ok(receipt) = receipts.try_recv() {
                 panel.changing.set(false);
-                panel.busy.set(false);
+                panel.refreshing.set(true);
+                panel.refresh.set_sensitive(false);
                 panel.body.set_sensitive(true);
                 panel.unavailable(Some(&receipt), requested.as_deref());
                 panel.unseen_change.set(!panel.window.is_visible());
@@ -688,9 +724,10 @@ impl Sharing {
             let result = match rx.try_recv() {
                 Ok(v) => v,
                 Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(_) => Err("Unable to load local accounts. Try again.".into()),
+                Err(_) => Err("Unable to load local accounts. Try again.".to_owned()),
             };
-            panel.busy.set(false);
+            panel.refreshing.set(false);
+            panel.refresh.set_sensitive(true);
             panel.changing.set(false);
             panel.sync_web();
             panel.body.set_sensitive(true);
@@ -710,6 +747,10 @@ impl Sharing {
             }
             glib::ControlFlow::Break
         });
+        Some(Replies {
+            receipt: done,
+            result: tx,
+        })
     }
 
     fn unavailable(self: &Rc<Self>, receipt: Option<&Receipt>, requested: Option<&str>) {
@@ -747,7 +788,7 @@ impl Sharing {
     }
 
     fn show_key(&self, receipt: Option<Receipt>) {
-        if let Some(Receipt::Created(key, ..) | Receipt::Updated(key, ..)) = receipt {
+        if let Some(Receipt::Created(Some(key), ..) | Receipt::Updated(Some(key), ..)) = receipt {
             self.saved.set_text(&key.to_string_lossy());
             self.saved.set_tooltip_text(Some(&key.to_string_lossy()));
             self.key_path.replace(Some(key));
@@ -800,4 +841,87 @@ impl Sharing {
         self.list.show_all();
         self.select(selected);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn check_refresh() {
+    use kestrel_wall::accounts;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("example.toml");
+    std::fs::write(
+        &path,
+        "[[camera]]\nid='door'\nname='Test'\ncodec='h264'\nurl='rtsp://127.0.0.1:1/test'\n",
+    )
+    .unwrap();
+    let cfg = Rc::new(Config::load(&path).unwrap());
+    let dir = accounts::directory(&path);
+    for name in ["first", "second"] {
+        accounts::issue(
+            &cfg,
+            &dir,
+            name,
+            &temp.path().join(name),
+            &["door".into(), String::new(), String::new()],
+        )
+        .unwrap();
+    }
+    let users = accounts::list(&cfg, &dir).unwrap();
+    let window = Window::new(gtk::WindowType::Toplevel);
+    let panel = Sharing::new(&window, path, cfg);
+    panel.window.show();
+    panel.checking_program.set(true);
+    panel.web.installed.set(true);
+    panel.populate(users.clone(), None);
+    let tick =
+        || glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(85)));
+    let refresh = panel.begin(&Action::Refresh).unwrap();
+    assert!(
+        panel.apply.is_sensitive() && !panel.edit.is_visible() && !panel.web.toggle.is_sensitive()
+    );
+    assert!(!panel.create.is_sensitive());
+    panel.edit_permissions();
+    assert!(panel.mode.get() == Mode::View);
+    panel.apply();
+    assert!(panel.mode.get() == Mode::Revoke);
+    let revoke = panel.begin(&Action::Revoke(users[0].clone())).unwrap();
+    let _ = refresh.result.send(Ok(Outcome {
+        users: Ok(users.clone()),
+        receipt: None,
+    }));
+    tick();
+    assert!(panel.changing.get());
+    let change = accounts::revoke_checked(&dir, &users[0]).unwrap();
+    let receipt = Receipt::Revoked(change, users[0].clone());
+    revoke.receipt.send(receipt.clone()).unwrap();
+    tick();
+    assert_eq!(panel.users.borrow().len(), 1);
+    panel.apply();
+    assert!(panel.mode.get() == Mode::Revoke);
+    revoke
+        .result
+        .send(Ok(Outcome {
+            users: Ok(users[1..].to_vec()),
+            receipt: Some(receipt),
+        }))
+        .unwrap();
+    tick();
+    assert!(panel.mode.get() == Mode::Revoke && panel.stale.get());
+    panel.cancel.emit_clicked();
+    tick();
+    assert!(!panel.stale.get());
+    assert!(panel.edit.is_visible());
+    assert!(panel.web.toggle.is_sensitive());
+    let old = panel.begin(&Action::Refresh).unwrap();
+    panel.apply();
+    panel.apply();
+    let _ = old.result.send(Ok(Outcome {
+        users: Ok(users),
+        receipt: None,
+    }));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while (panel.changing.get() || panel.refreshing.get()) && std::time::Instant::now() < deadline {
+        tick();
+    }
+    assert!(!panel.changing.get());
+    assert!(!dir.join("second.toml").exists() && panel.users.borrow().is_empty());
 }

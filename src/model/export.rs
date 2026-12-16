@@ -1,4 +1,5 @@
-//! Verify imported selections without searching an unindexed view per file.
+//! Batch final verification of imported selections. For individual opens,
+//! only ordinary tables can reuse membership across unchanged data versions.
 //! Native journals and file identity checks never use this shortcut.
 use super::{Archive, Clip};
 use anyhow::{ensure, Context, Result};
@@ -67,10 +68,10 @@ impl Entry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Check {
+pub(super) enum Check<'a> {
     Open,
     Individual,
-    WholeSelection,
+    WholeSelection(&'a Cell<bool>),
 }
 
 // Reduce matching catalog keys under their original collations before
@@ -78,9 +79,10 @@ pub(super) enum Check {
 // of case-equivalent paths and duplicates, including at final publication.
 const MATCHES: &str = "WITH catalog AS (
          SELECT DISTINCT r.camera,r.path,r.start_time,r.end_time,
-                CAST(r.camera AS TEXT) COLLATE BINARY AS spelling
+                r.camera COLLATE BINARY AS spelling
          FROM main.recordings r
-         WHERE (r.camera,r.path,r.start_time,r.end_time) IN
+         WHERE typeof(r.camera)='text'
+           AND (r.camera,r.path,r.start_time,r.end_time) IN
            (SELECT camera,path,start_time,end_time FROM temp.kestrel_export_selection)
      )
      SELECT s.camera,s.path,s.start_time,s.end_time,s.exact
@@ -187,15 +189,16 @@ impl Membership {
 }
 
 impl Archive {
-    /// Recheck every file and journal entry, then validate all prepared
-    /// import keys in one fresh statement, even for a dynamic view.
+    /// Recheck every file and journal entry. If any row needs a fallback,
+    /// verify all prepared keys together, including for a dynamic view.
     pub fn recheck_export(&self, clips: &[Clip], active: impl Fn() -> bool) -> Result<()> {
         ensure!(self.stream.is_none(), "Desktop archive required");
+        let deferred = Cell::new(false);
         for clip in clips {
             ensure!(active(), "Export canceled");
-            self.recheck_clip(clip, Check::WholeSelection)?;
+            self.recheck_clip(clip, Check::WholeSelection(&deferred))?;
         }
-        if let Some(batch) = &self.imported_selection {
+        if let Some(batch) = self.imported_selection.as_ref().filter(|_| deferred.get()) {
             ensure!(active(), "Export canceled");
             batch.verify_fresh(&self.db)?;
         }
@@ -204,7 +207,8 @@ impl Archive {
     }
 
     /// Prime one dedicated, disposable export reader per verification pass.
-    /// Ordinary SQLite tables already have direct row lookups.
+    /// Retain the bounded selection even for ordinary tables. VACUUM can
+    /// move rows at any time. Matching hints bypass the SQLite batch.
     pub fn prepare_export(
         &mut self,
         clips: &[Clip],
@@ -215,12 +219,9 @@ impl Archive {
         if self.identity.native || clips.len() < 2 {
             return Ok(());
         }
-        self.db.progress_handler(4096, Some(canceled))?;
-        if clips.iter().all(|clip| clip.imported_rowid.is_some()) && self.import_has_rowid()? {
-            return Ok(());
-        }
         let mut entries = HashMap::with_capacity(clips.len());
         for clip in clips {
+            ensure!(!canceled(), "Export canceled");
             let (native, camera, path) = clip
                 .indexed
                 .as_ref()
@@ -240,6 +241,7 @@ impl Archive {
                 Cell::new(None),
             );
         }
+        self.db.progress_handler(4096, Some(canceled))?;
         self.imported_selection = Some(Membership {
             entries,
             version: Cell::new(None),

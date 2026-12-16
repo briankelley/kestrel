@@ -40,6 +40,21 @@ use std::{
 };
 use store::Store;
 
+fn capture_stamp(time: SystemTime) -> Result<i128> {
+    let (sign, elapsed) = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (1, duration),
+        Err(before) => (-1, before.duration()),
+    };
+    Ok(sign * i128::try_from(elapsed.as_nanos())?)
+}
+
+// The recovery parser reserves '-' as a delimiter. Preserve all bits of
+// pre-epoch timestamps in the upper half of its unsigned namespace so they
+// cannot look like an ordinary timestamp on a camera whose ID ends in '-'.
+fn capture_id(time: SystemTime) -> Result<u128> {
+    Ok(capture_stamp(time)?.cast_unsigned())
+}
+
 const GIB: u64 = 1 << 30;
 const RESERVE: u64 = kestrel_wall::RECORDING_RESERVE_BYTES;
 const SEGMENT_SECS: u64 = 10;
@@ -401,27 +416,25 @@ impl Capture {
         settings: &Settings,
     ) -> Result<Self> {
         timing::attach(&pipe)?;
-        let directory = &session.store.media;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("Clock outside range")?
-            .as_nanos();
+        let stamp = capture_id(SystemTime::now())?;
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
         let motion = if let Some(sink) = pipe.by_name("detector") {
             let stem = events::motion_stem(cam, stamp);
             Some(motion::Motion::attach(&sink, &writer, stem, settings)?)
         } else {
-            let prefix = directory.to_str().context("Store path must use UTF-8")?;
-            ensure!(!prefix.contains('%'), "Unsupported store path");
-            // Keep the continuous recovery namespace distinct even when a
-            // camera ID itself starts with "motion-".
-            let id = continuous::file_id(&cam.id);
-            writer.set_property(
-                "location",
-                format!("{prefix}/continuous-{id}-{stamp}-%08d.part"),
-            );
             None
         };
+        Self::start_with_writer(pipe, cam, session, writer, stamp, motion)
+    }
+
+    fn start_with_writer(
+        pipe: gst::Pipeline,
+        cam: &Camera,
+        session: Arc<Session>,
+        writer: gst::Element,
+        stamp: u128,
+        motion: Option<motion::Motion>,
+    ) -> Result<Self> {
         let ingress = pipe.by_name("ingress").context("Missing queue")?;
         let origin = Instant::now();
         let activity = Arc::new(InputActivity::default());
@@ -457,6 +470,7 @@ impl Capture {
                 &pipe,
                 &writer,
                 cam.id.clone(),
+                stamp,
                 session.clone(),
                 activity.clone(),
                 frame_duration_ns.clone(),
@@ -552,6 +566,17 @@ impl Capture {
         }
         let bus = self.pipeline.bus().context("Missing message bus")?;
         while self.waiting.is_none() {
+            // A burst may include more closes after the one that started
+            // the drain. Leave them on this camera's bus, with their tmpfs
+            // descriptors pinned, until the writer accepts a selected clip.
+            if let Some(motion) = &mut self.motion {
+                if motion.drain_slot_occupied()? {
+                    motion.flush(output.motion()?, cam, true)?;
+                    if motion.drain_slot_occupied()? {
+                        break;
+                    }
+                }
+            }
             let Some(m) = bus.pop() else { break };
             if self
                 .motion
@@ -901,7 +926,7 @@ impl Source {
         }
     }
 
-    fn reload(&mut self, refresh: bool, minute: Option<u16>) -> bool {
+    fn reload(&mut self, refresh: bool, minute: impl FnOnce() -> Option<u16>) -> bool {
         let Some(reader) = self.reader.as_mut() else {
             return true;
         };
@@ -925,7 +950,7 @@ impl Source {
             self.rules.update(
                 result,
                 &self.cam.id,
-                minute,
+                minute(),
                 self.feed.as_ref().and_then(|f| f.motion.as_ref()),
             );
         }
@@ -1035,7 +1060,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        // Poll the clock only on a motion refresh or reconnect. Cameras
+        // Read the clock only when updating motion rules. Cameras
         // on this tick must agree even if the minute changes in the loop.
         let minute = LazyCell::new(hours::local_week_minute);
         for s in &mut sources {
@@ -1062,7 +1087,7 @@ fn main() -> Result<()> {
             if s.reader
                 .as_ref()
                 .is_some_and(|r| refresh || connecting || r.pending)
-                && !s.reload(refresh || connecting, *minute)
+                && !s.reload(refresh || connecting, || *minute)
             {
                 continue;
             }
@@ -1265,39 +1290,44 @@ mod tests {
         let finish = |source: &mut Source| {
             let until = Instant::now() + Duration::from_secs(2);
             while source.reader.as_ref().unwrap().pending {
-                source.reload(false, Some(0));
+                source.reload(false, || Some(0));
                 assert!(Instant::now() < until);
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        assert!(!slow.reload(true, Some(0)));
+        assert!(!slow.reload(true, || Some(0)));
         attempts.recv_timeout(Duration::from_secs(2))?;
-        assert!(!peer.reload(true, Some(0)));
+        assert!(!peer.reload(true, || Some(0)));
         finish(&mut peer);
         assert_eq!(peer.rules.active().sensitivity, 78);
-        assert!(!slow.reload(true, Some(0)));
+        assert!(!slow.reload(true, || Some(0)));
         for failed in [1, 0] {
             release.send(failed)?;
             finish(&mut slow);
-            assert!(!slow.reload(false, Some(0)));
+            assert!(!slow.reload(false, || Some(0)));
             assert!(slow.status().invalid_zones);
-            assert!(peer.reload(false, Some(0)));
-            assert!(!slow.reload(true, Some(0)));
+            let mut clock_read = false;
+            assert!(peer.reload(false, || {
+                clock_read = true;
+                Some(0)
+            }));
+            assert!(!clock_read);
+            assert!(!slow.reload(true, || Some(0)));
             attempts.recv_timeout(Duration::from_secs(2))?;
         }
         release.send(21)?;
         finish(&mut slow);
-        assert!(slow.reload(true, Some(0)));
+        assert!(slow.reload(true, || Some(0)));
         attempts.recv_timeout(Duration::from_secs(2))?;
         for _ in 0..100 {
-            assert!(slow.reload(true, Some(0)));
+            assert!(slow.reload(true, || Some(0)));
             assert_eq!(slow.rules.active().sensitivity, 21);
         }
         release.send(0)?;
         finish(&mut slow);
         assert!(slow.rules.invalid && attempts.try_recv().is_err());
         assert_eq!(slow.rules.active().sensitivity, 21);
-        assert!(slow.reload(true, Some(0)));
+        assert!(slow.reload(true, || Some(0)));
         release.send(37)?;
         finish(&mut slow);
         assert!(!slow.rules.invalid);
@@ -1423,6 +1453,27 @@ mod tests {
             State::TimedOut { unfinished: true }
         );
         assert!(State::cutoff_status(false, Some(now)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_names_keep_signed_nanoseconds() -> Result<()> {
+        let elapsed = Duration::new(1, 234);
+        assert_eq!(capture_id(UNIX_EPOCH + elapsed)?, elapsed.as_nanos());
+        assert_eq!(
+            capture_id(UNIX_EPOCH - elapsed)?.cast_signed(),
+            -1_000_000_234
+        );
+        assert_eq!(capture_id(UNIX_EPOCH - Duration::from_nanos(1))?, u128::MAX);
+        assert_eq!(
+            capture_stamp(UNIX_EPOCH - elapsed)?.to_string(),
+            "-1000000234"
+        );
+        assert_eq!(capture_stamp(UNIX_EPOCH)?, 0);
+        assert_eq!(
+            capture_stamp(UNIX_EPOCH + elapsed)?.to_string(),
+            "1000000234"
+        );
         Ok(())
     }
 
@@ -1564,7 +1615,8 @@ mod tests {
         let mut slot = Some(lease.clone());
         let pipe = gst::parse::launch(
             "videotestsrc is-live=true ! video/x-raw,width=160,height=90,framerate=5/1 ! \
-             queue name=ingress ! filesink name=writer sync=false async=false",
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
+             queue name=ingress ! splitmuxsink name=writer async-finalize=true",
         )?
         .downcast::<gst::Pipeline>()
         .unwrap();
@@ -1574,7 +1626,7 @@ mod tests {
         let wait = Mutex::new(wait);
         pipe.by_name("writer")
             .unwrap()
-            .static_pad("sink")
+            .static_pad("video")
             .unwrap()
             .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 // Hold a real streaming thread until the peer finishes.
@@ -1634,19 +1686,18 @@ mod tests {
         let lease = session(&cfg, temp.path())?;
         let (output, reader) = continuous(&lease)?;
         let pipe = gst::parse::launch(
-            "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+            "appsrc is-live=true ! queue name=ingress ! splitmuxsink name=writer async-finalize=true"
         )?.downcast::<gst::Pipeline>().unwrap();
         let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
-        let file = capture
-            .session
-            .store
-            .media
-            .join(format!("continuous-{}-1-00000000.part", cam.id));
-        fs::write(&file, b"clip")?;
+        let location = capture
+            .writer
+            .emit_by_name::<String>("format-location", &[&0u32]);
+        let location = location.as_str();
+        let file = fs::read_link(location)?;
+        fs::write(location, b"clip")?;
         capture
             .frame_duration_ns
             .store(100_000_000, Ordering::Relaxed);
-        let location = file.to_str().unwrap();
         let bus = capture.pipeline.bus().unwrap();
         let writer = capture.writer.clone();
         let sink = gst::ElementFactory::make("filesink").build()?;
@@ -1713,15 +1764,13 @@ mod tests {
         let lease = session(&cfg, temp.path())?;
         let (output, _reader) = continuous(&lease)?;
         let pipe = gst::parse::launch(
-            "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false",
+            "appsrc is-live=true ! queue name=ingress ! splitmuxsink name=writer async-finalize=true",
         )?.downcast::<gst::Pipeline>().unwrap();
         let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
-        let path = capture
-            .session
-            .store
-            .media
-            .join(format!("continuous-{}-1-00000000.part", cam.id));
-        fs::write(&path, b"no movie header")?;
+        let location = capture
+            .writer
+            .emit_by_name::<String>("format-location", &[&0u32]);
+        fs::write(&location, b"no movie header")?;
         let bus = capture.pipeline.bus().unwrap();
         for (event, stamp) in [
             ("splitmuxsink-fragment-opened", 0u64),
@@ -1730,7 +1779,7 @@ mod tests {
             bus.post(
                 gst::message::Element::builder(
                     gst::Structure::builder(event)
-                        .field("location", path.to_str().unwrap())
+                        .field("location", &location)
                         .field("running-time", stamp)
                         .build(),
                 )
@@ -1773,10 +1822,6 @@ mod tests {
         let (output, reader) = continuous(&lease)?;
         let cam = &cfg.camera[1];
         let first = lease.store.media.join("continuous-first-1-00000000.part");
-        let second = lease
-            .store
-            .media
-            .join(format!("continuous-{}-1-00000000.part", cam.id));
         fs::write(&first, b"first")?;
         // Keep the first publication waiting at the journal insertion.
         reader.execute_batch("BEGIN IMMEDIATE")?;
@@ -1808,11 +1853,14 @@ mod tests {
         movie[8..16].copy_from_slice(b"\0\0\x00\x6cmvhd");
         movie[28..32].copy_from_slice(&1000u32.to_be_bytes());
         movie[32..36].copy_from_slice(&1250u32.to_be_bytes());
-        fs::write(&second, movie)?;
         let pipe = gst::parse::launch(
-            "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false",
+            "appsrc is-live=true ! queue name=ingress ! splitmuxsink name=writer async-finalize=true",
         )?.downcast::<gst::Pipeline>().unwrap();
         let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let location = capture
+            .writer
+            .emit_by_name::<String>("format-location", &[&0u32]);
+        fs::write(&location, movie)?;
         let bus = capture.pipeline.bus().unwrap();
         for (event, stamp) in [
             ("splitmuxsink-fragment-opened", 0u64),
@@ -1821,7 +1869,7 @@ mod tests {
             bus.post(
                 gst::message::Element::builder(
                     gst::Structure::builder(event)
-                        .field("location", second.to_str().unwrap())
+                        .field("location", &location)
                         .field("running-time", stamp)
                         .build(),
                 )
@@ -1863,6 +1911,64 @@ mod tests {
             |row| row.get(0),
         )?;
         assert!((length - 1.25).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_close_never_indexes_a_replacement_under_the_active_name() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        let cam = &cfg.camera[0];
+        let lease = session(&cfg, temp.path())?;
+        let (output, db) = continuous(&lease)?;
+        let writer = recording_branch("h264");
+        let pipe = gst::parse::launch(&format!(
+            "videotestsrc is-live=true ! video/x-raw,width=160,height=90,framerate=10/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! \
+             queue name=ingress ! {writer}"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while capture.fragments.is_empty() {
+            assert_eq!(capture.poll(&output, cam)?, State::Running);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let part = fs::read_dir(&lease.store.media)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "part"))
+            .context("Missing active fragment")?;
+        let saved = part.with_extension("original");
+        fs::rename(&part, &saved)?;
+        fs::write(&part, b"replacement")?;
+        capture.drain();
+        let result = loop {
+            match capture.poll(&output, cam) {
+                Ok(State::Running) => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => break other,
+            }
+        };
+        drop(capture);
+        output.finish()?;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Continuous fragment replaced"));
+        assert_eq!(fs::read(&part)?, b"replacement");
+        assert!(saved.metadata()?.len() > 0);
+        assert!(!part.with_extension("mp4").exists());
         Ok(())
     }
 
@@ -2034,7 +2140,7 @@ mod tests {
             // The old receipt does not prevent opening the replacement
             // pipeline, and its retries must continue with that feed active.
             let pipe = gst::parse::launch(
-                "appsrc is-live=true ! queue name=ingress ! multifilesink name=writer sync=false async=false"
+                "appsrc is-live=true ! queue name=ingress ! splitmuxsink name=writer async-finalize=true"
             )?.downcast::<gst::Pipeline>().unwrap();
             source.session = Some(lease.clone());
             source.feed = Some(Capture::start(

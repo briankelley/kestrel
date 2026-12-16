@@ -106,6 +106,7 @@ for (const camera of data.cameras) {
 const cuts = data.compilation ? data.compilation.chapters : [];
 const indexByClip = new Map(order.map((index,i) => [index,i]));
 let current = -1, usingReel = false, cutEnd = null;
+let mode = "preview", request = 0;
 const buttons = new Map();
 function highlight(index) {
   current = index;
@@ -117,7 +118,9 @@ function highlight(index) {
   const item = clips[index];
   byId("caption").textContent = item.camera + " · From " + short((item.excerpt || item.recorded).start_utc) + " UTC";
 }
-function play(index, automatic = true) {
+function play(index, selection = "clip") {
+  const token = ++request;
+  mode = selection;
   video.pause();
   const item = clips[index], excerpt = item.excerpt, cut = cuts[indexByClip.get(index)];
   usingReel = !!cut;
@@ -127,19 +130,25 @@ function play(index, automatic = true) {
   byId("status").textContent = usingReel ? "" : data.compilation_unavailable || "";
   const seek = () => {
     video.currentTime = from;
-    if (automatic) video.play().catch(() => { byId("status").textContent = "Use the video controls to start playback."; });
+    if (selection !== "preview") video.play().catch(() => {
+      if (token === request && !video.error) byId("status").textContent = "Use the video controls to start playback.";
+    });
   };
-  if (video.getAttribute("src") === file && video.readyState >= 1) seek();
+  if (!video.error && video.getAttribute("src") === file && video.readyState >= 1) seek();
   else {
     video.onloadedmetadata = seek;
     video.src = file;
   }
   highlight(index);
 }
-function advance(dir) {
+function advance(dir, selection = "clip") {
   const i = indexByClip.get(current);
-  if (i !== undefined && order[i+dir] !== undefined) play(order[i+dir]);
-  else video.pause();
+  if (i !== undefined && order[i+dir] !== undefined) {
+    play(order[i+dir], selection === "sequence" ? "sequence" : "clip");
+    return true;
+  }
+  video.pause();
+  return false;
 }
 video.addEventListener("timeupdate", () => {
   if (usingReel && !video.seeking) {
@@ -150,11 +159,15 @@ video.addEventListener("timeupdate", () => {
       else high = mid;
     }
     if (current !== order[low]) highlight(order[low]);
-  } else if (!video.paused && cutEnd !== null && video.currentTime >= cutEnd) advance(1);
+  } else if (!video.paused && cutEnd !== null && video.currentTime >= cutEnd) advance(1, mode);
 });
-video.addEventListener("ended", () => { if (!usingReel) advance(1); });
+video.addEventListener("ended", () => { if (!usingReel && video.ended) advance(1, mode); });
 video.addEventListener("error", () => {
-  byId("status").textContent = "This browser can’t play the file. Open an original in a desktop video player.";
+  if (!video.error) return;
+  const file = usingReel ? data.compilation.file : clips[current].file;
+  const skipped = mode === "sequence" && !usingReel && advance(1, mode);
+  byId("status").textContent = (skipped ? "Skipped " + file + ". " : "Cannot play " + file + ". ") +
+    "Open the original in a desktop video player.";
 });
 let matches = [], page = 0;
 const pageSize = 80;
@@ -187,7 +200,7 @@ function filter() {
   page = 0;
   list();
 }
-byId("play").onclick = () => play(order[0]);
+byId("play").onclick = () => play(order[0], "sequence");
 byId("previous").onclick = () => advance(-1);
 byId("next").onclick = () => advance(1);
 byId("earlier").onclick = () => { page--; list(); };
@@ -195,7 +208,7 @@ byId("later").onclick = () => { page++; list(); };
 byId("camera").onchange = filter;
 byId("reel").hidden = !data.compilation;
 filter();
-play(order[0], false);
+play(order[0], "preview");
 </script>
 </body>
 </html>

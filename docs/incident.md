@@ -12,7 +12,7 @@ Use **Hide and finish in background** or **Esc** to keep the export running whil
 
 Open **index.html** in a local browser. Keep the whole folder together. The page works offline.
 
-- **Play incident** starts the chronological review. Use **Previous**, **Next** or a camera clip to jump between excerpts. A button labeled **Overlapping original** plays the entire recording from its first frame, including any footage outside the selected window. Simultaneous views play in sequence. The camera selector filters the clip list.
+- **Play incident** starts the chronological review. Use **Previous**, **Next** or a camera clip to jump between excerpts. A button labeled **Overlapping original** plays the entire recording from its first frame, including any footage outside the selected window. Simultaneous views play in sequence. If the browser cannot play an original during **Play incident**, the player identifies the file and tries the next excerpt. Selecting a clip directly keeps it selected even if it cannot play. The camera selector filters the clip list.
 - **Recording coverage** shows the indexed times for each selected camera. Expand a camera to see gaps. A camera with no accessible clips has a gap for the whole window.
 - **MP4** beside a clip saves its original file. Overlapping originals are available even when their entire time range is already in another clip.
 - **Review video** opens the optional silent H.264 compilation. It uses a 960 × 540 frame, samples up to ten pictures per second and labels each excerpt with its camera ID and start in UTC. It skips gaps and repeated coverage of the same camera. The final sampled picture of each excerpt displays for one tenth of a second. Playback duration differs from the elapsed wall-clock time.
@@ -20,7 +20,7 @@ Open **index.html** in a local browser. Keep the whole folder together. The page
 
 On Ubuntu and Linux Mint, install `gstreamer1.0-x` for the caption renderer. Run `gst-inspect-1.0 textoverlay` to check that the plugin is available.
 
-The review video checks the codec of each original, so the same camera can switch between H.264 and H.265. The camera profile supplies the square-pixel correction and a fallback when metadata is inconclusive. If a source cannot be decoded, required plugins are missing, or a selection contains no frame from a required excerpt, the player uses original files instead. The manifest records why the compilation is missing. Some browsers need a desktop player for H.265 originals.
+The review video checks the codec of each original, so the same camera can switch between H.264 and H.265. The camera profile supplies the square-pixel correction and a fallback when metadata is inconclusive. If a source cannot be decoded, required plugins are missing, or a selection contains no frame from a required excerpt, the player uses original files instead. The optional video also needs a destination that supports unnamed temporary files. Kestrel gives the video a name only after it finishes encoding and verifies the file. The manifest records why the compilation is missing. Some browsers need a desktop player for H.265 originals.
 
 ## Selection and storage
 

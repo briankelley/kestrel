@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
     rc::Rc,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, Semaphore};
@@ -25,6 +26,8 @@ pub(super) struct Companion {
     pub toggle: Button,
     status: Label,
     shutdown: RefCell<Option<oneshot::Sender<()>>>,
+    stopped: Cell<Option<mpsc::Receiver<()>>>,
+    quitting: Cell<bool>,
     state: Cell<State>,
     pub(super) installed: Cell<bool>,
 }
@@ -42,6 +45,8 @@ impl Companion {
             toggle,
             status,
             shutdown: RefCell::default(),
+            stopped: Cell::default(),
+            quitting: Cell::default(),
             state: Cell::new(State::Off),
             installed: Cell::new(false),
         }
@@ -61,6 +66,11 @@ impl Drop for Companion {
 
 pub(super) fn program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?.with_file_name("kestrel-web");
+    checked_program(program)
+}
+
+fn checked_program(program: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    crate::settings::check_program_folder(&program).ok()?;
     let file = program.symlink_metadata().ok()?;
     if file.mode() & 0o111 == 0
         || !file.is_file()
@@ -129,6 +139,30 @@ struct Startup {
     stop: oneshot::Sender<()>,
     ready: oneshot::Receiver<Started>,
     exited: oneshot::Receiver<()>,
+    stopped: mpsc::Receiver<()>,
+}
+
+// The GTK exit receiver may be gone or unable to run during viewer
+// shutdown. Keep an independent completion signal until the worker reaps
+// the owned child. Time spent shutting down other work counts toward quit.
+pub(crate) struct WebShutdown {
+    stopped: mpsc::Receiver<()>,
+    deadline: Instant,
+}
+
+impl WebShutdown {
+    fn new(stopped: mpsc::Receiver<()>) -> Self {
+        Self {
+            stopped,
+            deadline: Instant::now() + STOP_LIMIT + Duration::from_secs(1),
+        }
+    }
+
+    pub(crate) fn wait(self) -> bool {
+        self.stopped
+            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    }
 }
 
 // GSubprocess and its pipes stay on a private GLib context. A timeout
@@ -142,6 +176,7 @@ fn begin(
     let (stop, mut shutdown) = oneshot::channel();
     let (report, ready) = oneshot::channel();
     let (done, exited) = oneshot::channel();
+    let (finished, stopped) = mpsc::channel();
     let deadline = Instant::now() + START_LIMIT;
     std::thread::Builder::new()
         .name("web-launch".into())
@@ -194,18 +229,22 @@ fn begin(
             });
             drop(slot);
             let _ = done.send(());
+            let _ = finished.send(());
         })
         .ok()?;
     Some(Startup {
         stop,
         ready,
         exited,
+        stopped,
     })
 }
 
 impl Sharing {
-    pub(crate) fn stop_web(&self) {
+    pub(crate) fn stop_web(&self) -> Option<WebShutdown> {
+        self.web.quitting.set(true);
         self.web.stop();
+        self.web.stopped.take().map(WebShutdown::new)
     }
 
     pub(super) fn sync_web(&self) {
@@ -213,11 +252,15 @@ impl Sharing {
         let (caption, enabled, hint) = match server.state.get() {
             State::Off => {
                 let users = self.users.borrow();
-                let ready =
-                    server.installed.get() && !users.is_empty() && users.iter().all(|a| a.valid);
-                if !server.status.style_context().has_class("signal") && !self.busy.get() {
+                let ready = !self.stale.get()
+                    && server.installed.get()
+                    && !users.is_empty()
+                    && users.iter().all(|a| a.valid);
+                if !server.status.style_context().has_class("signal") && !self.changing.get() {
                     server.status.set_text(if !server.installed.get() {
                         "Install kestrel-web beside the viewer"
+                    } else if self.stale.get() {
+                        "Refresh accounts to start"
                     } else if users.is_empty() {
                         "Create an account first"
                     } else if ready {
@@ -235,7 +278,7 @@ impl Sharing {
                 };
                 (
                     "Start local web",
-                    ready && !self.busy.get() && self.mode.get() == Mode::View,
+                    ready && !self.changing.get() && self.mode.get() == Mode::View,
                     hint,
                 )
             }
@@ -278,7 +321,7 @@ impl Sharing {
     }
 
     pub(super) fn toggle_web(self: &Rc<Self>) {
-        if !self.web.toggle.is_sensitive() {
+        if self.web.quitting.get() || !self.web.toggle.is_sensitive() {
             return;
         }
         if self.web.state.get() == State::Running {
@@ -296,12 +339,14 @@ impl Sharing {
             stop,
             ready,
             exited,
+            stopped,
         }) = begin(move || launch(&path), stamp)
         else {
             self.web_state(State::Off, "Previous start still finishing. Try again.");
             return;
         };
         self.web.shutdown.replace(Some(stop));
+        self.web.stopped.set(Some(stopped));
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             let result = glib::future_with_timeout(START_LIMIT, ready).await;
@@ -336,6 +381,17 @@ impl Sharing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_companion_in_a_shared_writable_folder_is_not_launchable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("kestrel-web");
+        std::fs::write(&program, []).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(checked_program(program).is_none());
+    }
 
     #[test]
     fn stalled_launch_keeps_the_ui_free_and_a_single_worker() {
@@ -398,9 +454,16 @@ mod tests {
         ).unwrap();
         context.block_on(stalled.ready).unwrap().unwrap();
         let start = Instant::now();
+        drop(stalled.exited); // The GTK receiver cannot run after quit.
         drop(stalled.stop);
-        context.block_on(stalled.exited).unwrap();
-        assert!(start.elapsed() < STOP_LIMIT + Duration::from_secs(3));
+        assert!(WebShutdown::new(stalled.stopped).wait());
+        assert!(start.elapsed() < STOP_LIMIT + Duration::from_secs(2));
+        let (_blocked, stopped) = mpsc::channel();
+        assert!(!WebShutdown {
+            stopped,
+            deadline: Instant::now()
+        }
+        .wait());
         let next = begin(|| None, [0; 32]).unwrap();
         context.block_on(next.exited).unwrap();
     }

@@ -4,15 +4,14 @@ use super::super::{write_error, Control, SPACE};
 use super::{filename, utc, Camera, Chapter, Progress, Result, Stage, WRITE};
 use gst::prelude::*;
 use nix::{
-    fcntl::{openat, AtFlags, OFlag},
+    errno::Errno,
+    fcntl::{openat, AtFlags, OFlag, AT_FDCWD},
     sys::stat::{fstatat, Mode},
-    unistd::{unlinkat, UnlinkatFlags},
+    unistd::{linkat, unlinkat, UnlinkatFlags},
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::Read,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     sync::{atomic::Ordering, Arc, OnceLock},
     thread,
@@ -92,13 +91,47 @@ pub(super) fn compile(
     state: &Progress,
     reserve: u64,
 ) -> Result<Presentation> {
+    compile_with(stage, state, |stage, file| {
+        render(stage, cameras, chapters, state, file, reserve)
+    })
+}
+
+fn compile_with(
+    stage: &mut Stage,
+    state: &Progress,
+    encode: impl FnOnce(&Stage, &File) -> Result<(usize, f64, Vec<Cut>)>,
+) -> Result<Presentation> {
     state.control.check()?;
-    let mut file = match stage.create(FILE) {
-        Err(SPACE) => return Ok(Presentation::unavailable(SPACE)),
-        other => other?,
+    // The encoder seeks and writes directly, so there is no trustworthy
+    // prefix to check after an interruption. Give it no name to share
+    // with another writer. Closing the last descriptor discards a failed attempt.
+    let create = || {
+        openat(
+            stage.dir.as_ref(),
+            ".",
+            OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
     };
-    let index = stage.created.len() - 1;
-    let result = render(stage, cameras, chapters, state, &file, reserve).and_then(|rendered| {
+    #[cfg(test)]
+    let mut create = || {
+        if let Some((_, error)) = stage.fail_create.take_if(|(name, _)| *name == FILE) {
+            return Err(error);
+        }
+        create()
+    };
+    let file = match create() {
+        Ok(fd) => File::from(fd),
+        Err(Errno::EOPNOTSUPP) => {
+            return Ok(Presentation::unavailable(
+                "This disk does not support unnamed temporary files for the review video.",
+            ));
+        }
+        Err(error) if write_error(error) == SPACE => return Ok(Presentation::unavailable(SPACE)),
+        Err(_) => return Err(WRITE),
+    };
+    Stage::private(&file, 0o600)?;
+    let result = encode(stage, &file).and_then(|rendered| {
         state.control.check()?;
         // A delayed write failure on the optional file can omit that file
         // only. The required reports and originals still have to sync.
@@ -119,68 +152,75 @@ pub(super) fn compile(
         Ok(rendered)
     });
     state.control.check()?;
-    match result {
-        Ok((frames, duration_seconds, cuts)) => {
-            // Seal the descriptor supplied to the encoder before opening
-            // the private name for hashing. Both must be the same version.
-            stage.seal(FILE, &file)?;
-            file = staged(stage, index)?;
-            let bytes = file.metadata().map_err(|_| WRITE)?.len();
-            if bytes == 0 {
-                return Err(WRITE);
-            }
-            let mut block = vec![0; 256 << 10];
-            let mut hash = Sha256::new();
-            let mut read = |buffer: &mut [u8]| {
-                #[cfg(test)]
-                if let Some(error) = state.read_movie_error {
-                    return Err(error.into());
-                }
-                file.read(buffer)
-            };
-            let mut remaining = bytes;
-            while remaining != 0 {
-                state.control.check()?;
-                let size = remaining.min(block.len() as u64) as usize;
-                match read(&mut block[..size]) {
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Ok(0) | Err(_) => {
-                        state.control.check()?;
-                        // omit verifies the sealed file again. A replacement
-                        // or a truncated movie still fails the whole export.
-                        return omit(stage, index, MOVIE_READ);
-                    }
-                    Ok(n) => {
-                        hash.update(&block[..n]);
-                        remaining -= n as u64;
-                    }
-                }
-            }
-            if !stage.intact(FILE) {
-                return Err(WRITE);
-            }
-            Ok(Presentation {
-                video: Some(Video {
-                    file: FILE,
-                    bytes,
-                    frames,
-                    duration_seconds,
-                    chapters: cuts,
-                    sha256: format!("{:x}", hash.finalize()),
-                    method: concat!(
-                        "Silent H.264 review copy. Clip excerpts ordered by start, ",
-                        "simultaneous cameras shown in sequence. Captions identify ",
-                        "the camera and excerpt start in UTC. Gaps skipped. Original files unchanged."
-                    ),
-                }),
-                unavailable: None,
-            })
-        }
+    let (frames, duration_seconds, cuts) = match result {
+        Ok(rendered) => rendered,
         Err(reason @ (DECODE | UNAVAILABLE | SPACE | RENDER | MOVIE_WRITE)) => {
-            omit(stage, index, reason)
+            return Ok(Presentation::unavailable(reason));
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
+    };
+    let info = file.metadata().map_err(|_| WRITE)?;
+    if info.nlink() != 0 || info.len() == 0 {
+        return Err(WRITE);
     }
+    let readback = || {
+        #[cfg(test)]
+        if let Some(error) = state.read_movie_error {
+            return Err(error.into());
+        }
+        kestrel_wall::seal::sha256_while(&file, &info, || state.running())
+    };
+    let digest = readback();
+    state.control.check()?;
+    if !kestrel_wall::seal::unchanged(&info, &file.metadata().map_err(|_| WRITE)?) {
+        return Err(WRITE);
+    }
+    let Ok(sha256) = digest else {
+        return Ok(Presentation::unavailable(MOVIE_READ));
+    };
+    // linkat never replaces an existing name. Watch the transition to a
+    // named file so a concurrent edit cannot inherit the completed seal.
+    let changes = Stage::watch(&stage.dir)?;
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    match linkat(
+        AT_FDCWD,
+        path.as_str(),
+        stage.dir.as_ref(),
+        FILE,
+        AtFlags::AT_SYMLINK_FOLLOW,
+    ) {
+        Ok(()) => {}
+        Err(error) if write_error(error) == SPACE => return Ok(Presentation::unavailable(SPACE)),
+        Err(_) => return Err(WRITE),
+    }
+    stage
+        .created
+        .push((FILE.to_owned(), info.dev(), info.ino()));
+    stage.seal(FILE, &file)?;
+    let created = changes.read_events().is_ok_and(|events| {
+        matches!(events.as_slice(), [event] if event.mask == nix::sys::inotify::AddWatchFlags::IN_CREATE
+            && event.name.as_deref() == Some(FILE.as_ref()))
+    });
+    if !created || !stage.intact(FILE) {
+        stage.sealed.remove(FILE);
+        return Err(WRITE);
+    }
+    Ok(Presentation {
+        video: Some(Video {
+            file: FILE,
+            bytes: info.len(),
+            frames,
+            duration_seconds,
+            chapters: cuts,
+            sha256,
+            method: concat!(
+                "Silent H.264 review copy. Clip excerpts ordered by start, ",
+                "simultaneous cameras shown in sequence. Captions identify ",
+                "the camera and excerpt start in UTC. Gaps skipped. Original files unchanged."
+            ),
+        }),
+        unavailable: None,
+    })
 }
 
 /// The report may already be partly written when a finished MP4 needs
@@ -207,8 +247,11 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
         .map_err(|_| WRITE)?;
         if (stat.st_dev, stat.st_ino) != (*dev, *ino)
             || stat.st_nlink != 1
-            || (stage.sealed.contains_key(name) && !stage.intact(name))
+            || !(stage.removable(name) || stage.partial_intact(name, *dev, *ino))
         {
+            // A failed watch check may have drained the event. A later
+            // cleanup must not interpret the empty queue as permission.
+            stage.cleanup_only = None;
             return Err(WRITE);
         }
         unlinkat(
@@ -220,6 +263,7 @@ pub(super) fn omit(stage: &mut Stage, index: usize, reason: &'static str) -> Res
         // A retry may recreate these names. A partial replacement must
         // never inherit the identity from a previously completed report.
         stage.sealed.remove(name);
+        stage.partial.remove(name);
         stage.created.pop();
     }
     Ok(Presentation::unavailable(reason))
@@ -599,15 +643,97 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn rendering_never_claims_another_writers_movie() -> anyhow::Result<()> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        for failed in [true, false] {
+            let mut stage = Stage::new(File::open(root.path())?).unwrap();
+            let path = stage.location().unwrap().join(FILE);
+            let result = compile_with(&mut stage, &Progress::default(), |_, mut output| {
+                output.write_all(b"render").unwrap();
+                fs::write(&path, b"edited").unwrap();
+                if failed {
+                    Err(SPACE)
+                } else {
+                    Ok((1, 0.1, Vec::new()))
+                }
+            });
+            assert_eq!(fs::read(&path)?, b"edited");
+            if failed {
+                assert!(result.unwrap().video.is_none());
+            } else {
+                assert!(matches!(result, Err(WRITE)));
+            }
+            assert!(!stage.cleanup());
+            assert_eq!(fs::read(path)?, b"edited");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_movie_storage_leaves_the_originals_alone() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        for error in [Errno::EOPNOTSUPP, Errno::ENOSPC, Errno::EACCES] {
+            let mut stage = Stage::new(File::open(root.path())?).unwrap();
+            let original = stage.create("000001.mp4").unwrap();
+            original.file.set_len(7)?;
+            stage.seal("000001.mp4", &original.file).unwrap();
+            stage.fail_create = Some((FILE, error));
+            let result = compile_with(&mut stage, &Progress::default(), |_, _| Err(WRITE));
+            if error == Errno::EACCES {
+                assert!(matches!(result, Err(WRITE)));
+            } else {
+                let reason = result.unwrap().unavailable.unwrap();
+                assert!(reason.contains(if error == Errno::ENOSPC {
+                    "space"
+                } else {
+                    "unnamed"
+                }));
+            }
+            assert!(stage.intact("000001.mp4"));
+            assert_eq!(stage.created.len(), 1);
+            assert!(stage.cleanup());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unnamed_movie_is_linked_only_after_encoder_readback() -> anyhow::Result<()> {
+        use sha2::{Digest, Sha256};
+        gst::init()?;
+        let root = tempfile::tempdir()?;
+        let mut stage = Stage::new(File::open(root.path())?).unwrap();
+        let path = stage.location().unwrap().join(FILE);
+        let state = Progress::default();
+        let result = compile_with(&mut stage, &state, |_, file| {
+            let mut writer = Encoder::new(file, &state.control, 0)?;
+            let frame = gst::Buffer::from_slice(vec![128u8; 960 * 540 * 3 / 2]);
+            writer.push(frame, 0., 0.1)?;
+            writer.finish()?;
+            assert!(!path.exists());
+            Ok((1, 0.1, Vec::new()))
+        })
+        .unwrap();
+        let video = result.video.unwrap();
+        let media = fs::read(&path)?;
+        assert_eq!(video.bytes, media.len() as u64);
+        assert_eq!(video.sha256, format!("{:x}", Sha256::digest(media)));
+        assert!(stage.intact(FILE));
+        assert!(stage.cleanup());
+        Ok(())
+    }
+
+    #[test]
     fn runtime_errors_from_the_muxer_can_omit_only_the_optional_movie() -> anyhow::Result<()> {
         gst::init()?;
         let root = tempfile::tempdir()?;
         let mut stage = Stage::new(File::open(root.path())?).unwrap();
         let original = stage.create("000001.mp4").unwrap();
-        original.set_len(7)?;
+        original.file.set_len(7)?;
+        stage.seal("000001.mp4", &original.file).unwrap();
         let movie = stage.create(FILE).unwrap();
         let control = Arc::new(Control::default());
-        let writer = Encoder::new(&movie, &control, 0).unwrap();
+        let writer = Encoder::new(&movie.file, &control, 0).unwrap();
         for (element, error) in [
             ("encoder", RENDER),
             ("muxer", RENDER),
@@ -643,7 +769,7 @@ mod tests {
         assert!(missing.video.is_none());
         assert_eq!(missing.unavailable, Some(RENDER));
         assert_eq!(stage.created.len(), 1);
-        assert_eq!(original.metadata()?.len(), 7);
+        assert_eq!(original.file.metadata()?.len(), 7);
         assert!(!stage.location().unwrap().join(FILE).exists());
         assert!(stage.cleanup());
         Ok(())
@@ -656,8 +782,8 @@ mod tests {
             let mut stage = Stage::new(File::open(root.path())?).unwrap();
             for name in ["000001.mp4", FILE, "manifest.json", "index.html"] {
                 let file = stage.create(name).unwrap();
-                file.set_len(10)?;
-                stage.seal(name, &file).unwrap();
+                file.file.set_len(10)?;
+                stage.seal(name, &file.file).unwrap();
             }
             let path = stage.location().unwrap().join(FILE);
             if edited {
@@ -673,6 +799,31 @@ mod tests {
                 // Cancellation halfway through a retry leaves a fresh,
                 // unsealed report. The old report cannot own this name.
                 stage.create("manifest.json").unwrap();
+                assert!(stage.cleanup());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_preserves_an_edited_partial_report() -> anyhow::Result<()> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        for edited in [true, false] {
+            let mut stage = Stage::new(File::open(root.path())?).unwrap();
+            stage.create(FILE).unwrap();
+            let mut report = stage.create("manifest.json").unwrap();
+            report.write_all(b"prefix")?;
+            drop(report);
+            let path = stage.location().unwrap().join("manifest.json");
+            if edited {
+                fs::write(&path, b"edited")?;
+                assert!(matches!(omit(&mut stage, 0, SPACE), Err(WRITE)));
+                assert!(!stage.cleanup());
+                assert_eq!(fs::read(path)?, b"edited");
+            } else {
+                omit(&mut stage, 0, SPACE).unwrap();
+                assert!(!path.exists());
                 assert!(stage.cleanup());
             }
         }

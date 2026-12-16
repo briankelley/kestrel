@@ -275,6 +275,10 @@ fn cancellation_stops_a_sealed_source_between_checksum_blocks() -> anyhow::Resul
 #[test]
 fn only_the_optional_movie_runs_out_of_space() -> anyhow::Result<()> {
     use std::os::fd::AsRawFd;
+    fn movie(file: &fs::File) -> bool {
+        let info = file.metadata().unwrap();
+        info.is_file() && info.nlink() == 0
+    }
     fn output_name(file: &fs::File, name: &str) -> bool {
         fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .unwrap()
@@ -293,21 +297,21 @@ fn only_the_optional_movie_runs_out_of_space() -> anyhow::Result<()> {
         // during muxing must not authorize spending the recorder's reserve.
         guard.available = Some(match block {
             "report" => |_, output, _| {
-                if output_name(output, "incident.mp4") || output_name(output, "manifest.json") {
+                if movie(output) || output_name(output, "manifest.json") {
                     0
                 } else {
                     u64::MAX
                 }
             },
             "publication" => |_, output, files| {
-                if output_name(output, "incident.mp4") || files == 0 {
+                if movie(output) || files == 0 {
                     0
                 } else {
                     u64::MAX
                 }
             },
             _ => |_, output, _| {
-                if output_name(output, "incident.mp4") {
+                if movie(output) {
                     kestrel_wall::RECORDING_RESERVE_BYTES
                 } else {
                     u64::MAX
@@ -445,6 +449,23 @@ fn unavailable_preview_leaves_originals_and_a_complete_private_report() -> anyho
     assert_eq!(fs::read(dir.join("000001.mp4"))?, b"placeholder");
     assert_eq!(spec.save(&ample()).unwrap_err(), EXISTS);
     assert_eq!(fs::read_dir(f.output)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn oversized_incident_value_reports_the_metadata_limit() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    f.db.execute_batch(
+        "ALTER TABLE recordings RENAME TO unused;
+         CREATE VIEW recordings AS SELECT 'gate' AS camera, zeroblob(16777217) AS path,
+           1.0 AS start_time,4.0 AS end_time;",
+    )?;
+    let spec = f.spec(false);
+    assert!(matches!(
+        spec.scan(&mut spec.archive().unwrap(), &ample()),
+        Err(MANY)
+    ));
+    assert_eq!(fs::read_dir(f.output)?.count(), 0);
     Ok(())
 }
 

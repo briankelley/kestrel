@@ -53,9 +53,20 @@ impl Index {
 pub(super) struct Reader {
     pending: RefCell<Option<glib::JoinHandle<()>>>,
     private_slots: OnceCell<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    published: RefCell<Option<std::sync::mpsc::SyncSender<bool>>>,
 }
 
 impl Reader {
+    // A timeout or cancellation can complete the GTK task while its worker
+    // still holds the reply waker for the test's private context.
+    #[cfg(test)]
+    pub(super) fn watch_publication(&self) -> std::sync::mpsc::Receiver<bool> {
+        let (signal, sent) = std::sync::mpsc::sync_channel(1);
+        self.published.replace(Some(signal));
+        sent
+    }
+
     pub fn cancel(&self) {
         if let Some(task) = self.pending.take() {
             task.abort();
@@ -110,12 +121,19 @@ impl Reader {
         let mut cfg = cfg.clone();
         cfg.username.clear();
         cfg.password.clear();
-        cfg.camera.clear();
+        // An imported catalog may equate two distinct profile IDs. Keep
+        // every ID so a private reader applies the same scope as the list.
+        for camera in &mut cfg.camera {
+            camera.name = String::new();
+            camera.url = String::new();
+        }
         let slots = self
             .private_slots
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
             .clone();
         let deadline = std::time::Instant::now() + timeout;
+        #[cfg(test)]
+        let published = self.published.take();
         let task = glib::MainContext::ref_thread_default().spawn_local(async move {
             let wait = async move {
                 let slot = slots.try_acquire_owned().ok()?;
@@ -152,7 +170,12 @@ impl Reader {
                         drop(slot);
                         // GTK may not poll until both the reply and timer
                         // are ready. Stamp completion on the worker.
-                        let _ = reply.send((std::time::Instant::now(), value));
+                        let finished = std::time::Instant::now();
+                        let _ = reply.send((finished, value));
+                        #[cfg(test)]
+                        if let Some(published) = published {
+                            let _ = published.send(finished < deadline);
+                        }
                     })
                     .ok()?;
                 let value = result.await.ok();
@@ -233,7 +256,11 @@ impl Selection {
         backwards: bool,
         advancing: bool,
     ) -> Result<Self> {
-        let clips = archive.motion_window(cam, &event, at)?;
+        let clips = if advancing && !backwards {
+            archive.advancing_motion_window(cam, &event, at)?
+        } else {
+            archive.motion_window(cam, &event, at)?
+        };
         let (index, offset) = super::seek_target(
             clips.iter().map(|clip| (clip.start, clip.end)),
             at,
@@ -407,7 +434,14 @@ mod tests {
             "WITH RECURSIVE extra(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM extra WHERE t<513)
            INSERT INTO recordings SELECT 'gate','first.mp4',0,10 FROM extra;",
         )?;
-        assert!(archive.motion_window(cam, &event, 0.).is_err());
+        // A full window retains its playable prefix. It must not change
+        // the event bounds or turn an exhausted row budget into cancellation.
+        let crowded = Selection::read(&archive, cam, event.clone(), false, true, false, None)?;
+        assert_eq!(crowded.clips.len(), 512);
+        assert!(crowded.file.is_some());
+        assert_eq!(crowded.clips[crowded.index].start, 0.);
+        assert_eq!(crowded.event.exact_end, 604800.);
+        assert!(Selection::window(&archive, cam, event.clone(), 150., false, false).is_err());
         db.execute("DELETE FROM recordings", [])?;
         let read = |refresh| {
             Selection::read(
@@ -422,6 +456,43 @@ mod tests {
         };
         assert!(read(false).is_err());
         assert!(read(true)?.clips.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_advance_crosses_a_gap_beyond_the_next_window() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        cfg.store = cfg.recordings.clone();
+        let db = rusqlite::Connection::open(temp.path().join("index.db"))?;
+        db.execute_batch(
+            "DELETE FROM recordings;
+             INSERT INTO recordings VALUES ('gate','first.mp4',590,600);
+             WITH RECURSIVE segment(t) AS (VALUES(600) UNION ALL SELECT t+10 FROM segment WHERE t<990)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',t,t+10 FROM segment;
+             INSERT INTO recordings VALUES ('gate','next.mp4',1000,1010);
+             CREATE TABLE motion_events(camera,start_time,end_time);
+             INSERT INTO motion_events VALUES('gate',0,1500);",
+        )?;
+        let mut archive = Archive::motion(&cfg)?;
+        let cam = &cfg.camera[0];
+        let event = archive.events[0].clone();
+        let advance = |db: &Archive| Selection::window(db, cam, event.clone(), 600., false, true);
+        let next = advance(&archive)?;
+        assert!(next.file.is_some());
+        assert_eq!((next.clips[next.index].start, next.offset), (1000., 0.));
+        assert_eq!(next.event.exact_end, 1500.);
+        // Explicit seeks and refreshes must still stay within their window.
+        assert!(archive
+            .motion_window(cam, &event, 600.)?
+            .iter()
+            .all(|clip| clip.end <= 600.));
+        assert!(archive.desktop_read(|| true, advance).is_err());
+        db.execute_batch(
+            "WITH RECURSIVE extra(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM extra WHERE t<512)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',950,960 FROM extra;",
+        )?;
+        assert!(advance(&archive).is_err());
         Ok(())
     }
 
@@ -483,6 +554,20 @@ mod tests {
         assert_eq!(clips.len(), 2);
         db.execute("DELETE FROM recordings WHERE start_time=700", [])?;
         assert!(open_at(&archive, &clips, (0, 0.)).is_none());
+        let transition = |cut| {
+            super::super::open_transition(
+                (0, 0.),
+                cut,
+                clips.iter().map(|clip| (clip.start, clip.end)),
+                |i| Ok(archive.open_clip(&clips[i]).ok()),
+            )
+        };
+        assert!(transition(None).is_err());
+        let super::super::Transition::Open(index, offset, file) = transition(Some(700.))? else {
+            anyhow::bail!("A playable segment remains in the loaded window");
+        };
+        assert_eq!((index, offset), (1, 0.));
+        assert_eq!(std::io::read_to_string(file)?, "second");
         let (index, offset, file) = open_initial(&archive, &clips).unwrap();
         assert_eq!((index, offset), (1, 0.));
         assert_eq!(std::io::read_to_string(file.file())?, "second");
@@ -645,6 +730,52 @@ mod tests {
     }
 
     #[test]
+    fn private_import_camera_scope_preserves_only_unambiguous_aliases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        rusqlite::Connection::open(temp.path().join("index.db"))?.execute_batch(
+            "DROP TABLE recordings;
+             CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('GATE','first.mp4',10,14);",
+        )?;
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            for expected in [1, 0] {
+                let index = Index::new(Archive::open(&cfg)?);
+                let cam = cfg.camera[0].clone();
+                let (tx, rx) = oneshot::channel();
+                reader.request_private(
+                    &index,
+                    &cfg,
+                    Duration::from_secs(2),
+                    move |db, active| {
+                        // Count SQL candidates independently of file availability.
+                        let mut rows = 0;
+                        db.visit_recordings_bounded(
+                            &cam,
+                            10.0..14.,
+                            active,
+                            |_| {
+                                rows += 1;
+                                true
+                            },
+                            |_| {},
+                        )?;
+                        Ok(rows)
+                    },
+                    move |result| {
+                        let _ = tx.send(result);
+                    },
+                );
+                assert_eq!(ctx.block_on(rx)?, Some(expected));
+                cfg.camera[1].id = "GATE".into();
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
     fn refresh_supersedes_the_decoder_wait_before_it_can_cancel_the_new_read() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cfg = fixture(temp.path())?;
@@ -688,8 +819,7 @@ mod tests {
                 let (tx, rx) = oneshot::channel();
                 let (begin, begun) = sync_channel(1);
                 let (release, waiting) = sync_channel(1);
-                let slots = Arc::new(tokio::sync::Semaphore::new(1));
-                reader.private_slots.set(slots.clone()).unwrap();
+                let sent = reader.watch_publication();
                 reader.request_private_timed(
                     &index,
                     &cfg,
@@ -713,11 +843,7 @@ mod tests {
                 if late {
                     release.send(())?;
                 }
-                let start = Instant::now();
-                while slots.available_permits() == 0 {
-                    assert!(start.elapsed() < Duration::from_secs(2));
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                assert_eq!(sent.recv_timeout(Duration::from_secs(2))?, !late);
                 let result = ctx.block_on(rx)?;
                 if late {
                     assert!(result.is_err())
@@ -777,6 +903,7 @@ mod tests {
             let (started, running) = sync_channel(1);
             let (release, wait) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
+            let sent = reader.watch_publication();
             reader.request_private_timed(
                 &index,
                 &cfg,
@@ -810,6 +937,7 @@ mod tests {
             fs::rename(temp.path().join("index.db"), temp.path().join("old.db"))?;
             fixture(temp.path())?;
             assert!(index.identity.reopen_desktop(&cfg).is_err());
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }
@@ -851,6 +979,7 @@ mod tests {
             let (release, wait) = sync_channel(1);
             let (finished, observed) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
+            let sent = reader.watch_publication();
             reader.request_private(
                 &index,
                 &cfg,
@@ -871,6 +1000,7 @@ mod tests {
             assert_eq!(ctx.block_on(rx)?, None);
             release.send(())?;
             assert!(!observed.recv_timeout(Duration::from_secs(2))?);
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }
@@ -892,6 +1022,7 @@ mod tests {
                 let replies = replies.clone();
                 move |result| replies.borrow_mut().push(result)
             };
+            let sent = reader.watch_publication();
             reader.request_private(
                 &index,
                 &cfg,
@@ -940,6 +1071,7 @@ mod tests {
                 (true, false)
             );
             assert_eq!(jobs.try_iter().collect::<Vec<_>>(), [4]);
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }

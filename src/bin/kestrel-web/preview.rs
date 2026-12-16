@@ -1,6 +1,8 @@
 //! On-demand JPEG previews. Authenticate and authorize each poll before calling
 //! jpeg(). A camera has at most one decoder. Each requested size keeps only
 //! its latest JPEG, shared across viewers until the next requested frame.
+#[path = "preview/live.rs"]
+pub(crate) mod live;
 use anyhow::{ensure, Context, Result};
 use axum::{body::Bytes, http::HeaderValue};
 use gst::prelude::*;
@@ -70,10 +72,14 @@ impl Output {
     }
 
     fn publish(&mut self, jpeg: &[u8]) -> Option<()> {
+        self.publish_at(jpeg, Instant::now())
+    }
+
+    fn publish_at(&mut self, jpeg: &[u8], captured: Instant) -> Option<()> {
         // Identical pictures still prove the camera is producing fresh
         // frames. Keep their validator and storage for conditional polls.
         if let Some((at, _)) = self.frame.as_mut().filter(|(_, f)| f.jpeg == jpeg) {
-            *at = Instant::now();
+            *at = captured;
         } else {
             let mut id = [0; 16];
             getrandom::fill(&mut id).ok()?;
@@ -83,7 +89,7 @@ impl Output {
                     .parse()
                     .ok()?,
             };
-            self.frame = Some((Instant::now(), frame));
+            self.frame = Some((captured, frame));
         }
         self.pending = None;
         self.updated.send_replace(());
@@ -101,6 +107,7 @@ enum State {
 // A worker chooses a retry policy, never an absolute restart time. Pipeline
 // shutdown can block after that choice while the camera is still in use.
 enum Exit {
+    Uncertain,
     Idle,
     Retry,
     Refused,
@@ -109,6 +116,7 @@ enum Exit {
 impl Exit {
     fn after_close(self, closed: Instant) -> State {
         match self {
+            Self::Uncertain => State::Retry(closed + REFUSAL_RETRY),
             Self::Idle => State::Idle,
             Self::Retry => State::Retry(closed + RETRY),
             Self::Refused => State::Refused(closed + REFUSAL_RETRY),
@@ -126,6 +134,17 @@ struct Slot {
 }
 
 impl Slot {
+    fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            before_start: None,
+            state: State::Idle,
+            requested: Instant::now(),
+            next_frame: Instant::now(),
+            outputs: [Output::new(), Output::new()],
+        }
+    }
+
     // Average four downloads per second under sustained demand. Borrow
     // part of the next interval to get a newly focused camera on screen
     // promptly. Quiet periods must not accumulate a burst of work.
@@ -225,16 +244,7 @@ impl Previews {
         let slots = config
             .camera
             .iter()
-            .map(|_| {
-                Arc::new(Mutex::new(Slot {
-                    #[cfg(test)]
-                    before_start: None,
-                    state: State::Idle,
-                    requested: Instant::now(),
-                    next_frame: Instant::now(),
-                    outputs: [Output::new(), Output::new()],
-                }))
-            })
+            .map(|_| Arc::new(Mutex::new(Slot::new())))
             .collect();
         // The companion shares one immutable startup sample per camera.
         let samples = samples.map(|files| files.into_iter().map(|f| f.map(Arc::new)).collect());
@@ -310,19 +320,13 @@ impl Previews {
         thread::Builder::new()
             .name(format!("preview-{camera}"))
             .spawn(move || {
-                let codec = &cfg.camera[camera].codec;
-                let hardware = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
-                    && gst::ElementFactory::find("cudadownload").is_some();
-                let exit = try_decoders(hardware, &shared, |hw| {
-                    run(
-                        &cfg,
-                        camera,
-                        sample.as_deref(),
-                        &shared,
-                        hw,
-                        recorder.as_deref(),
-                    )
-                })
+                let exit = if let Some(recorder) = recorder {
+                    live::supervise(&cfg, camera, &shared, &recorder)
+                } else {
+                    try_decoders(hardware(&cfg, camera), &shared, |hw| {
+                        run(&cfg, camera, sample.as_deref(), &shared, hw, None)
+                    })
+                }
                 .unwrap_or(Exit::Retry);
                 if let Some(slot) = shared.upgrade() {
                     if let Ok(mut slot) = slot.lock() {
@@ -337,6 +341,12 @@ impl Previews {
             })?;
         Ok(())
     }
+}
+
+fn hardware(cfg: &Config, camera: usize) -> bool {
+    let codec = &cfg.camera[camera].codec;
+    gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
+        && gst::ElementFactory::find("cudadownload").is_some()
 }
 
 fn wanted(shared: &Weak<Mutex<Slot>>) -> bool {
@@ -480,7 +490,7 @@ fn run(
     sample: Option<&File>,
     shared: &Weak<Mutex<Slot>>,
     hardware: bool,
-    recorder: Option<&Recorder>,
+    admit: Option<&dyn Fn(bool) -> bool>,
 ) -> Result<Exit> {
     let cam = &cfg.camera[camera];
     let codec = match cam.codec.as_str() {
@@ -576,7 +586,7 @@ fn run(
         if !wanted(shared) {
             return false;
         }
-        if recorder.is_some_and(|r| !r.allows(camera, true)) {
+        if admit.is_some_and(|ready| !ready(true)) {
             refusal = Exit::Retry;
             return false;
         }
@@ -618,7 +628,7 @@ fn run(
             ensure!(playing.is_ok(), "Preview could not start");
         }
         // Yield even with continuous browser demand or no first keyframe.
-        if recorder.is_some_and(|r| !r.allows(camera, false)) {
+        if admit.is_some_and(|ready| !ready(false)) {
             return Ok(Exit::Retry);
         }
         let Some(slot) = shared.upgrade() else {
@@ -810,7 +820,16 @@ mod tests {
         let shared = Arc::downgrade(&previews.slots[0]);
         let cfg = previews.config.clone();
         let recorder = previews.recorder.clone().unwrap();
-        let worker = thread::spawn(move || run(&cfg, 0, None, &shared, false, Some(&recorder)));
+        let worker = thread::spawn(move || {
+            run(
+                &cfg,
+                0,
+                None,
+                &shared,
+                false,
+                Some(&|opening| recorder.allows(0, opening)),
+            )
+        });
         // Keep the recorder healthy through pipeline construction. Only
         // switch to Retry once this worker reaches the held startup gate.
         let until = Instant::now() + Duration::from_secs(5);
@@ -855,7 +874,14 @@ mod tests {
         let recorder = previews.recorder.clone().unwrap();
         // Even the first poll must not open a camera before the recorder.
         assert!(matches!(
-            run(&previews.config, 0, None, &shared, false, Some(&recorder))?,
+            run(
+                &previews.config,
+                0,
+                None,
+                &shared,
+                false,
+                Some(&|opening| recorder.allows(0, opening))
+            )?,
             Exit::Retry
         ));
         assert_eq!(
@@ -864,7 +890,16 @@ mod tests {
         );
         let server = address.listen()?;
         let cfg = previews.config.clone();
-        let worker = thread::spawn(move || run(&cfg, 0, None, &shared, false, Some(&recorder)));
+        let worker = thread::spawn(move || {
+            run(
+                &cfg,
+                0,
+                None,
+                &shared,
+                false,
+                Some(&|opening| recorder.allows(0, opening)),
+            )
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut client = None;
         while !worker.is_finished() {

@@ -12,7 +12,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::mpsc,
@@ -295,32 +295,69 @@ fn open_directory(dir: &Path) -> Result<Option<File>> {
 /// Create a private sibling of the configuration. Sync its entry even on
 /// retries after a failed first sync, before committing any account change.
 pub fn prepare_sidecar(dir: &Path) -> Result<File> {
+    let parent = dir.parent().context("Missing web access parent")?;
+    prepare_sidecar_in(dir, parent)
+}
+
+fn prepare_sidecar_in(dir: &Path, parent: &Path) -> Result<File> {
     if !dir.try_exists()? {
-        // Set owner access before publishing the name, even if umask
-        // removed all access. Never chmod an existing destination.
-        let parent = dir.parent().context("Missing web access parent")?;
-        let staging = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)?
-            .keep();
-        let pin = File::options()
+        let parent = File::options()
             .read(true)
-            .custom_flags((OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
-            .open(&staging)?;
-        fs::set_permissions(pinned(&pin), fs::Permissions::from_mode(0o700))?;
-        verify_directory(&staging, &pin)?;
-        if let Err(error) = move_new(&staging, dir) {
-            verify_directory(&staging, &pin)?;
-            fs::remove_dir(&staging)?;
-            if error.downcast_ref::<nix::errno::Errno>() != Some(&nix::errno::Errno::EEXIST) {
-                return Err(error);
-            }
-        }
+            .custom_flags((OFlag::O_PATH | OFlag::O_DIRECTORY).bits())
+            .open(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })?;
+        create_sidecar(dir, &parent, |path| {
+            File::options()
+                .read(true)
+                .custom_flags((OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits())
+                .open(path)
+        })?;
     }
     let folder = open_directory(dir)?.context("Missing web access directory")?;
     File::open(pinned(&folder).join(".."))?.sync_all()?;
     verify_directory(dir, &folder)?;
     Ok(folder)
+}
+
+fn create_sidecar(
+    dir: &Path,
+    parent: &File,
+    pin: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> Result<()> {
+    // Disarm recursive cleanup. Even if opening the pin fails, only
+    // remove the original directory, and only while it is empty.
+    let staging = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(pinned(parent))?
+        .keep();
+    let initial = staging.symlink_metadata()?;
+    let same = |info: &fs::Metadata| {
+        info.is_dir() && (info.dev(), info.ino()) == (initial.dev(), initial.ino())
+    };
+    let publish = || -> Result<()> {
+        let pin = pin(&staging)?;
+        ensure!(
+            same(&pin.metadata()?),
+            "Web access staging directory changed"
+        );
+        // Restore owner access even if umask removed it. Never chmod
+        // an existing destination or a replacement of the temporary path.
+        fs::set_permissions(pinned(&pin), fs::Permissions::from_mode(0o700))?;
+        verify_directory(&staging, &pin)?;
+        move_new(&staging, dir)
+    };
+    if let Err(error) = publish() {
+        if staging.symlink_metadata().is_ok_and(|info| same(&info)) {
+            fs::remove_dir(&staging)?;
+        }
+        if error.downcast_ref::<nix::errno::Errno>() != Some(&nix::errno::Errno::EEXIST) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 // In particular a writer can already have staged a private key. Give it a
@@ -461,8 +498,10 @@ const RECOVERY: &str = ".account-recovery";
 
 // The exchange leaves the old revision where the staged file lived.
 // Keep that bounded set of private files out of the public account scan.
-fn update_stage(profiles: &File, body: &str) -> Result<(File, tempfile::NamedTempFile)> {
-    let recovery = prepare_sidecar(&pinned(profiles).join(RECOVERY))?;
+fn account_stage(profiles: &File, body: &str) -> Result<(File, StagedProfile)> {
+    // Bootstrap recovery from outside the bounded profile scan too.
+    let root = pinned(profiles);
+    let recovery = prepare_sidecar_in(&root.join(RECOVERY), &root.join(".."))?;
     ensure!(
         profiles.metadata()?.dev() == recovery.metadata()?.dev(),
         "Invalid recovery volume"
@@ -485,14 +524,53 @@ fn update_stage(profiles: &File, body: &str) -> Result<(File, tempfile::NamedTem
     Ok((recovery, profile))
 }
 
-fn stage_profile(profiles: &File, body: &str) -> Result<tempfile::NamedTempFile> {
+// Keep the original revision across the key write and configuration check.
+// An unlocked restore may replace even a private staging name. Never let
+// automatic tempfile cleanup unlink the restored file on a failed check.
+struct StagedProfile {
+    fresh: Selected,
+    path: PathBuf,
+}
+
+impl Drop for StagedProfile {
+    fn drop(&mut self) {
+        if self.fresh.current(&self.path).unwrap_or(false) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl StagedProfile {
+    fn install(&self, target: &Path) -> Result<()> {
+        ensure!(
+            self.fresh.current(&self.path)?,
+            "Staged web account changed"
+        );
+        move_new(&self.path, target)?;
+        // The grant may be live. Keep the key on any ambiguity.
+        ensure!(
+            self.fresh.matches(target).unwrap_or(false),
+            UnconfirmedGrant
+        );
+        Ok(())
+    }
+}
+
+fn stage_profile(profiles: &File, body: &str) -> Result<StagedProfile> {
     let mut profile = tempfile::NamedTempFile::new_in(pinned(profiles))?;
     profile
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     profile.write_all(body.as_bytes())?;
     profile.as_file().sync_all()?;
-    Ok(profile)
+    let (file, path) = profile.keep()?;
+    let info = file.metadata()?;
+    let fresh = Selected {
+        revision: profile_revision(&info, body),
+        file,
+        info,
+    };
+    Ok(StagedProfile { fresh, path })
 }
 
 fn lock_current(dir: &Path, profiles: &File) -> Result<LockedDirectory> {
@@ -532,14 +610,14 @@ pub fn issue_if_current(
     let (body, grant) = profile_body(cfg, name, KeyDigest::hash(&key).0, rights)?;
     let profiles = prepare_sidecar(dir)?;
     let target = pinned(&profiles).join(format!("{name}.toml"));
-    let profile = stage_profile(&profiles, &body)?;
+    let (recovery, profile) = account_stage(&profiles, &body)?;
 
     // Neither key output nor staging holds up account listing or revocation.
     // Serialize the capacity check, bounded key recheck and publication.
     let mut published = None;
     let change = install_key(&profiles, output, &key, current, |check_key| {
         let locked = lock_current(dir, &profiles)?;
-        let accounts = read_profiles(&locked)?;
+        let accounts = read_profiles(&locked, true)?;
         ensure!(
             !accounts.iter().any(|(u, _)| u.username == name),
             "Account already exists. Choose a new name or revoke the old one"
@@ -549,20 +627,13 @@ pub fn issue_if_current(
         // the actual output path again immediately before publication.
         check_key()?;
         verify_directory(dir, &locked)?;
+        verify_directory(&pinned(&locked).join(RECOVERY), &recovery)?;
         // The tempfile fallback may publish a second link that the reader
         // refuses. Use the same no-replace rename as the recording store.
-        let (file, stage) = profile.into_parts();
-        nix::fcntl::renameat2(
-            nix::fcntl::AT_FDCWD,
-            stage.as_ref() as &Path,
-            nix::fcntl::AT_FDCWD,
-            &target,
-            nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-        )?;
-        let _ = stage.keep();
-        published = grant.published(&file, &body);
+        profile.install(&target)?;
+        published = grant.published(&profile.fresh.file, &body);
         drop(locked);
-        Ok(outcome(profiles.sync_all()))
+        Ok(outcome(profiles.sync_all().and(recovery.sync_all())))
     })?;
     Ok((change, published))
 }
@@ -597,7 +668,7 @@ pub fn update_checked_if_current(
     ensure!(user.binding_sha256 == Some(user.binding(cfg)?), STALE);
     let key = token()?;
     let (body, grant) = profile_body(cfg, &user.username, KeyDigest::hash(&key).0, rights)?;
-    let (recovery, profile) = update_stage(&profiles, &body)?;
+    let (recovery, profile) = account_stage(&profiles, &body)?;
 
     // A failed key write must leave the old account usable. After staging,
     // take the publication lock and recheck both the directory and revision
@@ -605,16 +676,17 @@ pub fn update_checked_if_current(
     let mut published = None;
     let change = install_key(&profiles, output, &key, current, |check_key| {
         let locked = lock_current(dir, &profiles)?;
-        read_profiles(&locked)?;
+        read_profiles(&locked, false)?;
         let (_, selected) = read_pinned(&path)?;
         ensure!(selected.revision == revision, STALE);
         check_key()?;
         verify_directory(dir, &locked)?;
         verify_directory(&pinned(&locked).join(RECOVERY), &recovery)?;
-        let (file, displaced) = selected.exchange(&path, profile, &body)?;
+        selected.exchange(&path, &profile)?;
+        let displaced = &profile.path;
         let clean =
-            selected.matches(&displaced).unwrap_or(false) && fs::remove_file(&displaced).is_ok();
-        published = grant.published(&file, &body);
+            selected.matches(displaced).unwrap_or(false) && fs::remove_file(displaced).is_ok();
+        published = grant.published(&profile.fresh.file, &body);
         Ok(finish_change(locked, clean, || {
             profiles.sync_all().and(recovery.sync_all())
         }))
@@ -688,14 +760,17 @@ fn install_key_with(
         .read(true)
         .custom_flags(OFlag::O_DIRECTORY.bits())
         .open(parent)?;
-    if output.extension().is_some_and(|e| e == "toml") {
-        let a = profiles.metadata()?;
-        let b = key_dir.metadata()?;
-        ensure!(
-            a.dev() != b.dev() || a.ino() != b.ino(),
-            "Choose a key file outside the access profiles"
-        );
-    }
+    let dest_info = key_dir.metadata()?;
+    let is_target =
+        |info: &fs::Metadata| (info.dev(), info.ino()) == (dest_info.dev(), dest_info.ino());
+    // Resolve symlinks and descendants through the pinned paths. Also
+    // reject direct bind aliases of either directory by inode.
+    ensure!(
+        !is_target(&profiles.metadata()?)
+            && !is_target(&pinned(profiles).join(RECOVERY).symlink_metadata()?)
+            && !fs::read_link(pinned(&key_dir))?.starts_with(fs::read_link(pinned(profiles))?),
+        "Choose a key file outside the access profiles"
+    );
     let filename = output
         .file_name()
         .context("Choose a new file for the key")?;
@@ -704,7 +779,8 @@ fn install_key_with(
     staged
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
-    writeln!(staged, "{key}")?;
+    let expected = format!("{key}\n");
+    staged.write_all(expected.as_bytes())?;
     staged.as_file().sync_all()?;
     let original = staged.as_file().metadata()?;
     let dest = staged
@@ -727,13 +803,25 @@ fn install_key_with(
         );
         Ok(())
     };
-    let unchanged = move |path: &Path, original: &fs::Metadata| {
-        verify_metadata(&path.symlink_metadata()?, original)
-    };
+    // Compare only the expected token and newline, never an amount
+    // derived from an edited destination. Recheck identity after the read.
+    let verify_key =
+        move |path: &Path, original: &fs::Metadata, file: &File, expected: &[u8]| -> Result<()> {
+            let before = path.symlink_metadata()?;
+            verify_metadata(&before, original)?;
+            let mut bytes = vec![0; expected.len()];
+            file.read_exact_at(&mut bytes, 0)?;
+            ensure!(
+                bool::from(bytes.ct_eq(expected))
+                    && crate::seal::unchanged(&before, &path.symlink_metadata()?),
+                "Key destination changed during creation"
+            );
+            Ok(())
+        };
     let uncertain = Cell::new(false);
     let install = || -> Result<Change> {
         key_dir.sync_all()?;
-        unchanged(&path, &original)?;
+        verify_metadata(&path.symlink_metadata()?, &original)?;
         let pending = Cell::new(Some((slot, reported)));
         publish(&|| {
             let (slot, reported) = pending.take().context("Key already checked")?;
@@ -744,10 +832,12 @@ fn install_key_with(
             let pinned_path = pinned(&dir).join(filename);
             let original = original.clone();
             let output = output.to_owned();
+            let expected = expected.clone();
             let verify = move || -> Result<()> {
-                let _pins = (dir, file);
-                unchanged(&pinned_path, &original)?;
-                verify_metadata(&reported(&output)?, &original)
+                let _pin = dir;
+                verify_metadata(&pinned_path.symlink_metadata()?, &original)?;
+                verify_metadata(&reported(&output)?, &original)?;
+                verify_key(&pinned_path, &original, &file, expected.as_bytes())
             };
             let (send, recv) = mpsc::channel();
             std::thread::Builder::new()
@@ -769,7 +859,7 @@ fn install_key_with(
             // or unlink an unverified destination on a timeout.
             return error;
         }
-        if unchanged(&path, &original).is_err()
+        if verify_key(&path, &original, &dest, expected.as_bytes()).is_err()
             || fs::remove_file(&path).is_err()
             || key_dir.sync_all().is_err()
         {
@@ -835,14 +925,20 @@ fn move_new(from: &Path, to: &Path) -> Result<()> {
 }
 
 impl Selected {
+    // Require the original ctime until the rename itself changes it.
+    fn current(&self, path: &Path) -> Result<bool> {
+        Ok(self.matches(path)? && crate::seal::unchanged(&self.info, &path.symlink_metadata()?))
+    }
+
     // Pin the inode through the move. Rename updates ctime, so check the
     // bytes against the original revision and the original metadata.
     fn matches(&self, path: &Path) -> Result<bool> {
-        use std::os::unix::fs::FileExt;
         let info = path.symlink_metadata()?;
         if !info.is_file()
+            || info.len() > MAX_BYTES as u64
             || info.nlink() != 1
             || !private(&info)
+            || info.mode() != self.info.mode()
             || (info.dev(), info.ino(), info.len(), info.modified()?)
                 != (
                     self.info.dev(),
@@ -863,54 +959,40 @@ impl Selected {
 
     // At every crash point the public name exists. The displaced file
     // stays private until its exact original revision has been verified.
-    fn exchange(
-        &self,
-        path: &Path,
-        profile: tempfile::NamedTempFile,
-        body: &str,
-    ) -> Result<(File, PathBuf)> {
+    fn exchange(&self, path: &Path, profile: &StagedProfile) -> Result<()> {
         use nix::fcntl::{renameat2, RenameFlags, AT_FDCWD};
-        let info = profile.as_file().metadata()?;
-        let fresh = Selected {
-            revision: profile_revision(&info, body),
-            file: profile.as_file().try_clone()?,
-            info,
-        };
+        let fresh = &profile.fresh;
+        let stage = &profile.path;
         ensure!(
-            self.matches(path)? && fresh.matches(profile.path())?,
+            fresh.current(stage)? && self.current(path)?,
             "Web account changed during publication"
         );
-        let (file, stage) = profile.keep()?;
         let swap = || {
             renameat2(
                 AT_FDCWD,
-                &stage,
+                stage,
                 AT_FDCWD,
                 path,
                 RenameFlags::RENAME_EXCHANGE,
             )
         };
-        if let Err(error) = swap() {
-            if fresh.matches(&stage).unwrap_or(false) {
-                let _ = fs::remove_file(&stage);
-            }
-            return Err(error.into());
-        }
-        if !self.matches(&stage).unwrap_or(false) {
+        swap()?;
+        if !self.matches(stage).unwrap_or(false) {
             // An unlocked restore raced the exchange. Keep both files
             // if another replacement now occupies the public name.
             if fresh.matches(path).unwrap_or(false)
                 && swap().is_ok()
-                && fresh.matches(&stage).unwrap_or(false)
+                && fresh.matches(stage).unwrap_or(false)
             {
-                let _ = fs::remove_file(&stage);
+                let _ = fs::remove_file(stage);
                 anyhow::bail!("Web account changed during publication. Check the restored profile");
             }
             // The new grant might be public. Never discard its key
             // unless the rollback positively identified the displaced grant.
             return Err(UnconfirmedGrant.into());
         }
-        Ok((file, stage))
+        ensure!(fresh.matches(path).unwrap_or(false), UnconfirmedGrant);
+        Ok(())
     }
 
     // Readers share the directory lock. An unlocked restore may still
@@ -920,6 +1002,10 @@ impl Selected {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)?;
         let hidden = path.with_file_name(format!(".retired-{:032x}", u128::from_le_bytes(nonce)));
+        ensure!(
+            self.current(path)?,
+            "Web account changed during publication"
+        );
         move_new(path, &hidden)?;
         let apply = || -> Result<()> {
             ensure!(
@@ -950,13 +1036,13 @@ fn profile_revision(info: &fs::Metadata, text: &str) -> [u8; 32] {
     revision.finalize().into()
 }
 
-fn read_profiles(profiles: &File) -> Result<Vec<(Profile, [u8; 32])>> {
+fn read_profiles(profiles: &File, reserve_profile: bool) -> Result<Vec<(Profile, [u8; 32])>> {
     let mut entries = Vec::new();
-    let mut count = 0;
+    // Issue reserves its final public name under the publication lock.
+    let mut count = usize::from(reserve_profile);
     for entry in pinned(profiles).read_dir()? {
         let path = entry?.path();
-        // Issue still counts its stage as the future profile. This fixed
-        // subdirectory is reserved for displaced revisions only.
+        // The bounded private staging and recovery folder is excluded.
         if path.file_name().is_some_and(|name| name == RECOVERY)
             && path.symlink_metadata()?.is_dir()
         {
@@ -996,7 +1082,7 @@ pub fn desktop_list(cfg: &Config, dir: &Path) -> Result<Vec<Account>> {
     };
     let before = profiles.metadata()?;
     let mut users = Vec::new();
-    for (profile, revision) in read_profiles(&profiles)? {
+    for (profile, revision) in read_profiles(&profiles, false)? {
         let valid = profile.binding_sha256.as_ref().is_some_and(|binding| {
             profile
                 .binding(cfg)
@@ -1021,7 +1107,7 @@ pub fn credentials(cfg: &Config, dir: &Path) -> Result<Vec<(Account, KeyDigest)>
     };
     let profiles = acquire(dir, profiles, true)?;
     let mut accounts = Vec::new();
-    for (profile, revision) in read_profiles(&profiles)? {
+    for (profile, revision) in read_profiles(&profiles, false)? {
         let valid = profile.binding_sha256.as_ref().is_some_and(|binding| {
             profile
                 .binding(cfg)
@@ -1273,7 +1359,7 @@ camera = [
             || true,
             |check| {
                 check()?;
-                old.exchange(&path, replacement, &body)?;
+                old.exchange(&path, &replacement)?;
                 // Fail after publication without proof of a reverse exchange.
                 Err(UnconfirmedGrant.into())
             },
@@ -1300,9 +1386,10 @@ camera = [
         for i in 1..MAX_USERS * 8 {
             fs::write(dir.join(format!("other-{i}")), "")?;
         }
-        let (recovery, profile) = update_stage(&folder, &body)?;
-        let (_, displaced) = old.exchange(&path, profile, &body)?;
-        assert!(old.matches(&displaced)?);
+        let (recovery, profile) = account_stage(&folder, &body)?;
+        old.exchange(&path, &profile)?;
+        assert!(old.matches(&profile.path)?);
+        drop(profile);
         drop(recovery);
         drop(folder);
         // Simulate a restart before cleanup using a fresh directory descriptor.
@@ -1349,6 +1436,222 @@ camera = [
     }
 
     #[test]
+    fn descriptor_failure_cleans_only_our_empty_staging_directory() -> Result<()> {
+        for replaced in [false, true] {
+            let root = tempfile::tempdir()?;
+            let folder = File::open(root.path())?;
+            let target = root.path().join("access");
+            let mut stage = PathBuf::new();
+            let result = create_sidecar(&target, &folder, |path| {
+                stage = path.to_owned();
+                if replaced {
+                    fs::rename(path, root.path().join("retired"))?;
+                    fs::create_dir(path)?;
+                }
+                Err(std::io::Error::from_raw_os_error(nix::libc::EMFILE))
+            });
+            assert!(result.is_err() && !target.exists());
+            assert_eq!(stage.is_dir(), replaced);
+            assert_eq!(
+                root.path().read_dir()?.count(),
+                if replaced { 2 } else { 0 }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_at_capacity_does_not_break_concurrent_refresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        if dir.join(RECOVERY).exists() {
+            fs::remove_dir(dir.join(RECOVERY))?;
+        }
+        for i in 1..MAX_USERS * 8 {
+            fs::write(dir.join(format!("other-{i}")), "")?;
+        }
+        let output = root.path().join("extra.key");
+        let rights = ["a".into(), "".into(), "".into()];
+        let locked = acquire(&dir, open_directory(&dir)?.unwrap(), true)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| issue(&cfg, &dir, "extra", &output, &rights));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !output.exists() && Instant::now() < deadline && !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let staged = output.exists();
+            let refresh = credentials(&cfg, &dir);
+            drop(locked);
+            assert!(worker.join().unwrap().is_err());
+            assert!(staged && !output.exists());
+            assert_eq!(refresh?.len(), 1);
+            Ok(())
+        })?;
+        fs::remove_file(dir.join("other-1"))?;
+        issue(&cfg, &dir, "extra", &output, &rights)?;
+        assert_eq!(credentials(&cfg, &dir)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn account_store_and_its_aliases_cannot_receive_keys() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let rights = ["a".into(), "".into(), "".into()];
+        let recovery = dir.join(RECOVERY);
+        if recovery.exists() {
+            fs::remove_dir(&recovery)?;
+        }
+        assert!(issue(&cfg, &dir, "extra", &recovery, &rights).is_err());
+        prepare_sidecar(&recovery)?;
+        for (name, folder) in [("profiles", &dir), ("private", &recovery)] {
+            let alias = root.path().join(name);
+            std::os::unix::fs::symlink(folder, &alias)?;
+            let output = alias.join("key");
+            assert!(issue(&cfg, &dir, "extra", &output, &rights).is_err());
+            assert!(!output.exists());
+        }
+        let selected = list(&cfg, &dir)?.remove(0);
+        let nested = dir.join("nested");
+        fs::create_dir(&nested)?;
+        assert!(update_checked(&cfg, &dir, &selected, &nested.join("key"), &rights).is_err());
+        assert!(!nested.join("key").exists());
+        update_checked(
+            &cfg,
+            &dir,
+            &selected,
+            &root.path().join("external.toml"),
+            &rights,
+        )?;
+        Ok(())
+    }
+
+    fn rewrite_preserving_mtime(path: &Path) -> std::io::Result<()> {
+        let file = File::options().write(true).open(path)?;
+        let original = file.metadata()?;
+        fs::write(path, vec![b'x'; original.len() as usize])?;
+        file.set_modified(original.modified()?)
+    }
+
+    #[test]
+    fn staged_grants_reject_rewrites_and_preserve_restored_files() -> Result<()> {
+        for update in [false, true] {
+            for (replace, proceed) in [(false, true), (true, true), (true, false)] {
+                let root = tempfile::tempdir()?;
+                let (cfg, dir) = issue_test_account(root.path())?;
+                let selected = list(&cfg, &dir)?.remove(0);
+                let output = root.path().join("new.key");
+                let rights = ["b".into(), "".into(), "".into()];
+                let recovery = dir.join(RECOVERY);
+                let (sent, changed) = mpsc::channel();
+                let restore = move || {
+                    let stage = recovery.read_dir().unwrap().next().unwrap().unwrap().path();
+                    if replace {
+                        let other = recovery.join("other");
+                        fs::write(&other, "restored").unwrap();
+                        fs::rename(other, &stage).unwrap();
+                    } else {
+                        rewrite_preserving_mtime(&stage).unwrap();
+                    }
+                    let bytes = fs::read(&stage).unwrap();
+                    sent.send((stage, bytes)).unwrap();
+                    proceed
+                };
+                let result = if update {
+                    update_checked_if_current(&cfg, &dir, &selected, &output, &rights, restore)
+                } else {
+                    issue_if_current(&cfg, &dir, "extra", &output, &rights, restore)
+                };
+                let (stage, expected) = changed.try_recv()?;
+                assert!(result.is_err() && !output.exists());
+                assert!(fs::read(stage)? == expected);
+                assert!(!dir.join("extra.toml").exists());
+                assert!(current(&dir, &selected)?.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_profile_is_never_a_matching_revision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let text = "x".repeat(MAX_BYTES + 1);
+        let folder = File::open(root.path())?;
+        let stage = stage_profile(&folder, &text)?;
+        assert!(!stage.fresh.matches(&stage.path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_key_rewrites_block_publication_and_survive_rollback() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let selected = list(&cfg, &dir)?.remove(0);
+        let rights = ["b".into(), "".into(), "".into()];
+        for action in ["issue", "update", "rollback"] {
+            let output = root.path().join(action);
+            let key = output.clone();
+            let tamper = move || rewrite_preserving_mtime(&key).is_ok();
+            let change = match action {
+                "issue" => {
+                    issue_if_current(&cfg, &dir, "extra", &output, &rights, tamper).map(|p| p.0)
+                }
+                "update" => {
+                    update_checked_if_current(&cfg, &dir, &selected, &output, &rights, tamper)
+                        .map(|p| p.0)
+                }
+                _ => install_key(
+                    &open_directory(&dir)?.unwrap(),
+                    &output,
+                    &token()?,
+                    || true,
+                    |check| {
+                        check()?;
+                        rewrite_preserving_mtime(&output)?;
+                        anyhow::bail!("Publication failed")
+                    },
+                ),
+            };
+            assert!(change.is_err_and(|e| e.is::<UnconfirmedKey>()));
+            assert!(fs::read(&output)? == [b'x'; 65]);
+            assert_eq!(list(&cfg, &dir)?.len(), 1);
+            assert!(current(&dir, &selected)?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_private_mode_edit_invalidates_update_and_revoke_before_the_move() -> Result<()> {
+        for update in [true, false] {
+            let root = tempfile::tempdir()?;
+            let (cfg, dir) = issue_test_account(root.path())?;
+            let selected = list(&cfg, &dir)?.remove(0);
+            let path = dir.join("reader.toml");
+            let original = fs::read(&path)?;
+            let output = root.path().join("new.key");
+            let target = path.clone();
+            let edit = move || fs::set_permissions(&target, fs::Permissions::from_mode(0o400));
+            let failed = if update {
+                update_checked_if_current(
+                    &cfg,
+                    &dir,
+                    &selected,
+                    &output,
+                    &["b".into(), "".into(), "".into()],
+                    move || edit().is_ok(),
+                )
+                .is_err()
+            } else {
+                remove(&dir, "reader", Some(&selected), || Ok(edit()?)).is_err()
+            };
+            assert!(failed && !output.exists());
+            assert!(fs::read(&path)? == original);
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o400);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_full_recovery_directory_blocks_updates_but_keeps_accounts_readable() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, dir) = issue_test_account(root.path())?;
@@ -1357,7 +1660,7 @@ camera = [
         for i in 0..MAX_USERS {
             fs::write(pinned(&recovery).join(i.to_string()), "preserved")?;
         }
-        assert!(update_stage(&folder, "x").is_err());
+        assert!(account_stage(&folder, "x").is_err());
         let lock = lock_directory(&dir)?;
         let first = desktop_list(&cfg, &dir)?.remove(0);
         drop(lock);
@@ -1677,7 +1980,7 @@ camera = [
                     |check| {
                         let _lock = lock_current(&dir, &profiles)?;
                         check()?;
-                        profile.persist_noclobber(&target)?;
+                        profile.install(&target)?;
                         Ok(Change::Durable)
                     },
                     &CHECKS,

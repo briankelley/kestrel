@@ -85,6 +85,7 @@ pub enum Setting {
 struct Saves {
     pending: usize,
     unseen: HashSet<Setting>,
+    profile_revision: u64,
     closing: bool,
     camera: Option<CameraSave>,
 }
@@ -136,6 +137,10 @@ thread_local! {
 
 pub enum Outcome {
     Saved,
+    // The editor verified that another file replaced the publication.
+    ConflictShown,
+    // Seeing a sync failure does not settle it. Keep warning at shutdown.
+    CheckRequired,
     WarningShown,
     WarningUnseen,
 }
@@ -147,8 +152,14 @@ impl Saves {
     }
 
     fn record(&mut self, setting: Setting, result: Outcome) {
+        if matches!(setting, Setting::Profile | Setting::Recording) {
+            self.profile_revision = self.profile_revision.wrapping_add(1);
+        }
         match result {
             Outcome::Saved => {
+                self.unseen.remove(&setting);
+            }
+            Outcome::ConflictShown if !self.closing => {
                 self.unseen.remove(&setting);
             }
             Outcome::WarningShown if !self.closing => {}
@@ -268,6 +279,26 @@ pub fn unconfirmed() -> bool {
     SAVES.with_borrow(|state| !state.unseen.is_empty())
 }
 
+// A camera or recording profile can change even when its directory sync failed.
+// Acknowledge a specific warning after a read-only review, never a new
+// result that arrived while opening the profile or showing the dialog.
+pub fn profile_warning(setting: &Setting) -> Option<u64> {
+    SAVES.with_borrow(|state| {
+        state
+            .unseen
+            .contains(setting)
+            .then_some(state.profile_revision)
+    })
+}
+
+pub fn acknowledge_profile(setting: &Setting, revision: u64) {
+    SAVES.with_borrow_mut(|state| {
+        if state.profile_revision == revision && !state.closing {
+            state.unseen.remove(setting);
+        }
+    });
+}
+
 pub fn closing() -> bool {
     SAVES.with_borrow(|state| state.closing)
 }
@@ -293,13 +324,13 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
     body.set_spacing(14);
     let status = crate::widgets::label("Saving settings…", "zone-copy");
     status.set_line_wrap(true);
-    status.set_max_width_chars(56);
+    status.set_max_width_chars(54);
     body.add(&status);
     let actions = crate::widgets::row(10);
     let back = gtk::Button::with_label("Return to wall");
     actions.add(&back);
     crate::widgets::spacer(&actions);
-    let exit = gtk::Button::with_label("Exit without saving");
+    let exit = gtk::Button::with_label("Exit anyway");
     exit.set_halign(gtk::Align::End);
     crate::widgets::class(&exit, "outline");
     actions.add(&exit);
@@ -368,16 +399,16 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
                     status.set_text("Exiting cancels a camera change if it hasn’t started. An active request can finish in the background for up to 24 seconds. The camera may still change later. Wait and verify its settings before editing again.");
                     exit.set_label("Exit viewer");
                 } else {
-                    status.set_text("Still saving settings. Exiting now may lose your changes.");
+                    status.set_text("Still saving settings. Changes may already be on disk. Exiting now stops waiting for confirmation.");
                     exit.set_label("Exit anyway");
                 }
                 exit.show();
             }
         } else {
             status.set_text(match (saved, unseen) {
-                (None, false) => "Saving the wall layout and alert preferences…",
+                (None, false) => "Saving wall preferences. Changes may already be on disk.",
                 (None, true) => {
-                    "A settings change was not confirmed. Still saving wall preferences…"
+                    "A settings change was not confirmed. Wall preferences may already be on disk."
                 }
                 (Some(false), false) => {
                     "Couldn’t save wall preferences. Check the file before reopening."
@@ -401,6 +432,47 @@ pub fn finish(parent: &Window, preferences: Option<Receiver<bool>>, quit: impl F
 mod tests {
     use super::*;
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn exiting_while_preferences_are_pending_does_not_promise_cancellation() -> Result<()> {
+        gtk::init()?;
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        let (pending, receiver) = sync_channel(1);
+        finish(&parent, Some(receiver), || {});
+        let context = glib::MainContext::default();
+        let start = Instant::now();
+        let dialog = loop {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            context.iteration(true);
+            if let Some(dialog) = Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<Dialog>().ok())
+                .find(|d| d.is_visible() && d.title().as_deref() == Some("Kestrel · Closing"))
+            {
+                break dialog;
+            }
+        };
+        let controls = dialog.content_area().children();
+        let actions = controls[1].downcast_ref::<gtk::Box>().unwrap().children();
+        let exit = actions
+            .last()
+            .unwrap()
+            .downcast_ref::<gtk::Button>()
+            .unwrap();
+        assert_eq!(exit.label().as_deref(), Some("Exit anyway"));
+        assert!(controls[0]
+            .downcast_ref::<gtk::Label>()
+            .unwrap()
+            .text()
+            .contains("already"));
+        exit.emit_clicked();
+        while dialog.is_visible() {
+            context.iteration(true);
+        }
+        drop(pending);
+        Ok(())
+    }
 
     #[test]
     fn dismissed_save_is_still_pending_at_quit_and_failure_must_be_seen() -> Result<()> {
@@ -588,6 +660,29 @@ mod tests {
     }
 
     #[test]
+    fn recording_acknowledgement_is_limited_to_the_reviewed_warning() {
+        SAVES.set(Saves {
+            pending: 3,
+            ..Saves::default()
+        });
+        let report =
+            |setting| SAVES.with_borrow_mut(|s| s.complete(setting, Outcome::WarningUnseen));
+        report(Setting::Login);
+        report(Setting::Recording);
+        let first = profile_warning(&Setting::Recording).unwrap();
+        report(Setting::Recording);
+        acknowledge_profile(&Setting::Recording, first);
+        assert!(profile_warning(&Setting::Recording).is_some());
+        acknowledge_profile(
+            &Setting::Recording,
+            profile_warning(&Setting::Recording).unwrap(),
+        );
+        assert!(profile_warning(&Setting::Recording).is_none());
+        assert!(unconfirmed());
+        SAVES.set(Saves::default());
+    }
+
+    #[test]
     fn a_confirmed_retry_clears_only_the_corresponding_warning() {
         let mut state = Saves {
             pending: 5,
@@ -627,10 +722,19 @@ mod tests {
     fn delayed_read_can_be_cancelled_while_gtk_dispatches_other_work() -> Result<()> {
         let context = glib::MainContext::new();
         context.with_thread_default(|| -> Result<()> {
+            // The read may still release its GLib waker after cancellation
+            // or delivery. Keep this private context alive through both
+            // worker exits, including the send after the work closure returns.
+            thread_local! {
+                static WORKER: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+            }
+            let (worker, exited) = mpsc::channel();
+            let blocked = worker.clone();
             let (release, wait) = sync_channel(1);
             let (start, started) = sync_channel(1);
             let task = read(
                 move || {
+                    WORKER.set(Some(blocked));
                     start.send(())?;
                     wait.recv_timeout(Duration::from_secs(2))?;
                     Ok(())
@@ -640,15 +744,23 @@ mod tests {
             context.iteration(false);
             started.recv_timeout(Duration::from_secs(2))?;
             task.abort();
+            drop(task);
             let (send, result) = tokio::sync::oneshot::channel();
             read(
-                || Ok(8),
+                move || {
+                    WORKER.set(Some(worker));
+                    Ok(8)
+                },
                 move |value| {
                     let _ = send.send(value);
                 },
             );
             assert_eq!(context.block_on(result)??, 8);
             release.send(())?;
+            assert_eq!(
+                exited.recv_timeout(Duration::from_secs(2)),
+                Err(RecvTimeoutError::Disconnected)
+            );
             Ok(())
         })?
     }

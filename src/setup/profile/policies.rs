@@ -2,7 +2,7 @@
 use super::{replace, Config, Item, Profile, Saved, Table, MAX_BYTES};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::{model::RecordingPolicy, storage::Location};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use toml_edit::value;
 
 type Policies = BTreeMap<String, RecordingPolicy>;
@@ -66,12 +66,15 @@ impl Profile {
             approved.is_some() || !self.needs_expiry_consent(&next)?,
             "Confirm permanent deletion before saving."
         );
+        const TIMEOUT: Duration = Duration::from_secs(4);
+        let approved = approved.map(Arc::new);
         let mut doc = self.document()?;
         let root = doc.as_table_mut();
         let mut expected = current.clone();
         if let Some(location) = &approved {
             if expected.store_identity.is_none() {
-                let identity = location.identity()?;
+                let location = location.clone();
+                let identity = super::recording::recheck(TIMEOUT, move || location.identity())?;
                 replace(root, "store_identity", value(identity.as_str()));
                 expected.store_identity = Some(identity);
             }
@@ -137,11 +140,16 @@ impl Profile {
                 if let Some(location) = &approved {
                     // A legacy path can contain symlinks. Both its target and
                     // the directory pinned before confirmation must still match.
-                    ensure!(
-                        store.canonicalize()? == location.root(),
-                        "Recording folder changed. Check the folder again."
-                    );
-                    location.verify(&expected)?;
+                    let location = location.clone();
+                    let store = store.to_owned();
+                    super::recording::recheck(TIMEOUT, move || {
+                        ensure!(
+                            store.canonicalize()? == location.root(),
+                            "Recording folder changed. Check the folder again."
+                        );
+                        location.verify(&expected)?;
+                        Ok(())
+                    })?;
                 }
                 Ok(())
             })

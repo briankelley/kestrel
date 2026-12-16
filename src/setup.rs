@@ -13,8 +13,8 @@ use gtk::{
     gdk, prelude::*, Button, CheckButton, ComboBoxText, Dialog, Entry, Label, ListBox,
     ResponseType, Stack, Window,
 };
-pub(crate) use profile::Saved;
-use profile::{Login, Profile, Row};
+use profile::{Login, Row};
+pub(crate) use profile::{Profile, Saved};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -287,7 +287,7 @@ impl Credentials {
     }
 }
 
-fn heading(dialog: &Dialog, body: &gtk::Box, new: bool) {
+fn heading(dialog: &Dialog, body: &gtk::Box, new: bool) -> Button {
     let top = row(10);
     top.add(&icon("logo", 27));
     let group = col(2);
@@ -319,6 +319,7 @@ fn heading(dialog: &Dialog, body: &gtk::Box, new: bool) {
     });
     top.add(&cancel);
     body.add(&top);
+    cancel
 }
 
 pub(crate) fn quit(dialog: &Dialog) {
@@ -383,7 +384,9 @@ pub(crate) fn save(
     };
     match section {
         Section::Cameras => desktop_io::save(work, complete),
-        Section::Recording => desktop_io::save_for(desktop_io::Setting::Recording, work, complete),
+        Section::Recording | Section::PerCamera => {
+            desktop_io::save_for(desktop_io::Setting::Recording, work, complete)
+        }
     }
     let mut quitting = false;
     loop {
@@ -434,6 +437,7 @@ pub(crate) fn save(
 #[cfg(test)]
 pub(super) fn check_stalled_exit() {
     use std::time::{Duration, Instant};
+    recording::check_recovery().unwrap();
     let dialog = Dialog::new();
     dialog.show_all();
     let request = dialog.clone();
@@ -489,7 +493,7 @@ fn editor(profile: Arc<Profile>, parent: Option<&Window>) -> Option<Saved> {
     let body = col(14);
     body.set_border_width(20);
     dialog.content_area().add(&body);
-    heading(&dialog, &body, profile.is_new());
+    let cancel = heading(&dialog, &body, profile.is_new());
     body.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
     let forms = Forms::new(&profile);
@@ -593,10 +597,18 @@ fn editor(profile: Arc<Profile>, parent: Option<&Window>) -> Option<Saved> {
         let source = profile.clone();
         columns.set_sensitive(false);
         save.set_sensitive(false);
-        message.set_text("Saving camera profile…");
+        cancel.set_label("Close  ·  Esc");
+        cancel.set_tooltip_text(Some("Closing does not cancel this save"));
+        message.set_text(if parent.is_some() {
+            "Saving camera profile… Closing setup will not cancel the save."
+        } else {
+            "Saving camera profile… Closing waits for the save."
+        });
         let result = self::save(&dialog, Section::Cameras, parent.is_some(), move || {
             source.save(&rows, &login)
         });
+        cancel.set_label("Cancel  ·  Esc");
+        cancel.set_tooltip_text(Some("Discard changes and close setup"));
         columns.set_sensitive(true);
         save.set_sensitive(true);
         match result {
@@ -670,18 +682,19 @@ pub(super) fn check_alias(
     let dialog = Dialog::new();
     dialog.set_title("Kestrel · Opening profile");
     dialog.content_area().set_border_width(16);
-    dialog
-        .content_area()
-        .add(&text("Checking for an existing wall…", "zone-copy"));
+    dialog.content_area().add(&text(
+        "Checking for an existing wall… If the check fails or times out, launch will stop.",
+        "zone-copy",
+    ));
     dialog.add_button("Cancel  ·  Esc", ResponseType::Cancel);
     dialog.add_button("Open independently", ResponseType::No);
     let weak = dialog.downgrade();
     let task = desktop_io::read(compare, move |result| {
         if let Some(dialog) = weak.upgrade() {
-            dialog.response(if result.unwrap_or(false) {
-                ResponseType::Yes
-            } else {
-                ResponseType::No
+            dialog.response(match result {
+                Ok(true) => ResponseType::Yes,
+                Ok(false) => ResponseType::No,
+                Err(_) => ResponseType::Cancel,
             });
         }
     });
@@ -689,7 +702,7 @@ pub(super) fn check_alias(
     let timer = glib::MainContext::ref_thread_default().spawn_local(async move {
         glib::timeout_future(limit).await;
         if let Some(dialog) = weak.upgrade() {
-            dialog.response(ResponseType::No);
+            dialog.response(ResponseType::Cancel);
         }
     });
     dialog.show_all();
@@ -741,10 +754,14 @@ fn opening<T: Send + 'static>(
     result
 }
 
-pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+fn inspect(
+    path: &Path,
+    parent: Option<&Window>,
+    loaded: Option<&Path>,
+) -> Option<anyhow::Result<Profile>> {
     let path = path.to_owned();
     let loaded = loaded.map(Path::to_owned);
-    let result = opening(parent, move || {
+    opening(parent, move || {
         let profile = Profile::read(&path)?;
         if let Some(loaded) = loaded {
             anyhow::ensure!(
@@ -753,8 +770,11 @@ pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) 
             );
         }
         Ok(profile)
-    });
-    match result? {
+    })
+}
+
+fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<Profile> {
+    match inspect(path, parent, loaded)? {
         Ok(profile) => Some(profile),
         Err(error) => {
             note(parent, &format!("Couldn’t edit this camera file. {error}"));
@@ -767,13 +787,26 @@ pub(crate) fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) 
 pub enum Section {
     Cameras,
     Recording,
+    PerCamera,
 }
 
 pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
+    let setting = match section {
+        Section::Recording | Section::PerCamera => desktop_io::Setting::Recording,
+        Section::Cameras => desktop_io::Setting::Profile,
+    };
+    if let Some(revision) = desktop_io::profile_warning(&setting) {
+        if let Some(result) = inspect(path, Some(parent), Some(loaded)) {
+            recording::review_warning(parent, result.as_ref().ok(), setting, revision);
+        }
+        return;
+    }
     let Some(profile) = read(path, Some(parent), Some(loaded)) else {
         return;
     };
-    if !profile.matches(running) {
+    // The per-camera editor checks recording_config so it can reopen
+    // pending policies. All editors require the same direct launch path.
+    if !matches!(section, Section::PerCamera) && !profile.matches(running) {
         note(
             Some(parent),
             "The saved profile has changed. Close and reopen Kestrel before editing it.",
@@ -785,6 +818,7 @@ pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, secti
             edit(profile, Some(parent));
         }
         Section::Recording => recording::open(profile, parent, running),
+        Section::PerCamera => crate::recording_settings::present(parent, profile, running),
     }
 }
 
@@ -811,7 +845,7 @@ fn edit(profile: Profile, parent: Option<&Window>) -> Option<Arc<Profile>> {
 pub fn start(
     path: &Path,
     edit_path: Option<&Path>,
-    default_live: bool,
+    session_key: Option<&Path>,
 ) -> anyhow::Result<Option<(Launch, PathBuf, Config)>> {
     let mut new = None;
     if let Some(edit_path) = edit_path {
@@ -826,7 +860,9 @@ pub fn start(
         }
         new = Some(profile);
     }
-    let launch = Launch::acquire(path, default_live);
+    // An alias selects the shared session. A later symlink change must
+    // never redirect an explicitly named file to a different profile.
+    let launch = Launch::acquire(session_key.unwrap_or(path), session_key.is_some());
     if matches!(launch, Launch::Existing) {
         return Ok(None);
     }
@@ -846,7 +882,7 @@ pub fn start(
         })
     };
     let explain = |error: &anyhow::Error| {
-        let title = if default_live {
+        let title = if session_key == Some(path) {
             "Couldn’t open the default camera file (kestrel/cameras.toml)."
         } else {
             "Couldn’t open the camera file."

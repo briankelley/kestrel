@@ -583,7 +583,13 @@ impl Page {
         let root = read.root_element();
         // Even a codec-only edit can reset timing values in firmware.
         let timing_warning = after.timing_warning();
-        let mut feedback = Readback::Verified;
+        // Firmware can also switch a read-only encoding during a frame-rate
+        // edit. Editable codecs are compared against the draft below.
+        let mut feedback = if self.codec != after.codec && !self.fields.iter().any(Field::codec) {
+            Readback::Adjusted
+        } else {
+            Readback::Verified
+        };
         for (old, new) in self.fields.iter().zip(&draft.values) {
             if !old.reported(root, new) {
                 if old.current() != new {

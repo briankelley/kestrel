@@ -588,6 +588,32 @@ mod tests {
     }
 
     #[test]
+    fn resume_does_not_count_a_preceding_check_first_polled_after_resume() {
+        let settings = Settings::default();
+        let mut trail = Trail::new(&settings);
+        let mut last = None;
+        let read = |id| Reading {
+            running: None,
+            at: Instant::now(),
+            id: Some(id),
+            sample: Some(Sample {
+                previous: [255; BYTES],
+                current: [255; BYTES],
+            }),
+        };
+        Reading::poll(&mut last, &mut trail, [read(1)]);
+        trail.toggle();
+        // Check 2 was already complete when Resume was clicked but has
+        // never been polled, so a changed ID alone proves nothing.
+        trail.toggle();
+        Reading::poll(&mut last, &mut trail, [read(2), read(2)]);
+        assert!(last.as_ref().unwrap().fresh().is_some());
+        assert!(trail.summary(&settings).is_none());
+        Reading::poll(&mut last, &mut trail, [read(3)]);
+        assert_eq!(trail.summary(&settings), Some((1, 1, 1)));
+    }
+
+    #[test]
     fn delayed_numbered_checks_still_reach_the_trail_in_order() {
         let now = Instant::now();
         let sample = Sample {
