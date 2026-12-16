@@ -226,7 +226,9 @@ pub(super) fn save_from(
     let path = destination.to_str().context("Invalid store path")?;
     // Old clips have no origin. Never infer their identity from whatever
     // stream happens to be configured when the recorder is upgraded.
-    let tx = db.unchecked_transaction()?;
+    // Take the writer lock before reading the journal. Upgrading a read
+    // transaction can return SQLITE_BUSY without waiting for the other writer.
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
     require_motion_tables(&tx)?;
     ensure!(!Version::disputed(&tx, path)?, "Disputed motion path");
@@ -2558,6 +2560,33 @@ mod tests {
                 b"motion"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_honors_the_busy_handler_before_reading_journal_state() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (temp, cfg, store, mut db) = setup()?;
+        let blocker = Connection::open(store.root.join("index.db"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        // A read-to-write upgrade can skip the busy handler altogether.
+        // Observe the first retry opportunity without relying on a timer.
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        db.busy_handler(Some(|_| {
+            BUSY.store(true, Ordering::Relaxed);
+            false
+        }))?;
+        let error = save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(BUSY.load(Ordering::Relaxed));
+        assert_eq!(fs::read(store.media.join("motion-clip-0.part"))?, b"motion");
+        blocker.execute_batch("ROLLBACK")?;
         Ok(())
     }
 
