@@ -436,23 +436,35 @@ impl Moment {
 // the column bare on the equality side so ordinary camera indexes still work.
 const CAMERA_MATCH: &str = "camera COLLATE BINARY=:camera AND typeof(camera)='text'";
 
+// Restored origins can lack the recorder's primary key. Check uniqueness
+// before matching the source so a second stream cannot claim the same clip.
+// SQLite encodes CAST(... AS BLOB) in the database encoding. At publication
+// we also have the original filesystem bytes, even for UTF-16 databases.
+fn origin_match(source: &str, path_bytes: Option<&str>) -> String {
+    let extra = path_bytes.map(|arg| format!(",{arg}")).unwrap_or_default();
+    format!(
+        "(SELECT COUNT(*)=1 AND MIN(typeof(o.path)='text' AND typeof(o.source)='text'
+            AND o.source COLLATE BINARY={source})
+          FROM motion_origins o
+          WHERE o.path COLLATE BINARY IN (m.path,CAST(m.path AS BLOB){extra}))"
+    )
+}
+
 /// Group adjacent published clips exactly as in the recorder's motion view.
 /// SQLite cannot push a camera restriction through both window functions.
 /// The web query binds both camera (?2) and source (?3) before either window
 /// runs. Other streams must never extend or join this stream's events.
 pub fn motion_events_sql(scoped: bool) -> String {
     let filter = if scoped {
-        "AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
-         AND typeof(m.path)='text' AND EXISTS (
-            SELECT 1 FROM motion_origins o WHERE o.path COLLATE BINARY=m.path AND typeof(o.path)='text'
-            AND o.source COLLATE BINARY=?3 AND typeof(o.source)='text')
+        format!("AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
+         AND typeof(m.path)='text' AND {}
          AND EXISTS (SELECT 1 FROM recordings r WHERE r.path COLLATE BINARY=m.path AND typeof(r.path)='text'
             AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
-            AND r.start_time=m.start_time AND r.end_time=m.end_time)"
+            AND r.start_time=m.start_time AND r.end_time=m.end_time)", origin_match("?3", None))
     } else {
-        ""
+        String::new()
     };
-    grouped_motion_sql(filter)
+    grouped_motion_sql(&filter)
 }
 
 fn grouped_motion_sql(filter: &str) -> String {
@@ -1096,10 +1108,9 @@ impl Archive {
         // A restored journal can lack a unique key or store the same path
         // bytes as both TEXT and BLOB. Two rows suffice to detect ambiguity.
         let origin = if key.source.is_some() {
-            "EXISTS(SELECT 1 FROM motion_origins o WHERE o.path COLLATE BINARY=m.path
-                AND typeof(o.path)='text' AND o.source COLLATE BINARY=?7 AND typeof(o.source)='text')"
+            origin_match("?7", Some("?8"))
         } else {
-            "?7 IS NULL"
+            "?7 IS NULL".into()
         };
         let offsets = if with_marks && marks::available(&self.db) {
             marks::selection()
@@ -1115,7 +1126,7 @@ impl Archive {
                            AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
                 AND {origin}, {offsets}, modified
-             FROM motion_clips m WHERE path IN (?1,?8) LIMIT 2",
+             FROM motion_clips m WHERE path IN (?1,?8,CAST(?1 AS BLOB)) LIMIT 2",
         ))?;
         let mut rows = stmt.query((
             &key.path,
@@ -1224,7 +1235,7 @@ impl Archive {
         Ok(self.identity.native
             && self.has_table("motion_disputes")?
             && self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM motion_disputes WHERE path IN (?1,?2))",
+                "SELECT EXISTS(SELECT 1 FROM motion_disputes WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
                 (path, path.as_bytes()),
                 |r| r.get::<_, bool>(0),
             )?)
@@ -1249,7 +1260,7 @@ impl Archive {
                     && !(*native
                         && self.has_table("motion_clips")?
                         && self.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE path IN (?1,?2))",
+                            "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
                             (path, path.as_bytes()),
                             |r| r.get::<_, bool>(0)
                         )?)
@@ -1527,22 +1538,21 @@ impl Archive {
         Ok(Some(journal))
     }
 
-    fn clip_filter(&self, published_motion: bool) -> &'static str {
+    fn clip_filter(&self, published_motion: bool) -> String {
         if self.stream.is_some() {
-            "AND EXISTS (SELECT 1 FROM motion_clips m JOIN motion_origins o
-                ON o.path COLLATE BINARY=m.path AND typeof(o.path)='text'
+            format!("AND EXISTS (SELECT 1 FROM motion_clips m
                 WHERE m.path COLLATE BINARY=r.path AND typeof(m.path)='text' AND typeof(r.path)='text'
                 AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text'
-                AND m.state=1 AND o.source COLLATE BINARY=:source AND typeof(o.source)='text'
-                AND m.start_time=r.start_time AND m.end_time=r.end_time)"
+                AND m.state=1 AND {}
+                AND m.start_time=r.start_time AND m.end_time=r.end_time)", origin_match(":source", None))
         } else if published_motion {
             // Unrelated continuous clips must not consume the candidate budget.
             "AND EXISTS (SELECT 1 FROM motion_clips m
                 WHERE m.path COLLATE BINARY=r.path AND typeof(m.path)='text' AND typeof(r.path)='text'
                 AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text' AND m.state=1
-                AND m.start_time=r.start_time AND m.end_time=r.end_time)"
+                AND m.start_time=r.start_time AND m.end_time=r.end_time)".into()
         } else {
-            ""
+            String::new()
         }
     }
 
@@ -1788,10 +1798,18 @@ mod tests {
 
     #[test]
     fn restored_native_catalog_checks_journal_keys_and_revalidates_tables() -> Result<()> {
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            check_restored_journal(encoding)?;
+        }
+        Ok(())
+    }
+
+    fn check_restored_journal(encoding: &str) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
         cfg.store = Some(temp.path().to_owned());
         let db = Connection::open(temp.path().join("index.db"))?;
+        db.pragma_update(None, "encoding", encoding)?;
         db.execute_batch(
             "CREATE TABLE recordings(camera,path,start_time,end_time);
              INSERT INTO recordings VALUES ('gate','clip.mp4',1,5);
@@ -1825,6 +1843,12 @@ mod tests {
             [key.path.as_bytes()],
         )?;
         assert!(reader.disputed(&key.path)?);
+        assert!(recheck().is_err());
+        db.execute_batch(
+            "DELETE FROM motion_disputes;
+             INSERT INTO motion_disputes SELECT CAST(path AS BLOB) FROM recordings;",
+        )?;
+        assert!(reader.disputed(&key.path)?, "{encoding}");
         assert!(recheck().is_err());
         db.execute_batch("DELETE FROM motion_disputes")?;
         db.execute(
@@ -2513,6 +2537,18 @@ mod tests {
                  UPDATE motion_origins SET path=lower(path), source=lower(source);",
             )?;
         }
+        db.execute_batch(
+            "ALTER TABLE motion_origins RENAME TO original;
+             CREATE TABLE motion_origins AS SELECT * FROM original;
+             INSERT INTO motion_origins VALUES('clip.mp4','another stream');",
+        )?;
+        assert_eq!(check()?, (0, false, false, true));
+        db.execute_batch(
+            "UPDATE motion_origins SET path=CAST(path AS BLOB) WHERE source='another stream';",
+        )?;
+        assert_eq!(check()?, (0, false, false, true));
+        db.execute_batch("DELETE FROM motion_origins WHERE typeof(path)='blob'")?;
+        assert_eq!(check()?, (1, true, true, true));
         Ok(())
     }
 
