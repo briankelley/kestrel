@@ -495,6 +495,7 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
 #[cfg(test)]
 pub(super) fn check_recovery() -> Result<()> {
     check_section(super::Section::Recording)?;
+    check_section(super::Section::PerCamera)?;
     check_section(super::Section::Cameras)
 }
 
@@ -515,7 +516,7 @@ fn check_section(section: super::Section) -> Result<()> {
     let running = Config::load(&path)?;
     let changed = match section {
         super::Section::Cameras => camera.replace("name='Test'", "name='Updated'"),
-        super::Section::Recording => {
+        super::Section::Recording | super::Section::PerCamera => {
             format!("store='/archive'\nmotion_only=true\nretention_hours=48\n{camera}")
         }
     };
@@ -572,7 +573,8 @@ fn check_section(section: super::Section) -> Result<()> {
     let review = visit(ResponseType::Cancel);
     assert!(
         match section {
-            super::Section::Recording => review.contains("/archive") && review.contains("48 h"),
+            super::Section::Recording | super::Section::PerCamera =>
+                review.contains("/archive") && review.contains("48 h"),
             super::Section::Cameras => review.contains("Updated") && !review.contains("rtsps://"),
         },
         "{review}"
@@ -580,7 +582,9 @@ fn check_section(section: super::Section) -> Result<()> {
     assert!(desktop_io::unconfirmed());
     assert_eq!(visit(ResponseType::Accept), review);
     assert!(!desktop_io::unconfirmed());
-    assert_eq!(visit(ResponseType::Close), "Kestrel · Camera setup");
+    if !matches!(section, super::Section::PerCamera) {
+        assert_eq!(visit(ResponseType::Close), "Kestrel · Camera setup");
+    }
     assert_eq!(fs::read_to_string(&path)?, changed);
     Ok(())
 }

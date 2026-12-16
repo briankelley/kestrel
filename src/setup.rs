@@ -792,7 +792,7 @@ pub enum Section {
 
 pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
     let setting = match section {
-        Section::Recording => desktop_io::Setting::Recording,
+        Section::Recording | Section::PerCamera => desktop_io::Setting::Recording,
         Section::Cameras => desktop_io::Setting::Profile,
     };
     if let Some(revision) = desktop_io::profile_warning(&setting) {
