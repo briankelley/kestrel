@@ -66,6 +66,11 @@ impl Drop for Companion {
 
 pub(super) fn program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?.with_file_name("kestrel-web");
+    checked_program(program)
+}
+
+fn checked_program(program: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    crate::settings::check_program_folder(&program).ok()?;
     let file = program.symlink_metadata().ok()?;
     if file.mode() & 0o111 == 0
         || !file.is_file()
@@ -376,6 +381,17 @@ impl Sharing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_companion_in_a_shared_writable_folder_is_not_launchable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("kestrel-web");
+        std::fs::write(&program, []).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(checked_program(program).is_none());
+    }
 
     #[test]
     fn stalled_launch_keeps_the_ui_free_and_a_single_worker() {

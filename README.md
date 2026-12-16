@@ -47,7 +47,7 @@ Zoom follows the pointer in both the grid and full screen. Drag a magnified pict
 
 | Control | Action |
 | --- | --- |
-| Click a tile | Open that camera full screen or return to the grid |
+| Click a tile | Open the camera full screen from the window, or switch between focus and the grid in full screen |
 | Scroll up / down | Zoom the camera under the pointer in or out (1× to 8×) |
 | Drag a zoomed picture | Pan without switching views or interrupting playback |
 | + / − / Backspace on a focused live camera | Zoom in, zoom out or reset to the full picture |
@@ -261,7 +261,9 @@ Use a cleanly stopped Frigate database or an offline SQLite backup. Run the impo
 python3 tools/import-frigate.py /path/to/frigate.db /path/to/archive.db
 ```
 
-Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. Restart Kestrel after refreshing the snapshot.
+Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. IDs must match exactly, including case and leading zeros. Restart Kestrel after refreshing the snapshot.
+
+For thumbnails, use regular files under `<camera ID>/<event ID>.webp`. Kestrel skips links inside the thumbnail directory and images larger than 4 MiB or 4,194,304 pixels. An unavailable thumbnail leaves the event in the list.
 
 If the database names recordings through another absolute path, such as a symlink to your recordings folder, supply both paths at import. You can also use an existing snapshot as the source and write a new one.
 

@@ -1191,6 +1191,7 @@ mod tests {
             zoom: Zoom::default(),
             seek: None,
             trim_seek: false,
+            advancing: false,
             paused: true,
             finished: false,
         };

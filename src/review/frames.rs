@@ -308,7 +308,7 @@ impl Review {
         let crossing = if back {
             None
         } else {
-            p.next_clip(self.compare.alternate(p.camera))
+            p.next_clip(self.native_motion() || self.compare.alternate(p.camera))
         };
         if !p.paused {
             if let Some(feed) = &p.feed {
