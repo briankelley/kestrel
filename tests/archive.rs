@@ -178,6 +178,87 @@ fn imported_camera_scope_keeps_listings_and_groups_separate() -> anyhow::Result<
 }
 
 #[test]
+fn imported_camera_scope_applies_before_candidate_limits() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DELETE FROM recordings;
+         WITH RECURSIVE busy(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM busy WHERE n<1025)
+         INSERT INTO recordings SELECT 'GATE','missing-'||n||'.mp4',100,110 FROM busy;",
+    )?;
+    let page = Archive::camera_events(&cfg, false, 0, 1)?;
+    let cam = &cfg.camera[0];
+    assert!(page.page_clips(cam, 0, None, 1, || true)?.is_empty());
+    assert!(page.comparison_clips(cam, 105., || true)?.is_empty());
+    assert!(page
+        .imported_comparison(cam, 0, Moment::new(105).unwrap(), || true)?
+        .is_none());
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_preserves_exact_ids_across_queries() -> anyhow::Result<()> {
+    let (_temp, cfg) = case_sensitive_cameras()?;
+    let cam = &cfg.camera[0];
+    let page = Archive::camera_events(&cfg, false, 0, 1)?;
+    let clips = page.page_clips(cam, 0, None, 1, || true)?;
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].1.start, 100.);
+    assert_eq!(page.clips(cam, 100, 120)?.len(), 1);
+    assert!(page.clip_at(cam, 115., || true)?.is_none());
+    assert!(page.adjacent_clip(cam, 101., false, || true)?.is_none());
+    assert!(page.first_in_hour(cam, 115., 120., || true)?.is_none());
+    assert_eq!(std::io::read_to_string(page.sample_file(cam)?)?, "second");
+
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    let clip = &clips[0].1;
+    page.open_clip(clip)?;
+    db.execute("UPDATE recordings SET camera='GATE'", [])?;
+    assert!(page.open_clip(clip).is_err());
+    assert!(page.recheck_publication(clip).is_err());
+    db.execute("UPDATE recordings SET camera='gate',path='SECOND.mp4'", [])?;
+    assert!(page.open_clip(clip).is_err());
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_rejects_numeric_coercion() -> anyhow::Result<()> {
+    let (_temp, mut cfg) = fixture();
+    cfg.camera[0].id = "01".into();
+    let cam = &cfg.camera[0];
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DROP TABLE recordings;
+         CREATE TABLE recordings(camera NUMERIC,path,start_time,end_time);
+         INSERT INTO recordings VALUES (1,'first.mp4',100,110);",
+    )?;
+    let reader = Archive::imported_reader(&cfg)?;
+    let date = glib::DateTime::from_unix_local(100)?.format("%F")?;
+    let day = reader.recording_day(std::slice::from_ref(&cam.id), &date, || true)?;
+    assert!(day.cameras[0].iter().all(|cell| cell.seconds == 0.));
+    assert!(reader.clips(cam, 100, 110)?.is_empty());
+    assert!(reader.sample_file(cam).is_err());
+    Ok(())
+}
+
+#[test]
+fn imported_camera_scope_accepts_numeric_text_verbatim() -> anyhow::Result<()> {
+    let (_temp, mut cfg) = fixture();
+    cfg.camera[0].id = "01".into();
+    let cam = &cfg.camera[0];
+    let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+    db.execute_batch(
+        "DROP TABLE recordings;
+         CREATE TABLE recordings(camera TEXT,path,start_time,end_time);
+         INSERT INTO recordings VALUES ('01','second.mp4',100,110),('1','first.mp4',100,110);",
+    )?;
+    let reader = Archive::imported_reader(&cfg)?;
+    assert_eq!(reader.clips(cam, 100, 110)?.len(), 1);
+    assert_eq!(std::io::read_to_string(reader.sample_file(cam)?)?, "second");
+    Ok(())
+}
+
+#[test]
 fn tied_clips_keep_the_same_order_across_index_upgrades() -> anyhow::Result<()> {
     let (_temp, cfg) = fixture();
     let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;

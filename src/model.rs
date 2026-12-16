@@ -729,7 +729,7 @@ impl Archive {
             return Ok(false);
         }
         Ok(Self::motion_reader(cfg)?.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='motion_events' AND type IN ('view','table'))",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE='motion_events' AND type IN ('view','table'))",
                 [],
                 |row| row.get::<_, bool>(0),
             )?)
@@ -2026,6 +2026,42 @@ mod tests {
             "CREATE TABLE events(t); INSERT INTO events VALUES(1); PRAGMA wal_checkpoint;",
         )?;
         pin.verify(&index)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restored_native_catalog_recognizes_mixed_case_journals_and_rejects_views() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        let db = Connection::open(temp.path().join("index.db"))?;
+        let reader = Archive::motion_reader(&cfg)?;
+        let journal = || reader.clip_journal(&cfg.camera[0]);
+        db.execute_batch(
+            "CREATE TABLE history(path);
+             CREATE TRIGGER motion_clips AFTER INSERT ON history BEGIN SELECT 1; END;",
+        )?;
+        assert_eq!(journal()?, Some(false));
+        assert!(!reader.disputed("clip.mp4")?);
+        db.execute_batch(
+            "CREATE TABLE Motion_Clips(path TEXT PRIMARY KEY);
+             CREATE TABLE MOTION_DISPUTES(path TEXT PRIMARY KEY);
+             INSERT INTO motion_disputes VALUES ('clip.mp4');
+             CREATE VIEW Motion_Events AS SELECT * FROM Motion_Clips;",
+        )?;
+        assert_eq!(journal()?, Some(true));
+        assert!(reader.disputed("clip.mp4")?);
+        assert!(!reader.disputed("CLIP.mp4")?);
+        assert!(Archive::has_motion_index(&cfg)?);
+        db.execute_batch(
+            "DROP VIEW Motion_Events;
+             DROP TABLE Motion_Clips;
+             DROP TABLE MOTION_DISPUTES;
+             CREATE VIEW Motion_Clips AS SELECT 'clip.mp4' AS path;
+             CREATE VIEW MOTION_DISPUTES AS SELECT 'clip.mp4' AS path;",
+        )?;
+        assert!(journal().is_err());
+        assert!(reader.disputed("clip.mp4").is_err());
         Ok(())
     }
 

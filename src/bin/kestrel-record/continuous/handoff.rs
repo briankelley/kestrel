@@ -140,20 +140,15 @@ impl Receipt {
         let path = target(store, &stage.path, &stage.camera).context("Nonlocal receipt path")?;
         if !matches!(super::journal(&tx)?, super::Journal::Present)
             || super::inspect(&path.with_extension("part"))?.is_some()
-            || !tx.query_one(
-                "SELECT count(*)=1 AND count(CASE WHEN camera=?2 AND start_time=?3
-                  AND end_time=?4 AND bytes=?5 THEN 1 END)=1
-                  AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)
-                 FROM main.recordings WHERE path=?1",
-                (
-                    &stage.path,
-                    &stage.camera,
-                    self.start,
-                    self.end,
-                    stage.identity.bytes,
-                ),
-                |row| row.get::<_, bool>(0),
-            )?
+            || super::has_pending(&tx, &stage.path)?
+            || crate::store::indexed(
+                &tx,
+                &stage.path,
+                &stage.camera,
+                self.start,
+                self.end,
+                stage.identity.bytes,
+            )? != Some(true)
             || !stage.identity.verify(&path, &store.media.metadata()?)?
         {
             return Ok(false);
@@ -358,7 +353,8 @@ impl Deferred {
             self.waiting = Some(
                 pending
                     .remove(&path)
-                    .context("Missing continuous close")??,
+                    .context("Missing continuous close")?
+                    .result?,
             );
         }
         let closed = self.waiting.take().context("Missing deferred close")?;
@@ -375,19 +371,66 @@ impl Deferred {
 // The muxer's own posting thread, never the poller, syncs the receipt before
 // the close is visible on the bus. No mutex spans a filesystem operation.
 #[derive(Default)]
-pub(crate) struct Handoffs(Mutex<HashMap<PathBuf, Result<crate::Closed>>>);
+pub(crate) struct Handoffs(Mutex<HashMap<PathBuf, Completed>>);
+
+struct Completed {
+    // Keep even a failed or untimed close's location unique until consumed.
+    _pin: File,
+    result: Result<crate::Closed>,
+}
+
+struct Part {
+    file: File,
+    path: PathBuf,
+}
+
+impl Part {
+    fn reserve(path: PathBuf) -> Result<Self> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok(Self { file, path })
+    }
+
+    fn seal(&self, store: &Store, camera: &str) -> Result<Stage> {
+        Stage::from_file(store, camera, &self.path, self.file.try_clone()?)
+    }
+}
 
 impl Handoffs {
     pub(crate) fn attach(
         pipe: &gst::Pipeline,
         writer: &gst::Element,
         camera: String,
+        stamp: u128,
         session: Arc<Session>,
         input: Arc<InputActivity>,
         frame: Arc<AtomicU64>,
     ) -> Result<Arc<Self>> {
         let ready = Arc::new(Self::default());
         let output = ready.clone();
+        // Have filesink open the reserved inode, never an existing file or
+        // a link at the public stage name. Keep the pin until the bus closes it.
+        const INVALID: &str = "/dev/null/missing-continuous-fragment";
+        let parts = Arc::new(Mutex::new(HashMap::new()));
+        let active = parts.clone();
+        let lease = session.clone();
+        let stem = format!("continuous-{}-{stamp}", super::file_id(&camera));
+        writer.set_property("location", INVALID);
+        writer.connect("format-location", false, move |args| {
+            let reserve = || {
+                let index = args.get(1)?.get::<u32>().ok()?;
+                let part = Part::reserve(lease.store.media.join(format!("{stem}-{index:08}.part")))
+                    .ok()?;
+                let location = format!("/proc/self/fd/{}", part.file.as_raw_fd());
+                active.lock().ok()?.insert(PathBuf::from(&location), part);
+                Some(location)
+            };
+            Some(reserve().unwrap_or_else(|| INVALID.into()).to_value())
+        });
         let writer = writer.downgrade();
         let timeline = Mutex::new((None, HashMap::new()));
         pipe.bus()
@@ -427,16 +470,29 @@ impl Handoffs {
                     return pass;
                 };
                 drop(clock);
-                let closed = crate::Closed::prepare(
+                let Some(part) = parts
+                    .lock()
+                    .ok()
+                    .and_then(|mut active| active.remove(&path))
+                else {
+                    return pass;
+                };
+                let closed = crate::Closed::from_stage(
                     &session.store,
                     &camera,
-                    &path,
+                    part.seal(&session.store, &camera),
                     fragment,
                     stamp,
                     frame.load(Ordering::Relaxed),
                 );
                 if let Ok(mut pending) = output.0.lock() {
-                    pending.insert(path, closed);
+                    pending.insert(
+                        path,
+                        Completed {
+                            _pin: part.file,
+                            result: closed,
+                        },
+                    );
                 }
                 pass
             });
@@ -449,12 +505,27 @@ impl Handoffs {
             .map_err(|_| anyhow::anyhow!("Continuous handoff unavailable"))?
             .remove(path)
             .context("Missing continuous close receipt")?
+            .result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserving_a_continuous_stage_never_truncates_a_file_or_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("existing.part");
+        let link = dir.path().join("linked.part");
+        fs::write(&path, b"preserve")?;
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(Part::reserve(path.clone()).is_err());
+        assert!(Part::reserve(link.clone()).is_err());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(path)?, b"preserve");
+        Ok(())
+    }
 
     fn receipt(store: &Store, n: u32) -> Result<(PathBuf, Receipt)> {
         let part = store.media.join(format!("continuous-sample-1-{n:08}.part"));
@@ -576,6 +647,10 @@ mod tests {
     fn replay_retires_a_blocked_receipt_only_for_the_exact_finished_recording() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+        db.execute_batch(
+            "DROP TABLE recordings;
+             CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE PRIMARY KEY,start_time,end_time,bytes);"
+        )?;
         let private = store.media.join(".kestrel-expiring");
         fs::DirBuilder::new().mode(0o700).create(&private)?;
         let (part, pending) = receipt(&store, 0)?;
@@ -593,6 +668,9 @@ mod tests {
         fs::remove_file(&path)?;
         db.execute_batch("CREATE TEMP TRIGGER forbid BEFORE INSERT ON kestrel_continuous_pending BEGIN SELECT RAISE(ABORT,'new claim'); END;
             UPDATE recordings SET camera='other';")?;
+        super::super::recover(&db, &store)?;
+        assert!(held.exists());
+        db.execute_batch("UPDATE recordings SET camera='SAMPLE'")?;
         super::super::recover(&db, &store)?;
         assert!(held.exists());
         db.execute_batch("UPDATE recordings SET camera='sample'")?;

@@ -24,6 +24,32 @@ pub(super) struct StoreLock {
     _profile: Option<std::os::unix::net::UnixDatagram>,
 }
 
+/// Use the catalog's own index to find conflicts, then compare the stored
+/// values without SQLite collation or affinity conversions. A restored table
+/// can also lack a unique path constraint. Only one exact row proves ownership.
+pub(super) fn indexed(
+    db: &Connection,
+    path: &str,
+    camera: &str,
+    start: f64,
+    end: f64,
+    bytes: u64,
+) -> rusqlite::Result<Option<bool>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT path,camera,start_time,end_time,bytes FROM main.recordings WHERE path=?1 LIMIT 2",
+    )?;
+    let mut rows = stmt.query([path])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let matches = row.get_ref(0)?.as_str().ok() == Some(path)
+        && row.get_ref(1)?.as_str().ok() == Some(camera)
+        && row.get::<_, f64>(2).ok() == Some(start)
+        && row.get::<_, f64>(3).ok() == Some(end)
+        && row.get::<_, u64>(4).ok() == Some(bytes);
+    Ok(Some(matches && rows.next()?.is_none()))
+}
+
 /// Keep the original index name and prefix so an older recorder can open
 /// the same database. Reversing the scan matches playback's newest-first
 /// order, including its ascending path tie breaker, without another sort.
