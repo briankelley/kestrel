@@ -9,6 +9,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn check_program_folder(program: &Path) -> Result<()> {
+    let owner = nix::unistd::geteuid().as_raw();
+    for dir in program.ancestors().skip(1) {
+        let info = dir.symlink_metadata()?;
+        // A sticky shared ancestor such as /tmp cannot replace an
+        // entry owned by this user or root. Never follow links here.
+        ensure!(
+            info.is_dir()
+                && (info.uid() == 0 || info.uid() == owner)
+                && (info.mode() & 0o022 == 0 || info.mode() & 0o1000 != 0),
+            "Use an installation folder other accounts cannot modify"
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct Login {
     target: PathBuf,
     executable: PathBuf,
@@ -48,18 +64,7 @@ impl Login {
     }
 
     fn check_program(&self) -> Result<()> {
-        let owner = nix::unistd::geteuid().as_raw();
-        for dir in self.executable.ancestors().skip(1) {
-            let info = dir.symlink_metadata()?;
-            // A sticky shared ancestor such as /tmp cannot replace an
-            // entry owned by this user or root. Never follow links here.
-            ensure!(
-                info.is_dir()
-                    && (info.uid() == 0 || info.uid() == owner)
-                    && (info.mode() & 0o022 == 0 || info.mode() & 0o1000 != 0),
-                "Use an installation folder other accounts cannot modify"
-            );
-        }
+        check_program_folder(&self.executable)?;
         let info = self.executable.symlink_metadata()?;
         ensure!(
             info.is_file()
@@ -76,10 +81,11 @@ impl Login {
             return Ok(false);
         };
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        let enabled = self
-            .enabled_at(&pinned.join(self.target.file_name().context("Missing login filename")?))?;
+        let enabled = self.checked_entry(
+            &pinned.join(self.target.file_name().context("Missing login filename")?),
+        )?;
         Self::check_folder(folder, &dir)?;
-        Ok(enabled)
+        Ok(enabled.is_some())
     }
 
     fn open_folder(folder: &Path) -> Result<Option<fs::File>> {
@@ -108,13 +114,13 @@ impl Login {
         Ok(())
     }
 
-    fn enabled_at(&self, target: &Path) -> Result<bool> {
+    fn checked_entry(&self, target: &Path) -> Result<Option<fs::File>> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(target)
         {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             file => file?,
         };
         let info = file.metadata()?;
@@ -126,9 +132,41 @@ impl Login {
             "Login item managed elsewhere"
         );
         let mut contents = String::new();
-        file.take(info.len() + 1).read_to_string(&mut contents)?;
+        (&file).take(info.len() + 1).read_to_string(&mut contents)?;
         ensure!(self.entry == contents, "Login item managed elsewhere");
-        Ok(true)
+        Ok(Some(file))
+    }
+
+    // Another editor need not honor our folder lock. Move the exact entry
+    // out of autostart first, then check both its identity and its contents.
+    fn remove_checked(&self, target: &Path, original: &fs::File) -> Result<()> {
+        use nix::fcntl::{renameat2, RenameFlags, AT_FDCWD};
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)?;
+        let hidden = target.with_file_name(format!(
+            ".kestrel-login-{:032x}",
+            u128::from_le_bytes(nonce)
+        ));
+        let move_new = |from: &Path, to: &Path| {
+            renameat2(AT_FDCWD, from, AT_FDCWD, to, RenameFlags::RENAME_NOREPLACE)
+        };
+        let old = original.metadata()?;
+        move_new(target, &hidden)?;
+        let verified = self
+            .checked_entry(&hidden)
+            .ok()
+            .flatten()
+            .is_some_and(|file| {
+                file.metadata()
+                    .is_ok_and(|now| (now.dev(), now.ino()) == (old.dev(), old.ino()))
+            });
+        if !verified {
+            move_new(&hidden, target)
+                .context("Check the retained .kestrel-login- file in the login folder")?;
+            anyhow::bail!("Sign-in setting changed during save");
+        }
+        fs::remove_file(hidden)?;
+        Ok(())
     }
 
     pub fn set(&self, enable: bool) -> Result<()> {
@@ -162,22 +200,24 @@ impl Login {
             // before its parent directory entry was durable.
             sync(&fs::File::open(pinned.join(".."))?)?;
         }
-        if self.enabled_at(&target)? != enable {
-            if enable {
+        match (enable, self.checked_entry(&target)?) {
+            (true, None) => {
                 let mut temp = tempfile::NamedTempFile::new_in(pinned)?;
                 temp.write_all(self.entry.as_bytes())?;
                 temp.as_file().sync_all()?;
                 check_folder()?;
                 self.check_program()?;
                 temp.persist_noclobber(&target)?;
-            } else {
-                check_folder()?;
-                fs::remove_file(&target)?;
             }
+            (false, Some(original)) => {
+                check_folder()?;
+                self.remove_checked(&target, &original)?;
+            }
+            _ => (),
         }
         sync(&dir)?;
         ensure!(
-            self.enabled_at(&target)? == enable,
+            self.checked_entry(&target)?.is_some() == enable,
             "Sign-in setting changed during save"
         );
         check_folder()
@@ -199,6 +239,20 @@ mod tests {
         let config = root.join(".config");
         fs::create_dir_all(&config)?;
         Ok((dir, Login::new(&root, &config, &program)?))
+    }
+
+    #[test]
+    fn disabling_keeps_a_login_item_replaced_after_the_last_check() -> Result<()> {
+        let (_dir, login) = fixture()?;
+        fs::create_dir(login.target.parent().unwrap())?;
+        fs::write(&login.target, &login.entry)?;
+        let original = login.checked_entry(&login.target)?.unwrap();
+        let replacement = tempfile::NamedTempFile::new_in(login.target.parent().unwrap())?;
+        fs::write(replacement.path(), "another editor")?;
+        replacement.persist(&login.target)?;
+        assert!(login.remove_checked(&login.target, &original).is_err());
+        assert_eq!(fs::read_to_string(&login.target)?, "another editor");
+        Ok(())
     }
 
     #[test]

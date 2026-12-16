@@ -6,14 +6,14 @@ pub(crate) mod handoff;
 use super::{events, seal, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::mp4;
-use nix::{fcntl::OFlag, unistd::Uid};
+use nix::unistd::Uid;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     fs::{self, File, Metadata},
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -153,7 +153,18 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    #[cfg(test)]
     pub fn open(store: &Store, camera: &str, part: &Path) -> Result<Self> {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = File::options()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(part)?;
+        Self::from_file(store, camera, part, file)
+    }
+
+    fn from_file(store: &Store, camera: &str, part: &Path, file: File) -> Result<Self> {
         let path = store
             .root
             .join(part.file_name().context("Missing continuous filename")?)
@@ -164,11 +175,12 @@ impl Stage {
                 .is_some_and(|p| p.with_extension("part").as_os_str() == part.as_os_str()),
             "Unexpected continuous fragment path"
         );
-        let file = File::options()
-            .read(true)
-            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
-            .open(part)?;
         let info = file.metadata()?;
+        let named = fs::symlink_metadata(part)?;
+        ensure!(
+            named.dev() == info.dev() && named.ino() == info.ino(),
+            "Continuous fragment replaced during capture"
+        );
         let parent = store.media.metadata()?;
         ensure!(
             info.is_file()
@@ -429,16 +441,21 @@ fn finish(
     )?;
     ensure!(deleted == 1, "Continuous journal deletion suppressed");
     // A trigger can silently change the row after a successful INSERT.
-    let published: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1 AND camera=?2
-            AND start_time=?3 AND end_time=?4 AND bytes=?5)
-         AND NOT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)",
-        (path, camera, start, end, identity.bytes),
-        |row| row.get(0),
-    )?;
-    ensure!(published, "Continuous index changed during publication");
+    ensure!(
+        crate::store::indexed(&tx, path, &camera, start, end, identity.bytes)? == Some(true)
+            && !has_pending(&tx, path)?,
+        "Continuous index changed during publication"
+    );
     tx.commit()?;
     Ok(true)
+}
+
+fn has_pending(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)",
+        [path],
+        |row| row.get(0),
+    )
 }
 
 #[cfg(test)]
@@ -906,11 +923,17 @@ mod tests {
     #[test]
     fn suppressed_continuous_index_writes_leave_a_recoverable_intent() -> Result<()> {
         let (_temp, _cfg, store, db) = setup()?;
+        db.execute_batch(
+            "DROP TABLE recordings;
+             CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE PRIMARY KEY,start_time,end_time,bytes);"
+        )?;
         let (_, target) = claim(&db, &store, 0)?;
         for sql in [
             "BEFORE INSERT ON recordings BEGIN SELECT RAISE(IGNORE); END;",
             "BEFORE DELETE ON kestrel_continuous_pending BEGIN SELECT RAISE(IGNORE); END;",
             "AFTER INSERT ON recordings BEGIN UPDATE recordings SET bytes=0; END;",
+            "AFTER INSERT ON recordings BEGIN UPDATE recordings SET camera=upper(camera); END;",
+            "AFTER INSERT ON recordings BEGIN UPDATE recordings SET path=upper(path); END;",
         ] {
             db.execute_batch(&format!("CREATE TEMP TRIGGER skip {sql}"))?;
             assert!(recover(&db, &store).is_err());

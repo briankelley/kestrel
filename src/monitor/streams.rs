@@ -8,7 +8,8 @@ use std::{
 };
 
 struct CameraRow {
-    codec: &'static str,
+    configured: &'static str,
+    codec: Label,
     size: Label,
     decoder: Label,
     fps: Label,
@@ -72,8 +73,9 @@ impl Streams {
             name.set_single_line_mode(true);
             name.set_tooltip_text(Some(&camera.name));
             line.add(&name);
-            let codec = devices::codec(&camera.codec);
-            line.add(&field(codec, 7));
+            let configured = devices::codec(&camera.codec);
+            let codec = field(configured, 7);
+            line.add(&codec);
             let size = field("—", 13);
             let decoder = field("—", 11);
             let fps = field("—", 6);
@@ -99,6 +101,7 @@ impl Streams {
             }
             list.add(&line);
             rows.push(CameraRow {
+                configured,
                 codec,
                 size,
                 decoder,
@@ -168,14 +171,17 @@ impl Streams {
         let mut hardware = 0;
         let mut software = 0;
         for (i, (row, input)) in self.rows.iter_mut().zip(wall.observations()).enumerate() {
+            let codec = input
+                .as_ref()
+                .ok()
+                .and_then(|o| o.clip_codec)
+                .map(devices::codec)
+                .unwrap_or(row.configured);
+            row.codec.set_text(codec);
             if let Some(device) = &self.device {
                 // Only a running decoder confirms the configured codec. Use
                 // its raw frame size, before zoom or pixel aspect correction.
-                device.observe(
-                    i,
-                    row.codec,
-                    input.as_ref().ok().map(|o| (o.width, o.height)),
-                );
+                device.observe(i, codec, input.as_ref().ok().map(|o| (o.width, o.height)));
             }
             row.size.set_text("—");
             row.decoder.set_text("—");
@@ -189,6 +195,7 @@ impl Streams {
                 rendered,
                 counter,
                 dropped,
+                ..
             }) = input
             {
                 hardware += usize::from(hw);
