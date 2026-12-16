@@ -26,7 +26,8 @@ pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) 
     store.verify_catalog(cfg, db)?;
     super::continuous::recover_for(db, store, !cfg.motion_only)?;
     let has_journal: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='motion_clips')",
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                       WHERE type='table' AND name='motion_clips' COLLATE NOCASE)",
         [],
         |row| row.get(0),
     )?;
@@ -688,6 +689,8 @@ impl Intent {
         (pending == self.bind(path, self.source.as_deref()?)).then_some(self)
     }
 
+    // A restored journal can use NOCASE even when origins use BINARY.
+    // Check both paths against the requested spelling, including after triggers.
     fn read(tx: &Transaction<'_>, path: &str, state: u8) -> rusqlite::Result<Self> {
         let marks = if origins_schema(tx)?.as_deref() == Some(ORIGINS) {
             "o.kestrel_trigger_ms"
@@ -699,8 +702,8 @@ impl Intent {
                 "SELECT m.camera,m.start_time,m.end_time,o.source,
                CASE WHEN typeof({marks})='blob' AND length({marks})<=?3 THEN {marks} END,
                m.bytes,m.inode,m.modified,{marks} IS NOT NULL
-             FROM motion_clips m LEFT JOIN main.motion_origins o ON m.path=o.path
-             WHERE m.path=?1 AND m.state=?2"
+             FROM motion_clips m LEFT JOIN main.motion_origins o ON m.path=o.path COLLATE BINARY
+             WHERE m.path=?1 AND m.path=?1 COLLATE BINARY AND m.state=?2"
             ),
             (path, state, 4 * MAX_MARKS),
             |r| {
@@ -1557,6 +1560,15 @@ mod tests {
 
     #[test]
     fn continuous_startup_replays_pending_work_without_new_expiry() -> Result<()> {
+        continuous_replay(false)
+    }
+
+    #[test]
+    fn continuous_startup_replays_a_mixed_case_motion_journal() -> Result<()> {
+        continuous_replay(true)
+    }
+
+    fn continuous_replay(restored: bool) -> Result<()> {
         use super::super::Output;
         use std::sync::{atomic::AtomicBool, Arc};
 
@@ -1584,6 +1596,12 @@ mod tests {
         persist_claims(&db)?;
         let orphan = store.root.join("motion-orphan.part");
         fs::write(&orphan, b"partial")?;
+        if restored {
+            db.execute_batch(
+                "ALTER TABLE motion_clips RENAME TO restored;
+                 ALTER TABLE restored RENAME TO Motion_Clips;",
+            )?;
+        }
         drop(db);
 
         cfg.motion_only = false;
@@ -2645,6 +2663,59 @@ mod tests {
             db.query_one("SELECT count(*) FROM motion_disputes", [], |r| r
                 .get::<_, u32>(0))?,
             2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_journal_cannot_borrow_a_differently_spelled_origin() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY COLLATE NOCASE, camera,
+                 start_time, end_time, bytes, inode, modified, state);",
+        )?;
+        tables(&db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER move_binding AFTER INSERT ON recordings BEGIN
+                 UPDATE motion_origins SET path=upper(path);
+             END;",
+        )?;
+        // The write must roll back to a replayable, bound intent.
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        db.execute_batch(
+            "DROP TRIGGER move_binding;
+             CREATE TEMP TRIGGER move_both AFTER INSERT ON recordings BEGIN
+                 UPDATE motion_clips SET path=upper(path);
+                 UPDATE motion_origins SET path=upper(path);
+             END;",
+        )?;
+        assert!(recover(&db, &store).is_err());
+        db.execute_batch(
+            "DROP TRIGGER move_both;
+             UPDATE motion_origins SET path=upper(path);",
+        )?;
+        drop(db);
+        let path = store.root.join("motion-clip-0.mp4");
+        for _ in 0..2 {
+            let db = store.open_index()?;
+            assert_eq!(prepare(&db, &cfg, &store, 100)?, 94);
+            assert_eq!(
+                db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                    .get::<_, u32>(0))?,
+                0
+            );
+            assert_eq!(fs::read(&path)?, b"motion");
+        }
+        let db = store.open_index()?;
+        db.execute(
+            "UPDATE motion_origins SET path=?1",
+            [path.to_str().unwrap()],
+        )?;
+        assert_eq!(prepare(&db, &cfg, &store, 100)?, 100);
+        assert_eq!(
+            db.query_one("SELECT path FROM recordings", [], |r| r.get::<_, String>(0))?,
+            path.to_str().unwrap()
         );
         Ok(())
     }
