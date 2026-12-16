@@ -74,6 +74,7 @@ pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Res
         // existing claims with neither a pin nor a matching bookmark, with
         // both checked under the same writer lock as the actual removal.
         store.verify_catalog(cfg, db)?;
+        super::desk::verify_activations(db)?;
         super::continuous::Sweep::reclaim(db, store)?;
         let mut claims = Interrupted {
             repairing: true,
@@ -212,7 +213,7 @@ pub(super) fn unheld(tx: &Transaction<'_>, path: &str) -> Result<bool> {
             "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)
               AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
                  WHERE lower(name) IN ('kestrel_protected','kestrel_bookmarks',
-                   'kestrel_notebook','kestrel_objects','kestrel_classifiers',
+                   'kestrel_notebook','kestrel_hold_tokens','kestrel_objects','kestrel_classifiers',
                    'kestrel_continuous_clips'))",
             [path],
             |row| row.get(0),
@@ -2996,6 +2997,7 @@ mod tests {
             "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',1,10,1)",
             [&cam.id],
         )?;
+        crate::desk::repair(&db)?;
         db.execute_batch(
             "CREATE TEMP TRIGGER release AFTER INSERT ON recordings
                           BEGIN UPDATE kestrel_bookmarks SET protected=0; END",
@@ -4431,8 +4433,11 @@ mod tests {
         super::super::desk::schema(&db)?;
         db.execute_batch(
             "INSERT INTO kestrel_bookmarks VALUES(1,'a','First',1,20,1);
-             INSERT INTO kestrel_protected VALUES('first',1);
-             CREATE TEMP TRIGGER lose_old_pin AFTER INSERT ON kestrel_protected BEGIN
+             INSERT INTO kestrel_protected VALUES('first',1);",
+        )?;
+        super::super::desk::repair(&db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER lose_old_pin AFTER INSERT ON kestrel_protected BEGIN
                  DELETE FROM kestrel_protected WHERE path='first';
              END;",
         )?;

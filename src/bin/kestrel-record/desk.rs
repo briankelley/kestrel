@@ -23,6 +23,11 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS kestrel_bookmarks(
             id INTEGER PRIMARY KEY AUTOINCREMENT, camera TEXT NOT NULL, title TEXT NOT NULL,
             start_time REAL NOT NULL, end_time REAL NOT NULL, protected INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS kestrel_notebook(
+            id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL CHECK(length(generation)=16));
+         CREATE TABLE IF NOT EXISTS kestrel_hold_tokens(
+            bookmark_id INTEGER PRIMARY KEY,
+            activation BLOB NOT NULL CHECK(typeof(activation)='blob' AND length(activation)=16));
          CREATE TABLE IF NOT EXISTS kestrel_protected(
             path TEXT NOT NULL, bookmark_id INTEGER NOT NULL,
             PRIMARY KEY(path,bookmark_id)) WITHOUT ROWID;
@@ -66,9 +71,142 @@ pub(super) fn repair(db: &Connection) -> Result<()> {
     // retention pass. Lead with active holds, never a full scan of recordings
     // when the operator has no holds.
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    // Rotate at recorder startup, even on a byte-for-byte restored index.
+    // File identity or a persistent catalog ID alone would allow stale edits
+    // after inode reuse or a backup restore under the same profile.
+    let mut generation = [0u8; 16];
+    getrandom::fill(&mut generation)
+        .map_err(|_| anyhow::anyhow!("Cannot initialize bookmark generation"))?;
+    let changed = tx.execute(
+        "INSERT INTO main.kestrel_notebook(id,generation) VALUES(1,?1)
+         ON CONFLICT(id) DO UPDATE SET generation=excluded.generation",
+        [generation],
+    )?;
+    // Older recorders can release the pins without retiring the newer
+    // activation. Until a fresh operator decision, protect the interval.
+    let recovered = recover_legacy_releases(&tx)?;
+    // Give pre-upgrade holds an activation without disturbing their pins.
+    // A failed repair rolls back the generation, activations and pins together.
+    tx.execute(
+        "INSERT INTO main.kestrel_hold_tokens(bookmark_id,activation)
+         SELECT b.id,randomblob(16) FROM main.kestrel_bookmarks b
+         WHERE b.protected=1 AND NOT EXISTS(SELECT 1 FROM main.kestrel_hold_tokens h
+                                            WHERE h.bookmark_id=b.id)",
+        [],
+    )?;
     protect(&tx, None)?;
+    verify_activations(&tx)?;
+    if recovered {
+        // A trigger must not shrink the disputed interval, reassign it or
+        // retire an activation while we reconstruct the pins.
+        ensure!(
+            !tx.prepare(
+                "SELECT * FROM temp.kestrel_disputed_holds EXCEPT
+                 SELECT b.id,b.camera,b.start_time,b.end_time,h.activation
+                 FROM main.kestrel_bookmarks b JOIN main.kestrel_hold_tokens h
+                 ON h.bookmark_id=b.id WHERE b.protected=1"
+            )?
+            .exists([])?,
+            "Bookmark changed during recovery"
+        );
+        tx.execute("DROP TABLE temp.kestrel_disputed_holds", [])?;
+    }
+    ensure!(
+        !tx.prepare(
+            "SELECT 1 FROM main.kestrel_bookmarks b WHERE b.protected=1
+        AND NOT EXISTS(SELECT 1 FROM main.kestrel_hold_tokens h WHERE h.bookmark_id=b.id)"
+        )?
+        .exists([])?,
+        "Missing hold activation"
+    );
+    ensure!(
+        changed == 1 && notebook_generation(&tx)? == generation,
+        "Cannot refresh bookmark generation"
+    );
     tx.commit()?;
+    if recovered {
+        eprintln!("Restored disputed bookmark protection. Review protected bookmarks before releasing any holds.");
+    }
     Ok(())
+}
+
+fn recover_legacy_releases(tx: &Transaction<'_>) -> Result<bool> {
+    if !tx
+        .prepare(
+            "SELECT 1 FROM main.kestrel_hold_tokens h JOIN main.kestrel_bookmarks b
+         ON b.id=h.bookmark_id WHERE b.protected=0",
+        )?
+        .exists([])?
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "CREATE TEMP TABLE kestrel_disputed_holds AS
+         SELECT b.id,b.camera,b.start_time,b.end_time,h.activation
+         FROM main.kestrel_hold_tokens h JOIN main.kestrel_bookmarks b ON b.id=h.bookmark_id",
+        [],
+    )?;
+    // Only recover a complete, valid interval. verify_activations still
+    // rejects any orphan, malformed token or unrecovered bookmark.
+    tx.execute(
+        "UPDATE main.kestrel_bookmarks SET protected=1
+         WHERE protected=0 AND id IN (SELECT id FROM temp.kestrel_disputed_holds)
+         AND typeof(camera)='text' AND length(camera)>0
+         AND typeof(start_time) IN ('real','integer') AND typeof(end_time) IN ('real','integer')
+         AND start_time>=0 AND end_time>start_time AND end_time-start_time<=86400",
+        [],
+    )?;
+    Ok(true)
+}
+
+// If a token survives but its bookmark is missing, its interval cannot
+// be reconstructed. Do not reclaim any files on an incomplete upgrade.
+pub(super) fn verify_activations(db: &Connection) -> Result<()> {
+    if db.table_exists(Some("main"), "kestrel_hold_tokens")? {
+        ensure!(
+            !db.prepare(
+                "SELECT 1 FROM main.kestrel_hold_tokens h LEFT JOIN main.kestrel_bookmarks b
+             ON b.id=h.bookmark_id WHERE b.protected IS NOT 1 OR
+                typeof(h.activation)<>'blob' OR length(h.activation)<>16"
+            )?
+            .exists([])?,
+            "Incomplete bookmark hold identity"
+        );
+    }
+    Ok(())
+}
+
+fn activation(db: &Connection, id: i64) -> Result<Option<[u8; 16]>> {
+    Ok(db
+        .query_row(
+            "SELECT activation FROM main.kestrel_hold_tokens WHERE bookmark_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn activate(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    let mut token = [0u8; 16];
+    getrandom::fill(&mut token).map_err(|_| anyhow::anyhow!("Cannot initialize bookmark hold"))?;
+    let written = tx.execute(
+        "INSERT INTO main.kestrel_hold_tokens(bookmark_id,activation) VALUES(?1,?2)
+         ON CONFLICT(bookmark_id) DO UPDATE SET activation=excluded.activation",
+        (id, token),
+    )?;
+    ensure!(
+        written == 1 && activation(tx, id)? == Some(token),
+        "Bookmark activation changed"
+    );
+    Ok(())
+}
+
+fn notebook_generation(db: &Connection) -> Result<[u8; 16]> {
+    Ok(db.query_row(
+        "SELECT generation FROM main.kestrel_notebook WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 // Pin repair observes the current catalog. Publication also has to defend
@@ -83,7 +221,7 @@ impl PublicationHolds {
         start: f64,
         end: f64,
     ) -> Result<Self> {
-        const SCOPE: &str = "FROM main.kestrel_bookmarks
+        const SCOPE: &str = "FROM main.kestrel_bookmarks b
             WHERE protected=1 AND camera COLLATE BINARY=?1 AND typeof(camera)='text'
               AND start_time<?3 AND end_time>?2";
         let range = (camera, start, end);
@@ -94,10 +232,16 @@ impl PublicationHolds {
         {
             return Ok(Self(false));
         }
+        // Keep every matching bookmark even if its activation went missing.
+        // A NULL token cannot satisfy the final equality check, so the clip
+        // stays pending until repair instead of publishing without a hold.
         tx.execute(
             &format!(
                 "CREATE TEMP TABLE kestrel_publication_holds AS
-             SELECT id,camera,start_time,end_time {SCOPE}"
+                 SELECT id,camera,start_time,end_time,
+                   (SELECT t.activation FROM main.kestrel_hold_tokens t
+                    WHERE t.bookmark_id=b.id AND typeof(t.activation)='blob'
+                      AND length(t.activation)=16) AS activation {SCOPE}"
             ),
             range,
         )?;
@@ -112,7 +256,9 @@ impl PublicationHolds {
                     "SELECT 1 FROM temp.kestrel_publication_holds h
                  WHERE NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks b
                      JOIN main.kestrel_protected p ON p.bookmark_id=b.id
+                     JOIN main.kestrel_hold_tokens t ON t.bookmark_id=b.id
                      WHERE p.path=?1 AND b.id=h.id AND b.protected=1
+                       AND t.activation=h.activation
                        AND b.camera COLLATE BINARY=h.camera AND b.start_time=h.start_time
                        AND b.end_time=h.end_time) LIMIT 1",
                 )?
@@ -332,6 +478,17 @@ fn edit(
 ) -> Result<Answer> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.verify_catalog(cfg, &tx)?;
+    // The dialog can outlive the recorder. Compare the original selection
+    // inside the same writer transaction that creates or releases the pins.
+    if let Action::Bookmark { generation, .. }
+    | Action::Protect { generation, .. }
+    | Action::Release { generation, .. }
+    | Action::Remove { generation, .. } = &action
+    {
+        if *generation != notebook_generation(&tx)? {
+            return Ok(Answer::Changed);
+        }
+    }
     match action {
         Action::Bookmark {
             camera,
@@ -339,6 +496,7 @@ fn edit(
             end,
             title,
             protect,
+            ..
         } => {
             let Some(cam) = cfg.camera.get(camera) else {
                 return Ok(Answer::Invalid);
@@ -367,12 +525,16 @@ fn edit(
             let Some(paths) = clips(&tx, store, id, protect)? else {
                 return Ok(Answer::Missing);
             };
+            if protect {
+                activate(&tx, id)?;
+            }
             verify_pins(&tx, id, protect, (&cam.id, start, end, Some(title)), &paths)?;
             if protect {
                 verify_siblings(&tx)?;
             }
         }
-        Action::Protect { id, protect } => {
+        Action::Protect { id, .. } | Action::Release { id, .. } => {
+            let protect = matches!(action, Action::Protect { .. });
             let current: Option<(bool, String, f64, f64)> = tx
                 .query_row(
                     "SELECT protected,camera,start_time,end_time FROM main.kestrel_bookmarks
@@ -384,13 +546,7 @@ fn edit(
             let Some((old, camera, start, end)) = current else {
                 return Ok(Answer::Missing);
             };
-            let paths = if protect {
-                siblings(&tx, &camera, start, end, Some(id))?;
-                let Some(paths) = clips(&tx, store, id, true)? else {
-                    return Ok(Answer::Missing);
-                };
-                paths
-            } else {
+            let paths = if let Action::Release { activation, .. } = action {
                 // Pin the other bookmarks' required coverage before DELETE
                 // or UPDATE triggers can change the pins or the holds. Scope
                 // this to the released paths, not the entire archive.
@@ -404,11 +560,27 @@ fn edit(
                      AND r.end_time>b.start_time AND r.start_time<b.end_time",
                     [id],
                 )?;
+                // Consume only the activation the operator saw. A release
+                // followed by Protect has the same ID and recorder generation
+                // but a fresh token. Never refresh a stale request here.
+                if tx.execute(
+                    "DELETE FROM main.kestrel_hold_tokens WHERE bookmark_id=?1 AND activation=?2",
+                    (id, activation),
+                )? != 1
+                {
+                    return Ok(Answer::HoldChanged);
+                }
                 tx.execute(
                     "DELETE FROM main.kestrel_protected WHERE bookmark_id=?1",
                     [id],
                 )?;
                 Vec::new()
+            } else {
+                siblings(&tx, &camera, start, end, Some(id))?;
+                let Some(paths) = clips(&tx, store, id, true)? else {
+                    return Ok(Answer::Missing);
+                };
+                paths
             };
             if old != protect {
                 ensure!(
@@ -419,17 +591,29 @@ fn edit(
                     "Bookmark protection update suppressed"
                 );
             }
+            if protect {
+                activate(&tx, id)?;
+            } else {
+                ensure!(activation(&tx, id)?.is_none(), "Bookmark release reversed");
+            }
             verify_pins(&tx, id, protect, (&camera, start, end, None), &paths)?;
             verify_siblings(&tx)?;
         }
-        Action::Remove { id } => {
+        Action::Remove { id, .. } => {
             // Protected footage must be explicitly released before deletion.
-            if tx.execute("DELETE FROM kestrel_bookmarks WHERE id=?1 AND protected=0 AND NOT EXISTS(SELECT 1 FROM kestrel_protected WHERE bookmark_id=?1)",[id])?!=1 {
+            if tx.execute(
+                "DELETE FROM kestrel_bookmarks WHERE id=?1 AND protected=0
+                AND NOT EXISTS(SELECT 1 FROM kestrel_protected WHERE bookmark_id=?1)
+                AND NOT EXISTS(SELECT 1 FROM kestrel_hold_tokens WHERE bookmark_id=?1)",
+                [id],
+            )? != 1
+            {
                 return Ok(Answer::Missing);
             }
             let gone: bool = tx.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE id=?1)
-                AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE bookmark_id=?1)",
+                AND NOT EXISTS(SELECT 1 FROM main.kestrel_protected WHERE bookmark_id=?1)
+                AND NOT EXISTS(SELECT 1 FROM main.kestrel_hold_tokens WHERE bookmark_id=?1)",
                 [id],
                 |r| r.get(0),
             )?;
@@ -568,8 +752,9 @@ mod tests {
         tables(&db)?;
         Ok((temp, store, db, cfg))
     }
-    fn pin() -> Action {
+    fn pin(db: &Connection) -> Action {
         Action::Bookmark {
+            generation: notebook_generation(db).unwrap(),
             camera: 0,
             start: 7.,
             end: 20.,
@@ -577,11 +762,249 @@ mod tests {
             protect: true,
         }
     }
+    fn release(db: &Connection, id: i64) -> Result<Action> {
+        Ok(Action::Release {
+            id,
+            generation: notebook_generation(db)?,
+            activation: activation(db, id)?.unwrap(),
+        })
+    }
+
+    #[test]
+    fn legacy_release_recovers_protection_and_requires_a_fresh_decision() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let stale = release(&db, 1)?;
+        let generation = notebook_generation(&db)?;
+        let before = activation(&db, 1)?;
+        db.execute_batch(
+            "UPDATE kestrel_bookmarks SET protected=0 WHERE id=1;
+             DELETE FROM kestrel_protected WHERE bookmark_id=1;",
+        )?;
+        let pins = || -> Result<_> {
+            Ok(db
+                .prepare("SELECT path FROM kestrel_protected WHERE bookmark_id=1 ORDER BY path")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        // A full disk must not turn an incomplete upgrade into permission to delete.
+        assert!(verify_activations(&db).is_err());
+        db.execute_batch(
+            "CREATE TEMP TRIGGER interrupt AFTER UPDATE OF protected ON kestrel_bookmarks
+             BEGIN UPDATE kestrel_bookmarks SET end_time=8 WHERE id=NEW.id; END;",
+        )?;
+        assert!(repair(&db).is_err());
+        assert!(pins()?.is_empty());
+        assert_eq!(notebook_generation(&db)?, generation);
+        db.execute_batch("DROP TRIGGER interrupt")?;
+        repair(&db)?;
+        assert_eq!(pins()?, ["a1", "a2"]);
+        assert_eq!(activation(&db, 1)?, before);
+        verify_activations(&db)?;
+        assert_eq!(edit(&db, &cfg, &store, stale, false)?, Answer::Changed);
+        repair(&db)?;
+        assert_eq!(pins()?, ["a1", "a2"]);
+        assert_eq!(
+            edit(&db, &cfg, &store, release(&db, 1)?, false)?,
+            Answer::Saved
+        );
+        assert!(pins()?.is_empty());
+        repair(&db)?;
+        assert!(pins()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_release_cannot_guess_a_lost_or_invalid_interval() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let before = activation(&db, 1)?;
+        db.execute_batch("UPDATE kestrel_bookmarks SET protected=0, end_time=start_time")?;
+        assert!(repair(&db).is_err());
+        db.execute_batch("DELETE FROM kestrel_bookmarks")?;
+        assert!(repair(&db).is_err());
+        assert_eq!(activation(&db, 1)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_release_cannot_consume_another_viewers_new_hold() -> Result<()> {
+        use kestrel_wall::{activity::desk::change, model::Archive};
+        let (_temp, store, db, cfg) = fixture()?;
+        let mut control = Control::new(&db, &cfg);
+        let mut send = |action: Action| -> Result<Answer> {
+            let profile = cfg.clone();
+            let request = std::thread::spawn(move || change(&profile, &action));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !request.is_finished() && Instant::now() < deadline {
+                control.tick(&db, &store, &cfg);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            request.join().unwrap()
+        };
+        let read = || -> Result<_> {
+            Ok(Archive::motion_reader(&cfg)?
+                .bookmarks(&cfg.camera)?
+                .remove(0))
+        };
+        assert_eq!(send(pin(&db))?, Answer::Saved);
+        let first = read()?;
+        let release = |b: &kestrel_wall::model::Bookmark| Action::Release {
+            id: b.id,
+            generation: b.generation.unwrap(),
+            activation: b.activation.unwrap(),
+        };
+        // Viewer A leaves the confirmation open. B releases the same
+        // bookmark and then protects it again before A responds.
+        let pending = release(&first);
+        assert_eq!(send(release(&read()?))?, Answer::Saved);
+        assert_eq!(
+            send(Action::Protect {
+                id: first.id,
+                generation: first.generation.unwrap(),
+            })?,
+            Answer::Saved
+        );
+        let second = read()?;
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.generation, second.generation);
+        assert_ne!(first.activation, second.activation);
+        assert_eq!(send(pending)?, Answer::HoldChanged);
+        assert_eq!(read()?.activation, second.activation);
+        assert!(read()?.protected);
+        assert_eq!(read()?.pinned, 2);
+        assert_eq!(send(release(&second))?, Answer::Saved);
+        assert_eq!(read()?.pinned, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_activation_upgrade_preserves_legacy_pins_and_retries_atomically() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        let original = notebook_generation(&db)?;
+        db.execute_batch(
+            "DROP TABLE kestrel_hold_tokens;
+             INSERT INTO kestrel_bookmarks VALUES(1,'a','Legacy',7,20,1);
+             INSERT INTO kestrel_protected VALUES('a1',1);",
+        )?;
+        schema(&db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON kestrel_protected
+                            BEGIN SELECT RAISE(ABORT,'test interruption'); END",
+        )?;
+        assert!(repair(&db).is_err());
+        assert_eq!(notebook_generation(&db)?, original);
+        assert!(activation(&db, 1)?.is_none());
+        let count = || {
+            db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        assert_eq!(count()?, 1);
+        db.execute_batch("DROP TRIGGER interrupt")?;
+        repair(&db)?;
+        assert_ne!(notebook_generation(&db)?, original);
+        assert_eq!(count()?, 2);
+        let current = release(&db, 1)?;
+        // Triggers must not silently resurrect a token after pin removal.
+        db.execute_batch(
+            "CREATE TEMP TRIGGER restore_token AFTER DELETE ON kestrel_hold_tokens
+            BEGIN INSERT INTO kestrel_hold_tokens VALUES(OLD.bookmark_id,randomblob(16)); END",
+        )?;
+        assert!(edit(&db, &cfg, &store, current.clone(), false).is_err());
+        assert_eq!(release(&db, 1)?, current);
+        assert_eq!(count()?, 2);
+        db.execute_batch("DROP TRIGGER restore_token")?;
+        assert_eq!(edit(&db, &cfg, &store, current, false)?, Answer::Saved);
+        assert_eq!(count()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmations_cannot_cross_a_catalog_replacement() -> Result<()> {
+        use kestrel_wall::{activity::desk::change, model::Archive};
+        let (_temp, store, db, cfg) = fixture()?;
+        let create = pin(&db);
+        let (generation, empty) = Archive::motion_reader(&cfg)?.bookmark_snapshot(&cfg.camera)?;
+        assert!(empty.is_empty());
+        assert_eq!(generation, Some(notebook_generation(&db)?));
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let mut plain = pin(&db);
+        if let Action::Bookmark { protect, .. } = &mut plain {
+            *protect = false;
+        }
+        assert_eq!(edit(&db, &cfg, &store, plain, false)?, Answer::Saved);
+        let read = || Archive::motion_reader(&cfg)?.bookmarks(&cfg.camera);
+        let before = read()?;
+        let release = Action::Release {
+            id: before[1].id,
+            generation: before[1].generation.unwrap(),
+            activation: before[1].activation.unwrap(),
+        };
+        let protect = Action::Protect {
+            id: before[0].id,
+            generation: before[0].generation.unwrap(),
+        };
+        let remove = Action::Remove {
+            id: before[0].id,
+            generation: before[0].generation.unwrap(),
+        };
+        drop(db);
+        // Copy the entire index, including every bookmark id, title, time and
+        // saved stamp. Only the recorder startup distinguishes this copy.
+        let index = store.media.join("index.db");
+        let copy = store.media.join("copy.db");
+        std::fs::copy(&index, &copy)?;
+        std::fs::rename(copy, &index)?;
+        let db = store.open_index()?;
+        tables(&db)?;
+        let mut control = Control::new(&db, &cfg);
+        let mut send = |action: Action| -> Result<Answer> {
+            let profile = cfg.clone();
+            let request = std::thread::spawn(move || change(&profile, &action));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !request.is_finished() && Instant::now() < deadline {
+                control.tick(&db, &store, &cfg);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            request.join().unwrap()
+        };
+        assert_eq!(send(create)?, Answer::Changed);
+        assert_eq!(send(release)?, Answer::Changed);
+        assert_eq!(send(protect)?, Answer::Changed);
+        assert_eq!(send(remove)?, Answer::Changed);
+        let current = read()?;
+        assert_eq!(current.len(), 2);
+        assert_ne!(current[1].generation, before[1].generation);
+        assert!(current[1].protected);
+        assert_eq!(current[1].pinned, 2);
+        assert_eq!(
+            send(Action::Release {
+                id: current[1].id,
+                generation: current[1].generation.unwrap(),
+                activation: current[1].activation.unwrap(),
+            })?,
+            Answer::Saved
+        );
+        assert_eq!(
+            send(Action::Remove {
+                id: current[0].id,
+                generation: current[0].generation.unwrap()
+            })?,
+            Answer::Saved
+        );
+        let remaining = read()?;
+        assert_eq!(remaining.len(), 1);
+        assert!(!remaining[0].protected);
+        assert_eq!(remaining[0].pinned, 0);
+        Ok(())
+    }
+
     #[test]
     fn ranges_are_half_open_and_each_bookmark_holds_its_own_files() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
         for _ in 0..2 {
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
         }
         let count = || {
             db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| {
@@ -590,24 +1013,33 @@ mod tests {
         };
         assert_eq!(count()?, 4);
         assert_eq!(
-            edit(&db, &cfg, &store, Action::Remove { id: 1 }, false)?,
+            edit(
+                &db,
+                &cfg,
+                &store,
+                Action::Remove {
+                    id: 1,
+                    generation: notebook_generation(&db)?
+                },
+                false
+            )?,
             Answer::Missing
+        );
+        assert_eq!(
+            edit(&db, &cfg, &store, release(&db, 1)?, false)?,
+            Answer::Saved
         );
         assert_eq!(
             edit(
                 &db,
                 &cfg,
                 &store,
-                Action::Protect {
+                Action::Remove {
                     id: 1,
-                    protect: false
+                    generation: notebook_generation(&db)?
                 },
                 false
             )?,
-            Answer::Saved
-        );
-        assert_eq!(
-            edit(&db, &cfg, &store, Action::Remove { id: 1 }, false)?,
             Answer::Saved
         );
         assert_eq!(count()?, 2);
@@ -616,7 +1048,8 @@ mod tests {
     #[test]
     fn restored_case_folding_cannot_pin_a_different_camera() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+        let token = activation(&db, 1)?.unwrap();
         db.execute_batch(
             "ALTER TABLE recordings RENAME TO original;
              CREATE TABLE recordings(path TEXT PRIMARY KEY, camera TEXT COLLATE NOCASE,
@@ -641,6 +1074,7 @@ mod tests {
         repair(&db)?;
         assert!(pinned("same")?);
         assert!(!pinned("different")?);
+        assert_eq!(activation(&db, 1)?, Some(token));
         Ok(())
     }
 
@@ -683,18 +1117,16 @@ mod tests {
         for enable in [false, true] {
             let (_temp, store, db, cfg) = fixture()?;
             let apply = |command| edit(&db, &cfg, &store, command, false);
-            assert_eq!(apply(pin())?, Answer::Saved);
+            assert_eq!(apply(pin(&db))?, Answer::Saved);
             if enable {
                 db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(2,'a','Second',8,9,0)")?;
             }
+            let generation = notebook_generation(&db)?;
             let add = || {
                 if enable {
-                    Action::Protect {
-                        id: 2,
-                        protect: true,
-                    }
+                    Action::Protect { id: 2, generation }
                 } else {
-                    pin()
+                    pin(&db)
                 }
             };
             db.execute_batch(
@@ -721,13 +1153,7 @@ mod tests {
             );
             db.execute_batch("DROP TRIGGER lose_pin")?;
             assert_eq!(apply(add())?, Answer::Saved);
-            assert_eq!(
-                apply(Action::Protect {
-                    id: 2,
-                    protect: false
-                })?,
-                Answer::Saved
-            );
+            assert_eq!(apply(release(&db, 2)?)?, Answer::Saved);
         }
         Ok(())
     }
@@ -746,7 +1172,7 @@ mod tests {
             db.execute_batch(&format!(
                 "CREATE TEMP TRIGGER disrupt AFTER INSERT ON kestrel_protected BEGIN {effect}; END"
             ))?;
-            assert!(edit(&db, &cfg, &store, pin(), false).is_err());
+            assert!(edit(&db, &cfg, &store, pin(&db), false).is_err());
             assert_eq!(
                 db.query_row("SELECT COUNT(*) FROM kestrel_bookmarks", [], |r| r
                     .get::<_, usize>(0))?,
@@ -760,20 +1186,30 @@ mod tests {
     fn recreated_bookmark_is_not_a_successful_removal() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
         let apply = |command| edit(&db, &cfg, &store, command, false);
-        assert_eq!(apply(pin())?, Answer::Saved);
+        assert_eq!(apply(pin(&db))?, Answer::Saved);
+        assert_eq!(apply(release(&db, 1)?)?, Answer::Saved);
+        db.execute_batch("CREATE TEMP TRIGGER restore AFTER DELETE ON kestrel_bookmarks
+            BEGIN INSERT INTO kestrel_bookmarks VALUES (OLD.id,OLD.camera,OLD.title,OLD.start_time,OLD.end_time,OLD.protected); END;")?;
+        assert!(apply(Action::Remove {
+            id: 1,
+            generation: notebook_generation(&db)?
+        })
+        .is_err());
+        db.execute_batch("DROP TRIGGER restore")?;
         assert_eq!(
-            apply(Action::Protect {
+            apply(Action::Remove {
                 id: 1,
-                protect: false
+                generation: notebook_generation(&db)?
             })?,
             Answer::Saved
         );
-        db.execute_batch("CREATE TEMP TRIGGER restore AFTER DELETE ON kestrel_bookmarks
-            BEGIN INSERT INTO kestrel_bookmarks VALUES (OLD.id,OLD.camera,OLD.title,OLD.start_time,OLD.end_time,OLD.protected); END;")?;
-        assert!(apply(Action::Remove { id: 1 }).is_err());
-        db.execute_batch("DROP TRIGGER restore")?;
-        assert_eq!(apply(Action::Remove { id: 1 })?, Answer::Saved);
-        assert_eq!(apply(Action::Remove { id: 1 })?, Answer::Missing);
+        assert_eq!(
+            apply(Action::Remove {
+                id: 1,
+                generation: notebook_generation(&db)?
+            })?,
+            Answer::Missing
+        );
         Ok(())
     }
 
@@ -1024,8 +1460,22 @@ mod tests {
         ];
         for (enable, trigger) in cases {
             let (_temp, store, db, cfg) = fixture()?;
-            let toggle =
-                |protect| edit(&db, &cfg, &store, Action::Protect { id: 1, protect }, false);
+            let toggle = |protect| {
+                edit(
+                    &db,
+                    &cfg,
+                    &store,
+                    if protect {
+                        Action::Protect {
+                            id: 1,
+                            generation: notebook_generation(&db)?,
+                        }
+                    } else {
+                        release(&db, 1)?
+                    },
+                    false,
+                )
+            };
             let state = || {
                 db.query_row(
                     "SELECT protected,
@@ -1042,8 +1492,8 @@ mod tests {
                     },
                 )
             };
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
             if enable {
                 assert_eq!(toggle(false)?, Answer::Saved);
             }
@@ -1061,8 +1511,23 @@ mod tests {
     #[test]
     fn repeated_action_repairs_missing_or_lingering_pins() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
-        let toggle = |protect| edit(&db, &cfg, &store, Action::Protect { id: 1, protect }, false);
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        let toggle = |protect| {
+            edit(
+                &db,
+                &cfg,
+                &store,
+                if protect {
+                    Action::Protect {
+                        id: 1,
+                        generation: notebook_generation(&db)?,
+                    }
+                } else {
+                    release(&db, 1)?
+                },
+                false,
+            )
+        };
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Saved);
         db.execute("DELETE FROM kestrel_protected WHERE path='a1'", [])?;
         assert_eq!(toggle(true)?, Answer::Saved);
         assert_eq!(
@@ -1103,34 +1568,29 @@ mod tests {
         crate::continuous::Stage::open(&store, "a", &stage)?.publish(&db, &store, 8., 9.)?;
         let file = stage.with_extension("mp4");
         let apply = |command| edit(&db, &cfg, &store, command, false);
-        assert_eq!(apply(pin())?, Answer::Saved);
+        assert_eq!(apply(pin(&db))?, Answer::Saved);
         db.execute_batch(
             "UPDATE kestrel_continuous_clips SET state=2;
                INSERT INTO kestrel_bookmarks VALUES(2,'a','Observe',8,9,0)",
         )?;
-        let protect = || Action::Protect {
-            id: 2,
-            protect: true,
-        };
+        let generation = notebook_generation(&db)?;
+        let protect = || Action::Protect { id: 2, generation };
         let held = stage.with_extension("moved");
         std::fs::rename(&file, &held)?;
         for disputed in [false, true] {
             if disputed {
                 std::fs::write(&file, b"fake")?;
             }
-            assert_eq!(apply(pin())?, Answer::Missing);
+            assert_eq!(apply(pin(&db))?, Answer::Missing);
             assert_eq!(apply(protect())?, Answer::Missing);
         }
         std::fs::remove_file(&file)?;
         std::fs::rename(&held, &file)?;
         assert_eq!(apply(protect())?, Answer::Saved);
-        assert_eq!(apply(pin())?, Answer::Saved);
+        assert_eq!(apply(pin(&db))?, Answer::Saved);
         let mut sweep = crate::continuous::Sweep::default();
         for id in 1..=3 {
-            assert_eq!(
-                apply(Action::Protect { id, protect: false })?,
-                Answer::Saved
-            );
+            assert_eq!(apply(release(&db, id)?)?, Answer::Saved);
             let removed = sweep.retry(&db, &store, |_| false)?.removed_bytes;
             if id != 3 {
                 assert_eq!(removed, 0);
@@ -1157,12 +1617,12 @@ mod tests {
         let file = path.with_extension("mp4");
         let time = file.metadata()?.modified()?;
         db.execute("UPDATE kestrel_continuous_clips SET state=2", [])?;
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Missing);
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Missing);
         db.execute("UPDATE kestrel_continuous_clips SET state=3", [])?;
         for (bytes, answer) in [(b"swap", Answer::Missing), (b"clip", Answer::Saved)] {
             std::fs::write(&file, bytes)?;
             std::fs::File::open(&file)?.set_modified(time)?;
-            assert_eq!(edit(&db, &cfg, &store, pin(), false)?, answer);
+            assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, answer);
         }
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM kestrel_protected", [], |r| r
@@ -1175,7 +1635,7 @@ mod tests {
     fn no_partial_hold_of_retiring_clips() -> Result<()> {
         let (_temp, store, db, cfg) = fixture()?;
         db.execute("INSERT INTO motion_clips VALUES('a1',2)", [])?;
-        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Missing);
+        assert_eq!(edit(&db, &cfg, &store, pin(&db), false)?, Answer::Missing);
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM kestrel_bookmarks", [], |r| r
                 .get::<_, i32>(0))?,

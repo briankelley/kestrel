@@ -86,7 +86,7 @@ fn exit_warning(status: Status) -> Option<(&'static str, String)> {
     }
 }
 
-fn warn_on_exit(status: Status) {
+pub(super) fn warn_on_exit(status: Status) {
     if let Some((title, message)) = exit_warning(status) {
         let warning = gtk::MessageDialog::builder()
             .title("Kestrel · Save a copy")

@@ -1,5 +1,6 @@
 """Offline companion checks. Pass WebAssets to run only dependency-free markup tests."""
 import base64
+import json
 import re
 import shutil
 import subprocess
@@ -172,6 +173,42 @@ class WebInteractions(unittest.TestCase):
             self.serve_video(route)
         else:
             route.fulfill(status=404)
+
+    def test_offline_incident_skips_failed_originals_only_in_sequence(self):
+        from playwright.sync_api import expect
+
+        player = WEB.parent / "src/review/incident/player.html"
+        span = dict(start_unix=0, end_unix=8, start_utc="2026-01-01T00:00:00Z",
+                    end_utc="2026-01-01T00:00:08Z")
+        clips = [dict(camera="gate", file=name, recorded=span, excerpt=span)
+                 for name in ["000001.mp4", "000002.webm"]]
+        manifest = dict(window=span, cameras=[dict(id="gate", coverage=[span], gaps=[])],
+                        clips=clips, playback_order=[0, 1], compilation=None)
+        html = player.read_text(encoding="utf-8").replace("<!--KestrelManifest-->", json.dumps(manifest))
+        self.video = synthetic_clip()
+
+        def incident(route):
+            if route.request.url.endswith("/index.html"):
+                route.fulfill(content_type="text/html", body=html)
+            elif route.request.url.endswith(".webm"):
+                self.serve_video(route)
+            else:
+                route.fulfill(content_type="video/mp4", body=b"damaged")
+
+        page = self.page
+        page.route("**/incident/*", incident)
+        page.goto("http://kestrel.invalid/incident/index.html")
+        page.locator('#status:text("Cannot play 000001.mp4")').wait_for()
+        self.assertEqual(page.inner_text("#position"), "1 / 2")
+        page.click("#play")
+        page.locator('#status:text("Skipped 000001.mp4")').wait_for()
+        expect(page.locator("video")).not_to_have_js_property("currentTime", 0)
+        self.assertEqual(page.inner_text("#position"), "2 / 2")
+        self.assertIn("000001.mp4", page.inner_text("#status"))
+        page.locator("#clips button").first.click()
+        page.locator('#status:text("Cannot play 000001.mp4")').wait_for()
+        self.assertEqual(page.inner_text("#position"), "1 / 2")
+        self.assertIn("000001.mp4", page.inner_text("#status"))
 
     def login_page(self, block_storage=False):
         context = self.browser.new_context(service_workers="block")

@@ -1,8 +1,6 @@
 //! Hourly coverage describes the index. Reading a whole day's worth of media
 //! metadata just to draw a chart could wake a sleeping recording disk.
-use super::{
-    Archive, Camera, Clip, DesktopFilter, Scan, TimeZone, CAMERA_MATCH, DAY, HOUR, VALID_BOUNDS,
-};
+use super::{Archive, Camera, Clip, DesktopFilter, Scan, TimeZone, DAY, HOUR, VALID_BOUNDS};
 use anyhow::{ensure, Context, Result};
 use rusqlite::ToSql;
 use std::{collections::BTreeMap, ops::Range};
@@ -60,9 +58,10 @@ impl Archive {
         let Some(journal) = self.clip_journal(camera)? else {
             return Ok(None);
         };
+        let scope = self.camera_match(camera);
         let mut query = self.search.prepare_cached(&format!(
             "SELECT path,start_time,end_time FROM recordings r
-             WHERE {CAMERA_MATCH} AND end_time>?2 AND start_time<?3 AND {VALID_BOUNDS}
+             WHERE {scope} AND end_time>?2 AND start_time<?3 AND {VALID_BOUNDS}
              ORDER BY start_time,end_time DESC,path",
         ))?;
         let mut rows = query.query((&camera.id, at, until))?;

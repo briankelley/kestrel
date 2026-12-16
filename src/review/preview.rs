@@ -443,7 +443,7 @@ impl Scan {
                                                         burst,
                                                         active,
                                                         deadline,
-                                                        &job.poster,
+                                                        Purpose::Row(&job.poster),
                                                     )
                                                 },
                                             )
@@ -474,6 +474,25 @@ impl Scan {
     }
 }
 
+enum Purpose<'a> {
+    Bookmark,
+    Row(&'a Mutex<Option<Thumbnail>>),
+}
+
+/// One bounded software preroll on the private lookup worker. An inconclusive
+/// MP4 codec probe still gets the same configured fallback as normal playback.
+pub(super) fn first_frame(file: &File, cam: &Camera, active: &dyn Fn() -> bool) -> bool {
+    decode_to_row(
+        file,
+        cam,
+        None,
+        active,
+        Instant::now() + Duration::from_secs(2),
+        Purpose::Bookmark,
+    )
+    .is_some()
+}
+
 // Use the verified open descriptor throughout. Only a marked row seeks.
 // A single software decoder avoids competing for the wall's NVDEC sessions.
 fn decode_to_row(
@@ -482,7 +501,7 @@ fn decode_to_row(
     burst: Option<[u32; 2]>,
     active: impl Fn() -> bool,
     deadline: Instant,
-    poster: &Mutex<Option<Thumbnail>>,
+    purpose: Purpose<'_>,
 ) -> Option<Thumbnail> {
     let working = || active() && Instant::now() < deadline;
     if !working() {
@@ -511,6 +530,13 @@ fn decode_to_row(
          videoscale add-borders=true ! video/x-raw,width={WIDTH},height={HEIGHT},pixel-aspect-ratio=1/1 ! \
          videoconvert ! video/x-raw,format=RGB ! fakesink name=frame"
     )).ok()?.downcast::<gst::Pipeline>().ok()?;
+    // A bookmark stop can outlive the lookup. Give filesrc the descriptor
+    // we can keep with its pipeline, never a copy of its pathname.
+    let pin = match purpose {
+        Purpose::Bookmark => file.try_clone().ok().map(Arc::new),
+        Purpose::Row(_) => None,
+    };
+    let file = pin.as_deref().unwrap_or(file);
     pipeline
         .by_name("input")?
         .set_property("location", format!("/proc/self/fd/{}", file.as_raw_fd()));
@@ -542,7 +568,9 @@ fn decode_to_row(
     let rgb = (|| {
         pipeline.set_state(gst::State::Paused).ok()?;
         let first = pixels(&preroll()?)?;
-        *poster.lock().ok()? = Some(first.clone());
+        if let Purpose::Row(poster) = purpose {
+            *poster.lock().ok()? = Some(first.clone());
+        }
         let motion = burst.and_then(|times| motion_sample(&pipeline, times, seek));
         if !active() {
             return None;
@@ -557,13 +585,40 @@ fn decode_to_row(
     })();
     // Teardown can outlive the row. Prefer the selected motion picture
     // as soon as it is ready, retaining the first frame for a stalled seek.
-    if let Some(chosen) = rgb.as_ref().filter(|_| working()) {
+    if let (Purpose::Row(poster), Some(chosen)) = (purpose, rgb.as_ref().filter(|_| working())) {
         if let Ok(mut image) = poster.lock() {
             *image = Some(chosen.clone());
         }
     }
-    let _ = pipeline.set_state(gst::State::Null);
+    static BOOKMARK_STOP: Semaphore = Semaphore::const_new(1);
+    stop_decoder(pipeline, pin, &BOOKMARK_STOP);
     rgb
+}
+
+// One bookmark teardown across the viewer may outlive its private reader.
+// Even if the next stop also stalls, one reader remains free for a retry.
+// When full or unable to start a thread, keep the original worker charged
+// until Null. Row previews always finish under their own existing permit.
+fn stop_decoder(pipeline: gst::Pipeline, pin: Option<Arc<File>>, slots: &'static Semaphore) {
+    if let Some(file) = &pin {
+        if let Ok(permit) = slots.try_acquire() {
+            let worker = pipeline.clone();
+            let file = file.clone();
+            if std::thread::Builder::new()
+                .name("bookmark-stop".into())
+                .spawn(move || {
+                    let _ = worker.set_state(gst::State::Null);
+                    drop(worker);
+                    drop(file);
+                    drop(permit);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
 }
 
 fn pixels(sample: &gst::Sample) -> Option<Thumbnail> {
@@ -720,7 +775,7 @@ impl Previews {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use anyhow::{ensure, Result};
     use std::{fs, os::unix::fs::symlink, path::Path};
@@ -1008,7 +1063,12 @@ mod tests {
 
     const WHITE: &str = "videotestsrc num-buffers=8 pattern=white";
 
-    fn fixture(path: &Path, codec: &str, mid_group: bool, source: &str) -> Result<()> {
+    pub(in crate::review) fn fixture(
+        path: &Path,
+        codec: &str,
+        mid_group: bool,
+        source: &str,
+    ) -> Result<()> {
         let encoder = if codec == "h265" {
             "x265enc option-string=pools=none:frame-threads=1"
         } else {
@@ -1060,11 +1120,103 @@ mod tests {
         active: impl Fn() -> bool,
         deadline: Instant,
     ) -> Option<Thumbnail> {
-        decode_to_row(file, cam, burst, active, deadline, &Mutex::new(None))
+        decode_to_row(
+            file,
+            cam,
+            burst,
+            active,
+            deadline,
+            Purpose::Row(&Mutex::new(None)),
+        )
     }
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn two_stalled_bookmark_stops_leave_a_private_reader_for_retry() -> Result<()> {
+        use crate::review::reader::Reader;
+        static STOP: Semaphore = Semaphore::const_new(1);
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(temp.path().to_owned());
+        rusqlite::Connection::open(temp.path().join("index.db"))?.execute_batch(
+            "CREATE TABLE motion_events(camera,start_time,end_time);
+             INSERT INTO motion_events VALUES('gate',0,1);",
+        )?;
+        let index = Index::new(Archive::motion(&cfg)?);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            let mut stalled = Vec::new();
+            let mut results = vec![];
+            for _ in 0..2 {
+                let pipeline = gst::parse_launch("videotestsrc num-buffers=1 ! fakesink name=out")?
+                    .downcast::<gst::Pipeline>()
+                    .unwrap();
+                let (entered, blocked) = mpsc::channel();
+                let (release, wait) = mpsc::channel();
+                let wait = Mutex::new(wait);
+                pipeline
+                    .by_name("out")
+                    .unwrap()
+                    .static_pad("sink")
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                        let _ = entered.send(());
+                        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(8));
+                        gst::PadProbeReturn::Remove
+                    })
+                    .unwrap();
+                pipeline.set_state(gst::State::Playing)?;
+                blocked.recv_timeout(Duration::from_secs(2))?;
+                let pin = Arc::new(tempfile::tempfile()?);
+                stalled.push((release, Arc::downgrade(&pin), reader.watch_publication()));
+                let (tx, rx) = oneshot::channel();
+                reader.request_private_timed(
+                    &index,
+                    &cfg,
+                    Duration::from_millis(500),
+                    move |_, _| {
+                        stop_decoder(pipeline, Some(pin), &STOP);
+                        Ok(())
+                    },
+                    move |result| {
+                        let _ = tx.send(result);
+                    },
+                );
+                // Only one stop can leave the lookup pool. The second
+                // retains one reader permit even after its deadline.
+                results.push(ctx.block_on(rx)?);
+            }
+            let (tx, rx) = oneshot::channel();
+            reader.request_private(
+                &index,
+                &cfg,
+                Duration::from_secs(2),
+                |_, _| Ok(42),
+                move |value| {
+                    let _ = tx.send(value);
+                },
+            );
+            assert_eq!(ctx.block_on(rx)?, Some(42));
+            assert_eq!(results, [Ok(Some(())), Err(glib::FutureWithTimeoutError)]);
+            assert_eq!(STOP.available_permits(), 0);
+            for (release, pin, sent) in stalled {
+                assert!(pin.upgrade().is_some());
+                release.send(())?;
+                let until = deadline();
+                while pin.upgrade().is_some() {
+                    assert!(Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // The pin can drop before the timed-out reader sends its reply.
+                sent.recv_timeout(Duration::from_secs(2))?;
+            }
+            Ok(())
+        })?
     }
 
     #[test]
@@ -1090,7 +1242,7 @@ mod tests {
             Some([80, 120]),
             || true,
             job.deadline,
-            &job.poster,
+            Purpose::Row(&job.poster),
         );
         assert!(decoded.is_some());
         // Keep the sender and decoder slot occupied, as if teardown stalled.
@@ -1256,7 +1408,7 @@ mod tests {
                 Some([1600, 1800]),
                 || true,
                 deadline(),
-                &pending,
+                Purpose::Row(&pending),
             );
             // Read the fallback independently of the worker reply, as if
             // the final transition to Null still held the worker.

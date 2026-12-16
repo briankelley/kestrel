@@ -281,6 +281,7 @@ fn publish(
     folder
         .try_lock()
         .map_err(|_| anyhow!("Device inventory is busy"))?;
+    let folder = crate::LockedDirectory(folder);
     let root = pinned(&folder);
     let mut stage =
         tempfile::NamedTempFile::new_in(&root).map_err(|_| anyhow!("Cannot stage survey"))?;

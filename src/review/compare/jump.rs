@@ -58,17 +58,67 @@ struct Nearby {
 enum Answer {
     Open(Point, PlaybackFile),
     Gap(Vec<Option<Nearby>>),
+    EmptyBookmark,
+    StaleBookmark,
+}
+
+fn find_bookmark(
+    db: &Archive,
+    cam: &Camera,
+    camera: usize,
+    window: std::ops::Range<f64>,
+    source: BookmarkSource,
+    active: &dyn Fn() -> bool,
+) -> Result<Answer> {
+    let current = || match db.bookmark_source() {
+        Ok(actual) => Ok(actual == source),
+        Err(error) if error.downcast_ref() == Some(&LookupFailure::ArchiveChanged) => Ok(false),
+        Err(error) => Err(error),
+    };
+    if !current()? {
+        return Ok(Answer::StaleBookmark);
+    }
+    let start = window.start;
+    let found = db.select_bookmark(cam, window, active, |clip, file| {
+        // Nonempty legacy media can still be damaged. Prove the decoder
+        // can produce a picture before leaving the ordered bookmark scan.
+        let file = PlaybackFile::inspect(file);
+        let playable = preview::first_frame(file.file(), cam, active);
+        ensure!(active(), "Bookmark lookup canceled");
+        if !current()? {
+            return Ok(Some(Answer::StaleBookmark));
+        }
+        if !playable {
+            return Ok(None);
+        }
+        let at = start.max(clip.start);
+        let clips = match db.comparison_clips_for(cam, at, &clip, active) {
+            Ok(clips) => clips,
+            Err(error) if error.downcast_ref() == Some(&LookupFailure::ClipGone) => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        // Retention can also remove a verified candidate before an
+        // ordinary, uncrowded comparison returns its rows.
+        Ok(Point::matching(camera, at, &clip, clips).map(|point| Answer::Open(point, file)))
+    })?;
+    ensure!(active(), "Bookmark lookup canceled");
+    if !current()? {
+        return Ok(Answer::StaleBookmark);
+    }
+    Ok(found.unwrap_or(Answer::EmptyBookmark))
 }
 
 fn find(
     db: &Archive,
     cam: &Camera,
     camera: usize,
-    requested: i64,
+    requested: impl Into<f64>,
     chosen: Option<Nearby>,
     active: &dyn Fn() -> bool,
 ) -> Result<Answer> {
-    let at = requested as f64;
+    let at = requested.into();
     let (at, clip) = if let Some(nearby) = chosen {
         (nearby.at, nearby.clip)
     } else if let Some(clip) = db.verified_clip_at(cam, at, active)? {
@@ -119,6 +169,7 @@ pub(super) struct Search {
     go: Button,
     neighbors: [Button; 2],
     choices: RefCell<Vec<Option<Nearby>>>,
+    bookmark: Cell<Option<(f64, f64, BookmarkSource)>>,
     reader: Reader,
     retry: Cell<Option<glib::SourceId>>,
     resume: Cell<bool>,
@@ -225,6 +276,7 @@ impl Search {
             go,
             neighbors,
             choices: RefCell::default(),
+            bookmark: Cell::default(),
             reader: Reader::default(),
             retry: Cell::default(),
             resume: Cell::new(false),
@@ -339,6 +391,7 @@ impl Search {
     pub fn hide(&self) {
         self.cancel_lookup();
         self.choices.take();
+        self.bookmark.take();
         self.window.hide();
     }
 
@@ -356,6 +409,7 @@ impl Search {
     }
 
     fn reset(&self) {
+        self.bookmark.take();
         self.cancel_lookup();
         self.choices.take();
         for button in &self.neighbors {
@@ -395,6 +449,9 @@ impl Search {
     }
 
     fn submit(self: &Rc<Self>, neighbor: Option<usize>, alert: Option<u8>) {
+        // An unchanged retry keeps the original interval and source. Field
+        // edits and explicitly opening Jump clear the bookmark via reset.
+        let bookmark = self.bookmark.get();
         if !self.go.is_sensitive() {
             return;
         }
@@ -417,17 +474,24 @@ impl Search {
             None
         };
         self.reset();
+        self.bookmark.set(bookmark);
         self.go.set_sensitive(false);
         self.note.set_text("Checking recordings…");
         let weak = Rc::downgrade(self);
-        self.reader.request_private(
+        self.reader.request_bound(
             index,
             &review.cfg,
             std::time::Duration::from_secs(10),
-            move |db, active| find(db, &cam, camera, at, chosen, active),
+            bookmark.map(|_| Answer::StaleBookmark),
+            move |db, active| match bookmark {
+                Some((start, end, source)) => {
+                    find_bookmark(db, &cam, camera, start..end, source, active)
+                }
+                None => find(db, &cam, camera, at as f64, chosen, active),
+            },
             move |result| {
                 if let Some(s) = weak.upgrade() {
-                    s.complete(result, alert);
+                    s.complete(result.ok().flatten(), alert);
                 }
             },
         );
@@ -442,6 +506,13 @@ impl Search {
                     review.open_moment(point, file);
                 }
             }
+            Some(Answer::StaleBookmark) => {
+                self.go.set_sensitive(false);
+                self.note.set_text(STALE_BOOKMARK);
+            }
+            Some(Answer::EmptyBookmark) => self
+                .note
+                .set_text("No recordings remain available in this bookmark."),
             Some(Answer::Gap(choices)) => {
                 if let (Some(at), Some(remaining)) = (self.target(), alert) {
                     // Recorder alerts have second precision. At startup the
@@ -529,7 +600,11 @@ impl Review {
         }
     }
 
-    pub(in crate::review) fn jump_to_alert(&self, camera: usize, at: i64) {
+    pub(in crate::review) fn jump_to_recording(&self, camera: usize, target: Target) {
+        let at = match target {
+            Target::Alert(at) => at,
+            Target::Bookmark { start, .. } => start.floor() as i64,
+        };
         let Some(dialog) = self.time_search() else {
             return;
         };
@@ -547,6 +622,11 @@ impl Review {
         dialog.clock.grab_focus();
         dialog.clock.select_region(0, -1);
         if dialog.target() == Some(at) {
+            if let Target::Bookmark { start, end, source } = target {
+                dialog.bookmark.set(Some((start, end, source)));
+                dialog.submit(None, None);
+                return;
+            }
             // Recheck only an alert that could still be waiting on the
             // original MP4. Typing, manual search or closing cancels retries.
             let recent = DateTime::now_utc().is_ok_and(|t| (0..45).contains(&(t.to_unix() - at)));
@@ -692,16 +772,361 @@ mod tests {
             };
             assert_eq!(point.at, 102.);
             assert_eq!(point.offset, 1.75);
+            let Answer::Open(first, _) = find(&archive, camera, 0, 100.25, None, &|| true)? else {
+                panic!("A fractional bookmark should open at the start of the clip");
+            };
+            assert_eq!(first.at, 100.25);
+            assert_eq!(first.offset, 0.);
             assert_eq!(file.file().metadata()?.len(), "outer".len() as u64);
             assert!(find(&archive, camera, 0, 102, None, &|| false).is_err());
         }
         Ok(())
     }
 
+    fn bookmark_fixture(root: &Path) -> Result<Config> {
+        gst::init()?;
+        let mut cfg = fixture(root)?;
+        cfg.store = Some(root.to_owned());
+        cfg.camera[0].codec = "h264".into();
+        let outer = root.join("outer.mp4");
+        preview::tests::fixture(
+            &outer,
+            "h264",
+            false,
+            "videotestsrc num-buffers=60 pattern=black",
+        )?;
+        for next in ["nested.mp4", "next.mp4"] {
+            fs::copy(&outer, root.join(next))?;
+        }
+        Ok(cfg)
+    }
+
+    #[test]
+    fn private_open_distinguishes_missing_catalog_from_replaced_bookmark_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = fixture(dir.path())?;
+        cfg.store = Some(dir.path().to_owned());
+        let index = Index::new(Archive::motion_reader(&cfg)?);
+        let db = dir.path().join("index.db");
+        let old = dir.path().join("old.db");
+        fs::rename(&db, &old)?;
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            let search = || -> Result<Option<Answer>> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                reader.request_bound(
+                    &index,
+                    &cfg,
+                    std::time::Duration::from_secs(5),
+                    Some(Answer::StaleBookmark),
+                    |_, _| anyhow::bail!("Old private reader should never open"),
+                    move |result| {
+                        let _ = tx.send(result);
+                    },
+                );
+                Ok(ctx.block_on(rx)??)
+            };
+            assert!(search()?.is_none());
+            fs::copy(&old, &db)?;
+            assert!(matches!(search()?, Some(Answer::StaleBookmark)));
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn bookmark_rejects_a_catalog_swapped_after_the_private_reader_opens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = bookmark_fixture(dir.path())?;
+        let db = Archive::motion_reader(&cfg)?;
+        let source = db.bookmark_source()?;
+        let index = dir.path().join("index.db");
+        let old = dir.path().join("old.db");
+        fs::rename(&index, &old)?;
+        fs::copy(old, &index)?;
+        let result = find_bookmark(&db, &cfg.camera[0], 0, 100.875..102., source, &|| true)?;
+        assert!(matches!(result, Answer::StaleBookmark));
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_skips_a_nonempty_broken_clip_and_keeps_a_decodable_legacy_clip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = bookmark_fixture(dir.path())?;
+        let nested = dir.path().join("nested.mp4");
+        // Hide the movie atom beyond the bounded codec metadata scan.
+        // Padding after media data leaves the sample offsets intact.
+        let mut bytes = fs::read(&nested)?;
+        let moov = bytes.windows(4).rposition(|s| s == b"moov").unwrap() - 4;
+        bytes.splice(moov..moov, b"\0\0\0\x08free".repeat(64));
+        fs::write(&nested, bytes)?;
+        assert!(kestrel_wall::mp4::video_codec(&fs::File::open(&nested)?)?.is_none());
+        fs::write(dir.path().join("outer.mp4"), b"damaged legacy recording")?;
+        let db = Archive::motion_reader(&cfg)?;
+        let source = db.bookmark_source()?;
+        let lookup = || find_bookmark(&db, &cfg.camera[0], 0, 100.875..102., source, &|| true);
+        let Answer::Open(point, _) = lookup()? else {
+            anyhow::bail!("The nested recording is still playable")
+        };
+        assert_eq!(point.at, 101.);
+        fs::write(&nested, b"also damaged")?;
+        assert!(matches!(lookup()?, Answer::EmptyBookmark));
+        Ok(())
+    }
+
+    #[test]
+    fn crowded_bookmark_advances_when_its_fallback_target_is_retired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = bookmark_fixture(dir.path())?;
+        let writer = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             WITH RECURSIVE many(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM many WHERE i<513)
+             INSERT INTO recordings SELECT 'gate','missing.mp4',102,103 FROM many;",
+        )?;
+        let db = Archive::motion_reader(&cfg)?;
+        let source = db.bookmark_source()?;
+        let search = |retire: &dyn Fn()| {
+            let polls = Cell::new(0);
+            find_bookmark(&db, &cfg.camera[0], 0, 100.875..102., source, &|| {
+                polls.set(polls.get() + 1);
+                // The selected descriptor passed its first publication check.
+                if polls.get() == 4 {
+                    retire();
+                }
+                true
+            })
+        };
+        let outer = dir.path().join("outer.mp4");
+        let nested = dir.path().join("nested.mp4");
+        for unlink in [false, true] {
+            let answer = search(&|| {
+                if unlink {
+                    fs::remove_file(&outer).unwrap();
+                } else {
+                    writer
+                        .execute("DELETE FROM recordings WHERE path='outer.mp4'", [])
+                        .unwrap();
+                }
+            })?;
+            let Answer::Open(point, _) = answer else {
+                anyhow::bail!("The nested recording is still available")
+            };
+            assert_eq!((point.at, point.clips.len()), (101., 1));
+            if unlink {
+                fs::copy(&nested, &outer)?;
+            } else {
+                writer.execute(
+                    "INSERT INTO recordings VALUES ('gate','outer.mp4',100.25,102.125)",
+                    [],
+                )?;
+            }
+        }
+        // A broken comparison query must never masquerade as a missing clip.
+        let broken = search(&|| writer.execute_batch("DROP TABLE recordings").unwrap());
+        assert!(matches!(broken, Err(error) if error.is::<rusqlite::Error>()));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_bookmark_cannot_jump_into_another_catalog_or_recorder_generation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = bookmark_fixture(dir.path())?;
+        let index = dir.path().join("index.db");
+        rusqlite::Connection::open(&index)?.execute_batch(
+            "CREATE TABLE kestrel_bookmarks(id,camera,start_time,end_time,title,protected);
+             CREATE TABLE kestrel_protected(path,bookmark_id);
+             INSERT INTO kestrel_bookmarks VALUES(1,'gate',100.5,102,'Gate',0);",
+        )?;
+        let saved = Archive::motion_reader(&cfg)?
+            .bookmarks(&cfg.camera)?
+            .remove(0);
+        let lookup = |source| {
+            find_bookmark(
+                &Archive::motion_reader(&cfg)?,
+                &cfg.camera[0],
+                0,
+                saved.start..saved.end,
+                source,
+                &|| true,
+            )
+        };
+        assert!(matches!(lookup(saved.source())?, Answer::Open(..)));
+        let old = dir.path().join("old.db");
+        fs::rename(&index, &old)?;
+        fs::copy(old, &index)?;
+        assert!(matches!(lookup(saved.source())?, Answer::StaleBookmark));
+
+        let writer = rusqlite::Connection::open(&index)?;
+        writer.execute_batch(
+            "CREATE TABLE kestrel_notebook(id,generation);
+             INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+        )?;
+        let refreshed = Archive::motion_reader(&cfg)?
+            .bookmarks(&cfg.camera)?
+            .remove(0);
+        assert!(matches!(lookup(refreshed.source())?, Answer::Open(..)));
+        writer.execute_batch("UPDATE kestrel_notebook SET generation=randomblob(16)")?;
+        assert!(matches!(lookup(refreshed.source())?, Answer::StaleBookmark));
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_uses_first_remaining_overlap_and_preserves_fractional_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = bookmark_fixture(dir.path())?;
+        let db = Archive::motion_reader(&cfg)?;
+        let source = db.bookmark_source()?;
+        let lookup = |end| find_bookmark(&db, &cfg.camera[0], 0, 100.875..end, source, &|| true);
+        let Answer::Open(point, _) = lookup(109.)? else {
+            panic!("The first clip is available");
+        };
+        assert_eq!((point.at, point.offset), (100.875, 0.625));
+        fs::write(dir.path().join("outer.mp4"), [])?;
+        let Answer::Open(point, file) = lookup(109.)? else {
+            panic!("An empty clip should not hide the nested clip");
+        };
+        assert_eq!((point.at, point.offset), (101., 0.));
+        assert!(file.file().metadata()?.len() > 0);
+        fs::remove_file(dir.path().join("outer.mp4"))?;
+        let Answer::Open(point, _) = lookup(109.)? else {
+            panic!("The nested clip is still in the bookmark");
+        };
+        assert_eq!((point.at, point.offset), (101., 0.));
+        rusqlite::Connection::open(dir.path().join("index.db"))?
+            .execute("DELETE FROM recordings WHERE path='nested.mp4'", [])?;
+        assert!(matches!(lookup(108.5)?, Answer::EmptyBookmark));
+        let Answer::Open(point, _) = lookup(108.625)? else {
+            panic!("A partial second is still inside the bookmark");
+        };
+        assert_eq!((point.at, point.offset), (108.5, 0.));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn gtk_bookmark_retry_keeps_exact_interval_until_the_search_changes() -> Result<()> {
+        gtk::init()?;
+        let dir = tempfile::tempdir()?;
+        let mut cfg = fixture(dir.path())?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE kestrel_notebook(id,generation);
+                           INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+        )?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let source = archive.bookmark_source()?;
+        let window = Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&window, dir.path().join("profile.toml"));
+        let review = Review::new(Rc::new(cfg), Some(archive), true, copies);
+        window.add(&review.view);
+        window.show_all();
+        review.open.set(true);
+        // At second 100 an ordinary time search offers the clip at 100.25.
+        // This bookmark ends before it, so retry must stay empty.
+        review.jump_to_recording(
+            0,
+            Target::Bookmark {
+                start: 100.01,
+                end: 100.20,
+                source,
+            },
+        );
+        let dialog = review.time_search().unwrap();
+        let done = || {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while dialog.note.text().starts_with("Checking") {
+                assert!(std::time::Instant::now() < end);
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        done();
+        assert!(
+            dialog.note.text().contains("this bookmark"),
+            "{}",
+            dialog.note.text()
+        );
+        dialog.go.emit_clicked();
+        done();
+        assert!(dialog.note.text().contains("this bookmark"));
+        db.execute_batch("UPDATE kestrel_notebook SET generation=randomblob(16)")?;
+        dialog.go.emit_clicked();
+        done();
+        assert_eq!(dialog.note.text(), STALE_BOOKMARK);
+        assert!(!dialog.go.is_sensitive());
+        dialog.clock.emit_activate();
+        assert_eq!(dialog.note.text(), STALE_BOOKMARK);
+        dialog.clock.set_text("11:33:30");
+        assert!(dialog.go.is_sensitive() && dialog.bookmark.get().is_none());
+        dialog.cancel();
+        window.close();
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_tries_the_next_overlap_if_retention_wins_after_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = bookmark_fixture(dir.path())?;
+        let writer = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        writer.execute_batch("PRAGMA journal_mode=WAL")?;
+        let archive = Archive::motion_reader(&cfg)?;
+        let source = archive.bookmark_source()?;
+        let polls = Cell::new(0);
+        let answer = find_bookmark(&archive, &cfg.camera[0], 0, 100.875..102., source, &|| {
+            polls.set(polls.get() + 1);
+            // The first candidate has passed the publication check. Retire it
+            // before the separate comparison query sees its row.
+            if polls.get() == 4 {
+                writer
+                    .execute("DELETE FROM recordings WHERE path='outer.mp4'", [])
+                    .unwrap();
+            }
+            true
+        })?;
+        let Answer::Open(point, file) = answer else {
+            anyhow::bail!("The nested recording is still available");
+        };
+        assert_eq!((point.at, point.offset), (101., 0.));
+        assert_eq!(
+            file.file().metadata()?.len(),
+            fs::metadata(dir.path().join("nested.mp4"))?.len()
+        );
+        assert!(
+            find_bookmark(&archive, &cfg.camera[0], 0, 100.875..102., source, &|| {
+                false
+            })
+            .is_err()
+        );
+
+        // A generation change at the same point is terminal. The next
+        // surviving clip must not make a stale bookmark actionable.
+        writer.execute_batch(
+            "INSERT INTO recordings VALUES ('gate','outer.mp4',100.25,102.125);
+            CREATE TABLE kestrel_notebook(id,generation);",
+        )?;
+        polls.set(0);
+        let changed = find_bookmark(&archive, &cfg.camera[0], 0, 100.875..102., source, &|| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 4 {
+                writer
+                    .execute_batch(
+                        "DELETE FROM recordings WHERE path='outer.mp4';
+                    INSERT INTO kestrel_notebook VALUES(1,zeroblob(16));",
+                    )
+                    .unwrap();
+            }
+            true
+        })?;
+        assert!(matches!(changed, Answer::StaleBookmark));
+        Ok(())
+    }
+
     #[test]
     fn crowded_context_keeps_only_the_verified_jump_target() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let cfg = fixture(dir.path())?;
+        let cfg = bookmark_fixture(dir.path())?;
         rusqlite::Connection::open(dir.path().join("index.db"))?.execute_batch(
             "DELETE FROM recordings;
              INSERT INTO recordings VALUES ('gate','outer.mp4',99,101);
@@ -714,6 +1139,19 @@ mod tests {
         let open = |active: &dyn Fn() -> bool| checked_moment(&db, cam, 0, 100., &target, active);
         let (point, _) = open(&|| true)?;
         assert_eq!((point.clips.len(), point.offset), (1, 1.));
+        let native = Archive::motion_reader(&cfg)?;
+        let Answer::Open(bookmark, _) = find_bookmark(
+            &native,
+            cam,
+            0,
+            100.25..100.5,
+            native.bookmark_source()?,
+            &|| true,
+        )?
+        else {
+            panic!("Crowded context should not hide the verified bookmark")
+        };
+        assert_eq!((bookmark.clips.len(), bookmark.offset), (1, 1.25));
         let polls = Cell::new(0);
         assert!(open(&|| {
             polls.set(polls.get() + 1);

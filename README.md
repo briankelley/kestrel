@@ -14,7 +14,7 @@ Use a current stable Rust toolchain. On Ubuntu 24.04 or Linux Mint 22, install t
 sudo apt install build-essential pkg-config libgtk-3-dev libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-tools librsvg2-common webp-pixbuf-loader \
+  gstreamer1.0-gtk3 gstreamer1.0-gl gstreamer1.0-x gstreamer1.0-tools librsvg2-common webp-pixbuf-loader \
   python3-gi gir1.2-gst-rtsp-server-1.0 ffmpeg
 cargo build --locked
 /usr/bin/python3 tools/demo.py
@@ -70,6 +70,7 @@ Zoom follows the pointer in both the grid and full screen. Drag a magnified pict
 | D | See indexed video for the day across all cameras |
 | T | Jump to a date and time in the current archive |
 | F5 | Refresh Events or Recordings |
+| B | Open bookmarks, protection and incident export during playback |
 | Ctrl+S | Save a copy of the selected result, or save zones in the editor |
 | Left / Right | Change focused camera or seek ten seconds |
 | Comma / period | Pause and step back or forward one recorded frame |
@@ -78,7 +79,7 @@ Zoom follows the pointer in both the grid and full screen. Drag a magnified pict
 | `[` / `]` / Backspace | Slow down, speed up or return to normal playback |
 | Scroll on a recording | Zoom into the video, even while paused. Click the zoom level to reset |
 | F11, Esc | Toggle full screen, exit full screen or go back |
-| Ctrl+, | Open wall settings |
+| Ctrl+, | Open Settings |
 | F1 or ? | Open the keyboard shortcut guide |
 | Ctrl+Q | Close the viewer |
 
@@ -157,6 +158,22 @@ Choose **Jump to time** or press **T** to look up a recording for a camera on a 
 During playback, choose **Compare** or press **C**. Kestrel pins that recording time and shows which other cameras have footage. Select a camera, press **1–9** or **0** for the tenth camera, or use **↑** and **↓** to skip gaps. Comparisons use recording timestamps. Stream delays and differences between camera clocks can affect alignment.
 
 Kestrel checks the same archive even if the other camera had no event of its own. The second camera opens paused. Its **Nearby clips** include whole segments touching the 30 seconds on either side of the pinned moment, stopping at gaps longer than one second. **Save a copy** saves the displayed selection. Press **F5** to check for new footage, or **C** or **Results** to return to the original selection at the pinned time.
+
+### Bookmark and protect recordings
+
+In **Recordings** or **Events**, open a result and choose **Bookmarks** or press **B**. Choose the whole event, recording window or playing clip, give it a name, and choose **Add bookmark**. Check **Protect clips from cleanup** to keep the full overlapping clips. A plain bookmark is a pointer and can outlive the footage.
+
+The bookmark list counts overlapping index entries and shows protection pins separately. A file can be missing even while its entry remains. Choose **Review** to check the files and open the first available recording in that range. Retrying without editing the search keeps the bookmark’s precise interval. Changing a search field starts an ordinary time search.
+
+**Protect** adds a hold. **Release** removes that bookmark’s hold, so overdue clips can expire immediately unless another bookmark still protects them. **Remove** deletes only the bookmark. The recorder must be running to make these changes. Imported archives support export only.
+
+Release applies only to the protection you reviewed. If someone releases and protects the same bookmark again, Kestrel keeps the new hold and refreshes the list. Check the updated bookmark and confirm **Release** again only if you still want to remove that hold.
+
+Update the viewer and recorder together. The recorder preserves existing holds and gives each one an identity during startup. Viewers and recorders with incompatible bookmark protocols keep the list read-only. You can still review available footage and export it.
+
+If the recorder restarts or the recording disk changes while **Bookmarks** is open, Kestrel rejects changes to the old list and loads it again. Check the refreshed bookmark before protecting, releasing or removing it. If **Add bookmark** is unavailable after the archive changes, close Bookmarks, refresh playback and select the recording again.
+
+Choose **Export incident** beside playback or a saved bookmark to [create a multi-camera incident](docs/incident.md) with a chronological video, offline review page, checksums, and complete original clips. Edge clips can extend beyond the selected time. Save a copy on another disk for long-term safekeeping.
 
 ### Keep a recording
 
@@ -252,6 +269,8 @@ Update the viewer and recorder together. Bookmark and classifier changes use a l
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
 
 An older recorder may ignore protected bookmarks or lack the checks that preserved disputed files. Keep independent copies of important footage. Avoid downgrading while newer profiles, holds, pending writes or unresolved deletions are present.
+
+After running an older recorder, start the current recorder before resuming normal use. If the older version released a bookmark but left its hold identity, startup restores protection for the entire saved interval and pins the surviving recordings before expiry can run. Review protected bookmarks in the current viewer and release any unwanted holds again. Recovery cannot bring back deleted video. If the bookmark is missing or its interval cannot be recovered, keep the recorder stopped and restore a consistent archive backup. Never delete hold records to force startup.
 
 If you also plan to downgrade the desktop viewer, back up `view.toml` and follow the [notification rollback instructions](docs/alerts.md#returning-to-an-older-viewer). This applies even when the current profile no longer shows motion controls.
 

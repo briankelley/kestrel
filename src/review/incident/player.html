@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Kestrel · Incident</title>
+<style>
+:root {color-scheme:dark; font:15px/1.5 system-ui, sans-serif; color:#eef2f7; background:#0d1015; font-variant-numeric:tabular-nums}
+body {max-width:1200px; margin:auto; padding:clamp(12px,3vw,42px)}
+[hidden] {display:none !important}
+header,nav,.heading {display:flex; align-items:center; flex-wrap:wrap; gap:10px}
+header {justify-content:space-between; margin-bottom:14px}
+h1,h2,p {margin:0}
+h1 {font-size:1.35rem}
+h2 {font-size:1.03rem}
+small,p {color:#acbacb}
+small {font-size:.87rem}
+a,strong {color:#83e5bc}
+a {text-underline-offset:3px}
+main {display:grid; grid-template-columns:minmax(0,1fr) minmax(260px,32%); gap:16px; margin-bottom:22px}
+section,aside {background:#161b23; border:1px solid #303946; border-radius:10px; padding:14px; min-width:0}
+video {width:100%; aspect-ratio:16/9; background:#06080b; border-radius:6px; margin:10px 0 4px; display:block}
+button,select {font:inherit; font-size:.92rem; background:#222b35; border:1px solid #3b4756; border-radius:7px; padding:7px 12px; cursor:pointer; color:inherit; max-width:100%}
+button:hover,select:hover {border-color:#79e3bc}
+button:disabled {opacity:.45; cursor:default}
+button:focus-visible,a:focus-visible,select:focus-visible {outline:2px solid #8eeac6; outline-offset:3px}
+#play {color:#071b12; background:#83e5bc; font-weight:650}
+#status {color:#ffc28d}
+#caption {overflow-wrap:anywhere}
+#clips {max-height:440px; overflow:auto; margin-top:8px; padding-right:4px}
+#clips div {display:flex; gap:8px; align-items:center; border-top:1px solid #2a3340; padding:6px 0}
+#clips button {flex:1; text-align:left; border:0; background:transparent; overflow-wrap:anywhere}
+#clips button:hover,#clips [aria-current=true] {background:#1c3a35; color:#9df7d0}
+#clips small {display:block}
+#files {margin-top:12px}
+.track {background:#3d4755; height:10px; border-radius:5px; overflow:hidden; position:relative}
+.track span {position:absolute; height:100%; background:#77e0b7}
+details {margin-top:14px; overflow-wrap:anywhere}
+summary {cursor:pointer; margin-bottom:6px}
+summary small {float:right}
+#coverage details p {margin:4px 0; font-size:.89rem}
+@media (max-width:760px) {main {grid-template-columns:1fr} #clips {max-height:244px} }
+</style>
+</head>
+<body>
+<header>
+<div><h1><strong>Kestrel</strong> · Incident</h1><p id="range"></p></div>
+<nav><a href="manifest.json">Manifest and checksums</a><a id="reel" hidden href="incident.mp4">Review video</a></nav>
+</header>
+<noscript>Enable JavaScript to use the local player, or open the numbered original files and manifest directly.</noscript>
+<main>
+<section>
+<h2 id="caption" aria-live="polite">Offline review</h2>
+<video id="player" controls muted playsinline preload="metadata" aria-label="Incident review"></video>
+<nav><button id="play" type="button">Play incident</button><button id="previous" type="button">Previous</button><button id="next" type="button">Next</button><small id="position"></small></nav>
+<p id="status" role="status"></p>
+<p id="files">Playback shows cameras in sequence and skips gaps. MP4 links save the complete originals, including footage outside this window.</p>
+</section>
+<aside>
+<div class="heading"><h2>Camera clips</h2><select aria-label="Filter the clip list by camera" id="camera"><option value="">All cameras</option></select></div>
+<div id="clips"></div>
+<nav id="pages" hidden><button id="earlier" type="button">Earlier</button><small id="page"></small><button id="later" type="button">Later</button></nav>
+</aside>
+</main>
+<section id="coverage">
+<h2>Recording coverage · UTC</h2>
+<p>Green shows times covered by indexed clips. Expand a camera to inspect gaps.</p>
+</section>
+<script type="application/json" id="manifest"><!--KestrelManifest--></script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId("manifest").textContent);
+const video = byId("player"), clips = data.clips, order = data.playback_order;
+const short = text => text.slice(0,23).replace("T"," ");
+const span = range => short(range.start_utc) + " – " + short(range.end_utc);
+const put = (parent,tag,content) => {
+  const node = document.createElement(tag);
+  if (content !== undefined) node.textContent = content;
+  parent.appendChild(node);
+  return node;
+};
+byId("range").textContent = span(data.window) + " UTC";
+const width = data.window.end_unix - data.window.start_unix;
+for (const camera of data.cameras) {
+  put(byId("camera"),"option",camera.id).value = camera.id;
+  const block = put(byId("coverage"),"details");
+  const title = put(block,"summary",camera.id);
+  put(title,"small",camera.gaps.length ? camera.gaps.length + (camera.gaps.length === 1 ? " gap" : " gaps") : "Full coverage");
+  const track = put(block,"div"); track.className = "track";
+  for (const run of camera.coverage) {
+    const section = put(track,"span");
+    section.style.left = 100 * (run.start_unix - data.window.start_unix) / width + "%";
+    section.style.width = 100 * (run.end_unix - run.start_unix) / width + "%";
+    section.title = span(run);
+  }
+  if (!camera.gaps.length) put(block,"p","Indexed clips cover the selected window.");
+  block.addEventListener("toggle", () => {
+    if (block.open && camera.gaps.length && !block.querySelector("p")) {
+      for (const gap of camera.gaps) put(block,"p","Gap · " + span(gap));
+    }
+  });
+  block.after(track);
+}
+const cuts = data.compilation ? data.compilation.chapters : [];
+const indexByClip = new Map(order.map((index,i) => [index,i]));
+let current = -1, usingReel = false, cutEnd = null;
+let mode = "preview", request = 0;
+const buttons = new Map();
+function highlight(index) {
+  current = index;
+  for (const [key,button] of buttons) button.setAttribute("aria-current", String(key === current));
+  const i = indexByClip.get(current);
+  byId("previous").disabled = i === undefined || i === 0;
+  byId("next").disabled = i === undefined || i === order.length - 1;
+  byId("position").textContent = i === undefined ? "" : (i+1) + " / " + order.length;
+  const item = clips[index];
+  byId("caption").textContent = item.camera + " · From " + short((item.excerpt || item.recorded).start_utc) + " UTC";
+}
+function play(index, selection = "clip") {
+  const token = ++request;
+  mode = selection;
+  video.pause();
+  const item = clips[index], excerpt = item.excerpt, cut = cuts[indexByClip.get(index)];
+  usingReel = !!cut;
+  const file = cut ? data.compilation.file : item.file;
+  const from = cut ? cut.start_seconds : excerpt ? excerpt.start_unix - item.recorded.start_unix : 0;
+  cutEnd = !cut && excerpt ? excerpt.end_unix - item.recorded.start_unix : null;
+  byId("status").textContent = usingReel ? "" : data.compilation_unavailable || "";
+  const seek = () => {
+    video.currentTime = from;
+    if (selection !== "preview") video.play().catch(() => {
+      if (token === request && !video.error) byId("status").textContent = "Use the video controls to start playback.";
+    });
+  };
+  if (!video.error && video.getAttribute("src") === file && video.readyState >= 1) seek();
+  else {
+    video.onloadedmetadata = seek;
+    video.src = file;
+  }
+  highlight(index);
+}
+function advance(dir, selection = "clip") {
+  const i = indexByClip.get(current);
+  if (i !== undefined && order[i+dir] !== undefined) {
+    play(order[i+dir], selection === "sequence" ? "sequence" : "clip");
+    return true;
+  }
+  video.pause();
+  return false;
+}
+video.addEventListener("timeupdate", () => {
+  if (usingReel && !video.seeking) {
+    let low = 0, high = cuts.length;
+    while (high - low > 1) {
+      const mid = (low + high) >> 1;
+      if (cuts[mid].start_seconds <= video.currentTime) low = mid;
+      else high = mid;
+    }
+    if (current !== order[low]) highlight(order[low]);
+  } else if (!video.paused && cutEnd !== null && video.currentTime >= cutEnd) advance(1, mode);
+});
+video.addEventListener("ended", () => { if (!usingReel && video.ended) advance(1, mode); });
+video.addEventListener("error", () => {
+  if (!video.error) return;
+  const file = usingReel ? data.compilation.file : clips[current].file;
+  const skipped = mode === "sequence" && !usingReel && advance(1, mode);
+  byId("status").textContent = (skipped ? "Skipped " + file + ". " : "Cannot play " + file + ". ") +
+    "Open the original in a desktop video player.";
+});
+let matches = [], page = 0;
+const pageSize = 80;
+function list() {
+  byId("clips").replaceChildren();
+  buttons.clear();
+  for (const i of matches.slice(page*pageSize,(page+1)*pageSize)) {
+    const item = clips[i];
+    const line = put(byId("clips"),"div");
+    const button = put(line,"button",item.camera);
+    put(button,"small",short(item.recorded.start_utc) + " UTC");
+    if (!item.excerpt) put(button,"small","Overlapping original");
+    button.onclick = () => play(i);
+    buttons.set(i,button);
+    const link = put(line,"a","MP4");
+    link.href = item.file; link.download = item.file;
+    link.setAttribute("aria-label","Save original " + item.file);
+  }
+  if (!buttons.size) put(byId("clips"),"p","No available clips for this camera.");
+  byId("clips").scrollTop = 0;
+  byId("pages").hidden = matches.length <= pageSize;
+  byId("earlier").disabled = page === 0;
+  byId("later").disabled = (page+1)*pageSize >= matches.length;
+  byId("page").textContent = (page+1) + " / " + Math.ceil(matches.length / pageSize);
+  if (current >= 0) highlight(current);
+}
+function filter() {
+  const id = byId("camera").value;
+  matches = clips.map((_,i) => i).filter(i => !id || clips[i].camera === id);
+  page = 0;
+  list();
+}
+byId("play").onclick = () => play(order[0], "sequence");
+byId("previous").onclick = () => advance(-1);
+byId("next").onclick = () => advance(1);
+byId("earlier").onclick = () => { page--; list(); };
+byId("later").onclick = () => { page++; list(); };
+byId("camera").onchange = filter;
+byId("reel").hidden = !data.compilation;
+filter();
+play(order[0], "preview");
+</script>
+</body>
+</html>
