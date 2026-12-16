@@ -495,6 +495,17 @@ impl Feed {
         Self::new(config, cam, None, None, zoom, true)
     }
 
+    // Modal previews can be opened again before a previous RTSP teardown
+    // finishes. Bound these independently of archive playback and never
+    // wait for a stalled decoder on the GTK thread.
+    pub fn preview(config: &Config, cam: &Camera) -> Result<Self> {
+        static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let slot = PREVIEWS.try_acquire().context("Preview decoders busy")?;
+        let mut feed = Self::live(config, cam, Zoom::default())?;
+        feed.playback_slot = Some(slot);
+        Ok(feed)
+    }
+
     pub fn recording(
         config: &Config,
         cam: &Camera,
@@ -887,13 +898,7 @@ impl Feed {
 
     fn terminal(&mut self, msg: &gst::MessageRef) -> bool {
         match msg.view() {
-            gst::MessageView::Eos(_) => {
-                // A looping sample immediately flushes the sink's rendered
-                // counter. Account for the final buffer before that seek.
-                self.check_delivery();
-                self.state = Health::Ended;
-                return true;
-            }
+            gst::MessageView::Eos(_) => self.state = Health::Ended,
             gst::MessageView::Error(e) => {
                 // Error details can contain private RTSP URLs.
                 eprintln!(
@@ -906,11 +911,14 @@ impl Feed {
                 } else {
                     Health::Failed
                 };
-                return true;
             }
-            _ => {}
+            _ => return false,
         }
-        false
+        // Count the final buffer before a looping sample flushes the sink.
+        // A frame rendered before an error cannot make a stopped preview
+        // appear live on the next poll.
+        self.frames = self.check_delivery();
+        true
     }
 
     fn check_delivery(&mut self) -> u64 {
@@ -1500,6 +1508,32 @@ mod tests {
         send(ButtonPress);
         send(ButtonRelease);
         assert_eq!(clicks.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display and software sample plugins"]
+    fn a_preview_error_after_delivery_never_reuses_the_old_picture_as_live() -> Result<()> {
+        for (code, expected) in [
+            (gst::ResourceError::Read, Health::Failed),
+            (gst::ResourceError::NotAuthorized, Health::Unauthorized),
+        ] {
+            let (mut feed, _) = finished_sample()?;
+            // The sample is now stationary, with frames between checks.
+            feed.live = true;
+            assert!(rendered(&feed.sink) > feed.frames);
+            feed.pipeline
+                .bus()
+                .unwrap()
+                .post(gst::message::Error::builder(code, "Synthetic preview stopped").build())?;
+            assert_eq!(feed.check(), expected);
+            assert_eq!(feed.check(), expected);
+            assert_eq!(
+                feed.picture.as_ref().unwrap().lock().unwrap().draw(),
+                Some(4. / 3.)
+            );
+            assert_eq!(feed.editing_aspect(), None);
+        }
         Ok(())
     }
 

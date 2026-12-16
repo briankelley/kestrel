@@ -98,6 +98,7 @@ fn sample_files(
     archive: &Archive,
     cfg: &Config,
 ) -> anyhow::Result<Vec<Option<video::PlaybackFile>>> {
+    // Inspect the verified files once at startup, before the GTK event loop.
     let mut failed = false;
     let clips: Vec<_> = cfg
         .camera
@@ -773,6 +774,7 @@ fn main() -> anyhow::Result<()> {
     if web_shutdown.is_some_and(|stop| !stop.wait()) {
         eprintln!("Could not confirm the local web companion stopped.");
     }
+    desktop_io::finish_camera();
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! Opening Cameras loads local snapshots. Only Refresh contacts a device.
+//! Opening Cameras loads local snapshots. Refresh and controls contact a device.
 use crate::{model::Config, widgets::*};
 use gtk::{prelude::*, Button, Label, Stack};
 use kestrel_wall::inventory::{
@@ -144,7 +144,7 @@ impl Card {
                 None if !isapi::supported(camera) => {
                     "Live refresh requires an ISAPI stream on a private IPv4 address."
                 }
-                None => "Read-only survey over verified HTTPS using this stream’s login.",
+                None => "Surveys use verified HTTPS. Camera controls start with HTTPS.",
             },
             false,
         );
@@ -260,10 +260,20 @@ fn remember(entry: &mut Option<Survey>, reading: &isapi::Reading) -> bool {
     true
 }
 
-fn survey_prompt(camera: &crate::model::Camera) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Survey,
+    Controls,
+}
+
+fn login_prompt(camera: &crate::model::Camera, operation: Operation) -> Option<String> {
     let origin = isapi::survey_origin(camera)?;
+    let purpose = match operation {
+        Operation::Survey => "a read-only survey",
+        Operation::Controls => "camera controls",
+    };
     Some(format!(
-        "Use the stream login at {}:443? Only continue if this web service belongs to the same camera.",
+        "Use the stream login at {}:443 for {purpose}? Only continue if this web service belongs to the same camera.",
         origin.trim_end_matches('/')
     ))
 }
@@ -277,26 +287,34 @@ enum Permission {
 
 // The camera list, stream URLs and login are immutable for this panel. A
 // grant covers just the selected entry and expires when its card is hidden.
-fn connect_refresh(
+fn confirm_login(
+    operation: Operation,
     footer: &Stack,
     read: &Button,
     cameras: &[crate::model::Camera],
     selected: impl Fn() -> Option<usize> + 'static,
     start: impl Fn(&Button, usize) + 'static,
 ) {
-    let prompts = cameras.iter().map(survey_prompt).collect::<Vec<_>>();
+    let prompts = cameras
+        .iter()
+        .map(|camera| login_prompt(camera, operation))
+        .collect::<Vec<_>>();
     let question = row(10);
     let message = text(&question, "status-field");
     message.set_max_width_chars(46);
     let cancel = Button::with_label("Cancel");
-    let allow = Button::with_label("Use login and refresh");
+    let (name, title) = match operation {
+        Operation::Survey => ("confirm", "Use login and refresh"),
+        Operation::Controls => ("confirm-controls", "Use login for controls"),
+    };
+    let allow = Button::with_label(title);
     class(&cancel, "outline");
     class(&allow, "primary");
     for choice in [&cancel, &allow] {
         choice.set_valign(gtk::Align::Center);
         question.add(choice);
     }
-    footer.add_named(&question, "confirm");
+    footer.add_named(&question, name);
     let permission = Rc::new(Cell::new(Permission::Required));
     let reset = permission.clone();
     footer.connect_unmap(move |footer| {
@@ -346,7 +364,7 @@ fn connect_refresh(
         }
         permission.set(Permission::Asking(i));
         message.set_text(prompt);
-        footer.set_visible_child_name("confirm");
+        footer.set_visible_child_name(name);
         cancel.grab_focus();
     });
 }
@@ -466,7 +484,8 @@ fn connect_actions(
         });
     };
     let card = card.clone();
-    connect_refresh(
+    confirm_login(
+        Operation::Survey,
         footer,
         read,
         &cfg.camera,
@@ -526,9 +545,15 @@ pub(super) fn attach(
         "Camera page",
         "Open this camera in the default browser without sending a login",
     );
-    class(&read, "primary");
+    let controls = button(
+        "settings",
+        "Camera controls",
+        "Edit picture, stream and motion settings on this device",
+    );
+    class(&controls, "primary");
+    class(&read, "outline");
     class(&open, "outline");
-    for action in [&read, &open] {
+    for action in [&controls, &read, &open] {
         action.set_can_focus(true);
         action.set_no_show_all(true);
         actions.add(action);
@@ -545,9 +570,11 @@ pub(super) fn attach(
     if let Some(accessible) = page_error.accessible() {
         accessible.set_role(gtk::atk::Role::Alert);
     }
-    actions.add(&messages);
+    let command_group = col(2);
+    command_group.add(&actions);
+    command_group.add(&messages);
     let footer = Stack::new();
-    footer.add_named(&actions, "actions");
+    footer.add_named(&command_group, "actions");
     detail.add(&footer);
     stack.add_named(&detail, "device");
     let display = Rc::new(Card {
@@ -567,6 +594,32 @@ pub(super) fn attach(
         motion,
         image,
     });
+    {
+        let card = display.clone();
+        let panel = panel.downgrade();
+        let path = path.to_owned();
+        let config = cfg.clone();
+        confirm_login(
+            Operation::Controls,
+            &footer,
+            &controls,
+            &cfg.camera,
+            move || card.selected.get(),
+            move |_, i| {
+                let Some(panel) = panel.upgrade() else {
+                    return;
+                };
+                let Some(parent) = panel
+                    .toplevel()
+                    .and_then(|w| w.downcast::<gtk::Window>().ok())
+                else {
+                    return;
+                };
+                panel.popdown();
+                super::camera_controls::show(&parent, &path, &config, i);
+            },
+        );
+    }
     let card = display.clone();
     detail.connect_unmap(move |_| {
         card.reset_page();
@@ -587,6 +640,7 @@ pub(super) fn attach(
         let camera = cfg.camera[i].clone();
         let read = read.clone();
         let open = open.clone();
+        let controls = controls.clone();
         let surveys = surveys.clone();
         let back = back.downgrade();
         let adjustment = scroll.vadjustment();
@@ -595,6 +649,7 @@ pub(super) fn attach(
                 return;
             };
             if let Some(data) = surveys.borrow().get(i) {
+                controls.set_visible(isapi::supported(&camera));
                 read.set_visible(isapi::supported(&camera));
                 open.set_visible(isapi::portal(&camera).is_some());
                 display.select(i, &camera, data.as_ref());
@@ -686,16 +741,20 @@ mod tests {
     fn consent_shows_only_the_validated_web_service() {
         let cameras = cameras();
         for camera in cameras.iter().take(2) {
-            let text = survey_prompt(camera).unwrap();
-            assert!(text.contains("https://192.168.1.2:443"));
-            assert!(
-                !text.contains("hidden") && !text.contains("8554") && !text.contains("Channels")
-            );
-            assert!(!text.contains("http://"));
+            for operation in [Operation::Survey, Operation::Controls] {
+                let text = login_prompt(camera, operation).unwrap();
+                assert!(text.contains("https://192.168.1.2:443"));
+                assert!(
+                    !text.contains("hidden")
+                        && !text.contains("8554")
+                        && !text.contains("Channels")
+                );
+                assert!(!text.contains("http://"));
+            }
         }
         let mut unsupported = cameras[0].clone();
         unsupported.url = "rtsp://192.168.1.2/stream".into();
-        assert!(survey_prompt(&unsupported).is_none());
+        assert!(login_prompt(&unsupported, Operation::Survey).is_none());
     }
 
     #[test]
@@ -715,7 +774,8 @@ mod tests {
         let device = selected.clone();
         // Substitute loopback for the worker. No connection may reach this
         // socket on cancel, stale selection, or a hidden confirmation.
-        connect_refresh(
+        confirm_login(
+            Operation::Survey,
             &footer,
             &read,
             &cameras(),
