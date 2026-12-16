@@ -171,10 +171,10 @@ impl ViewSettings {
                 Some(p) if !wall.edited.get().order => p.order.clone(),
                 _ => wall.saved_order(),
             },
-            alerts: monitor
-                .map(Monitor::enabled)
-                .or_else(|| previous.map(|p| p.alerts.clone()))
-                .unwrap_or_default(),
+            alerts: {
+                let saved = previous.map_or(&[][..], |p| p.alerts.as_slice());
+                monitor.map_or_else(|| saved.to_vec(), |m| m.enabled(saved))
+            },
             alert_hours: monitor
                 .and_then(Monitor::alert_hours)
                 .or_else(|| previous.map(|p| p.alert_hours))
@@ -392,8 +392,16 @@ mod tests {
             let path = dir.path().join("view.toml");
             let mut original = settings();
             original.order = ["missing", "gate", "garage"].map(String::from).into();
+            let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+            cfg.motion_only = true;
+            let profile = dir.path().join("test.toml");
+            let key = kestrel_wall::zones::camera_path_resolved(&profile, &cfg.camera[0]);
+            original.alerts = vec![
+                "missing".into(),
+                key.file_stem().unwrap().to_string_lossy().into_owned(),
+            ];
             Store::open(path.clone())?.0.write(&original)?;
-            let cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+            let monitor = Rc::new(RefCell::new(Monitor::new(&profile, &cfg, true)));
             let screen = Rc::new(Screen {
                 window: gtk::Window::new(gtk::WindowType::Toplevel),
                 top: row(0),
@@ -418,24 +426,35 @@ mod tests {
                 wall.finish_arrange(apply);
             };
             let (send, restored) = tokio::sync::oneshot::channel();
-            Preferences::restore(path.clone(), wall.clone(), None, false, move |settings| {
-                let _ = send.send(settings);
-            });
+            Preferences::restore(
+                path.clone(),
+                wall.clone(),
+                Some(monitor.clone()),
+                false,
+                move |settings| {
+                    let _ = send.send(settings);
+                },
+            );
             if early_swap {
                 swap(true);
             }
             let mut writer = glib::MainContext::default().block_on(restored)??.unwrap();
             let mut save = || -> Result<ViewSettings> {
-                assert!(writer.update(&wall, None));
+                assert!(writer.update(&wall, Some(&monitor.borrow())));
                 assert!(writer.flush().recv_timeout(Duration::from_secs(3))?);
                 Ok(Store::open(path.clone())?.1.unwrap())
             };
+            assert_eq!(save()?.alerts, original.alerts);
+            // Clearing a visible alert must not clear a temporarily absent one.
+            monitor.borrow().restore(&[], None);
+            assert_eq!(save()?.alerts, ["missing"]);
             if !early_swap {
                 swap(false);
                 wall.toggle_labels();
                 let saved = save()?;
                 assert!(saved.labels);
                 assert_eq!(saved.order, original.order);
+                assert_eq!(saved.alerts, ["missing"]);
                 assert!(saved.balanced);
                 swap(true);
             }
