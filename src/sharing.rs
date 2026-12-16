@@ -627,14 +627,14 @@ impl Sharing {
             return;
         };
         let reload = self.reload.clone();
-        let mut cfg = (*self.cfg).clone();
-        cfg.username.clear();
-        cfg.password.clear();
+        // Bind edits to the same streams and archive as the open viewer.
+        // Send only a comparison value to the worker, never a login.
+        let scope = operations::scope(&self.cfg);
         let path = self.path.clone();
         let _ = std::thread::Builder::new()
             .name("web-profiles".into())
             .spawn(move || {
-                let result = operations::perform(&path, &cfg, action, &reload, |receipt| {
+                let result = operations::perform(&path, scope, action, &reload, |receipt| {
                     let _ = replies.receipt.send(receipt.clone());
                 });
                 let _ = replies.result.send(result);

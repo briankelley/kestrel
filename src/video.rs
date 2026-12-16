@@ -31,6 +31,7 @@ fn next_counter() -> u64 {
 }
 
 pub struct Observation {
+    pub clip_codec: Option<&'static str>,
     pub width: i32,
     pub height: i32,
     pub hw: bool,
@@ -724,6 +725,7 @@ impl Feed {
         let (width, height, _) = self.dimensions()?;
         let stats = self.sink.property::<gst::Structure>("stats");
         Some(Observation {
+            clip_codec: self.clip_codec,
             width,
             height,
             hw: self.hw,

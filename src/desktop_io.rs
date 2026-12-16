@@ -84,7 +84,7 @@ pub enum Setting {
 struct Saves {
     pending: usize,
     unseen: HashSet<Setting>,
-    recording_revision: u64,
+    profile_revision: u64,
     closing: bool,
     camera: Option<CameraSave>,
 }
@@ -151,8 +151,8 @@ impl Saves {
     }
 
     fn record(&mut self, setting: Setting, result: Outcome) {
-        if setting == Setting::Recording {
-            self.recording_revision = self.recording_revision.wrapping_add(1);
+        if matches!(setting, Setting::Profile | Setting::Recording) {
+            self.profile_revision = self.profile_revision.wrapping_add(1);
         }
         match result {
             Outcome::Saved => {
@@ -266,22 +266,22 @@ pub fn unconfirmed() -> bool {
     SAVES.with_borrow(|state| !state.unseen.is_empty())
 }
 
-// A recording profile can change even when its directory sync failed.
+// A camera or recording profile can change even when its directory sync failed.
 // Acknowledge a specific warning after a read-only review, never a new
 // result that arrived while opening the profile or showing the dialog.
-pub fn recording_warning() -> Option<u64> {
+pub fn profile_warning(setting: &Setting) -> Option<u64> {
     SAVES.with_borrow(|state| {
         state
             .unseen
-            .contains(&Setting::Recording)
-            .then_some(state.recording_revision)
+            .contains(setting)
+            .then_some(state.profile_revision)
     })
 }
 
-pub fn acknowledge_recording(revision: u64) {
+pub fn acknowledge_profile(setting: &Setting, revision: u64) {
     SAVES.with_borrow_mut(|state| {
-        if state.recording_revision == revision && !state.closing {
-            state.unseen.remove(&Setting::Recording);
+        if state.profile_revision == revision && !state.closing {
+            state.unseen.remove(setting);
         }
     });
 }
@@ -636,12 +636,15 @@ mod tests {
             |setting| SAVES.with_borrow_mut(|s| s.complete(setting, Outcome::WarningUnseen));
         report(Setting::Login);
         report(Setting::Recording);
-        let first = recording_warning().unwrap();
+        let first = profile_warning(&Setting::Recording).unwrap();
         report(Setting::Recording);
-        acknowledge_recording(first);
-        assert!(recording_warning().is_some());
-        acknowledge_recording(recording_warning().unwrap());
-        assert!(recording_warning().is_none());
+        acknowledge_profile(&Setting::Recording, first);
+        assert!(profile_warning(&Setting::Recording).is_some());
+        acknowledge_profile(
+            &Setting::Recording,
+            profile_warning(&Setting::Recording).unwrap(),
+        );
+        assert!(profile_warning(&Setting::Recording).is_none());
         assert!(unconfirmed());
         SAVES.set(Saves::default());
     }

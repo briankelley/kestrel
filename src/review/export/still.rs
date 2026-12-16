@@ -3,7 +3,6 @@
 use super::{utc, Control, Result, Stage, INVALID, WRITE};
 use crate::model::Camera;
 use gst::prelude::*;
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Write,
@@ -102,17 +101,17 @@ impl Still {
         let mut left = jpeg.len();
         for chunk in jpeg.chunks(256 << 10) {
             if reserve != 0 {
-                control.space(&out, left as u64, 1, reserve)?;
+                control.space(&out.file, left as u64, 1, reserve)?;
             }
             control.check()?;
             out.write_all(chunk).map_err(|_| WRITE)?;
             left -= chunk.len();
         }
-        out.sync_all().map_err(|_| WRITE)?;
-        let digest = format!("{:x}", Sha256::digest(jpeg));
-        stage.seal_media("frame.jpg", &out, jpeg.len() as u64, &digest, control)?;
+        out.file.sync_all().map_err(|_| WRITE)?;
+        let digest = out.prefix.borrow().digest();
+        stage.seal_media("frame.jpg", &out.file, jpeg.len() as u64, &digest, control)?;
         control.copied.store(jpeg.len() as u64, Ordering::Relaxed);
-        let mut index = super::IndexFile::new(stage)?;
+        let mut index = stage.create("index.txt")?;
         if reserve != 0 {
             control.space(&index.file, 0, 1, reserve)?;
         }
@@ -120,7 +119,7 @@ impl Still {
             "Kestrel still image\nCamera ID  {camera}\nAll times in UTC\n\nframe.jpg\nTime  {}\nRecording start  {}\nBytes  {}\nSHA-256  {digest}",
             timestamp(start + offset)?, utc(start)?, jpeg.len(),
         ).map_err(|_| WRITE)?;
-        index.finish(stage, control)
+        index.finish_index(stage, control)
     }
 
     fn sample(self, input: &File, control: &Control) -> Result<gst::Sample> {

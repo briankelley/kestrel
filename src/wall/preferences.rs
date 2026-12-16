@@ -174,14 +174,22 @@ impl ViewSettings {
     }
 
     fn capture(wall: &Wall, monitor: Option<&Monitor>, previous: Option<&Self>) -> Self {
+        // The grid omits absent cameras and only ten-camera walls expose the
+        // layout choice. Keep the stored values across unrelated edits until
+        // the operator explicitly commits a replacement.
         Self {
-            balanced: wall.balanced.get(),
+            balanced: wall
+                .layout_choice()
+                .unwrap_or_else(|| previous.is_some_and(|p| p.balanced)),
             labels: wall.labels.get(),
-            order: wall.saved_order(),
-            alerts: monitor
-                .map(Monitor::enabled)
-                .or_else(|| previous.map(|p| p.alerts.clone()))
-                .unwrap_or_default(),
+            order: match previous {
+                Some(p) if !wall.edited.get().order => p.order.clone(),
+                _ => wall.saved_order(),
+            },
+            alerts: {
+                let saved = previous.map_or(&[][..], |p| p.alerts.as_slice());
+                monitor.map_or_else(|| saved.to_vec(), |m| m.enabled(saved))
+            },
             notifications: monitor
                 .and_then(Monitor::notifications)
                 .or_else(|| previous.map(|p| p.notifications))
@@ -279,6 +287,8 @@ impl Preferences {
                 let status = monitor.as_ref().map(|m| m.borrow());
                 let now = ViewSettings::capture(&wall, status.as_deref(), None);
                 let edits = Edits::take(&wall, status.as_deref());
+                // Keep an early Arrange commit visible to the first autosave.
+                wall.edited.set(edits.wall);
                 if let Some(mut view) = previous.clone() {
                     view.preserve_changes(&before, &now, &edits);
                     view.apply(&wall, status.as_deref(), &edits);
@@ -286,11 +296,7 @@ impl Preferences {
                 if samples {
                     return Ok(None);
                 }
-                let last = if before == now && edits == Edits::default() {
-                    ViewSettings::capture(&wall, status.as_deref(), previous.as_ref())
-                } else {
-                    previous.unwrap_or(before)
-                };
+                let last = previous.unwrap_or(before);
                 Ok(Some(Self::writer(store, last)?))
             };
             done(apply());
@@ -434,6 +440,92 @@ mod tests {
 
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn label_saves_keep_hidden_cameras_and_layout_until_an_explicit_arrangement() -> Result<()> {
+        use crate::{model::Config, widgets::row, Screen, ScreenMode};
+        use gtk::prelude::*;
+        gtk::init()?;
+        for early_swap in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("view.toml");
+            let mut original = settings();
+            original.order = ["missing", "gate", "garage"].map(String::from).into();
+            let mut cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+            cfg.motion_only = true;
+            let profile = dir.path().join("test.toml");
+            let key = kestrel_wall::zones::camera_path_resolved(&profile, &cfg.camera[0]);
+            original.alerts = vec![
+                "missing".into(),
+                key.file_stem().unwrap().to_string_lossy().into_owned(),
+            ];
+            Store::open(path.clone())?.0.write(&original)?;
+            let monitor = Rc::new(RefCell::new(Monitor::new(&profile, &cfg, true)));
+            let screen = Rc::new(Screen {
+                window: gtk::Window::new(gtk::WindowType::Toplevel),
+                top: row(0),
+                bottom: row(0),
+                button: gtk::Button::new(),
+                mode: std::cell::Cell::new(ScreenMode::Window),
+            });
+            let window = screen.window.clone();
+            let wall = Wall::new(
+                Rc::new(cfg),
+                vec![None, None],
+                screen,
+                dir.path().join("test.toml"),
+            );
+            window.add(&wall.view);
+            window.show_all();
+            let swap = |apply| {
+                wall.begin_arrange();
+                assert!(wall.arranging());
+                wall.pick_tile(0);
+                wall.pick_tile(1);
+                wall.finish_arrange(apply);
+            };
+            let (send, restored) = tokio::sync::oneshot::channel();
+            Preferences::restore(
+                path.clone(),
+                wall.clone(),
+                Some(monitor.clone()),
+                false,
+                move |settings| {
+                    let _ = send.send(settings);
+                },
+            );
+            if early_swap {
+                swap(true);
+            }
+            let mut writer = glib::MainContext::default().block_on(restored)??.unwrap();
+            let mut save = || -> Result<ViewSettings> {
+                assert!(writer.update(&wall, Some(&monitor.borrow())));
+                assert!(writer.flush().recv_timeout(Duration::from_secs(3))?);
+                Ok(Store::open(path.clone())?.1.unwrap())
+            };
+            assert_eq!(save()?.alerts, original.alerts);
+            // Clearing a visible alert must not clear a temporarily absent one.
+            monitor.borrow().restore(&[], None, Notifications::default());
+            assert_eq!(save()?.alerts, ["missing"]);
+            if !early_swap {
+                swap(false);
+                wall.toggle_labels();
+                let saved = save()?;
+                assert!(saved.labels);
+                assert_eq!(saved.order, original.order);
+                assert_eq!(saved.alerts, ["missing"]);
+                assert!(saved.balanced);
+                swap(true);
+            }
+            let saved = save()?;
+            assert_eq!(saved.order, ["garage", "gate"]);
+            assert!(saved.balanced);
+            swap(true);
+            assert!(save()?.order.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

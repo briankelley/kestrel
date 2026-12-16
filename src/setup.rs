@@ -791,11 +791,13 @@ pub enum Section {
 }
 
 pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
-    if let Some(revision) =
-        desktop_io::recording_warning().filter(|_| matches!(section, Section::Recording))
-    {
+    let setting = match section {
+        Section::Recording => desktop_io::Setting::Recording,
+        Section::Cameras => desktop_io::Setting::Profile,
+    };
+    if let Some(revision) = desktop_io::profile_warning(&setting) {
         if let Some(result) = inspect(path, Some(parent), Some(loaded)) {
-            recording::review_warning(parent, result.as_ref().ok(), revision);
+            recording::review_warning(parent, result.as_ref().ok(), setting, revision);
         }
         return;
     }

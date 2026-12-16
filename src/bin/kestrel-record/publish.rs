@@ -457,6 +457,7 @@ pub(super) enum Finalized {
 }
 
 impl Closed {
+    #[cfg(test)]
     pub fn prepare(
         store: &Store,
         camera: &str,
@@ -465,7 +466,25 @@ impl Closed {
         stamp: Option<Duration>,
         frame_ns: u64,
     ) -> Result<Self> {
-        let inspected = continuous::Stage::open(store, camera, path).and_then(|stage| {
+        Self::from_stage(
+            store,
+            camera,
+            continuous::Stage::open(store, camera, path),
+            fragment,
+            stamp,
+            frame_ns,
+        )
+    }
+
+    pub fn from_stage(
+        store: &Store,
+        camera: &str,
+        stage: Result<continuous::Stage>,
+        fragment: Fragment,
+        stamp: Option<Duration>,
+        frame_ns: u64,
+    ) -> Result<Self> {
+        let inspected = stage.and_then(|stage| {
             let movie = stage.duration()?;
             Ok((stage, movie))
         });
