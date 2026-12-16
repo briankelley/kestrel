@@ -1,7 +1,7 @@
 //! Save committed wall preferences on change. A scheduled reboot can end a
 //! desktop session without ever delivering the window's normal close event.
 use super::Wall;
-use crate::monitor::{AlertHours, Monitor};
+use crate::monitor::{AlertHours, Monitor, NotificationEdits, Notifications};
 use anyhow::{ensure, Context, Result};
 use std::{
     cell::RefCell,
@@ -31,6 +31,8 @@ struct ViewSettings {
     alert_hours: AlertHours,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Notifications::unchanged")]
+    notifications: Notifications,
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -103,6 +105,7 @@ struct Edits {
     wall: WallEdits,
     alerts: Vec<String>,
     hours: bool,
+    notifications: NotificationEdits,
 }
 
 impl Edits {
@@ -112,6 +115,9 @@ impl Edits {
             wall: wall.edited.take(),
             alerts,
             hours,
+            notifications: monitor
+                .map(Monitor::take_notification_edits)
+                .unwrap_or_default(),
         }
     }
 }
@@ -142,6 +148,11 @@ impl ViewSettings {
         if edits.hours || before.alert_hours != now.alert_hours {
             self.alert_hours = now.alert_hours;
         }
+        self.notifications.preserve_changes(
+            before.notifications,
+            now.notifications,
+            edits.notifications,
+        );
         if edits.wall.order || before.order != now.order {
             self.order.clone_from(&now.order);
         }
@@ -150,7 +161,11 @@ impl ViewSettings {
     fn apply(&self, wall: &Wall, monitor: Option<&Monitor>, edits: &Edits) {
         wall.restore_order(&self.order);
         if let Some(m) = monitor {
-            m.restore(&self.alerts, (!edits.hours).then_some(self.alert_hours));
+            m.restore(
+                &self.alerts,
+                (!edits.hours).then_some(self.alert_hours),
+                self.notifications,
+            );
         }
         wall.restore_layout(self.balanced);
         if wall.labels.get() != self.labels {
@@ -175,6 +190,10 @@ impl ViewSettings {
                 let saved = previous.map_or(&[][..], |p| p.alerts.as_slice());
                 monitor.map_or_else(|| saved.to_vec(), |m| m.enabled(saved))
             },
+            notifications: monitor
+                .and_then(Monitor::notifications)
+                .or_else(|| previous.map(|p| p.notifications))
+                .unwrap_or_default(),
             alert_hours: monitor
                 .and_then(Monitor::alert_hours)
                 .or_else(|| previous.map(|p| p.alert_hours))
@@ -377,6 +396,48 @@ mod tests {
         assert!(view == toml::from_str::<ViewSettings>(&saved).unwrap());
     }
 
+    #[test]
+    fn desktop_alerts_are_opt_in_and_malformed_values_do_not_break_existing_preferences() {
+        let base = "balanced=true\nlabels=false\nalerts=['gate']\n";
+        for extra in [
+            "",
+            "notifications=true",
+            "[notifications]\nenabled=true",
+            "[notifications]\nenabled=true\nsound=true\nrepeat_seconds=0",
+        ] {
+            let view: ViewSettings = toml::from_str(&format!("{base}{extra}")).unwrap();
+            assert!(view.notifications.unchanged());
+            assert!(view.balanced && !view.labels);
+            assert_eq!(view.alerts, ["gate"]);
+            assert!(!toml::to_string(&view).unwrap().contains("notifications"));
+        }
+        for seconds in [30, 60, 300, 900] {
+            let extra =
+                format!("[notifications]\nenabled=true\nsound=false\nrepeat_seconds={seconds}");
+            let view: ViewSettings = toml::from_str(&format!("{base}{extra}")).unwrap();
+            assert!(!view.notifications.unchanged());
+            let saved = toml::to_string(&view).unwrap();
+            assert!(saved.contains("enabled = true"));
+            assert!(saved.contains(&format!("repeat_seconds = {seconds}")));
+            assert!(view == toml::from_str::<ViewSettings>(&saved).unwrap());
+        }
+    }
+
+    #[test]
+    fn removing_only_the_notification_table_restores_legacy_alert_settings() -> Result<()> {
+        let base = "balanced=true\nlabels=false\nalerts=['gate']\nalert_hours='22:30-07:15'\n";
+        let previous: ViewSettings = toml::from_str(base)?;
+        let current: ViewSettings = toml::from_str(&format!(
+            "{base}[notifications]\nenabled=true\nsound=true\nrepeat_seconds=30"
+        ))?;
+        let saved = toml::to_string(&current)?;
+        let (legacy, _) = saved
+            .split_once("[notifications]")
+            .context("Missing notification table")?;
+        assert!(toml::from_str::<ViewSettings>(legacy)? == previous);
+        Ok(())
+    }
+
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
     }
@@ -446,7 +507,9 @@ mod tests {
             };
             assert_eq!(save()?.alerts, original.alerts);
             // Clearing a visible alert must not clear a temporarily absent one.
-            monitor.borrow().restore(&[], None);
+            monitor
+                .borrow()
+                .restore(&[], None, Notifications::default());
             assert_eq!(save()?.alerts, ["missing"]);
             if !early_swap {
                 swap(false);
@@ -479,6 +542,74 @@ mod tests {
         assert_eq!(saved.labels, now.labels);
         assert_eq!(saved.order, now.order);
         assert_ne!(saved.balanced, before.balanced);
+
+        let options = |enabled: bool, sound: bool, seconds: u64| {
+            toml::from_str::<Notifications>(&format!(
+                "enabled={enabled}\nsound={sound}\nrepeat_seconds={seconds}"
+            ))
+            .unwrap()
+        };
+        for (current, stored, expected) in [
+            (
+                options(true, false, 60),
+                options(false, true, 300),
+                options(true, true, 300),
+            ),
+            (
+                options(false, true, 60),
+                options(true, false, 300),
+                options(true, true, 300),
+            ),
+            (
+                options(false, false, 900),
+                options(true, true, 30),
+                options(true, true, 900),
+            ),
+            (
+                before.notifications,
+                options(true, true, 30),
+                options(true, true, 30),
+            ),
+        ] {
+            now.notifications = current;
+            saved.notifications = stored;
+            saved.preserve_changes(&before, &now, &Edits::default());
+            assert_eq!(saved.notifications, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_notification_opt_out_survives_a_delayed_startup_read() {
+        let before = settings();
+        let choices = |enabled: bool, sound: bool, seconds: u64| {
+            toml::from_str::<Notifications>(&format!(
+                "enabled={enabled}\nsound={sound}\nrepeat_seconds={seconds}"
+            ))
+            .unwrap()
+        };
+        // Every edited option was changed and then returned to its initial
+        // value. Restore unrelated saved choices independently.
+        for (enabled, sound, repeat) in [
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let edits = Edits {
+                notifications: NotificationEdits {
+                    enabled,
+                    sound,
+                    repeat,
+                },
+                ..Edits::default()
+            };
+            let mut saved = before.clone();
+            saved.notifications = choices(true, true, 900);
+            saved.preserve_changes(&before, &before, &edits);
+            assert_eq!(
+                saved.notifications,
+                choices(!enabled, !sound, if repeat { 60 } else { 900 })
+            );
+        }
     }
 
     #[test]
@@ -498,6 +629,7 @@ mod tests {
             },
             alerts: vec!["barn".into()],
             hours: true,
+            notifications: NotificationEdits::default(),
         };
         saved.preserve_changes(&before, &before, &edits);
         assert_eq!(saved.alerts, ["porch"]);

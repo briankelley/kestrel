@@ -28,7 +28,7 @@ use kestrel_wall::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     net::Ipv4Addr,
     path::PathBuf,
     sync::{
@@ -40,10 +40,16 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 
 const HELP: &str = "Usage: kestrel-web [CONFIG] [--port 8976] [--sample]
+       kestrel-web [CONFIG] --away [--live IDS] [--events IDS] [--port 8976]
        kestrel-web [CONFIG] --issue NAME --key-out NEW_FILE [--live IDS] [--events IDS] [--zones IDS]
        kestrel-web [CONFIG] --revoke NAME
 
+--away opens a temporary viewer in an interactive terminal. One key, one browser.
+By default it grants all cameras live only. Supplying either permission replaces that default.
+Forward the same loopback port over SSH. Press Enter to stop. See docs/away.md.
+
 Use comma-separated camera IDs or '*' for all currently configured cameras.
+Use --live=-entry or --events=-entry for camera IDs beginning with a hyphen.
 Grant --live to an account before granting --zones on the same camera.
 For --revoke, specify the original configuration file without symlinks or '..'.
 New keys load automatically. Restart after camera changes. Revocation stops new requests.
@@ -55,6 +61,7 @@ struct Args {
     path: Option<PathBuf>,
     sample: bool,
     viewer: bool,
+    away: bool,
     port: Option<u16>,
     issue: Option<String>,
     revoke: Option<String>,
@@ -71,17 +78,30 @@ impl Args {
                     .filter(|s| !s.is_empty() && !s.starts_with('-'))
                     .context("Missing option value")
             };
+            let (option, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            if let Some(index) = ["--live", "--events", "--zones"]
+                .iter()
+                .position(|&name| name == option)
+            {
+                ensure!(opts.rights[index].is_empty(), "Duplicate permission option");
+                opts.rights[index] = match inline {
+                    Some("") => bail!("Missing option value"),
+                    Some(ids) => ids.to_owned(),
+                    None => value()?,
+                };
+                continue;
+            }
             match arg.as_str() {
                 "-h" | "--help" => return Ok(None),
                 "--port" if opts.port.is_none() => opts.port = Some(value()?.parse()?),
                 "--sample" if !opts.sample => opts.sample = true,
+                "--away" if !opts.away => opts.away = true,
                 "--viewer-session" if !opts.viewer => opts.viewer = true,
                 "--issue" if opts.issue.is_none() => opts.issue = Some(value()?),
                 "--revoke" if opts.revoke.is_none() => opts.revoke = Some(value()?),
                 "--key-out" if opts.output.is_none() => opts.output = Some(value()?.into()),
-                "--live" if opts.rights[0].is_empty() => opts.rights[0] = value()?,
-                "--events" if opts.rights[1].is_empty() => opts.rights[1] = value()?,
-                "--zones" if opts.rights[2].is_empty() => opts.rights[2] = value()?,
                 s if !s.starts_with('-') && opts.path.is_none() => opts.path = Some(s.into()),
                 _ => bail!("Unknown or duplicate option. See --help"),
             }
@@ -95,8 +115,8 @@ impl Args {
             "Use --issue together with --key-out"
         );
         ensure!(
-            opts.issue.is_some() || opts.rights.iter().all(String::is_empty),
-            "Use permission options with --issue"
+            opts.issue.is_some() || opts.away || opts.rights.iter().all(String::is_empty),
+            "Use permission options with --issue or --away"
         );
         ensure!(
             (!opts.sample && !opts.viewer && opts.port.is_none())
@@ -107,6 +127,18 @@ impl Args {
             !opts.viewer || (opts.path.is_some() && !opts.sample),
             "Desktop sessions require a live configuration"
         );
+        if opts.away {
+            ensure!(
+                !opts.viewer
+                    && opts.issue.is_none()
+                    && opts.revoke.is_none()
+                    && opts.rights[2].is_empty(),
+                "Temporary viewing cannot edit zones, manage accounts or run as a desktop session"
+            );
+            if opts.rights.iter().all(String::is_empty) {
+                opts.rights[0] = "*".into();
+            }
+        }
         Ok(Some(opts))
     }
 }
@@ -117,19 +149,29 @@ impl Args {
 struct Location {
     launch: PathBuf,
     resolved: PathBuf,
+    terminal_file: Option<std::fs::Metadata>,
     changed: AtomicBool,
 }
 
 impl Location {
-    fn check(&self) -> WebResult<()> {
+    fn check(&self, access: &access::Access) -> WebResult<()> {
         if !self.changed.load(Ordering::Acquire)
-            && !self
+            && (!self
                 .launch
                 .canonicalize()
                 .is_ok_and(|path| path == self.resolved)
-            && !self.changed.swap(true, Ordering::AcqRel)
+                || self.terminal_file.as_ref().is_some_and(|stamp| {
+                    !self.resolved.symlink_metadata().is_ok_and(|current| {
+                        current.is_file() && kestrel_wall::seal::unchanged(stamp, &current)
+                    })
+                }))
         {
-            eprintln!("Camera configuration moved or unavailable. Restart the web companion.");
+            // Retire pending frames and in-progress reads before publishing
+            // the failure. The shutdown loop may still be a second away.
+            access.stop_terminal();
+            if !self.changed.swap(true, Ordering::AcqRel) {
+                eprintln!("Camera configuration moved or unavailable. Restart the web companion.");
+            }
         }
         if self.changed.load(Ordering::Acquire) {
             return Err(StatusCode::UNAUTHORIZED);
@@ -384,16 +426,38 @@ async fn authenticate(
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
         *req.body_mut() = bytes.into();
     }
+    let terminal = app.access.terminal_grant();
     let deadline = Instant::now() + ACCOUNT_TIMEOUT;
     let (profile, catalog) = account_before(&SESSION_CHECKS, deadline, move || {
         let (profile, catalog) = app.access.user(&headers)?;
-        app.location.check()?;
+        app.location.check(&app.access)?;
         Ok::<_, StatusCode>((profile, catalog))
     })
     .await?;
     req.extensions_mut().insert(profile);
     req.extensions_mut().insert(catalog);
-    Ok(next.run(req).await)
+    let response = next.run(req).await;
+    match terminal {
+        Some(grant) => terminal_response(grant, response),
+        None => Ok(response),
+    }
+}
+
+fn terminal_response(grant: access::TerminalGrant, response: Response) -> WebResult<Response> {
+    use futures_util::StreamExt;
+    // A preview can wait on the next frame, and a response body may not
+    // be polled until long after the handler returns. Check at both points.
+    if !grant.current() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(response.map(|body| {
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            if !grant.current() {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            chunk.map_err(io::Error::other)
+        }))
+    }))
 }
 
 async fn login(
@@ -404,7 +468,7 @@ async fn login(
     let server = app.clone();
     let checked = account_before(&SIGN_INS, deadline, move || {
         let checked = server.access.check_login(data)?;
-        server.location.check()?;
+        server.location.check(&server.access)?;
         Ok(checked)
     })
     .await?;
@@ -1042,17 +1106,57 @@ fn routes(app: Shared) -> Router {
 fn viewer_session() -> Result<([u8; 32], tokio::sync::oneshot::Receiver<()>)> {
     let mut stamp = [0; 32];
     io::stdin().read_exact(&mut stamp)?;
+    Ok((stamp, stop_on_input(None)?))
+}
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+// Dropping Tokio cancels its timers but waits for detached blocking reads.
+// The deadline must outlive the runtime even if stdin is still open.
+fn shutdown_watchdog(expired: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("away-shutdown".into())
+        .spawn(move || {
+            std::thread::sleep(SHUTDOWN_GRACE);
+            expired();
+        })?;
+    Ok(())
+}
+
+fn signal_input_stop(
+    mut input: impl Read,
+    terminal: Option<access::TerminalGrant>,
+    stop: tokio::sync::oneshot::Sender<()>,
+) {
+    let _ = input.read_exact(&mut [0]);
+    if let Some(grant) = terminal {
+        grant.revoke();
+    }
+    let _ = stop.send(());
+}
+
+fn stop_on_input(
+    terminal: Option<access::TerminalGrant>,
+) -> Result<tokio::sync::oneshot::Receiver<()>> {
     let (stop, stopped) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("desktop".into())
         .spawn(move || {
-            let _ = io::stdin().read_exact(&mut [0]);
-            let _ = stop.send(());
-            // A stalled client or media pipeline cannot keep serving indefinitely.
-            std::thread::sleep(Duration::from_secs(2));
+            signal_input_stop(io::stdin(), terminal, stop);
+            // The reader only latches revocation. This hard deadline stays
+            // independent of the async shutdown task and session cleanup.
+            std::thread::sleep(SHUTDOWN_GRACE);
             std::process::exit(0);
         })?;
-    Ok((stamp, stopped))
+    Ok(stopped)
+}
+
+fn display_key(access: &access::Access, key: &str, mut out: impl io::Write) -> Result<()> {
+    writeln!(out, "Key       {key}")?;
+    out.flush()?;
+    // A paused terminal can block the write. Start the clock only once
+    // the key is visible, and never reopen a grant revoked during output.
+    access.begin_pairing()
 }
 
 // Inherited by accepted Linux sockets. This also expires a zero-window
@@ -1087,6 +1191,10 @@ async fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     };
+    ensure!(
+        !args.away || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        "Use --away from an interactive terminal with no output redirection"
+    );
     let launch = args
         .path
         .unwrap_or_else(|| glib::user_config_dir().join("kestrel/cameras.toml"));
@@ -1108,7 +1216,9 @@ async fn main() -> Result<()> {
         "The desktop configuration moved"
     );
     let dir = accounts::resolved_directory(&path);
-    let cfg = Arc::new(accounts::load_resolved(&path)?);
+    let (cfg, version) = accounts::load_resolved_versioned(&path)?;
+    let cfg = Arc::new(cfg);
+    let terminal_file = args.away.then_some(version);
     if let (Some(name), Some(output)) = (args.issue, args.output) {
         let change = accounts::issue(&cfg, &dir, &name, &output, &args.rights)?;
         println!("Web account created. The new private key file is needed to sign in.");
@@ -1120,7 +1230,16 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let access = access::Access::load(&path, &cfg)?;
+    let (access, pairing) = if args.away {
+        let (access, key) =
+            access::Access::prepare_terminal(&cfg, &args.rights[0], &args.rights[1])?;
+        // The input watchdog also bounds shutdown if a sample archive
+        // or another synchronous startup step stalls.
+        let stopped = stop_on_input(access.terminal_grant())?;
+        (access, Some((key, stopped)))
+    } else {
+        (access::Access::load(&path, &cfg)?, None)
+    };
     if let Some((stamp, _)) = &viewer {
         if !access.matches_viewer(&cfg, *stamp) {
             println!("PROFILE_CHANGED");
@@ -1167,6 +1286,7 @@ async fn main() -> Result<()> {
         location: Location {
             launch,
             resolved: path,
+            terminal_file,
             changed: AtomicBool::new(false),
         },
         config: cfg,
@@ -1186,9 +1306,53 @@ async fn main() -> Result<()> {
             app.conversions.reap();
         }
     });
-    let server = axum::serve(listener, routes(app));
     println!("Kestrel web companion on http://127.0.0.1:{port}/");
-    if let Some((_, stopped)) = viewer {
+    let input = if let Some((key, mut stopped)) = pairing {
+        println!("Forward local port {port} to 127.0.0.1:{port} in your SSH client.");
+        println!("One sign-in within 5 minutes. Sign out or press Enter to stop. Maximum 8 hours.");
+        println!("Account   away");
+        // Archive and preview setup can take time. Check the launch alias
+        // and descriptor version before starting the five-minute clock.
+        ensure!(
+            app.location.check(&app.access).is_ok(),
+            "Configuration changed during startup"
+        );
+        if !matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            return Ok(());
+        }
+        display_key(&app.access, &key, io::stdout())?;
+        Some(stopped)
+    } else {
+        None
+    };
+    let terminal = Arc::downgrade(&app);
+    let server = axum::serve(listener, routes(app));
+    if let Some(mut stopped) = input {
+        let finish = async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        if terminal.upgrade().is_none_or(|app| app.location.changed.load(Ordering::Acquire) || app.access.terminal_done()) {
+                            break;
+                        }
+                    }
+                }
+            }
+            // The process owns no recorder and has no durable account to remove.
+            // Stop serving even if a browser keeps an old download open.
+            if shutdown_watchdog(|| std::process::exit(0)).is_err() {
+                std::process::exit(1);
+            }
+            if let Some(app) = terminal.upgrade() {
+                app.access.stop_terminal();
+            }
+        };
+        server.with_graceful_shutdown(finish).await?;
+    } else if let Some((_, stopped)) = viewer {
         server
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
@@ -1320,6 +1484,144 @@ mod tests {
         release.send(())?;
         assert!(!finished.await?);
         let _permit = tokio::time::timeout(Duration::from_secs(2), POOL.acquire()).await??;
+        Ok(())
+    }
+
+    #[test]
+    fn away_is_explicit_read_only_and_does_not_extend_a_selection() {
+        let parse = |line: &str| Args::parse(line.split_whitespace().map(String::from));
+        for bad in [
+            "--away --zones *",
+            "--away --issue away --key-out key",
+            "--away --revoke reader",
+            "profile --away --viewer-session",
+            "--away --away",
+            "--live a",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        let default = parse("--away").unwrap().unwrap();
+        assert!(default.away);
+        assert_eq!(default.rights, ["*", "", ""]);
+        let one = parse("profile --events a --away").unwrap().unwrap();
+        assert_eq!(one.rights, ["", "a", ""]);
+    }
+
+    #[test]
+    fn hyphenated_camera_ids_have_unambiguous_permission_values() -> Result<()> {
+        let parse = |line: &str| Args::parse(line.split_whitespace().map(String::from));
+        for omitted in [
+            "--away --events",
+            "--away --live",
+            "--away --events=",
+            "--away --live=",
+            "--away --live --events a",
+            "--away --events=a --events b",
+            "--away --live a --live=b",
+            "--away --zones=-entry",
+        ] {
+            assert!(parse(omitted).is_err(), "{omitted}");
+        }
+        let cfg = Config::parse(
+            "camera=[{id='-entry',name='Entry',codec='h264',url='rtsps://127.0.0.1/a'}, {id='yard',name='Yard',codec='h264',url='rtsps://127.0.0.1/b'}]"
+        )?;
+        let opts = parse("--away --live=-entry --events=-entry")?.unwrap();
+        assert_eq!(opts.rights, ["-entry", "-entry", ""]);
+        let (access, _) = access::Access::terminal(&cfg, &opts.rights[0], &opts.rights[1])?;
+        assert!(!access.terminal_done());
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_parent_cannot_validate_a_different_loaded_camera_profile() -> Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let current = root.join("current");
+        let other = root.join("other");
+        let moved = root.join("moved");
+        let path = current.join("cameras.toml");
+        for (directory, id) in [(&current, "gate"), (&other, "yard")] {
+            fs::create_dir(directory)?;
+            fs::write(
+                directory.join("cameras.toml"),
+                format!("[[camera]]\nid='{id}'\nname='test'\ncodec='h264'\nurl='rtsps://127.0.0.1/{id}'"),
+            )?;
+        }
+        let launch = root.join("alias");
+        std::os::unix::fs::symlink(&path, &launch)?;
+        let resolved = Config::resolve(&launch)?;
+        let before = resolved.symlink_metadata()?;
+        fs::rename(&current, &moved)?;
+        fs::rename(&other, &current)?;
+        let (cfg, version) = accounts::load_resolved_versioned(&resolved)?;
+        assert_eq!(cfg.camera[0].id, "yard");
+        fs::rename(&current, &other)?;
+        fs::rename(&moved, &current)?;
+        assert!(kestrel_wall::seal::unchanged(
+            &before,
+            &resolved.symlink_metadata()?
+        ));
+        let (access, _) = access::Access::terminal(&cfg, "*", "")?;
+        let location = Location {
+            launch,
+            resolved,
+            terminal_file: Some(version),
+            changed: AtomicBool::new(false),
+        };
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
+        assert!(access.terminal_done());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_permissions_expire_if_the_profile_is_replaced() -> Result<()> {
+        let cfg = Config::load(std::path::Path::new("cameras.example.toml"))?;
+        let (access, _) = access::Access::terminal(&cfg, "*", "")?;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?.join("profile");
+        std::fs::write(&path, "one")?;
+        let location = Location {
+            launch: path.clone(),
+            resolved: path.clone(),
+            terminal_file: Some(path.symlink_metadata()?),
+            changed: AtomicBool::new(false),
+        };
+        assert!(location.check(&access).is_ok());
+        assert!(!access.terminal_done());
+        let backup = tmp.path().join("old");
+        std::fs::rename(&path, &backup)?;
+        std::fs::write(&path, "two")?;
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
+        assert!(access.terminal_done());
+        std::fs::rename(backup, &path)?;
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_watchdog_survives_runtime_shutdown_with_a_detached_reader() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (wake, wait) = std::sync::mpsc::channel();
+        let (report, outcome) = std::sync::mpsc::channel();
+        runtime.block_on(async move {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let reader = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let woke = wait.recv_timeout(Duration::from_secs(6)).is_ok();
+                report.send(woke).unwrap();
+            });
+            ready.await?;
+            drop(reader);
+            shutdown_watchdog(move || {
+                let _ = wake.send(());
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        drop(runtime);
+        assert!(outcome.recv_timeout(Duration::from_secs(1))?);
         Ok(())
     }
 

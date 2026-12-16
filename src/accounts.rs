@@ -233,6 +233,20 @@ pub fn resolved_directory(config: &Path) -> PathBuf {
 /// Load the concrete file through a pinned descriptor. An alias can be
 /// resolved at startup, but replacing that target with a link must fail.
 pub fn load_resolved(config: &Path) -> Result<Config> {
+    load_resolved_versioned(config).map(|(cfg, _)| cfg)
+}
+
+/// Keep the exact file version that supplied temporary viewing permissions.
+/// Two lookups by name can agree even if a different parent was in place
+/// for the read between them.
+pub fn load_resolved_versioned(config: &Path) -> Result<(Config, fs::Metadata)> {
+    read_resolved(config, Config::read_config)
+}
+
+fn read_resolved(
+    config: &Path,
+    parse: impl FnOnce(&File) -> Result<Config>,
+) -> Result<(Config, fs::Metadata)> {
     let file = File::options()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -240,13 +254,13 @@ pub fn load_resolved(config: &Path) -> Result<Config> {
         .context("Cannot open the camera configuration")?;
     let version = file.metadata()?;
     ensure!(version.is_file(), "Choose a configuration file");
-    let cfg = Config::read_config(&file)?;
+    let cfg = parse(&file)?;
     ensure!(
         crate::seal::unchanged(&version, &file.metadata()?)
             && crate::seal::unchanged(&version, &config.symlink_metadata()?),
         "Camera configuration changed during loading"
     );
-    Ok(cfg)
+    Ok((cfg, version))
 }
 
 fn private(info: &fs::Metadata) -> bool {
@@ -422,6 +436,34 @@ fn grants(cfg: &Config, ids: &str) -> Result<Vec<String>> {
         result.push(id.to_owned());
     }
     Ok(result)
+}
+
+/// One interactive viewer. Its random proof never enters a saved profile.
+/// Reuse the same ID limits, duplicate checks and stream binding as disk grants.
+pub fn temporary_viewer(
+    cfg: &Config,
+    live: &str,
+    events: &str,
+    proof: &KeyDigest,
+) -> Result<Account> {
+    let profile = Profile {
+        username: "away".into(),
+        live: grants(cfg, live)?,
+        events: grants(cfg, events)?,
+        zones: Vec::new(),
+        key_sha256: proof.0.clone(),
+        binding_sha256: None,
+    };
+    profile.validate()?;
+    let revision = Sha256::digest(profile.binding(cfg)?.as_bytes()).into();
+    Ok(Account {
+        username: profile.username,
+        live: profile.live,
+        events: profile.events,
+        zones: profile.zones,
+        valid: true,
+        revision,
+    })
 }
 
 fn profile_body(
@@ -1659,6 +1701,23 @@ camera = [
         assert!(issue(&cfg, &dir, "another", &root.path().join("extra"), &rights).is_err());
         fs::write(dir.join("over"), "")?;
         assert!(list(&cfg, &dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_configuration_edit_during_parsing_invalidates_the_loaded_version() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("config.toml");
+        let sample = include_str!("../cameras.example.toml");
+        fs::write(&path, sample)?;
+        let result = read_resolved(&path, |file| {
+            let cfg = Config::read_config(file)?;
+            fs::write(&path, format!("{sample}\n# changed"))?;
+            Ok(cfg)
+        });
+        assert!(result.is_err());
+        let (_, version) = load_resolved_versioned(&path)?;
+        assert!(crate::seal::unchanged(&version, &path.metadata()?));
         Ok(())
     }
 

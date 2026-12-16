@@ -2,7 +2,7 @@
 
 Kestrel is a native Linux camera wall and recorder written in Rust. Click a tile to see that camera full screen. Scroll over a detail to zoom in, or click again to return to the wall. Switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
 
-The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording. An optional [local web companion](docs/web.md) provides browser viewing, per-camera access and motion zone editing.
+The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording. An optional [local web companion](docs/web.md) provides browser viewing, per-camera access and motion zone editing. For temporary viewing from another computer, use [Away with PuTTY or OpenSSH](docs/away.md).
 
 ## Try it without cameras
 
@@ -207,9 +207,11 @@ Click the bell or press **A** to check each camera independently of the live vie
 
 Choose **Health history** to see up to 60 problems observed since you opened this viewer. Unresolved problems appear first. **Cleared** shows the next healthy report for that camera, the recorder or the disk. Choose **Refresh** to update the list. A missing status report alone cannot tell you whether any video was lost. Check **Recordings** for that time.
 
-The recorder also reports how much of its recording budget it has used and the free space on the disk. Disk figures stay on the desktop. Press **I** or choose **Cameras** to check the wall’s video format, frame dimensions, decoder, displayed frames per second and frames skipped by the player. Use the button at the end of a row to open that camera. The panel reads the existing streams.
+The recorder also reports how much of its recording budget it has used and the free space on the disk. Disk figures stay on the desktop. Press **I** or choose **Cameras** to check the wall’s video format, frame dimensions, decoder, displayed frames per second and frames skipped by the player. Use the button at the end of a row to open that camera. The panel reads the existing streams. Choose **Device → Refresh details** for a [read-only camera survey](docs/devices.md) on supported cameras. **Camera page** opens the camera’s home page in your browser without passing the stream login.
 
 Select **Alert** next to a camera to highlight its label and the bell for eight seconds after movement. This is a silent, local indicator. **Wall alerts** defaults to **Always**. Choose **Scheduled** to limit highlights to a daily window in local time. Enter start and end as 24-hour times, such as `22:00` to `07:00` for overnight alerts. Use the arrows to adjust by 15 minutes. Recording and camera health warnings continue at all hours. The default desktop configuration saves selections automatically. Custom camera configurations keep selections for that session. Recorder status needs both programs running under the same Linux user with matching configurations.
+
+Use **Alerts → Desktop notifications** for optional [motion notices and sound](docs/alerts.md). Click a notice to review the event on desktops that support notification actions. The browser has separate, tab-local [motion alerts and data saver](docs/web.md).
 
 Open **Alerts** in the bell panel for up to 60 recent highlights seen by this viewer. Movement less than eight seconds apart on one camera stays together for up to five minutes. The list holds still while you read it. Choose **Refresh** to see changes. **Quiet for 15 min** pauses highlights and new entries until you choose **Resume** or the timer ends. **Clear list** and quitting the viewer clear this history. Neither affects the recordings.
 
@@ -238,6 +240,8 @@ For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
 
 Avoid downgrading with pending or held deletions. Older recorders can miss the checks that preserved those files.
+
+If you also plan to downgrade the desktop viewer, back up `view.toml` and follow the [notification rollback instructions](docs/alerts.md#returning-to-an-older-viewer). This applies even when the current profile no longer shows motion controls.
 
 Follow these steps to roll back.
 
@@ -273,6 +277,8 @@ The alias must still resolve to the same folder during import. Kestrel stores re
 **Recordings** groups segments by camera in five-minute windows. **Events** shows imported detections with thumbnails and playback around the event. Each list includes up to 5,000 recent items and uses local time. Run `kestrel --sample` to loop an archived clip per camera with no live connections.
 
 ## Development
+
+Install the `curl` package for the camera survey and its loopback tests. Both use `/usr/bin/curl`.
 
 Pull requests are welcome. Describe what changed and how you checked it. Keep real footage, credentials, and local configurations out of the repository.
 
