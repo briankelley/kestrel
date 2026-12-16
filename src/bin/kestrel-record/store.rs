@@ -24,6 +24,36 @@ pub(super) struct StoreLock {
     _profile: Option<std::os::unix::net::UnixDatagram>,
 }
 
+/// A legacy clip can lack a binding. A colliding key is never evidence
+/// that the binding is absent, even when a TEXT comparison misses it.
+#[derive(PartialEq)]
+pub(super) enum PathKey {
+    Vacant,
+    Exact,
+    Ambiguous,
+}
+
+impl PathKey {
+    pub(super) fn lookup(db: &Connection, table: &str, path: &str) -> rusqlite::Result<Self> {
+        // Use the column's collation to find collisions, then compare exact
+        // text. Include both native and database-encoded binary path keys.
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT path FROM main.{table} WHERE path IN (?1,?2,CAST(?1 AS BLOB)) LIMIT 2"
+        ))?;
+        let mut rows = stmt.query((path, path.as_bytes()))?;
+        let Some(row) = rows.next()? else {
+            return Ok(Self::Vacant);
+        };
+        Ok(
+            if row.get_ref(0)?.as_str().ok() == Some(path) && rows.next()?.is_none() {
+                Self::Exact
+            } else {
+                Self::Ambiguous
+            },
+        )
+    }
+}
+
 /// Use the catalog's own index to find conflicts, then compare the stored
 /// values without SQLite collation or affinity conversions. A restored table
 /// can also lack a unique path constraint. Only one exact row proves ownership.

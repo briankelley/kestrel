@@ -3,7 +3,7 @@
 //! Unknown .part and .mp4 files are never discovered by scanning filenames.
 #[path = "continuous/handoff.rs"]
 pub(crate) mod handoff;
-use super::{events, seal, Store};
+use super::{events, seal, store::PathKey, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::mp4;
 use nix::unistd::Uid;
@@ -269,42 +269,38 @@ impl Stage {
             &pending,
             self.identity.directory,
         );
-        let intact = || {
+        let intact = || -> rusqlite::Result<bool> {
             tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending
                 WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4
-                  AND bytes=?5 AND inode=?6 AND modified=?7 AND directory_inode=?8)
-             AND NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+                  AND bytes=?5 AND inode=?6 AND modified=?7 AND directory_inode=?8)",
                 intent,
-                |row| row.get::<_, bool>(0),
+                |row| row.get(0),
             )
         };
-        // An interruption after commit but before receipt retirement can
-        // leave the exact same pending claim in both places.
-        if intact()? {
-            return still_named();
-        }
-        if !create
-            || tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)
-                 OR EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
-                [&self.path],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+        // A receipt can outlive a committed claim. Neither a conflicting
+        // recording nor a second binary key may authorize its retirement.
+        if PathKey::lookup(&tx, "recordings", &self.path)? != PathKey::Vacant {
             return Ok(false);
+        }
+        match pending_key(&tx, &self.path)? {
+            PathKey::Exact if intact()? => return still_named(),
+            PathKey::Vacant if create => (),
+            _ => return Ok(false),
         }
         let inserted = tx.execute(
             "INSERT INTO main.kestrel_continuous_pending
                 (path,camera,start_time,end_time,bytes,inode,modified,directory_inode)
-             SELECT ?1,?2,?3,?4,?5,?6,?7,?8
-             WHERE NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             intent,
         )?;
         // SQLite's change count excludes AFTER triggers. A different row
         // could claim this file with a different time or identity on replay.
         ensure!(
-            inserted == 1 && intact()?,
+            inserted == 1
+                && intact()?
+                && pending_key(&tx, &self.path)? == PathKey::Exact
+                && PathKey::lookup(&tx, "recordings", &self.path)? == PathKey::Vacant,
             "Continuous journal insert suppressed, changed or path occupied"
         );
         // Keeping the descriptor open pins the inode, not the directory entry.
@@ -348,6 +344,11 @@ fn finish(
 ) -> Result<bool> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
+    if pending_key(&tx, path)? != PathKey::Exact
+        || PathKey::lookup(&tx, "recordings", path)? != PathKey::Vacant
+    {
+        return Ok(false);
+    }
     let pending = tx
         .query_row(
             "SELECT camera,bytes,inode,modified,directory_inode,start_time,end_time
@@ -356,8 +357,7 @@ fn finish(
            AND typeof(bytes)='integer' AND bytes>0
            AND typeof(inode)='integer' AND inode>=0
            AND typeof(directory_inode)='integer' AND directory_inode>=0
-           AND start_time>=0 AND end_time>start_time AND end_time-start_time<=3600
-           AND NOT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)",
+           AND start_time>=0 AND end_time>start_time AND end_time-start_time<=3600",
             [path],
             |row| {
                 // Non-STRICT SQLite columns can also contain blobs or invalid UTF-8.
@@ -429,7 +429,7 @@ fn finish(
     }
     store.check_catalog(&tx)?;
     let inserted = tx.execute(
-        "INSERT INTO main.recordings(camera,path,start_time,end_time,bytes)
+        "INSERT OR ABORT INTO main.recordings(camera,path,start_time,end_time,bytes)
          SELECT camera,path,start_time,end_time,bytes FROM main.kestrel_continuous_pending
          WHERE path=?1",
         [path],
@@ -450,12 +450,12 @@ fn finish(
     Ok(true)
 }
 
+fn pending_key(db: &Connection, path: &str) -> rusqlite::Result<PathKey> {
+    PathKey::lookup(db, "kestrel_continuous_pending", path)
+}
+
 fn has_pending(db: &Connection, path: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending WHERE path=?1)",
-        [path],
-        |row| row.get(0),
-    )
+    Ok(pending_key(db, path)? != PathKey::Vacant)
 }
 
 #[cfg(test)]
@@ -538,6 +538,39 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM recordings),(SELECT COUNT(*) FROM kestrel_continuous_pending)",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
+    }
+
+    #[test]
+    fn restored_conflicts_hold_only_the_affected_continuous_claims() -> Result<()> {
+        let (_tmp, _cfg, store, db) = setup()?;
+        claim(&db, &store, 0)?;
+        claim(&db, &store, 1)?;
+        claim(&db, &store, 2)?;
+        db.execute_batch(
+            "INSERT INTO recordings SELECT camera,CAST(path AS BLOB),start_time,end_time,bytes
+             FROM kestrel_continuous_pending WHERE start_time<20;
+             INSERT INTO kestrel_continuous_pending
+             SELECT CAST(path AS BLOB),camera,start_time,end_time,bytes,inode,modified,directory_inode
+             FROM kestrel_continuous_pending WHERE start_time BETWEEN 20 AND 30;",
+        )?;
+        drop(db);
+        let db = store.open_index()?;
+        for _ in 0..2 {
+            recover(&db, &store)?;
+            for i in 0..2 {
+                assert_eq!(fs::read(part(&store, i))?, b"clip");
+                assert!(!part(&store, i).with_extension("mp4").exists());
+            }
+            assert_eq!(fs::read(part(&store, 2).with_extension("mp4"))?, b"clip");
+            assert_eq!(counts(&db)?, (2, 3));
+        }
+        db.execute_batch("DELETE FROM kestrel_continuous_pending WHERE typeof(path)='text'")?;
+        for i in 0..2 {
+            let stage = Stage::open(&store, CAMERA, &part(&store, i))?;
+            assert!(!stage.claim(&db, &store, 40., 45., true)?);
+        }
+        assert_eq!(counts(&db)?, (2, 1));
+        Ok(())
     }
 
     #[test]

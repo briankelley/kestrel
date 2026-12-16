@@ -1,6 +1,6 @@
 //! Journal motion clips separately. Retention can only touch files this writer
 //! published and whose names, sizes, filesystem identities and contents still match.
-use super::{motion::Segment, seal, Camera, Config, Store};
+use super::{motion::Segment, seal, store::PathKey, Camera, Config, Store};
 use anyhow::{ensure, Context, Result};
 use kestrel_wall::model::{stream_identity, MAX_MARKS};
 use nix::{
@@ -232,6 +232,10 @@ pub(super) fn save_from(
     store.check_catalog(&tx)?;
     require_motion_tables(&tx)?;
     ensure!(!Version::disputed(&tx, path)?, "Disputed motion path");
+    ensure!(
+        origin(&tx, path)? == PathKey::Vacant,
+        "Motion stream binding already exists"
+    );
     let source = stream_identity(camera);
     let mut intent = Intent {
         camera: camera.id.clone(),
@@ -245,8 +249,10 @@ pub(super) fn save_from(
         stamp,
     };
     intent.stamp = intent.bind(path, &source);
+    // Override any ON CONFLICT REPLACE in a restored schema. Even an
+    // insert at a fresh path must never erase a different clip's evidence.
     let inserted = tx.execute(
-        "INSERT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
+        "INSERT OR ABORT INTO motion_clips(path,camera,start_time,end_time,bytes,inode,modified,state)
          VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
         (
             path,
@@ -265,18 +271,18 @@ pub(super) fn save_from(
     let bound = if origins_schema(&tx)?.as_deref() == Some(ORIGINS) {
         intent.marks = seg.triggers.as_ref().and_then(|window| window.packed());
         tx.execute(
-            "INSERT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
+            "INSERT OR ABORT INTO main.motion_origins(path,source,kestrel_trigger_ms) VALUES(?1,?2,?3)",
             (path, &source, &intent.marks),
         )?
     } else {
         tx.execute(
-            "INSERT INTO main.motion_origins(path,source) VALUES(?1,?2)",
+            "INSERT OR ABORT INTO main.motion_origins(path,source) VALUES(?1,?2)",
             (path, &source),
         )?
     };
     ensure!(bound == 1, "Motion stream binding insert suppressed");
     ensure!(
-        Intent::read(&tx, path, 0)? == intent,
+        origin(&tx, path)? == PathKey::Exact && Intent::read(&tx, path, 0)? == intent,
         "Motion intent changed during staging"
     );
     tx.commit()?;
@@ -424,13 +430,20 @@ fn remove_indexed(tx: &Transaction<'_>, path: &str) -> Result<u64> {
     Ok(version.bytes)
 }
 
+fn origin(db: &Connection, path: &str) -> rusqlite::Result<PathKey> {
+    PathKey::lookup(db, "motion_origins", path)
+}
+
 fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
     // An older writer may have created a clip without an origin row.
     tx.execute(
         "DELETE FROM main.kestrel_motion_expiry WHERE path=?1",
         [path],
     )?;
-    tx.execute("DELETE FROM motion_origins WHERE path=?1", [path])?;
+    tx.execute(
+        "DELETE FROM main.motion_origins WHERE path COLLATE BINARY=?1",
+        [path],
+    )?;
     let cleared = tx.execute(
         "DELETE FROM motion_clips WHERE path=?1
          AND NOT EXISTS(SELECT 1 FROM motion_origins WHERE path=?1)",
@@ -445,7 +458,7 @@ fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(
-        cleared == 1 && gone,
+        cleared == 1 && gone && origin(tx, path)? == PathKey::Vacant,
         "Motion journal deletion suppressed or reversed"
     );
     Ok(())
@@ -562,7 +575,7 @@ impl Version {
         );
         self.state = 2;
         let inserted = tx.execute(
-            "INSERT INTO main.kestrel_motion_expiry
+            "INSERT OR ABORT INTO main.kestrel_motion_expiry
              (path,camera,start_time,end_time,bytes,inode,modified,state,cutoff)
              VALUES(?1,?2,?3,?4,?5,?6,?7,2,?8)",
             (
@@ -586,12 +599,18 @@ impl Version {
 fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     let original =
         Version::load(&tx, "motion_clips", path)?.context("Missing motion dispute intent")?;
+    // A restored unique index can conflict on a different clip. Never
+    // replace its dispute. Keep our original journal for a later replay.
     let preserved = tx.execute(
-        "INSERT OR REPLACE INTO motion_disputes(path,camera,start_time,end_time,bytes,inode,modified,state)
-         SELECT path,camera,start_time,end_time,bytes,inode,modified,state FROM motion_clips WHERE path=?1",
+        "INSERT INTO motion_disputes(path,camera,start_time,end_time,bytes,inode,modified,state)
+         SELECT path,camera,start_time,end_time,bytes,inode,modified,state FROM motion_clips WHERE path=?1
+         ON CONFLICT DO NOTHING",
         [path],
     )?;
-    ensure!(preserved == 1, "Motion dispute insert suppressed");
+    if preserved == 0 {
+        return Ok(Outcome::Held);
+    }
+    ensure!(preserved == 1, "Ambiguous motion dispute");
     let removed = remove_indexed(&tx, path)?;
     clear_journal(&tx, path)?;
     ensure!(
@@ -742,6 +761,7 @@ fn finish_while(
     };
     if version.state == 1
         || Version::disputed(&tx, path)?
+        || origin(&tx, path)? == PathKey::Ambiguous
         || (version.state == 2 && !version.claimed(&tx, path)?)
         || (version.state == 0 && Version::pending(&tx, path)?)
     {
@@ -870,13 +890,13 @@ fn finish_while(
         // A trigger can rewrite both rows to agree on the wrong time range,
         // or remove the stream binding. Compare to the original intent.
         let inserted = tx.execute(
-            "INSERT INTO recordings(camera,path,start_time,end_time,bytes)
+            "INSERT OR ABORT INTO recordings(camera,path,start_time,end_time,bytes)
              SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
             [path],
         )?;
         ensure!(inserted == 1, "Motion recording insert suppressed");
         let published = tx.execute(
-            "UPDATE motion_clips SET state=1,modified=?2 WHERE path=?1 AND state=0",
+            "UPDATE OR ABORT motion_clips SET state=1,modified=?2 WHERE path=?1 AND state=0",
             (path, stamp),
         )?;
         ensure!(published == 1, "Motion publication suppressed");
@@ -885,6 +905,7 @@ fn finish_while(
         ensure!(
             crate::store::indexed(&tx, path, &intent.camera, intent.start, intent.end, bytes)?
                 == Some(true)
+                && origin(&tx, path)? != PathKey::Ambiguous
                 && Intent::read(&tx, path, 1)? == intent,
             "Motion recording changed during publication"
         );
@@ -1192,6 +1213,7 @@ impl Retention {
                 if !matches!(local_name(&store.root, path), Ok(Some(_)))
                     || Version::pending(db, path)?
                     || Version::disputed(db, path)?
+                    || origin(db, path)? == PathKey::Ambiguous
                 {
                     held = true;
                     continue;
@@ -1220,6 +1242,7 @@ impl Retention {
             if &original != expected
                 || Version::pending(&tx, path)?
                 || Version::disputed(&tx, path)?
+                || origin(&tx, path)? == PathKey::Ambiguous
             {
                 held = true;
                 continue;
@@ -1227,7 +1250,7 @@ impl Retention {
             let (end, stamp) = (expected.end, &expected.stamp);
             original.claim(&tx, path, cutoff)?;
             let changed = tx.execute(
-                "UPDATE motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
+                "UPDATE OR ABORT motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
                 (path, end, stamp),
             )?;
             let eligible: bool = tx.query_row(
@@ -1239,6 +1262,7 @@ impl Retention {
             ensure!(
                 changed == 1
                     && eligible
+                    && origin(&tx, path)? != PathKey::Ambiguous
                     && original.claimed(&tx, path)?
                     && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original),
                 "Motion journal changed during expiry"
@@ -2587,6 +2611,117 @@ mod tests {
         assert!(BUSY.load(Ordering::Relaxed));
         assert_eq!(fs::read(store.media.join("motion-clip-0.part"))?, b"motion");
         blocker.execute_batch("ROLLBACK")?;
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_cannot_displace_another_clips_dispute() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "CREATE UNIQUE INDEX one_per_camera ON motion_disputes(camera);
+             INSERT INTO motion_disputes SELECT * FROM motion_clips WHERE start_time=0;",
+        )?;
+        let changed = store.media.join("motion-clip-1.mp4");
+        fs::write(&changed, b"replacement")?;
+        expire(&db, &store, 10.)?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        expire(&db, &store, 10.)?;
+        assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        assert_eq!(fs::read(changed)?, b"replacement");
+        assert!(!store.media.join("motion-clip-2.mp4").exists());
+        assert_eq!(
+            db.query_one("SELECT start_time FROM motion_disputes", [], |r| r
+                .get::<_, f64>(0))?,
+            0.
+        );
+        db.execute_batch("DROP INDEX one_per_camera")?;
+        recover(&db, &store)?;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_disputes", [], |r| r
+                .get::<_, u32>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_in_origins_hold_expiry_and_replay() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch("CREATE TABLE motion_origins(path TEXT COLLATE NOCASE,source TEXT)")?;
+        tables(&db)?;
+        for i in 0..4 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time=0;
+             INSERT INTO motion_origins SELECT CAST(path AS BLOB),'other' FROM motion_clips WHERE start_time=0;
+             INSERT INTO motion_origins SELECT upper(path),'sibling' FROM motion_clips WHERE start_time=1;
+             DELETE FROM motion_origins WHERE path IN (SELECT path FROM motion_clips WHERE start_time=2);
+             INSERT INTO motion_origins SELECT upper(path),'alias' FROM motion_clips WHERE start_time=2;",
+        )?;
+        persist_claims(&db)?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        assert_eq!(expire(&db, &store, 10.)?, 1);
+        for i in 0..3 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        assert!(!store.media.join("motion-clip-3.mp4").exists());
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM motion_origins", [], |r| r
+                .get::<_, u32>(0))?,
+            5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_cannot_replace_a_different_stream_binding() -> Result<()> {
+        let (temp, cfg, store) = blank()?;
+        let db = store.open_index()?;
+        db.execute_batch(
+            "CREATE TABLE motion_origins(path TEXT PRIMARY KEY,
+                 source TEXT UNIQUE ON CONFLICT REPLACE)",
+        )?;
+        tables(&db)?;
+        save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 1)?).is_err());
+        let bound = db.query_one("SELECT path FROM motion_origins", [], |r| {
+            r.get::<_, String>(0)
+        })?;
+        assert_eq!(Path::new(&bound), store.root.join("motion-clip-0.mp4"));
+        assert_eq!(fs::read(bound)?, b"motion");
+        assert_eq!(fs::read(store.media.join("motion-clip-1.part"))?, b"motion");
+        Ok(())
+    }
+
+    #[test]
+    fn restored_conflicts_prevent_staging_over_a_binary_binding() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        let path = store.root.join("motion-clip-0.mp4");
+        db.execute(
+            "INSERT INTO motion_origins(path,source) VALUES(?1,'old')",
+            [path.as_os_str().as_encoded_bytes()],
+        )?;
+        assert!(save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?).is_err());
+        recover(&db, &store)?;
+        assert!(!path.exists());
+        assert_eq!(fs::read(path.with_extension("part"))?, b"motion");
+        assert_eq!(
+            db.query_one("SELECT source FROM motion_origins", [], |r| r
+                .get::<_, String>(0))?,
+            "old"
+        );
         Ok(())
     }
 
