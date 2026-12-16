@@ -362,22 +362,38 @@ impl Editor {
     }
 
     pub(super) fn connect_weekly(self: &Rc<Self>) {
-        self.weekly
-            .choose
-            .connect_changed(glib::clone!(@weak self as editor => move |b| {
+        self.weekly.choose.connect_changed(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |b| {
                 if let Some(i) = b.active() {
                     editor.weekly_change(|d| d.choose_window((i as usize).checked_sub(1)));
                 }
-            }));
-        self.weekly.add.connect_clicked(
-            glib::clone!(@weak self as editor => move |_| editor.weekly_change(Draft::add_window)),
-        );
-        self.weekly.remove.connect_clicked(glib::clone!(@weak self as editor => move |_| editor.weekly_change(Draft::remove_window)));
+            }
+        ));
+        self.weekly.add.connect_clicked(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |_| editor.weekly_change(Draft::add_window)
+        ));
+        self.weekly.remove.connect_clicked(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |_| editor.weekly_change(Draft::remove_window)
+        ));
         for b in &self.weekly.days {
-            b.connect_toggled(glib::clone!(@weak self as editor => move |_| editor.weekly_times()));
+            b.connect_toggled(glib::clone!(
+                #[weak(rename_to = editor)]
+                self,
+                move |_| editor.weekly_times()
+            ));
         }
         for e in [&self.weekly.start, &self.weekly.end] {
-            e.connect_changed(glib::clone!(@weak self as editor => move |_| editor.weekly_times()));
+            e.connect_changed(glib::clone!(
+                #[weak(rename_to = editor)]
+                self,
+                move |_| editor.weekly_times()
+            ));
         }
     }
 }

@@ -345,8 +345,11 @@ impl Compare {
     }
 
     pub fn connect(&self, review: &Rc<Review>) {
-        self.chart
-            .connect_clicked(glib::clone!(@weak review => move |_| review.show_day()));
+        self.chart.connect_clicked(glib::clone!(
+            #[weak]
+            review,
+            move |_| review.show_day()
+        ));
         for button in [&self.jump, &self.change_time] {
             let weak = Rc::downgrade(review);
             button.connect_clicked(move |_| {
@@ -391,7 +394,11 @@ impl Compare {
         full.bind_property("label", &mirror, "label")
             .sync_create()
             .build();
-        mirror.connect_clicked(glib::clone!(@weak full => move |_| full.emit_clicked()));
+        mirror.connect_clicked(glib::clone!(
+            #[weak]
+            full,
+            move |_| full.emit_clicked()
+        ));
         bar.add(&mirror);
         let keys = gtk::AccelGroup::new();
         window.add_accel_group(&keys);

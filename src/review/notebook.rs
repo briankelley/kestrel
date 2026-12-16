@@ -625,33 +625,79 @@ impl Review {
             }
             group.add(&actions);
             ui.body.add(&group);
-            ui.chosen
-                .connect_changed(glib::clone!(@weak ui => move |_|ui.show_mark()));
-            ui.play.connect_clicked(glib::clone!(@weak ui => move |_| {
-                if let Some(mark @ Bookmark{camera:Some(i),start,end,..})=ui.current(){
-                    if let Some(w)=ui.window.upgrade(){w.close();}
-                    jump(i,Target::Bookmark{start,end,source:mark.source()});
+            ui.chosen.connect_changed(glib::clone!(
+                #[weak]
+                ui,
+                move |_| ui.show_mark()
+            ));
+            ui.play.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(
+                        mark @ Bookmark {
+                            camera: Some(i),
+                            start,
+                            end,
+                            ..
+                        },
+                    ) = ui.current()
+                    {
+                        if let Some(w) = ui.window.upgrade() {
+                            w.close();
+                        }
+                        jump(
+                            i,
+                            Target::Bookmark {
+                                start,
+                                end,
+                                source: mark.source(),
+                            },
+                        );
+                    }
                 }
-            }));
-            ui.export.connect_clicked(glib::clone!(@weak ui => move |_|{
-                if let Some(mark)=ui.current(){
-                    ui.incident(incident::Source::Bookmark(mark.source()),mark.camera,mark.start,mark.end);
+            ));
+            ui.export.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(mark) = ui.current() {
+                        ui.incident(
+                            incident::Source::Bookmark(mark.source()),
+                            mark.camera,
+                            mark.start,
+                            mark.end,
+                        );
+                    }
                 }
-            }));
-            ui.protect
-                .connect_clicked(glib::clone!(@weak ui => move |_| {
-                    if let Some(b)=ui.current(){
-                        if b.protected {ui.confirm(&b,false);}
-                        else if let Some(generation)=b.generation {
-                            ui.change(Action::Protect{id:b.id,generation});
+            ));
+            ui.protect.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(b) = ui.current() {
+                        if b.protected {
+                            ui.confirm(&b, false);
+                        } else if let Some(generation) = b.generation {
+                            ui.change(Action::Protect {
+                                id: b.id,
+                                generation,
+                            });
                         } else {
-                            ui.refresh(None,"Update the recorder to edit existing bookmarks.");
+                            ui.refresh(None, "Update the recorder to edit existing bookmarks.");
                         }
                     }
-                }));
-            ui.remove.connect_clicked(glib::clone!(@weak ui => move |_|{
-                if let Some(b)=ui.current(){ui.confirm(&b,true);}
-            }));
+                }
+            ));
+            ui.remove.connect_clicked(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    if let Some(b) = ui.current() {
+                        ui.confirm(&b, true);
+                    }
+                }
+            ));
             ui.refresh(
                 None,
                 "Protecting a bookmark keeps the full clips that overlap it.",

@@ -270,7 +270,7 @@ pub(super) fn analyze_indexed(
     // Follow the recorder's scaling and grayscale order exactly. Stretch
     // the image branch without borders, then let GTK apply the native PAR.
     let caps = stream::motion_caps(false);
-    let pipeline = gst::parse_launch(&format!(
+    let pipeline = gst::parse::launch(&format!(
         "filesrc name=input ! qtdemux name=demux demux.video_0 ! {codec}parse name=parsed ! \
          video/x-{codec},width=[1,4096],height=[1,4096] ! avdec_{codec} max-threads=1 ! \
          videorate name=rate drop-only=true ! {caps} ! tee name=views \
@@ -494,7 +494,7 @@ mod tests {
         } else {
             "x265enc option-string=pools=none:frame-threads=1"
         };
-        let pipeline = gst::parse_launch(&format!(
+        let pipeline = gst::parse::launch(&format!(
             "videotestsrc num-buffers={count} pattern={pattern} ! \
              video/x-raw,width=320,height=240,framerate={fps}/{period},pixel-aspect-ratio=4/3,format=I420 ! \
              {encoder} tune=zerolatency speed-preset=ultrafast key-int-max=6 ! \

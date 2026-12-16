@@ -7,13 +7,7 @@ from pathlib import Path
 
 # Exact warnings only. Remove each entry in the change that retires it.
 # No vulnerability can be excluded here, even if a warning is reclassified.
-KNOWN = {
-    # GTK 3 binds glib 0.18. Avoid VariantStrIter until the bindings migrate.
-    ("unsound", "RUSTSEC-2024-0429", "glib", "0.18.5"),
-    # Legacy GTK / GStreamer transitive dependencies.
-    ("unmaintained", "RUSTSEC-2024-0370", "proc-macro-error", "1.0.4"),
-    ("unmaintained", "RUSTSEC-2024-0436", "paste", "1.0.15"),
-}
+KNOWN = set()
 
 
 def verify(report, known=KNOWN):
@@ -36,7 +30,11 @@ def verify(report, known=KNOWN):
 
 
 def summary(warnings):
-    print("### Dependency review\n\nNo RustSec vulnerabilities. Existing warnings remain open.\n")
+    print("### Dependency review\n")
+    if not warnings:
+        print("No RustSec vulnerabilities or warnings.")
+        return
+    print("No RustSec vulnerabilities. Existing warnings remain open.\n")
     for kind, advisory, name, version in warnings:
         print(f"- {name} {version} ({kind}) [{advisory}](https://rustsec.org/advisories/{advisory}.html)")
 
@@ -50,6 +48,22 @@ class PolicyTests(unittest.TestCase):
         for kind, advisory, name, version in self.example:
             self.report["warnings"].setdefault(kind, []).append(
                 {"advisory": {"id": advisory}, "package": {"name": name, "version": version}})
+
+    def test_clean_dependency_tree(self):
+        self.report["warnings"] = {}
+        self.assertEqual(verify(self.report), [])
+
+    def test_retired_desktop_warnings_are_rejected(self):
+        for kind, advisory, name, version in (
+            ("unsound", "RUSTSEC-2024-0429", "glib", "0.18.5"),
+            ("unmaintained", "RUSTSEC-2024-0370", "proc-macro-error", "1.0.4"),
+            ("unmaintained", "RUSTSEC-2024-0436", "paste", "1.0.15"),
+        ):
+            with self.subTest(package=name):
+                self.report["warnings"] = {kind: [
+                    {"advisory": {"id": advisory}, "package": {"name": name, "version": version}}
+                ]}
+                self.assertRaises(ValueError, verify, self.report)
 
     def test_known(self):
         verify(self.report, self.example)

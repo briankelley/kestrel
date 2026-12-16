@@ -430,15 +430,15 @@ impl Desktop {
         if let Some(hit) = motion {
             let enabled = self.enabled.downgrade();
             let pending = Cell::new(Some(id));
-            let sub = bus.signal_subscribe(
+            let sub = bus.subscribe_to_signal(
                 Some(&owner),
                 Some(SERVICE),
                 None,
                 Some(PATH),
                 None,
                 gio::DBusSignalFlags::NONE,
-                move |_, _, _, _, name, args| {
-                    if clicked(&pending, name, args)
+                move |signal| {
+                    if clicked(&pending, signal.signal_name, signal.parameters)
                         && enabled.upgrade().is_some_and(|b| b.is_active())
                         && hit.selected()
                     {
@@ -448,9 +448,7 @@ impl Desktop {
             );
             // A server may omit NotificationClosed. Bound subscription lifetime
             // independently of its timeout and of future motion.
-            glib::timeout_add_local_once(Duration::from_secs(30), move || {
-                bus.signal_unsubscribe(sub)
-            });
+            glib::timeout_add_local_once(Duration::from_secs(30), move || drop(sub));
         }
         Some(Outcome::Sent)
     }

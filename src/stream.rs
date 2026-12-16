@@ -185,7 +185,7 @@ mod tests {
         };
         gst::init()?;
         let fake = || {
-            gst::parse_launch("fakesrc num-buffers=1 ! fakesink")
+            gst::parse::launch("fakesrc num-buffers=1 ! fakesink")
                 .unwrap()
                 .downcast::<gst::Pipeline>()
                 .unwrap()
@@ -237,7 +237,7 @@ mod tests {
             let memory = if cuda { "(memory:CUDAMemory)" } else { "" };
             let caps = motion_caps(cuda);
             for (advertised, actual) in [(0, 30u64), (1, 1), (2, 2), (3, 3), (30, 30)] {
-                let pipe = gst::parse_launch(&format!(
+                let pipe = gst::parse::launch(&format!(
                     "fakesrc num-buffers={actual} format=time sizetype=fixed sizemax=1 datarate={actual} ! \
                      video/x-raw{memory},format=GRAY8,width=1,height=1,framerate={advertised}/1 ! \
                      videorate name=rate drop-only=true ! {caps} ! fakesink sync=false"
@@ -283,7 +283,7 @@ mod tests {
             let desc = input(&camera, record);
             assert!(!desc.contains("invalid.example"));
             assert!(desc.contains("rtph265depay"));
-            let pipe = gst::parse_launch(&format!("{desc} ! fakesink"))?
+            let pipe = gst::parse::launch(&format!("{desc} ! fakesink"))?
                 .downcast::<gst::Pipeline>()
                 .unwrap();
             let source = pipe.by_name("source").unwrap();

@@ -641,7 +641,7 @@ impl Feed {
             "{input} ! {codec}parse name=parsed ! {decode} name=output sync={} enable-last-sample=false",
             file.is_some()
         );
-        let pipeline = match gst::parse_launch(&description) {
+        let pipeline = match gst::parse::launch(&description) {
             Err(_) if hw => return Self::new(config, cam, file, clip_codec, initial, false),
             other => other?,
         }
@@ -1050,7 +1050,7 @@ mod tests {
             ),
         ] {
             let file = tempfile::tempfile()?;
-            let pipeline = gst::parse_launch(&format!(
+            let pipeline = gst::parse::launch(&format!(
                 "videotestsrc pattern=black num-buffers=2 ! \
                  video/x-raw,width=160,height=120,format=I420 ! \
                  {encoder} tune=zerolatency speed-preset=ultrafast ! \
@@ -1127,7 +1127,7 @@ mod tests {
         use std::sync::{mpsc, Mutex};
         gst::init()?;
         let pipeline =
-            gst::parse_launch("videotestsrc num-buffers=1 ! fakesink name=output sync=false")?
+            gst::parse::launch("videotestsrc num-buffers=1 ! fakesink name=output sync=false")?
                 .downcast::<gst::Pipeline>()
                 .unwrap();
         let (entered, blocked) = mpsc::channel();
@@ -1149,6 +1149,8 @@ mod tests {
         let slot = PLAYBACK_SLOTS.try_acquire()?;
         pipeline.set_state(gst::State::Playing)?;
         blocked.recv_timeout(Duration::from_secs(2))?;
+        // GIO delivers the completion on the context that initiated the
+        // task. Drive that same context, as the GTK application does.
         let ctx = glib::MainContext::new();
         ctx.with_thread_default(|| -> Result<()> {
             if ready {
@@ -1207,7 +1209,7 @@ mod tests {
         let cfg = Config::load(Path::new("cameras.example.toml"))?;
         let cam = &cfg.camera[0];
         let description = kestrel_wall::stream::input(cam, false);
-        let pipeline = gst::parse_launch(&format!("{description} ! fakesink"))?
+        let pipeline = gst::parse::launch(&format!("{description} ! fakesink"))?
             .downcast::<gst::Pipeline>()
             .unwrap();
         let source = pipeline.by_name("source").unwrap();
@@ -1237,7 +1239,7 @@ mod tests {
         gst::init()?;
         let mut state = ZoomState::default();
         state.zoom.scroll(4., (0.75, 0.25));
-        let pipeline = gst::parse_launch(
+        let pipeline = gst::parse::launch(
             "videotestsrc num-buffers=60 ! video/x-raw,format=BGRx,width=640,height=480,framerate=10/1 ! \
              fakesink name=output sync=false",
         )?
@@ -1280,7 +1282,7 @@ mod tests {
     fn renegotiation_waits_for_sink_delivery_and_a_new_paint() -> Result<()> {
         use std::sync::{mpsc, Mutex};
         gst::init()?;
-        let pipeline = gst::parse_launch(
+        let pipeline = gst::parse::launch(
             "videotestsrc is-live=true ! capsfilter name=size caps=video/x-raw,width=320,height=240 ! fakesink name=sink sync=false",
         )?.downcast::<gst::Pipeline>().unwrap();
         let sink = pipeline.by_name("sink").unwrap();
@@ -1364,7 +1366,7 @@ mod tests {
         // An offline wall can select a sample predating a codec change.
         cam.codec = "h265".to_owned();
         let file = tempfile::tempfile()?;
-        let create = gst::parse_launch(&format!(
+        let create = gst::parse::launch(&format!(
             "videotestsrc num-buffers=3 ! video/x-raw,width=160,height=120,format=I420 ! x264enc threads=1 tune=zerolatency ! h264parse ! mp4mux ! filesink location=/proc/self/fd/{}",
             file.as_raw_fd()
         ))?;
@@ -1600,7 +1602,7 @@ mod tests {
     #[test]
     fn resetting_a_crop_waits_for_fresh_transform_input_and_sink_delivery() -> Result<()> {
         gst::init()?;
-        let pipeline = gst::parse_launch(
+        let pipeline = gst::parse::launch(
             "videotestsrc num-buffers=3 ! identity name=filter ! fakesink name=sink sync=false",
         )?
         .downcast::<gst::Pipeline>()
@@ -1640,7 +1642,7 @@ mod tests {
     #[ignore = "requires an isolated display with software GL"]
     fn gl_zoom_changes_apply_to_the_next_preroll_as_a_unit() -> Result<()> {
         gst::init()?;
-        let pipeline = gst::parse_launch(
+        let pipeline = gst::parse::launch(
             "videotestsrc num-buffers=100 ! video/x-raw,width=160,height=120,framerate=20/1 ! \
              glupload ! glcolorconvert ! gltransformation name=zoom ! fakesink name=sink sync=false",
         )?.downcast::<gst::Pipeline>().unwrap();
@@ -1718,7 +1720,7 @@ mod tests {
     #[test]
     fn software_zoom_refits_after_resize_and_restores_after_editing() -> Result<()> {
         gst::init()?;
-        let pipeline = gst::parse_launch(
+        let pipeline = gst::parse::launch(
             "videotestsrc is-live=true ! capsfilter name=size caps=video/x-raw,width=640,height=480,pixel-aspect-ratio=2/1 ! \
              videoconvert ! video/x-raw,format=BGRx ! fakesink name=output sync=false",
         )?

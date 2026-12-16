@@ -302,7 +302,7 @@ impl Drop for Pipe {
 impl Pipe {
     fn new(spec: &str) -> Result<Self> {
         Ok(Self(
-            gst::parse_launch(spec)
+            gst::parse::launch(spec)
                 .map_err(|_| UNAVAILABLE)?
                 .downcast::<gst::Pipeline>()
                 .map_err(|_| UNAVAILABLE)?,

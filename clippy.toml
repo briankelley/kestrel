@@ -1,9 +1,9 @@
 allow-panic-in-tests = true
 
-# GTK 3 still needs glib 0.18. See RUSTSEC-2024-0429.
+# Prefer owned strings when reading variants. See RUSTSEC-2024-0429.
 disallowed-methods = [
-    { path = "glib::Variant::array_iter_str", reason = "Use owned strings until the GTK stack supports glib 0.20 or newer" },
+    { path = "glib::Variant::array_iter_str", reason = "Use owned strings for variant arrays" },
 ]
 disallowed-types = [
-    { path = "glib::VariantStrIter", reason = "RUSTSEC-2024-0429 affects the GTK 3 bindings" },
+    { path = "glib::VariantStrIter", reason = "Prefer owned strings over borrowed variant iteration" },
 ]

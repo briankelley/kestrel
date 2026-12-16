@@ -538,7 +538,7 @@ fn run(
         ));
     }
     let pipe = Pipeline(
-        gst::parse_launch(&desc)?
+        gst::parse::launch(&desc)?
             .downcast::<gst::Pipeline>()
             .ok()
             .context("Missing preview pipeline")?,
@@ -797,7 +797,7 @@ mod tests {
         let previews = Previews::new(Arc::new(cfg), None, Some(address));
 
         // Hold the same startup lock as an earlier camera's transition.
-        let blocker = gst::parse_launch("fakesrc num-buffers=1 ! fakesink")?
+        let blocker = gst::parse::launch("fakesrc num-buffers=1 ! fakesink")?
             .downcast::<gst::Pipeline>()
             .unwrap();
         let (started, ready) = mpsc::sync_channel(1);
@@ -1014,7 +1014,7 @@ mod tests {
     #[test]
     fn compressed_input_advances_before_the_first_independent_frame() -> Result<()> {
         gst::init()?;
-        let pipe=Pipeline(gst::parse_launch(
+        let pipe=Pipeline(gst::parse::launch(
             "appsrc name=input format=time ! identity name=parsed ! fakesink sync=false async=false"
         )?.downcast::<gst::Pipeline>().unwrap());
         let progress = InputProgress::watch(&pipe.0.by_name("parsed").unwrap())?;
@@ -1183,7 +1183,7 @@ mod tests {
             }
             let encoder = jpeg_encoder(64);
             let pipe = Pipeline(
-                gst::parse_launch(&format!(
+                gst::parse::launch(&format!(
                     "appsrc name=chart format=time caps=\"video/x-raw,format=I420,width=128,\
                      height=32,framerate=1/1,pixel-aspect-ratio=1/1,colorimetry={color}\" ! \
                      {encoder} ! jpegdec ! video/x-raw,format=I420 ! fakesink name=frame sync=false"
@@ -1222,7 +1222,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let sample = dir.path().join("sample.mp4");
         let fixture = Pipeline(
-            gst::parse_launch(
+            gst::parse::launch(
                 "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=352,height=288,pixel-aspect-ratio=12/11,framerate=8/1 ! \
                  x264enc tune=zerolatency speed-preset=ultrafast ! h264parse ! mp4mux ! filesink name=output",
             )?.downcast::<gst::Pipeline>().unwrap(),
