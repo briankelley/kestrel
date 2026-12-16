@@ -524,7 +524,9 @@ mod tests {
             )
         };
         assert!(transition(None).is_err());
-        let (index, offset, file) = transition(Some(700.))?;
+        let super::super::Transition::Open(index, offset, file) = transition(Some(700.))? else {
+            anyhow::bail!("A playable segment remains in the loaded window");
+        };
         assert_eq!((index, offset), (1, 0.));
         assert_eq!(std::io::read_to_string(file)?, "second");
         let (index, offset, file) = open_initial(&archive, &clips).unwrap();

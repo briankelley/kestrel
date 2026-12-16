@@ -91,7 +91,7 @@ Choose **Settings → Recording setup** to check the recording disk or prepare a
 1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
 2. Choose **Motion only** or **Continuous**. For motion, you can opt into automatic deletion after 1 to 8,760 hours. The editor defaults to motion with deletion off for a new store.
 3. Choose **Check folder** to review the policy. A new location uses the detected filesystem UUID when available. An existing disk check stays in place. Even without a UUID, setup pins the selected folder with a saved directory identity.
-4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording leaves retention off.
+4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording schedules no new deletions. Restarting can still finish previously committed deletions.
 
 For manual setup, set `store` to a dedicated absolute directory on a disk with space for video. Before running `--check-store`, create the directory on the intended disk. It must be owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
@@ -212,7 +212,7 @@ Motion mode requires a private runtime directory on tmpfs with enough space for 
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
-Automatic deletion is opt-in. To expire eligible motion clips after three days, set both `motion_only = true` and `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+Automatic deletion is off by default. In motion mode, `retention_hours` accepts 1 to 8,760 hours and applies across the store. To expire eligible motion clips after three days, set both `motion_only = true` and `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
 
 Turning off automatic deletion stops new claims. Kestrel finishes an interrupted motion deletion only when the recording still matches the clip version and cutoff saved in `kestrel_motion_expiry`. It holds corrected entries, malformed rows and older deletion requests without that evidence for inspection. Indexed clips still count toward the budget.
 
