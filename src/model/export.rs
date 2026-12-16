@@ -79,9 +79,10 @@ pub(super) enum Check<'a> {
 // of case-equivalent paths and duplicates, including at final publication.
 const MATCHES: &str = "WITH catalog AS (
          SELECT DISTINCT r.camera,r.path,r.start_time,r.end_time,
-                CAST(r.camera AS TEXT) COLLATE BINARY AS spelling
+                r.camera COLLATE BINARY AS spelling
          FROM main.recordings r
-         WHERE (r.camera,r.path,r.start_time,r.end_time) IN
+         WHERE typeof(r.camera)='text'
+           AND (r.camera,r.path,r.start_time,r.end_time) IN
            (SELECT camera,path,start_time,end_time FROM temp.kestrel_export_selection)
      )
      SELECT s.camera,s.path,s.start_time,s.end_time,s.exact

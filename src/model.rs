@@ -790,14 +790,9 @@ impl Archive {
                 .camera
                 .iter()
                 .filter(|cam| {
-                    // Numeric affinity may also equate IDs like 01 and 1.
-                    // Distinct exponents can also overflow to the same infinity.
-                    let number = cam.id.parse::<f64>().ok();
                     !native
                         && cfg.camera.iter().any(|other| {
-                            cam.id != other.id
-                                && (cam.id.eq_ignore_ascii_case(&other.id)
-                                    || number.is_some_and(|n| other.id.parse::<f64>() == Ok(n)))
+                            cam.id != other.id && cam.id.eq_ignore_ascii_case(&other.id)
                         })
                 })
                 .map(|cam| cam.id.clone())
@@ -1657,7 +1652,7 @@ impl Archive {
                     .prepare_cached(
                         "SELECT 1 FROM recordings WHERE _rowid_=?5 AND camera=?1 AND path=?2
                  AND start_time=?3 AND end_time=?4
-                 AND (NOT ?6 OR CAST(camera AS TEXT) COLLATE BINARY=?1)",
+                 AND typeof(camera)='text' AND (NOT ?6 OR camera COLLATE BINARY=?1)",
                     )?
                     .exists((camera, path, clip.start, clip.end, rowid, exact))?
             {
@@ -1693,7 +1688,7 @@ impl Archive {
             .prepare_cached(
                 "SELECT 1 FROM recordings WHERE camera=?1 AND path=?2
              AND start_time=?3 AND end_time=?4
-             AND (NOT ?5 OR CAST(camera AS TEXT) COLLATE BINARY=?1)",
+             AND typeof(camera)='text' AND (NOT ?5 OR camera COLLATE BINARY=?1)",
             )?
             .exists((camera, path, clip.start, clip.end, exact))?)
     }
@@ -2142,12 +2137,12 @@ impl Archive {
     }
 
     fn camera_match(&self, cam: &Camera) -> &'static str {
-        if self.exact_index {
+        // Even BINARY comparison applies numeric affinity. Once SQLite
+        // stored an integer the original spelling (e.g. 01) is lost.
+        if self.exact_index || self.exact_cameras.contains(&cam.id) {
             "r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'"
-        } else if self.exact_cameras.contains(&cam.id) {
-            "r.camera=?1 AND CAST(r.camera AS TEXT) COLLATE BINARY=?1"
         } else {
-            "r.camera=?1"
+            "r.camera=?1 AND typeof(r.camera)='text'"
         }
     }
 
@@ -3619,12 +3614,11 @@ mod tests {
     }
 
     #[test]
-    fn numeric_import_aliases_respect_the_profile_and_never_grant_browser_access() -> Result<()> {
+    fn numeric_imports_require_text_before_open() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
         cfg.recordings = Some(dir.path().to_owned());
         cfg.archive_db = Some(dir.path().join("index.db"));
-        cfg.camera[0].id = "01".into();
         let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
         db.execute_batch(
             "CREATE TABLE recordings(camera NUMERIC,path,start_time,end_time);
@@ -3632,24 +3626,72 @@ mod tests {
              CREATE TABLE event(id,camera,label,start_time,end_time);
              INSERT INTO event VALUES ('event','01','motion',0,10);",
         )?;
-        fs::write(dir.path().join("one.mp4"), b"first")?;
-        let local = Archive::imported_reader(&cfg)?;
-        let alias = local
-            .verified_clip_at(&cfg.camera[0], 5., || true)?
-            .unwrap();
-        let web = Archive::camera_events(&cfg, false, 0, 10)?;
-        assert!(web.open_clip(&alias).is_err());
-        assert!(web.verified_clip_at(&cfg.camera[0], 5., || true)?.is_none());
-        cfg.camera[1].id = "1".into();
-        let both = Archive::imported_reader(&cfg)?;
-        assert!(both.open_clip(&alias).is_err());
-        assert!(both
-            .verified_clip_at(&cfg.camera[0], 5., || true)?
-            .is_none());
-        assert!(both
-            .verified_clip_at(&cfg.camera[1], 5., || true)?
-            .is_some());
-        assert!(both.sample_file(&cfg.camera[1]).is_err());
+        let path = dir.path().join("one.mp4");
+        fs::write(&path, b"first")?;
+        // Count SQL candidates before opening media. A missing or
+        // unreadable file must not mask a match under numeric affinity.
+        for id in ["01", "1"] {
+            cfg.camera[0].id = id.into();
+            let cam = &cfg.camera[0];
+            let local = Archive::imported_reader(&cfg)?;
+            let web = Archive::camera_events(&cfg, false, 0, 10)?;
+            for reader in [&local, &web] {
+                let scan = ClipScan {
+                    range: 0.0..10.0,
+                    grouped: false,
+                    motion: false,
+                    max_rows: Some(0),
+                };
+                assert!(!reader.visit_clips(cam, scan, || true, |_| {})?);
+                assert!(reader.verified_clip_at(cam, 5., || true)?.is_none());
+                assert!(reader.sample_file(cam).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_membership_rejects_a_numeric_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        cfg.camera[0].id = "01".into();
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera TEXT,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('01','one.mp4',0,10);",
+        )?;
+        let path = dir.path().join("one.mp4");
+        fs::write(&path, b"first")?;
+        let mut reader = Archive::imported_reader(&cfg)?;
+        let mut clip = Clip {
+            identity: path.metadata()?,
+            path,
+            start: 0.,
+            end: 10.,
+            journal: None,
+            stamp: PlaybackStamp::Legacy,
+            trigger_ms: Box::default(),
+            indexed: Some((false, "01".into(), "one.mp4".into())),
+            imported_rowid: Some(1),
+            exact_camera: false,
+            exact_index: false,
+        };
+        let member = |reader: &Archive, clip: &Clip| {
+            reader.recording_member("01", "one.mp4", clip, export::Check::Open)
+        };
+        assert!(member(&reader, &clip)?);
+        db.execute_batch(
+            "DROP TABLE recordings;
+             CREATE TABLE recordings(camera NUMERIC,path,start_time,end_time);
+             INSERT INTO recordings VALUES (1,'one.mp4',0,10);",
+        )?;
+        assert!(!member(&reader, &clip)?);
+        clip.imported_rowid = None;
+        assert!(!member(&reader, &clip)?);
+        reader.prepare_export(&[clip.clone(), clip.clone()], || false)?;
+        assert!(!member(&reader, &clip)?);
         Ok(())
     }
 
