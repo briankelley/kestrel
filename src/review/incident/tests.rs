@@ -275,6 +275,10 @@ fn cancellation_stops_a_sealed_source_between_checksum_blocks() -> anyhow::Resul
 #[test]
 fn only_the_optional_movie_runs_out_of_space() -> anyhow::Result<()> {
     use std::os::fd::AsRawFd;
+    fn movie(file: &fs::File) -> bool {
+        let info = file.metadata().unwrap();
+        info.is_file() && info.nlink() == 0
+    }
     fn output_name(file: &fs::File, name: &str) -> bool {
         fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .unwrap()
@@ -293,21 +297,21 @@ fn only_the_optional_movie_runs_out_of_space() -> anyhow::Result<()> {
         // during muxing must not authorize spending the recorder's reserve.
         guard.available = Some(match block {
             "report" => |_, output, _| {
-                if output_name(output, "incident.mp4") || output_name(output, "manifest.json") {
+                if movie(output) || output_name(output, "manifest.json") {
                     0
                 } else {
                     u64::MAX
                 }
             },
             "publication" => |_, output, files| {
-                if output_name(output, "incident.mp4") || files == 0 {
+                if movie(output) || files == 0 {
                     0
                 } else {
                     u64::MAX
                 }
             },
             _ => |_, output, _| {
-                if output_name(output, "incident.mp4") {
+                if movie(output) {
                     kestrel_wall::RECORDING_RESERVE_BYTES
                 } else {
                     u64::MAX

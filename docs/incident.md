@@ -20,7 +20,7 @@ Open **index.html** in a local browser. Keep the whole folder together. The page
 
 On Ubuntu and Linux Mint, install `gstreamer1.0-x` for the caption renderer. Run `gst-inspect-1.0 textoverlay` to check that the plugin is available.
 
-The review video checks the codec of each original, so the same camera can switch between H.264 and H.265. The camera profile supplies the square-pixel correction and a fallback when metadata is inconclusive. If a source cannot be decoded, required plugins are missing, or a selection contains no frame from a required excerpt, the player uses original files instead. The manifest records why the compilation is missing. Some browsers need a desktop player for H.265 originals.
+The review video checks the codec of each original, so the same camera can switch between H.264 and H.265. The camera profile supplies the square-pixel correction and a fallback when metadata is inconclusive. If a source cannot be decoded, required plugins are missing, or a selection contains no frame from a required excerpt, the player uses original files instead. The optional video also needs a destination that supports unnamed temporary files. Kestrel gives the video a name only after it finishes encoding and verifies the file. The manifest records why the compilation is missing. Some browsers need a desktop player for H.265 originals.
 
 ## Selection and storage
 
