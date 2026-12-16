@@ -719,10 +719,19 @@ mod tests {
     fn delayed_read_can_be_cancelled_while_gtk_dispatches_other_work() -> Result<()> {
         let context = glib::MainContext::new();
         context.with_thread_default(|| -> Result<()> {
+            // The read may still release its GLib waker after cancellation
+            // or delivery. Keep this private context alive through both
+            // worker exits, including the send after the work closure returns.
+            thread_local! {
+                static WORKER: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+            }
+            let (worker, exited) = mpsc::channel();
+            let blocked = worker.clone();
             let (release, wait) = sync_channel(1);
             let (start, started) = sync_channel(1);
             let task = read(
                 move || {
+                    WORKER.set(Some(blocked));
                     start.send(())?;
                     wait.recv_timeout(Duration::from_secs(2))?;
                     Ok(())
@@ -732,15 +741,23 @@ mod tests {
             context.iteration(false);
             started.recv_timeout(Duration::from_secs(2))?;
             task.abort();
+            drop(task);
             let (send, result) = tokio::sync::oneshot::channel();
             read(
-                || Ok(8),
+                move || {
+                    WORKER.set(Some(worker));
+                    Ok(8)
+                },
                 move |value| {
                     let _ = send.send(value);
                 },
             );
             assert_eq!(context.block_on(result)??, 8);
             release.send(())?;
+            assert_eq!(
+                exited.recv_timeout(Duration::from_secs(2)),
+                Err(RecvTimeoutError::Disconnected)
+            );
             Ok(())
         })?
     }
