@@ -269,25 +269,34 @@ fn next_unseen(
     })
 }
 
+#[derive(Debug, PartialEq)]
+enum Transition<T> {
+    Open(usize, f64, T),
+    // Automatic motion playback exhausted its loaded clips. Start a
+    // fresh window at the end of the last segment actually played.
+    Advance(f64),
+}
+
 // The same bounded list serves explicit seeks and automatic transitions.
 fn open_transition<T>(
     preferred: (usize, f64),
     covered: Option<f64>,
     intervals: impl Iterator<Item = (f64, f64)>,
     mut open: impl FnMut(usize) -> anyhow::Result<Option<T>>,
-) -> anyhow::Result<(usize, f64, T)> {
+) -> anyhow::Result<Transition<T>> {
     let (index, offset) = preferred;
     if let Some(file) = open(index)? {
-        return Ok((index, offset, file));
+        return Ok(Transition::Open(index, offset, file));
     }
     if let Some(cut) = covered {
         for (i, (start, end)) in intervals.enumerate().skip(index + 1) {
             if end > cut {
                 if let Some(file) = open(i)? {
-                    return Ok((i, (cut - start).max(0.), file));
+                    return Ok(Transition::Open(i, (cut - start).max(0.), file));
                 }
             }
         }
+        return Ok(Transition::Advance(cut));
     }
     anyhow::bail!("Recording unavailable")
 }
@@ -1617,9 +1626,27 @@ impl Review {
             },
             move |result| {
                 let Some(review) = weak.upgrade() else { return };
-                let Some((index, target, file)) = result else {
-                    review.blank("Cannot open video");
-                    return;
+                let (index, target, file) = match result {
+                    Some(Transition::Open(index, target, file)) => (index, target, file),
+                    Some(Transition::Advance(at)) if review.player.borrow().advancing => {
+                        // A pending scrub owns the next read. The provisional
+                        // segment has no decoder, even for a same-clip seek.
+                        review.player.borrow_mut().finished = true;
+                        if review.event_bar.seeking() || review.timeline.dragging() {
+                            return;
+                        }
+                        if let Some(event) = review.event_bar.current().filter(|e| at < e.exact_end)
+                        {
+                            review.shift_window(event, at, false, true);
+                            return;
+                        }
+                        review.blank("Cannot open video");
+                        return;
+                    }
+                    _ => {
+                        review.blank("Cannot open video");
+                        return;
+                    }
                 };
                 // A scrub on the provisional clip supersedes automatic
                 // advance, even when it requests the same offset.
@@ -2056,6 +2083,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_retired_window_tail_allows_automatic_playback_to_continue() {
+        let tail = [(580., 590.), (590., 600.)];
+        let transition = |cut| {
+            open_transition((1, 0.), cut, tail.into_iter(), |i| {
+                assert_eq!(i, 1);
+                Ok(None::<()>)
+            })
+        };
+        assert!(transition(None).is_err());
+        assert_eq!(transition(Some(590.)).unwrap(), Transition::Advance(590.));
+        assert!(
+            open_transition::<()>((1, 0.), Some(590.), tail.into_iter(), |_| {
+                anyhow::bail!("Playback canceled")
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn only_automatic_motion_playback_skips_a_retired_segment() -> anyhow::Result<()> {
         let clips = [(0., 10.), (8., 15.), (9., 10.), (9.5, 16.), (25., 30.)];
         let advance = |end, missing| {
@@ -2065,8 +2111,8 @@ mod tests {
             })
         };
         assert!(advance(None, 0).is_err());
-        assert_eq!(advance(Some(10.), 0)?, (3, 0.5, 3));
-        assert_eq!(advance(Some(10.), 3)?, (4, 0., 4));
+        assert_eq!(advance(Some(10.), 0)?, Transition::Open(3, 0.5, 3));
+        assert_eq!(advance(Some(10.), 3)?, Transition::Open(4, 0., 4));
         Ok(())
     }
 
@@ -2284,6 +2330,15 @@ mod tests {
         assert_eq!(review.event_bar.scale.adjustment().upper(), 7200.);
         assert_eq!(review.timeline.duration(), 600.);
         review.toggle();
+        // A segment retired after discovery must not hide the next
+        // window. Hold all decoder slots and exercise the real reader.
+        db.execute("DELETE FROM recordings WHERE start_time=590", [])?;
+        review.open_segment(59, 0., Some(590.));
+        wait(&|| review.event_bar.scale.value() == 600.)?;
+        assert!(review.player.borrow().paused);
+        db.execute("INSERT INTO recordings VALUES('gate','a.mp4',590,600)", [])?;
+        review.shift_window(review.event_bar.current().unwrap(), 0., false, false);
+        wait(&|| review.clip_list.get() == ClipList::Ready)?;
         let seek = |when: f64| {
             review
                 .event_bar
