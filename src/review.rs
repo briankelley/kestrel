@@ -116,13 +116,26 @@ fn playback_tail(ends: impl Iterator<Item = f64>) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-// Continue from the end of the clip just played. A nested recording adds
-// no new time, and a partial overlap only contributes its uncovered tail.
-fn next_clip(intervals: impl Iterator<Item = (f64, f64)>, active: usize) -> Option<(usize, f64)> {
-    let mut clips = intervals.enumerate();
-    let (_, (_, covered)) = clips.nth(active)?;
-    let (i, (start, _)) = clips.find(|(_, (_, end))| *end > covered)?;
-    Some((i, (covered - start).max(0.)))
+// Imported timestamps can outlast the media. Bound forward playback
+// without changing the catalog times used to verify a clip on reopen.
+fn next_forward(
+    mut intervals: impl Iterator<Item = (f64, f64)>,
+    active: usize,
+    span: Option<f64>,
+) -> Option<(usize, f64)> {
+    let (start, end) = intervals.nth(active)?;
+    let cut = span.map_or(end, |seconds| end.min(start + seconds));
+    let (delta, offset) = next_unseen(intervals, cut)?;
+    Some((active + 1 + delta, offset))
+}
+
+fn next_unseen(
+    intervals: impl Iterator<Item = (f64, f64)>,
+    covered_to: f64,
+) -> Option<(usize, f64)> {
+    intervals.enumerate().find_map(|(i, (start, end))| {
+        (end > covered_to).then_some((i, (covered_to - start).max(0.)))
+    })
 }
 
 // Preroll without playing the overlap while the first seek is pending.
@@ -771,7 +784,8 @@ impl Review {
         match health {
             Health::Ended => {
                 let intervals = p.clips.iter().map(|clip| (clip.start, clip.end));
-                if let Some((i, offset)) = next_clip(intervals, p.active) {
+                let span = p.feed.as_ref().and_then(Feed::ended_span);
+                if let Some((i, offset)) = next_forward(intervals, p.active, span) {
                     drop(p);
                     self.show_clip(i, offset);
                 } else {
@@ -816,9 +830,20 @@ mod tests {
     }
 
     #[test]
+    fn early_end_keeps_playable_overlaps() {
+        let clips = [(90., 100.), (100., 120.), (105., 115.), (118., 125.)];
+        let after = |span| next_forward(clips.into_iter(), 1, span);
+        assert_eq!(after(Some(5.)), Some((2, 0.)));
+        assert_eq!(after(Some(7.5)), Some((2, 2.5)));
+        assert_eq!(after(Some(15.)), Some((3, 0.)));
+        assert_eq!(after(Some(25.)), Some((3, 2.)));
+        assert_eq!(after(None), Some((3, 2.)));
+    }
+
+    #[test]
     fn playback_ends_after_the_outer_clip() {
         let clips = [(100., 120.), (100., 102.), (115., 120.)];
-        assert_eq!(next_clip(clips.into_iter(), 0), None);
+        assert_eq!(next_forward(clips.into_iter(), 0, None), None);
     }
 
     #[test]
@@ -831,7 +856,7 @@ mod tests {
             (9., 10.),
             (14., 15.),
         ];
-        let after = |index| next_clip(clips.into_iter(), index);
+        let after = |index| next_forward(clips.into_iter(), index, None);
         assert_eq!(after(0), Some((1, 2.)));
         assert_eq!(after(1), Some((3, 0.5)));
         assert_eq!(after(3), Some((4, 0.)));

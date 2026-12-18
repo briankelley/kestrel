@@ -21,6 +21,7 @@ pub struct Feed {
     _file: Option<Rc<File>>,
     live: bool,
     frames: u64,
+    last_seek: f64,
     last: Instant,
     state: Health,
 }
@@ -66,6 +67,7 @@ impl Feed {
             live: file.is_none(),
             _file: file,
             frames: 0,
+            last_seek: 0.,
             last: Instant::now(),
             state: Health::Waiting,
         })
@@ -88,10 +90,24 @@ impl Feed {
             )
             .is_ok();
         if accepted {
+            self.last_seek = seconds.max(0.);
             self.state = Health::Running;
         }
         accepted
     }
+    // At EOS the container duration is an exclusive bound, unlike the
+    // timestamp of the last frame. A seek past a short file can itself
+    // produce EOS, so never rewind across the requested offset.
+    pub fn ended_span(&self) -> Option<f64> {
+        if self.state != Health::Ended {
+            return None;
+        }
+        self.pipeline
+            .query_duration::<gst::ClockTime>()
+            .filter(|duration| !duration.is_zero())
+            .map(|duration| (duration.nseconds() as f64 / 1e9).max(self.last_seek))
+    }
+
     pub fn position(&self) -> f64 {
         self.pipeline
             .query_position::<gst::ClockTime>()
