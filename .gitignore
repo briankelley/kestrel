@@ -2,6 +2,10 @@
 /.env*
 /*.toml.local
 /cameras.toml
+*.motion-zones/
+*.web-access/
+*.web-keys/
+*.device.json
 /recordings/
 /screenshots/
 *.db*

@@ -2,23 +2,19 @@ use crate::{model::*, video::*, widgets::*};
 use gtk::{prelude::*, Align, Box as BoxUi, Button, Label};
 use std::{
     cell::{Cell, RefCell},
-    path::{Path, PathBuf},
+    fs::File,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-#[derive(serde::Deserialize)]
-struct ViewSettings {
-    balanced: bool,
-    labels: bool,
-}
+pub(crate) mod preferences;
 
 struct Tile {
     shell: gtk::EventBox,
     holder: BoxUi,
     badge: BoxUi,
     waiting: Label,
-    sample: Option<PathBuf>,
+    sample: Option<Rc<File>>,
     feed: Option<Feed>,
     retry: Instant,
     failures: u32,
@@ -40,7 +36,7 @@ pub struct Wall {
     labels: Cell<bool>,
 }
 impl Wall {
-    pub fn new(cfg: Rc<Config>, samples: Vec<PathBuf>) -> Rc<Self> {
+    pub fn new(cfg: Rc<Config>, samples: Vec<Rc<File>>) -> Rc<Self> {
         let view = col(0);
         let grid = gtk::Grid::new();
         grid.set_column_homogeneous(true);
@@ -209,36 +205,6 @@ impl Wall {
                 .set_visible(self.labels.get() && !t.waiting.is_visible());
         }
     }
-    pub fn restore_view(&self, path: &Path) {
-        let Ok(data) = std::fs::read_to_string(path) else {
-            return;
-        };
-        if let Ok(view) = toml::from_str::<ViewSettings>(&data) {
-            if self.balanced.get() != view.balanced {
-                self.toggle_layout();
-            }
-            if self.labels.get() != view.labels {
-                self.toggle_labels();
-            }
-        }
-    }
-    pub fn save_view(&self, path: &Path) {
-        let data = format!(
-            "balanced = {}\nlabels = {}\n",
-            self.balanced.get(),
-            self.labels.get()
-        );
-        if std::fs::read_to_string(path).as_ref().ok() == Some(&data) {
-            return;
-        }
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&temp, data)
-            .and_then(|_| std::fs::rename(&temp, path))
-            .is_err()
-        {
-            eprintln!("Could not save display preferences");
-        }
-    }
     pub fn step(&self, delta: i32) {
         let current = self
             .focus
@@ -287,7 +253,7 @@ impl Wall {
             if t.feed.is_none() && !started && Instant::now() >= t.retry {
                 started = true;
                 let cam = &self.cfg.camera[i];
-                match Feed::new(&self.cfg, cam, t.sample.as_deref()) {
+                match Feed::new(&self.cfg, cam, t.sample.clone()) {
                     Ok(mut feed) => {
                         t.holder.pack_start(&feed.widget, true, true, 0);
                         feed.widget.show();

@@ -1,8 +1,8 @@
 use crate::model::{Camera, Config};
 use anyhow::{Context, Result};
 use gst::prelude::*;
-use std::path::Path;
 use std::time::{Duration, Instant};
+use std::{fs::File, os::fd::AsRawFd, rc::Rc};
 
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub enum Health {
@@ -18,14 +18,16 @@ pub struct Feed {
     pub widget: gtk::Widget,
     sink: gst::Element,
     pub hw: bool,
+    _file: Option<Rc<File>>,
     live: bool,
     frames: u64,
+    last_seek: f64,
     last: Instant,
     state: Health,
 }
 
 impl Feed {
-    pub fn new(config: &Config, cam: &Camera, file: Option<&Path>) -> Result<Self> {
+    pub fn new(config: &Config, cam: &Camera, file: Option<Rc<File>>) -> Result<Self> {
         let codec = &cam.codec;
         let hw = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
             && gst::ElementFactory::find("gtkglsink").is_some()
@@ -49,10 +51,9 @@ impl Feed {
             .ok()
             .context("No pipeline")?;
         let source = pipeline.by_name("source").context("No source")?;
-        if let Some(path) = file {
-            // Never substitute a different path after the archive checked containment.
-            let location = path.to_str().context("Video path must use UTF-8")?;
-            source.set_property("location", location);
+        if let Some(clip) = &file {
+            // Pin the verified inode until the pipeline is done reopening it.
+            source.set_property("location", format!("/proc/self/fd/{}", clip.as_raw_fd()));
         } else {
             kestrel_wall::stream::configure(&source, config, cam);
         }
@@ -64,7 +65,9 @@ impl Feed {
             sink,
             hw,
             live: file.is_none(),
+            _file: file,
             frames: 0,
+            last_seek: 0.,
             last: Instant::now(),
             state: Health::Waiting,
         })
@@ -87,10 +90,24 @@ impl Feed {
             )
             .is_ok();
         if accepted {
+            self.last_seek = seconds.max(0.);
             self.state = Health::Running;
         }
         accepted
     }
+    // At EOS the container duration is an exclusive bound, unlike the
+    // timestamp of the last frame. A seek past a short file can itself
+    // produce EOS, so never rewind across the requested offset.
+    pub fn ended_span(&self) -> Option<f64> {
+        if self.state != Health::Ended {
+            return None;
+        }
+        self.pipeline
+            .query_duration::<gst::ClockTime>()
+            .filter(|duration| !duration.is_zero())
+            .map(|duration| (duration.nseconds() as f64 / 1e9).max(self.last_seek))
+    }
+
     pub fn position(&self) -> f64 {
         self.pipeline
             .query_position::<gst::ClockTime>()
