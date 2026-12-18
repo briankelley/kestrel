@@ -438,15 +438,15 @@ const CAMERA_MATCH: &str = "camera COLLATE BINARY=:camera AND typeof(camera)='te
 
 // Restored origins can lack the recorder's primary key. Check uniqueness
 // before matching the source so a second stream cannot claim the same clip.
-// SQLite encodes CAST(... AS BLOB) in the database encoding. At publication
-// we also have the original filesystem bytes, even for UTF-16 databases.
+// CAST(... AS BLOB) uses the database encoding. Also check the UTF-8 bytes
+// used by the filesystem, supplied directly on reopen or derived during scans.
 fn origin_match(source: &str, path_bytes: Option<&str>) -> String {
-    let extra = path_bytes.map(|arg| format!(",{arg}")).unwrap_or_default();
+    let bytes = path_bytes.unwrap_or("kestrel_path_bytes(m.path)");
     format!(
         "(SELECT COUNT(*)=1 AND MIN(typeof(o.path)='text' AND typeof(o.source)='text'
             AND o.source COLLATE BINARY={source})
           FROM motion_origins o
-          WHERE o.path COLLATE BINARY IN (m.path,CAST(m.path AS BLOB){extra}))"
+          WHERE o.path COLLATE BINARY IN (m.path,CAST(m.path AS BLOB),{bytes}))"
     )
 }
 
@@ -624,6 +624,22 @@ impl Archive {
             let mut moved = 1;
             connection.file_control(rusqlite::DEFAULT_NAME, FileControl::HasMoved(&mut moved))?;
             ensure!(moved == 0, "Recording index changed while opening");
+            if native {
+                use rusqlite::{functions::FunctionFlags, types::ValueRef};
+                connection.create_scalar_function(
+                    "kestrel_path_bytes",
+                    1,
+                    FunctionFlags::SQLITE_UTF8
+                        | FunctionFlags::SQLITE_DETERMINISTIC
+                        | FunctionFlags::SQLITE_DIRECTONLY,
+                    |ctx| {
+                        Ok(match ctx.get_raw(0) {
+                            ValueRef::Text(bytes) => Some(bytes.to_vec()),
+                            _ => None,
+                        })
+                    },
+                )?;
+            }
         }
         catalog.verify(&index)?;
         let current = root.metadata()?;
@@ -2454,11 +2470,19 @@ mod tests {
 
     #[test]
     fn motion_scope_requires_exact_paths_and_source_on_restored_catalogs() -> Result<()> {
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            check_restored_origins(encoding)?;
+        }
+        Ok(())
+    }
+
+    fn check_restored_origins(encoding: &str) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
         cfg.store = Some(temp.path().to_owned());
         let cam = &cfg.camera[0];
         let db = Connection::open(temp.path().join("index.db"))?;
+        db.pragma_update(None, "encoding", encoding)?;
         db.execute_batch(
             "CREATE TABLE motion_clips(path TEXT COLLATE NOCASE PRIMARY KEY,camera,start_time,end_time,
                 bytes,inode,modified,state);
@@ -2547,6 +2571,16 @@ mod tests {
             "UPDATE motion_origins SET path=CAST(path AS BLOB) WHERE source='another stream';",
         )?;
         assert_eq!(check()?, (0, false, false, true));
+        db.execute(
+            "UPDATE motion_origins SET path=?1 WHERE source='another stream'",
+            [b"clip.mp4".as_slice()],
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute(
+            "UPDATE motion_origins SET path=?1 WHERE source='another stream'",
+            [b"other.mp4".as_slice()],
+        )?;
+        assert_eq!(check()?, (1, true, true, true), "{encoding}");
         db.execute_batch("DELETE FROM motion_origins WHERE typeof(path)='blob'")?;
         assert_eq!(check()?, (1, true, true, true));
         Ok(())
