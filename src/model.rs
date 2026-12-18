@@ -440,13 +440,24 @@ const CAMERA_MATCH: &str = "camera COLLATE BINARY=:camera AND typeof(camera)='te
 // before matching the source so a second stream cannot claim the same clip.
 // CAST(... AS BLOB) uses the database encoding. Also check the UTF-8 bytes
 // used by the filesystem, supplied directly on reopen or derived during scans.
-fn origin_match(source: &str, path_bytes: Option<&str>) -> String {
-    let bytes = path_bytes.unwrap_or("kestrel_path_bytes(m.path)");
+fn origin_match(source: &str, bytes: &str) -> String {
     format!(
         "(SELECT COUNT(*)=1 AND MIN(typeof(o.path)='text' AND typeof(o.source)='text'
             AND o.source COLLATE BINARY={source})
           FROM motion_origins o
           WHERE o.path COLLATE BINARY IN (m.path,CAST(m.path AS BLOB),{bytes}))"
+    )
+}
+
+// A matching published row is already in scope. Reject a second journal
+// row before grouping events or spending a playback slot. Like publication,
+// use the journal's collation and include pending rows and binary paths.
+fn scoped_journal_match(source: &str) -> String {
+    let bytes = "kestrel_path_bytes(m.path)";
+    let origin = origin_match(source, bytes);
+    format!(
+        "{origin} AND NOT EXISTS (SELECT 1 FROM motion_clips j
+            WHERE j.path IN (m.path,{bytes},CAST(m.path AS BLOB)) LIMIT 1 OFFSET 1)"
     )
 }
 
@@ -460,7 +471,7 @@ pub fn motion_events_sql(scoped: bool) -> String {
          AND typeof(m.path)='text' AND {}
          AND EXISTS (SELECT 1 FROM recordings r WHERE r.path COLLATE BINARY=m.path AND typeof(r.path)='text'
             AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
-            AND r.start_time=m.start_time AND r.end_time=m.end_time)", origin_match("?3", None))
+            AND r.start_time=m.start_time AND r.end_time=m.end_time)", scoped_journal_match("?3"))
     } else {
         String::new()
     };
@@ -1124,7 +1135,7 @@ impl Archive {
         // A restored journal can lack a unique key or store the same path
         // bytes as both TEXT and BLOB. Two rows suffice to detect ambiguity.
         let origin = if key.source.is_some() {
-            origin_match("?7", Some("?8"))
+            origin_match("?7", "?8")
         } else {
             "?7 IS NULL".into()
         };
@@ -1560,7 +1571,7 @@ impl Archive {
                 WHERE m.path COLLATE BINARY=r.path AND typeof(m.path)='text' AND typeof(r.path)='text'
                 AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text'
                 AND m.state=1 AND {}
-                AND m.start_time=r.start_time AND m.end_time=r.end_time)", origin_match(":source", None))
+                AND m.start_time=r.start_time AND m.end_time=r.end_time)", scoped_journal_match(":source"))
         } else if published_motion {
             // Unrelated continuous clips must not consume the candidate budget.
             "AND EXISTS (SELECT 1 FROM motion_clips m
@@ -2582,6 +2593,30 @@ mod tests {
         )?;
         assert_eq!(check()?, (1, true, true, true), "{encoding}");
         db.execute_batch("DELETE FROM motion_origins WHERE typeof(path)='blob'")?;
+        assert_eq!(check()?, (1, true, true, true));
+        // A pending journal entry can conflict with a published clip even
+        // when the single origin still matches. Exercise a restored table
+        // without its unique key, keeping the journal's original collation.
+        db.execute_batch(
+            "ALTER TABLE motion_clips RENAME TO original_clips;
+             CREATE TABLE motion_clips(path TEXT COLLATE NOCASE,camera,start_time,end_time,
+                bytes,inode,modified,state);
+             INSERT INTO motion_clips SELECT * FROM original_clips;
+             INSERT INTO motion_clips(path,state) VALUES('clip.mp4',2);",
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        for expression in ["upper(path)", "CAST('clip.mp4' AS BLOB)"] {
+            db.execute_batch(&format!(
+                "UPDATE motion_clips SET path={expression} WHERE state=2"
+            ))?;
+            assert_eq!(check()?, (0, false, false, true), "{encoding} {expression}");
+        }
+        db.execute(
+            "UPDATE motion_clips SET path=?1 WHERE state=2",
+            [b"clip.mp4".as_slice()],
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute_batch("UPDATE motion_clips SET path='other.mp4' WHERE state=2")?;
         assert_eq!(check()?, (1, true, true, true));
         Ok(())
     }
