@@ -17,6 +17,11 @@ use tokio::sync::Semaphore;
 pub(crate) struct DirectoryLock<'a>(&'a std::fs::File);
 
 impl<'a> DirectoryLock<'a> {
+    pub(crate) fn try_acquire(dir: &'a std::fs::File) -> std::io::Result<Self> {
+        fs2::FileExt::try_lock_exclusive(dir)?;
+        Ok(Self(dir))
+    }
+
     pub(crate) fn acquire(dir: &'a std::fs::File) -> std::io::Result<Self> {
         fs2::FileExt::lock_exclusive(dir)?;
         Ok(Self(dir))
@@ -63,9 +68,8 @@ pub fn read<T: Send + 'static>(
 
 #[derive(Hash, Eq, PartialEq, Debug)]
 pub enum Setting {
-    #[cfg(test)]
     Profile,
-    #[cfg(test)]
+    Recording,
     Login,
     Zones(std::path::PathBuf),
 }
@@ -74,6 +78,7 @@ pub enum Setting {
 struct Saves {
     pending: usize,
     unseen: HashSet<Setting>,
+    profile_revision: u64,
     closing: bool,
 }
 
@@ -94,6 +99,9 @@ pub enum Outcome {
 impl Saves {
     fn complete(&mut self, setting: Setting, result: Outcome) {
         self.pending -= 1;
+        if matches!(setting, Setting::Profile | Setting::Recording) {
+            self.profile_revision = self.profile_revision.wrapping_add(1);
+        }
         match result {
             Outcome::Saved => {
                 self.unseen.remove(&setting);
@@ -109,7 +117,6 @@ impl Saves {
     }
 }
 
-#[cfg(test)]
 pub fn save<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
     done: impl FnOnce(Result<T>) -> Outcome + 'static,
@@ -147,6 +154,26 @@ pub fn saving() -> bool {
 
 pub fn unconfirmed() -> bool {
     SAVES.with_borrow(|state| !state.unseen.is_empty())
+}
+
+// A camera or recording profile can change even when its directory sync failed.
+// Acknowledge a specific warning after a read-only review, never a new
+// result that arrived while opening the profile or showing the dialog.
+pub fn profile_warning(setting: &Setting) -> Option<u64> {
+    SAVES.with_borrow(|state| {
+        state
+            .unseen
+            .contains(setting)
+            .then_some(state.profile_revision)
+    })
+}
+
+pub fn acknowledge_profile(setting: &Setting, revision: u64) {
+    SAVES.with_borrow_mut(|state| {
+        if state.profile_revision == revision && !state.closing {
+            state.unseen.remove(setting);
+        }
+    });
 }
 
 pub fn closing() -> bool {
@@ -350,6 +377,29 @@ mod tests {
             SAVES.set(Saves::default());
             Ok(())
         })?
+    }
+
+    #[test]
+    fn recording_acknowledgement_is_limited_to_the_reviewed_warning() {
+        SAVES.set(Saves {
+            pending: 3,
+            ..Saves::default()
+        });
+        let report =
+            |setting| SAVES.with_borrow_mut(|s| s.complete(setting, Outcome::WarningUnseen));
+        report(Setting::Login);
+        report(Setting::Recording);
+        let first = profile_warning(&Setting::Recording).unwrap();
+        report(Setting::Recording);
+        acknowledge_profile(&Setting::Recording, first);
+        assert!(profile_warning(&Setting::Recording).is_some());
+        acknowledge_profile(
+            &Setting::Recording,
+            profile_warning(&Setting::Recording).unwrap(),
+        );
+        assert!(profile_warning(&Setting::Recording).is_none());
+        assert!(unconfirmed());
+        SAVES.set(Saves::default());
     }
 
     #[test]

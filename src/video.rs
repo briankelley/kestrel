@@ -23,6 +23,23 @@ pub enum Health {
     Unauthorized,
 }
 
+// A replacement pipeline or flushing seek starts a distinct sink counter,
+// even when the next sample has already exceeded the previous total.
+fn next_counter() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub struct Observation {
+    pub clip_codec: Option<&'static str>,
+    pub width: i32,
+    pub height: i32,
+    pub hw: bool,
+    pub rendered: u64,
+    pub counter: u64,
+    pub dropped: Option<u64>,
+}
+
 // Leave room for rapid switches, but never accumulate an unbounded
 // number of decoders if file reads are stuck during teardown.
 static PLAYBACK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -60,6 +77,35 @@ fn request_slot(
     )
 }
 
+/// Keep the decoder choice tied to the same descriptor the archive verified.
+/// Inspect on the archive reader thread, never on the GTK event loop.
+pub struct PlaybackFile {
+    file: File,
+    codec: Option<&'static str>,
+}
+
+impl PlaybackFile {
+    pub fn inspect(file: File) -> Self {
+        let codec = kestrel_wall::mp4::playback_codec(&file);
+        Self { file, codec }
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            codec: self.codec,
+        })
+    }
+
+    fn compatible(&self, previous: Option<&str>) -> bool {
+        self.codec.is_some() && self.codec == previous
+    }
+}
+
 pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
@@ -72,6 +118,7 @@ pub struct Feed {
     square_pixels: bool,
     // filesrc can open or reopen its location after the initial state change.
     clip: Option<File>,
+    clip_codec: Option<&'static str>,
     painted_time: Rc<Cell<Option<f64>>>,
     playback_slot: Option<PlaybackSlot>,
     trim: Option<(gst::Pad, gst::PadProbeId)>,
@@ -79,6 +126,7 @@ pub struct Feed {
     watch: Option<gst::bus::BusWatchGuard>,
     live: bool,
     frames: u64,
+    counter: u64,
     last: Instant,
     state: Health,
 }
@@ -444,13 +492,13 @@ fn link_video(pipeline: &gst::Pipeline) -> Result<()> {
 
 impl Feed {
     pub fn live(config: &Config, cam: &Camera, zoom: Zoom) -> Result<Self> {
-        Self::new(config, cam, None, zoom, true)
+        Self::new(config, cam, None, None, zoom, true)
     }
 
     pub fn recording(
         config: &Config,
         cam: &Camera,
-        input: File,
+        input: PlaybackFile,
         zoom: Zoom,
         slot: PlaybackSlot,
     ) -> Result<Self> {
@@ -474,20 +522,21 @@ impl Feed {
         Ok(feed)
     }
 
-    pub fn sample(config: &Config, cam: &Camera, file: File, zoom: Zoom) -> Result<Self> {
+    pub fn sample(config: &Config, cam: &Camera, input: PlaybackFile, zoom: Zoom) -> Result<Self> {
         let slot = SAMPLE_SLOTS.try_acquire().context("Sample decoders busy")?;
-        Self::file_feed(config, cam, file, zoom, slot)
+        Self::file_feed(config, cam, input, zoom, slot)
     }
 
     fn file_feed(
         config: &Config,
         cam: &Camera,
-        file: File,
+        input: PlaybackFile,
         zoom: Zoom,
         slot: PlaybackSlot,
     ) -> Result<Self> {
+        let PlaybackFile { file, codec } = input;
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let mut feed = Self::new(config, cam, Some(Path::new(&path)), zoom, true)?;
+        let mut feed = Self::new(config, cam, Some(Path::new(&path)), codec, zoom, true)?;
         feed.clip = Some(file);
         feed.playback_slot = Some(slot);
         Ok(feed)
@@ -518,7 +567,17 @@ impl Feed {
         receive
     }
 
-    pub fn reopen(&mut self, file: File) {
+    pub fn can_reopen(&self, input: &PlaybackFile) -> bool {
+        input.compatible(self.clip_codec)
+    }
+
+    /// An inconclusive probe can use the camera's configured fallback only
+    /// in a fresh pipeline. A parked parser and decoder have a fixed format.
+    pub fn reopen(&mut self, input: PlaybackFile) -> Result<(), PlaybackFile> {
+        if !self.can_reopen(&input) {
+            return Err(input);
+        }
+        let file = input.file;
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         self.pipeline
             .by_name("source")
@@ -531,16 +590,19 @@ impl Feed {
         self.frames = 0;
         // The widget can outlive the clip. End any gesture held across it.
         self.viewport_revision = self.viewport_revision.wrapping_add(1);
+        self.counter = next_counter();
+        Ok(())
     }
 
     fn new(
         config: &Config,
         cam: &Camera,
         file: Option<&Path>,
+        clip_codec: Option<&'static str>,
         initial: Zoom,
         gl_zoom: bool,
     ) -> Result<Self> {
-        let codec = &cam.codec;
+        let codec = clip_codec.unwrap_or(&cam.codec);
         // A hardware path without a transform loses saved zoom and cannot
         // zoom while paused. The software renderer supports both cases.
         let hw = gl_zoom
@@ -569,7 +631,7 @@ impl Feed {
             file.is_some()
         );
         let pipeline = match gst::parse_launch(&description) {
-            Err(_) if hw => return Self::new(config, cam, file, initial, false),
+            Err(_) if hw => return Self::new(config, cam, file, clip_codec, initial, false),
             other => other?,
         }
         .downcast::<gst::Pipeline>()
@@ -615,6 +677,7 @@ impl Feed {
             viewport_revision: 0,
             square_pixels: cam.force_square_pixels,
             clip: None,
+            clip_codec,
             painted_time: Rc::default(),
             playback_slot: None,
             trim: None,
@@ -625,6 +688,7 @@ impl Feed {
             watch: None,
             live: file.is_none(),
             frames: 0,
+            counter: next_counter(),
             last: Instant::now(),
             state: Health::Waiting,
         })
@@ -641,6 +705,23 @@ impl Feed {
             retained_dimensions(&self.sink, self.square_pixels)
         };
         video.map(|(_, _, aspect)| aspect)
+    }
+
+    pub fn observation(&self) -> Option<Observation> {
+        if self.state != Health::Running {
+            return None;
+        }
+        let (width, height, _) = self.dimensions()?;
+        let stats = self.sink.property::<gst::Structure>("stats");
+        Some(Observation {
+            clip_codec: self.clip_codec,
+            width,
+            height,
+            hw: self.hw,
+            rendered: stats.get("rendered").ok()?,
+            counter: self.counter,
+            dropped: stats.get("dropped").ok(),
+        })
     }
 
     pub fn watch_picture(&mut self, invalidate: impl Fn() + 'static) {
@@ -768,6 +849,7 @@ impl Feed {
             )
             .is_ok();
         if accepted {
+            self.counter = next_counter();
             self.state = Health::Running;
         }
         accepted
@@ -929,6 +1011,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_codec_probe_must_not_reuse_a_parked_decoder() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let input = tempfile::NamedTempFile::new()?;
+        input.as_file().set_len(16)?;
+        let pinned = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_PATH)
+            .open(input.path())?;
+        assert!(kestrel_wall::mp4::video_codec(&pinned).is_err());
+        let fallback = PlaybackFile::inspect(pinned);
+        assert!(!fallback.compatible(None));
+        assert!(!fallback.compatible(Some("h264")));
+        assert!(!fallback.compatible(Some("h265")));
+        Ok(())
+    }
+
+    #[test]
+    fn parked_playback_requires_a_matching_verified_stream_format() -> Result<()> {
+        gst::init()?;
+        let unknown = PlaybackFile::inspect(tempfile::tempfile()?);
+        assert!(!unknown.compatible(None));
+        assert!(!unknown.compatible(Some("h264")));
+        for (codec, other, encoder) in [
+            ("h264", "h265", "x264enc threads=1"),
+            (
+                "h265",
+                "h264",
+                "x265enc option-string=pools=none:frame-threads=1",
+            ),
+        ] {
+            let file = tempfile::tempfile()?;
+            let pipeline = gst::parse_launch(&format!(
+                "videotestsrc pattern=black num-buffers=2 ! \
+                 video/x-raw,width=160,height=120,format=I420 ! \
+                 {encoder} tune=zerolatency speed-preset=ultrafast ! \
+                 {codec}parse ! mp4mux ! filesink location=/proc/self/fd/{}",
+                file.as_raw_fd()
+            ))?;
+            pipeline.set_state(gst::State::Playing)?;
+            let end = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(6),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            pipeline.set_state(gst::State::Null)?;
+            assert!(end.is_some_and(|e| e.type_() == gst::MessageType::Eos));
+            let input = PlaybackFile::inspect(file);
+            assert!(input.compatible(Some(codec)));
+            assert!(!input.compatible(Some(other)));
+            assert!(!input.compatible(None));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn decoder_pressure_allows_async_replacement_cancellation_and_timeout() -> Result<()> {
         static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let ctx = glib::MainContext::new();
@@ -1018,6 +1154,7 @@ mod tests {
                     })),
                     viewport_revision: 0,
                     square_pixels: false,
+                    clip_codec: None,
                     clip: Some(file),
                     painted_time: Rc::default(),
                     playback_slot: Some(slot),
@@ -1029,6 +1166,7 @@ mod tests {
                     watch: None,
                     live: false,
                     frames: 0,
+                    counter: next_counter(),
                     last: Instant::now(),
                     state: Health::Waiting,
                 };
@@ -1215,7 +1353,8 @@ mod tests {
         gst::init()?;
         let cfg = Config::parse(include_str!("../cameras.example.toml"))?;
         let mut cam = cfg.camera[0].clone();
-        cam.codec = "h264".to_owned();
+        // An offline wall can select a sample predating a codec change.
+        cam.codec = "h265".to_owned();
         let file = tempfile::tempfile()?;
         let create = gst::parse_launch(&format!(
             "videotestsrc num-buffers=3 ! video/x-raw,width=160,height=120,format=I420 ! x264enc threads=1 tune=zerolatency ! h264parse ! mp4mux ! filesink location=/proc/self/fd/{}",
@@ -1232,7 +1371,10 @@ mod tests {
         let done = eos(&create);
         create.set_state(gst::State::Null)?;
         done?;
-        let mut feed = Feed::sample(&cfg, &cam, file, Zoom::default())?;
+        let input = PlaybackFile::inspect(file);
+        let mut feed = Feed::sample(&cfg, &cam, input.try_clone()?, Zoom::default())?;
+        assert_eq!(feed.clip_codec, Some("h264"));
+        assert_eq!(cam.codec, "h265");
         feed.watch_picture(|| {});
         feed.start();
         let end = eos(feed.pipeline.upcast_ref())?;
@@ -1250,7 +1392,13 @@ mod tests {
         cam.codec = "h264".to_owned();
         let mut zoom = Zoom::default();
         zoom.scroll(2., (0.5, 0.5));
-        let mut feed = Feed::recording(&cfg, &cam, file, zoom, PLAYBACK_SLOTS.try_acquire()?)?;
+        let mut feed = Feed::recording(
+            &cfg,
+            &cam,
+            PlaybackFile::inspect(file),
+            zoom,
+            PLAYBACK_SLOTS.try_acquire()?,
+        )?;
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.add(&feed.widget);
         window.show_all();
@@ -1343,7 +1491,10 @@ mod tests {
         send(ButtonPress);
         let next = feed.borrow().clip.as_ref().unwrap().try_clone()?;
         feed.borrow().pipeline.set_state(gst::State::Ready)?;
-        feed.borrow_mut().reopen(next);
+        assert!(feed
+            .borrow_mut()
+            .reopen(PlaybackFile::inspect(next))
+            .is_ok());
         send(ButtonRelease);
         assert_eq!(clicks.get(), 1);
         send(ButtonPress);
