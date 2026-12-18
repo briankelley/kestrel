@@ -297,6 +297,16 @@ fn open_transition<T>(
     anyhow::bail!("Recording unavailable")
 }
 
+// Resume can arrive before preroll completes. Let the queued seek
+// establish the requested offset and speed before playing.
+fn playback_state(paused: bool, seek: Option<f64>) -> gst::State {
+    if paused || seek.is_some() {
+        gst::State::Paused
+    } else {
+        gst::State::Playing
+    }
+}
+
 struct Playback {
     // A comparison keeps the original selection without copying a long
     // event, even when the user visits several other cameras.
@@ -1770,11 +1780,7 @@ impl Review {
         }
         p.paused = !p.paused;
         if let Some(f) = &p.feed {
-            let _ = f.pipeline.set_state(if p.paused {
-                gst::State::Paused
-            } else {
-                gst::State::Playing
-            });
+            let _ = f.pipeline.set_state(playback_state(p.paused, p.seek));
         }
         self.play
             .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
@@ -1957,12 +1963,11 @@ impl Review {
                     self.blank("Cannot seek in this recording");
                     return;
                 }
-                let target = if paused {
-                    gst::State::Paused
-                } else {
-                    gst::State::Playing
-                };
-                if feed.pipeline.set_state(target).is_err() {
+                if feed
+                    .pipeline
+                    .set_state(playback_state(paused, None))
+                    .is_err()
+                {
                     drop(p);
                     self.blank("Playback failed");
                     return;
@@ -2048,6 +2053,34 @@ mod tests {
         assert!(advance(None, 0).is_err());
         assert_eq!(advance(Some(10.), 0)?, Transition::Open(3, 0.5, 3));
         assert_eq!(advance(Some(10.), 3)?, Transition::Open(4, 0., 4));
+        Ok(())
+    }
+
+    #[test]
+    fn resume_waits_for_the_queued_seek_before_playing() -> anyhow::Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch("videotestsrc ! fakesink sync=true")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let wait = gst::ClockTime::from_seconds(3);
+        let states = (|| -> anyhow::Result<_> {
+            pipeline.set_state(gst::State::Paused)?;
+            // Resume while the newly attached clip still has a seek queued.
+            pipeline.set_state(playback_state(false, Some(0.5)))?;
+            let (ready, before, _) = pipeline.state(wait);
+            ready?;
+            pipeline.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::from_mseconds(500),
+            )?;
+            pipeline.set_state(playback_state(false, None))?;
+            let (ready, after, _) = pipeline.state(wait);
+            ready?;
+            Ok((before, after))
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        assert_eq!(states?, (gst::State::Paused, gst::State::Playing));
+        assert_eq!(playback_state(true, None), gst::State::Paused);
         Ok(())
     }
 
