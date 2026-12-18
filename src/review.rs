@@ -107,8 +107,18 @@ impl Drop for ClipReader {
     }
 }
 
+// Clips are ordered by start, with longer clips first at a tie. The last
+// row can end inside an earlier clip. Use the same endpoint for the scale,
+// the clock and a seek to the far right.
+fn playback_tail(ends: impl Iterator<Item = f64>) -> Option<usize> {
+    ends.enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+}
+
 struct Playback {
     clips: Vec<Clip>,
+    tail: usize,
     camera: usize,
     active: usize,
     feed: Option<Feed>,
@@ -287,6 +297,7 @@ impl Review {
             open: Cell::new(false),
             player: RefCell::new(Playback {
                 clips: vec![],
+                tail: 0,
                 camera: 0,
                 active: 0,
                 feed: None,
@@ -570,17 +581,17 @@ impl Review {
             a.clips(cam, e.start - 5, e.end.max(e.start + 5) + 5)
         }
         .unwrap_or_default();
-        if clips.is_empty() {
+        let Some(tail) = playback_tail(clips.iter().map(|clip| clip.end)) else {
             self.blank("Recording unavailable");
             return;
-        }
+        };
         self.name.set_text(&format!(
             "{}    /    {}    /    {}",
             cam.name,
             title(&e.label),
             local(e.start, "%b %-d, %Y   %H:%M:%S")
         ));
-        let to = clips.last().unwrap().end - clips[0].start;
+        let to = clips[tail].end - clips[0].start;
         self.scale.set_range(0., to.max(1.));
         self.scale.clear_marks();
         self.scale.add_mark(
@@ -592,6 +603,7 @@ impl Review {
         {
             let mut p = self.player.borrow_mut();
             p.clips = clips;
+            p.tail = tail;
             p.camera = e.camera;
             p.paused = false;
         }
@@ -685,11 +697,7 @@ impl Review {
             return;
         }
         let when = p.clips[0].start + value;
-        let i = p
-            .clips
-            .iter()
-            .position(|c| c.end > when)
-            .unwrap_or(p.clips.len() - 1);
+        let i = p.clips.iter().position(|c| c.end > when).unwrap_or(p.tail);
         let offset =
             (when - p.clips[i].start).clamp(0., (p.clips[i].end - p.clips[i].start - 0.1).max(0.));
         self.scale.set_value(value);
@@ -751,7 +759,7 @@ impl Review {
                 self.time.set_text(&format!(
                     "{}  /  {}",
                     stamp(t),
-                    stamp(p.clips.last().unwrap().end - first)
+                    stamp(p.clips[p.tail].end - first)
                 ));
             }
             Health::Waiting => {}
@@ -767,6 +775,18 @@ impl Review {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn seek_range_ends_at_the_furthest_clip_even_with_tied_starts() {
+        for (clips, expected) in [
+            (vec![(100., 120.), (100., 102.)], (0, 20.)),
+            (vec![(100., 110.), (108., 125.), (112., 115.)], (1, 25.)),
+            (vec![(100., 110.), (115., 120.)], (1, 20.)),
+        ] {
+            let tail = playback_tail(clips.iter().map(|&(_, end)| end)).unwrap();
+            assert_eq!((tail, clips[tail].1 - clips[0].0), expected);
+        }
+    }
 
     #[test]
     fn a_slow_check_cannot_block_or_replace_the_new_selection() -> anyhow::Result<()> {
