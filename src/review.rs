@@ -254,6 +254,19 @@ fn seek_target(
     previous
 }
 
+// Imported timestamps can outlast the media. Bound forward playback
+// without changing the catalog times used to verify a clip on reopen.
+fn next_forward(
+    mut intervals: impl Iterator<Item = (f64, f64)>,
+    active: usize,
+    span: Option<f64>,
+) -> Option<(usize, f64)> {
+    let (start, end) = intervals.nth(active)?;
+    let cut = span.map_or(end, |seconds| end.min(start + seconds));
+    let (delta, offset) = next_unseen(intervals, cut)?;
+    Some((active + 1 + delta, offset))
+}
+
 /// Skip any nested segments, then skip the already-viewed prefix of
 /// a partial overlap. Gaps start at the first frame after the hole.
 fn next_unseen(
@@ -350,10 +363,14 @@ impl Playback {
     fn next_clip(&self, rescan: bool) -> Option<(usize, f64)> {
         // A comparison or motion mark can select a nested segment. Revisit
         // earlier tails only in bounded comparison and native motion windows.
-        let rest = if rescan { 0 } else { self.active + 1 };
-        let intervals = self.clips[rest..].iter().map(|clip| (clip.start, clip.end));
-        let (delta, offset) = next_unseen(intervals, self.clips[self.active].end)?;
-        Some((rest + delta, offset))
+        let intervals = self.clips.iter().map(|clip| (clip.start, clip.end));
+        if rescan {
+            // These windows can revisit the active row. Keep the indexed
+            // cut so that a short file cannot select itself again.
+            return next_unseen(intervals, self.clips[self.active].end);
+        }
+        let span = self.feed.as_ref().and_then(Feed::ended_span);
+        next_forward(intervals, self.active, span)
     }
 }
 
@@ -2054,6 +2071,17 @@ mod tests {
         assert_eq!(advance(Some(10.), 0)?, Transition::Open(3, 0.5, 3));
         assert_eq!(advance(Some(10.), 3)?, Transition::Open(4, 0., 4));
         Ok(())
+    }
+
+    #[test]
+    fn early_end_keeps_playable_overlaps() {
+        let clips = [(90., 100.), (100., 120.), (105., 115.), (118., 125.)];
+        let after = |span| next_forward(clips.into_iter(), 1, span);
+        assert_eq!(after(Some(5.)), Some((2, 0.)));
+        assert_eq!(after(Some(7.5)), Some((2, 2.5)));
+        assert_eq!(after(Some(15.)), Some((3, 0.)));
+        assert_eq!(after(Some(25.)), Some((3, 2.)));
+        assert_eq!(after(None), Some((3, 2.)));
     }
 
     #[test]

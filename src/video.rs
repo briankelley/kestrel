@@ -79,6 +79,7 @@ pub struct Feed {
     watch: Option<gst::bus::BusWatchGuard>,
     live: bool,
     frames: u64,
+    last_seek: f64,
     last: Instant,
     state: Health,
 }
@@ -529,6 +530,7 @@ impl Feed {
         self.pipeline.bus().unwrap().set_flushing(false);
         self.state = Health::Waiting;
         self.frames = 0;
+        self.last_seek = 0.;
         // The widget can outlive the clip. End any gesture held across it.
         self.viewport_revision = self.viewport_revision.wrapping_add(1);
     }
@@ -625,6 +627,7 @@ impl Feed {
             watch: None,
             live: file.is_none(),
             frames: 0,
+            last_seek: 0.,
             last: Instant::now(),
             state: Health::Waiting,
         })
@@ -768,6 +771,7 @@ impl Feed {
             )
             .is_ok();
         if accepted {
+            self.last_seek = seconds.max(0.);
             self.state = Health::Running;
         }
         accepted
@@ -781,6 +785,19 @@ impl Feed {
         let pts = segment.to_stream_time(sample.buffer()?.pts()?)?;
         Some(pts.nseconds() as f64 / 1e9)
     }
+    // At EOS the container duration is an exclusive bound, unlike the
+    // timestamp of the last frame. A seek past a short file can itself
+    // produce EOS, so never rewind across the requested offset.
+    pub fn ended_span(&self) -> Option<f64> {
+        if self.state != Health::Ended {
+            return None;
+        }
+        self.pipeline
+            .query_duration::<gst::ClockTime>()
+            .filter(|duration| !duration.is_zero())
+            .map(|duration| (duration.nseconds() as f64 / 1e9).max(self.last_seek))
+    }
+
     pub fn position(&self) -> Option<f64> {
         self.pipeline
             .query_position::<gst::ClockTime>()
@@ -1029,6 +1046,7 @@ mod tests {
                     watch: None,
                     live: false,
                     frames: 0,
+                    last_seek: 0.,
                     last: Instant::now(),
                     state: Health::Waiting,
                 };
