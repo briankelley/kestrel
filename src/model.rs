@@ -452,12 +452,20 @@ fn origin_match(source: &str, bytes: &str) -> String {
 // A matching published row is already in scope. Reject a second journal
 // row before grouping events or spending a playback slot. Like publication,
 // use the journal's collation and include pending rows and binary paths.
-fn scoped_journal_match(source: &str) -> String {
+fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
     let bytes = "kestrel_path_bytes(m.path)";
     let origin = origin_match(source, bytes);
+    let paths = format!("(m.path,{bytes},CAST(m.path AS BLOB))");
+    // Older archives have no dispute table. When present, use the same
+    // path collation and byte representations as the final publication check.
+    let undisputed = if has_disputes {
+        format!("AND NOT EXISTS (SELECT 1 FROM motion_disputes d WHERE d.path IN {paths})")
+    } else {
+        String::new()
+    };
     format!(
         "{origin} AND NOT EXISTS (SELECT 1 FROM motion_clips j
-            WHERE j.path IN (m.path,{bytes},CAST(m.path AS BLOB)) LIMIT 1 OFFSET 1)"
+            WHERE j.path IN {paths} LIMIT 1 OFFSET 1) {undisputed}"
     )
 }
 
@@ -465,16 +473,21 @@ fn scoped_journal_match(source: &str) -> String {
 /// SQLite cannot push a camera restriction through both window functions.
 /// The web query binds both camera (?2) and source (?3) before either window
 /// runs. Other streams must never extend or join this stream's events.
+/// Scoped SQL targets the current recorder schema, including motion_disputes.
 pub fn motion_events_sql(scoped: bool) -> String {
-    let filter = if scoped {
-        format!("AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
+    if scoped {
+        scoped_motion_sql(true)
+    } else {
+        grouped_motion_sql("")
+    }
+}
+
+fn scoped_motion_sql(has_disputes: bool) -> String {
+    let filter = format!("AND m.camera COLLATE BINARY=?2 AND typeof(m.camera)='text'
          AND typeof(m.path)='text' AND {}
          AND EXISTS (SELECT 1 FROM recordings r WHERE r.path COLLATE BINARY=m.path AND typeof(r.path)='text'
             AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
-            AND r.start_time=m.start_time AND r.end_time=m.end_time)", scoped_journal_match("?3"))
-    } else {
-        String::new()
-    };
+            AND r.start_time=m.start_time AND r.end_time=m.end_time)", scoped_journal_match("?3", has_disputes));
     grouped_motion_sql(&filter)
 }
 
@@ -883,7 +896,7 @@ impl Archive {
                     if !archive.has_table("motion_clips")? || !archive.has_table("motion_origins")? {
                         return Ok(archive);
                     }
-                    format!("({})", motion_events_sql(true))
+                    format!("({})", scoped_motion_sql(archive.has_table("motion_disputes")?))
                 } else if archive.has_table("motion_clips")? {
                     let filter = desktop_filter.context("Desktop archive required")?;
                     if archive.read_motion(&cfg.camera, camera, filter)? {
@@ -1364,7 +1377,7 @@ impl Archive {
                AND r.end_time<=?3 AND {} {}
              ORDER BY r.start_time,r.end_time DESC,r.path LIMIT {}",
             page::VALID_BOUNDS,
-            self.clip_filter(journal),
+            self.clip_filter(journal)?,
             Self::WINDOW_ROWS
         ))?;
         let mut rows = query.query((&cam.id, from, event.exact_end))?;
@@ -1525,7 +1538,7 @@ impl Archive {
         } else {
             "r.end_time>?2"
         };
-        let filter = self.clip_filter(journal && motion);
+        let filter = self.clip_filter(journal && motion)?;
         let cap = max_rows
             .map(|n| format!("LIMIT {}", n + 1))
             .unwrap_or_default();
@@ -1565,13 +1578,13 @@ impl Archive {
         Ok(Some(journal))
     }
 
-    fn clip_filter(&self, published_motion: bool) -> String {
-        if self.stream.is_some() {
+    fn clip_filter(&self, published_motion: bool) -> Result<String> {
+        Ok(if self.stream.is_some() {
             format!("AND EXISTS (SELECT 1 FROM motion_clips m
                 WHERE m.path COLLATE BINARY=r.path AND typeof(m.path)='text' AND typeof(r.path)='text'
                 AND m.camera COLLATE BINARY=r.camera AND typeof(m.camera)='text'
                 AND m.state=1 AND {}
-                AND m.start_time=r.start_time AND m.end_time=r.end_time)", scoped_journal_match(":source"))
+                AND m.start_time=r.start_time AND m.end_time=r.end_time)", scoped_journal_match(":source", self.has_table("motion_disputes")?))
         } else if published_motion {
             // Unrelated continuous clips must not consume the candidate budget.
             "AND EXISTS (SELECT 1 FROM motion_clips m
@@ -1580,7 +1593,7 @@ impl Archive {
                 AND m.start_time=r.start_time AND m.end_time=r.end_time)".into()
         } else {
             String::new()
-        }
+        })
     }
 
     fn checked_clip(
@@ -2476,6 +2489,24 @@ mod tests {
         assert_eq!(expected, [(0, 41, 52), (0, 10, 32)]);
         assert_eq!(each.events.iter().map(bounds).collect::<Vec<_>>(), expected);
         assert!(Archive::camera_events(&cfg, true, 2, 1).is_err());
+        // The newest event and the end of the preceding event are disputed.
+        // Remove both before grouping and applying the two-event page limit.
+        db.execute_batch(
+            "CREATE TABLE motion_disputes(path TEXT PRIMARY KEY);
+             INSERT INTO motion_disputes SELECT path FROM motion_clips
+             WHERE camera='gate' AND start_time IN (21.2,41.2);",
+        )?;
+        let page = Archive::camera_events(&cfg, true, 0, 2)?;
+        assert_eq!(
+            page.events.iter().map(bounds).collect::<Vec<_>>(),
+            [(0, 10, 21), (0, 0, 1)]
+        );
+        db.execute_batch(
+            "DROP TABLE motion_disputes;
+             CREATE VIEW motion_disputes AS SELECT path FROM motion_clips WHERE 0;",
+        )?;
+        assert!(Archive::camera_events(&cfg, true, 0, 2).is_err());
+        assert!(each.clips(&cfg.camera[0], 0, 52).is_err());
         Ok(())
     }
 
@@ -2617,6 +2648,24 @@ mod tests {
         )?;
         assert_eq!(check()?, (0, false, false, true), "{encoding}");
         db.execute_batch("UPDATE motion_clips SET path='other.mp4' WHERE state=2")?;
+        assert_eq!(check()?, (1, true, true, true));
+        // A restored catalog can retain a published row alongside a dispute.
+        // Exclude it from the scoped list and candidate budget as well as reopen.
+        db.execute_batch(
+            "CREATE TABLE Motion_Disputes(path TEXT COLLATE NOCASE PRIMARY KEY);
+             INSERT INTO motion_disputes VALUES('clip.mp4');",
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        for expression in ["upper(path)", "CAST('clip.mp4' AS BLOB)"] {
+            db.execute_batch(&format!("UPDATE motion_disputes SET path={expression}"))?;
+            assert_eq!(check()?, (0, false, false, true), "{encoding} {expression}");
+        }
+        db.execute(
+            "UPDATE motion_disputes SET path=?1",
+            [b"clip.mp4".as_slice()],
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute_batch("UPDATE motion_disputes SET path='other.mp4'")?;
         assert_eq!(check()?, (1, true, true, true));
         Ok(())
     }
