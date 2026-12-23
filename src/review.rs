@@ -107,8 +107,49 @@ impl Drop for ClipReader {
     }
 }
 
+// Clips are ordered by start, with longer clips first at a tie. The last
+// row can end inside an earlier clip. Use the same endpoint for the scale,
+// the clock and a seek to the far right.
+fn playback_tail(ends: impl Iterator<Item = f64>) -> Option<usize> {
+    ends.enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+}
+
+// Imported timestamps can outlast the media. Bound forward playback
+// without changing the catalog times used to verify a clip on reopen.
+fn next_forward(
+    mut intervals: impl Iterator<Item = (f64, f64)>,
+    active: usize,
+    span: Option<f64>,
+) -> Option<(usize, f64)> {
+    let (start, end) = intervals.nth(active)?;
+    let cut = span.map_or(end, |seconds| end.min(start + seconds));
+    let (delta, offset) = next_unseen(intervals, cut)?;
+    Some((active + 1 + delta, offset))
+}
+
+fn next_unseen(
+    intervals: impl Iterator<Item = (f64, f64)>,
+    covered_to: f64,
+) -> Option<(usize, f64)> {
+    intervals.enumerate().find_map(|(i, (start, end))| {
+        (end > covered_to).then_some((i, (covered_to - start).max(0.)))
+    })
+}
+
+// Preroll without playing the overlap while the first seek is pending.
+fn playback_state(paused: bool, seek: Option<f64>) -> gst::State {
+    if paused || seek.is_some() {
+        gst::State::Paused
+    } else {
+        gst::State::Playing
+    }
+}
+
 struct Playback {
     clips: Vec<Clip>,
+    tail: usize,
     camera: usize,
     active: usize,
     feed: Option<Feed>,
@@ -287,6 +328,7 @@ impl Review {
             open: Cell::new(false),
             player: RefCell::new(Playback {
                 clips: vec![],
+                tail: 0,
                 camera: 0,
                 active: 0,
                 feed: None,
@@ -570,17 +612,17 @@ impl Review {
             a.clips(cam, e.start - 5, e.end.max(e.start + 5) + 5)
         }
         .unwrap_or_default();
-        if clips.is_empty() {
+        let Some(tail) = playback_tail(clips.iter().map(|clip| clip.end)) else {
             self.blank("Recording unavailable");
             return;
-        }
+        };
         self.name.set_text(&format!(
             "{}    /    {}    /    {}",
             cam.name,
             title(&e.label),
             local(e.start, "%b %-d, %Y   %H:%M:%S")
         ));
-        let to = clips.last().unwrap().end - clips[0].start;
+        let to = clips[tail].end - clips[0].start;
         self.scale.set_range(0., to.max(1.));
         self.scale.clear_marks();
         self.scale.add_mark(
@@ -592,6 +634,7 @@ impl Review {
         {
             let mut p = self.player.borrow_mut();
             p.clips = clips;
+            p.tail = tail;
             p.camera = e.camera;
             p.paused = false;
         }
@@ -638,7 +681,7 @@ impl Review {
 
     fn start_clip(&self, file: Option<File>) {
         let mut p = self.player.borrow_mut();
-        let Some(mut f) = file.and_then(|file| {
+        let Some(f) = file.and_then(|file| {
             Feed::new(&self.cfg, &self.cfg.camera[p.camera], Some(Rc::new(file))).ok()
         }) else {
             drop(p);
@@ -647,10 +690,17 @@ impl Review {
         };
         self.holder.pack_start(&f.widget, true, true, 0);
         f.widget.show();
-        f.start();
         // Keep the latest seek and pause requested during verification.
         if p.seek == Some(0.) && !p.paused {
             p.seek = None;
+        }
+        if f.pipeline
+            .set_state(playback_state(p.paused, p.seek))
+            .is_err()
+        {
+            drop(p);
+            self.blank("Playback failed");
+            return;
         }
         self.time.set_text("");
         p.feed = Some(f);
@@ -667,11 +717,7 @@ impl Review {
         }
         p.paused = !p.paused;
         if let Some(f) = &p.feed {
-            let _ = f.pipeline.set_state(if p.paused {
-                gst::State::Paused
-            } else {
-                gst::State::Playing
-            });
+            let _ = f.pipeline.set_state(playback_state(p.paused, p.seek));
             self.play
                 .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
         }
@@ -685,11 +731,7 @@ impl Review {
             return;
         }
         let when = p.clips[0].start + value;
-        let i = p
-            .clips
-            .iter()
-            .position(|c| c.end > when)
-            .unwrap_or(p.clips.len() - 1);
+        let i = p.clips.iter().position(|c| c.end > when).unwrap_or(p.tail);
         let offset =
             (when - p.clips[i].start).clamp(0., (p.clips[i].end - p.clips[i].start - 0.1).max(0.));
         self.scale.set_value(value);
@@ -727,18 +769,25 @@ impl Review {
                     self.blank("Cannot seek in this recording");
                     return;
                 }
-                if paused {
-                    let _ = feed.pipeline.set_state(gst::State::Paused);
+                if feed
+                    .pipeline
+                    .set_state(playback_state(paused, None))
+                    .is_err()
+                {
+                    drop(p);
+                    self.blank("Playback failed");
+                    return;
                 }
                 health = Health::Running;
             }
         }
         match health {
             Health::Ended => {
-                let i = p.active + 1;
-                if i < p.clips.len() {
+                let intervals = p.clips.iter().map(|clip| (clip.start, clip.end));
+                let span = p.feed.as_ref().and_then(Feed::ended_span);
+                if let Some((i, offset)) = next_forward(intervals, p.active, span) {
                     drop(p);
-                    self.show_clip(i, 0.);
+                    self.show_clip(i, offset);
                 } else {
                     p.finished = true;
                     self.play.set_image(Some(&icon("play", 17)));
@@ -751,7 +800,7 @@ impl Review {
                 self.time.set_text(&format!(
                     "{}  /  {}",
                     stamp(t),
-                    stamp(p.clips.last().unwrap().end - first)
+                    stamp(p.clips[p.tail].end - first)
                 ));
             }
             Health::Waiting => {}
@@ -767,6 +816,79 @@ impl Review {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn seek_range_ends_at_the_furthest_clip_even_with_tied_starts() {
+        for (clips, expected) in [
+            (vec![(100., 120.), (100., 102.)], (0, 20.)),
+            (vec![(100., 110.), (108., 125.), (112., 115.)], (1, 25.)),
+            (vec![(100., 110.), (115., 120.)], (1, 20.)),
+        ] {
+            let tail = playback_tail(clips.iter().map(|&(_, end)| end)).unwrap();
+            assert_eq!((tail, clips[tail].1 - clips[0].0), expected);
+        }
+    }
+
+    #[test]
+    fn early_end_keeps_playable_overlaps() {
+        let clips = [(90., 100.), (100., 120.), (105., 115.), (118., 125.)];
+        let after = |span| next_forward(clips.into_iter(), 1, span);
+        assert_eq!(after(Some(5.)), Some((2, 0.)));
+        assert_eq!(after(Some(7.5)), Some((2, 2.5)));
+        assert_eq!(after(Some(15.)), Some((3, 0.)));
+        assert_eq!(after(Some(25.)), Some((3, 2.)));
+        assert_eq!(after(None), Some((3, 2.)));
+    }
+
+    #[test]
+    fn playback_ends_after_the_outer_clip() {
+        let clips = [(100., 120.), (100., 102.), (115., 120.)];
+        assert_eq!(next_forward(clips.into_iter(), 0, None), None);
+    }
+
+    #[test]
+    fn playback_skips_covered_time_and_preserves_gaps() {
+        let clips = [
+            (1., 5.),
+            (3., 6.5),
+            (4., 5.),
+            (6., 9.),
+            (9., 10.),
+            (14., 15.),
+        ];
+        let after = |index| next_forward(clips.into_iter(), index, None);
+        assert_eq!(after(0), Some((1, 2.)));
+        assert_eq!(after(1), Some((3, 0.5)));
+        assert_eq!(after(3), Some((4, 0.)));
+        assert_eq!(after(4), Some((5, 0.)));
+        assert_eq!(after(5), None);
+    }
+
+    #[test]
+    fn playback_waits_for_the_overlap_seek_before_running() -> anyhow::Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch("videotestsrc ! fakesink sync=true")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let wait = gst::ClockTime::from_seconds(3);
+        let states = (|| -> anyhow::Result<_> {
+            pipeline.set_state(playback_state(false, Some(0.5)))?;
+            let (ready, before, _) = pipeline.state(wait);
+            ready?;
+            pipeline.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::from_mseconds(500),
+            )?;
+            pipeline.set_state(playback_state(false, None))?;
+            let (ready, after, _) = pipeline.state(wait);
+            ready?;
+            Ok((before, after))
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        assert_eq!(states?, (gst::State::Paused, gst::State::Playing));
+        assert_eq!(playback_state(true, None), gst::State::Paused);
+        Ok(())
+    }
 
     #[test]
     fn a_slow_check_cannot_block_or_replace_the_new_selection() -> anyhow::Result<()> {

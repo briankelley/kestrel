@@ -13,6 +13,26 @@ pub enum Health {
     Unauthorized,
 }
 
+// A flushing seek resets the decoder, but an earlier EOS may still be
+// queued on the bus. Keep the sequence number of the accepted seek so
+// errors and an immediate EOS from the new segment still reach the player.
+fn send_seek(pipeline: &gst::Pipeline, rate: f64, target: gst::ClockTime) -> Option<gst::Seqnum> {
+    let event = gst::event::Seek::new(
+        rate,
+        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+        gst::SeekType::Set,
+        target,
+        gst::SeekType::None,
+        gst::ClockTime::NONE,
+    );
+    let seqnum = event.seqnum();
+    pipeline.send_event(event).then_some(seqnum)
+}
+
+fn current_eos(message: &gst::MessageRef, seek: Option<gst::Seqnum>) -> bool {
+    seek.is_none_or(|seqnum| message.seqnum() >= seqnum)
+}
+
 pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
@@ -21,6 +41,8 @@ pub struct Feed {
     _file: Option<Rc<File>>,
     live: bool,
     frames: u64,
+    last_seek: f64,
+    seek_seqnum: Option<gst::Seqnum>,
     last: Instant,
     state: Health,
 }
@@ -66,6 +88,8 @@ impl Feed {
             live: file.is_none(),
             _file: file,
             frames: 0,
+            last_seek: 0.,
+            seek_seqnum: None,
             last: Instant::now(),
             state: Health::Waiting,
         })
@@ -80,18 +104,28 @@ impl Feed {
         self.state == Health::Waiting
     }
     pub fn seek(&mut self, seconds: f64) -> bool {
-        let accepted = self
-            .pipeline
-            .seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                gst::ClockTime::from_mseconds((seconds.max(0.) * 1000.) as u64),
-            )
-            .is_ok();
-        if accepted {
-            self.state = Health::Running;
-        }
-        accepted
+        let target = gst::ClockTime::from_mseconds((seconds.max(0.) * 1000.) as u64);
+        let Some(seqnum) = send_seek(&self.pipeline, 1., target) else {
+            return false;
+        };
+        self.seek_seqnum = Some(seqnum);
+        self.last_seek = seconds.max(0.);
+        self.state = Health::Running;
+        true
     }
+    // At EOS the container duration is an exclusive bound, unlike the
+    // timestamp of the last frame. A seek past a short file can itself
+    // produce EOS, so never rewind across the requested offset.
+    pub fn ended_span(&self) -> Option<f64> {
+        if self.state != Health::Ended {
+            return None;
+        }
+        self.pipeline
+            .query_duration::<gst::ClockTime>()
+            .filter(|duration| !duration.is_zero())
+            .map(|duration| (duration.nseconds() as f64 / 1e9).max(self.last_seek))
+    }
+
     pub fn position(&self) -> f64 {
         self.pipeline
             .query_position::<gst::ClockTime>()
@@ -102,7 +136,7 @@ impl Feed {
         let bus = self.pipeline.bus().unwrap();
         while let Some(msg) = bus.pop() {
             match msg.view() {
-                gst::MessageView::Eos(_) => {
+                gst::MessageView::Eos(_) if current_eos(&msg, self.seek_seqnum) => {
                     self.state = Health::Ended;
                     return self.state;
                 }
@@ -147,5 +181,35 @@ impl Feed {
 impl Drop for Feed {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeking_back_ignores_queued_eos_but_keeps_the_next_end() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch("videotestsrc num-buffers=1 ! fakesink")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let bus = pipeline.bus().unwrap();
+        let end = || {
+            bus.timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Eos])
+                .context("Missing end of stream")
+        };
+        let result = (|| -> Result<_> {
+            pipeline.set_state(gst::State::Playing)?;
+            let first = end()?;
+            let seek = send_seek(&pipeline, 1., gst::ClockTime::ZERO).context("Seek rejected")?;
+            Ok((first, seek, end()?))
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        let (first, seek, next) = result?;
+        assert!(current_eos(&first, None));
+        assert!(!current_eos(&first, Some(seek)));
+        assert!(current_eos(&next, Some(seek)));
+        Ok(())
     }
 }
