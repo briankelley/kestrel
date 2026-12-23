@@ -449,6 +449,84 @@ fn origin_match(source: &str, bytes: &str) -> String {
     )
 }
 
+fn recording_path(root: &Path, indexed: &Path) -> PathBuf {
+    root.join(
+        indexed
+            .strip_prefix("/media/frigate/recordings")
+            .unwrap_or(indexed),
+    )
+}
+
+// Only for vetoing access. Never use a normalized path to establish a
+// binding, open media, or authorize removal. Native opens forbid symlinks
+// and mount crossings, so compare components without touching the disk.
+fn dispute_key(root: &Path, path: &Path, direct: bool) -> Option<Vec<u8>> {
+    use std::path::Component;
+    let mapped = if direct {
+        root.join(path)
+    } else {
+        recording_path(root, path)
+    };
+    let mut key = PathBuf::new();
+    for part in mapped.strip_prefix(root).ok()?.components() {
+        match part {
+            Component::Normal(name) => key.push(name),
+            Component::CurDir => (),
+            Component::ParentDir if key.pop() => (),
+            _ => return None,
+        }
+    }
+    Some(key.into_os_string().into_encoded_bytes())
+}
+
+/// Install the native dispute comparison on a pinned catalog connection.
+pub fn register_dispute_paths(db: &Connection, root: &Path) -> rusqlite::Result<()> {
+    use rusqlite::{functions::FunctionFlags, types::ValueRef};
+    let root = root.to_owned();
+    db.create_scalar_function(
+        "kestrel_dispute_key",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        move |ctx| {
+            let bytes = match ctx.get_raw(0) {
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes,
+                _ => return Ok(None),
+            };
+            let direct = ctx.get::<bool>(1)?;
+            Ok(std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|s| dispute_key(&root, Path::new(s), direct)))
+        },
+    )
+}
+
+// Keep the original comparison (including the column's collation). Build
+// the extra set once per statement, not once per clip. A restored binary
+// key can use either filesystem UTF-8 or the catalog's text encoding.
+// Include both meanings if the store itself is under the Frigate prefix.
+fn dispute_match(path: &str, bytes: &str, direct: bool) -> String {
+    let direct = u8::from(direct);
+    format!(
+        "(EXISTS (SELECT 1 FROM main.motion_disputes d
+                 WHERE d.path IN ({path},{bytes},CAST({path} AS BLOB)))
+             OR COALESCE(kestrel_dispute_key({path},{direct}) IN (
+                 SELECT kestrel_dispute_key(p.value,mode.direct)
+                 FROM (SELECT path AS value FROM main.motion_disputes
+                       UNION ALL SELECT CAST(path AS TEXT) FROM main.motion_disputes
+                       WHERE typeof(path)='blob') p
+                 CROSS JOIN (SELECT 0 AS direct UNION ALL SELECT 1) mode),0))"
+    )
+}
+
+/// Check a native recording against the live dispute table. The recorder
+/// uses literal store paths, while playback also accepts the Frigate prefix.
+pub fn motion_disputed(db: &Connection, path: &str, direct: bool) -> rusqlite::Result<bool> {
+    db.prepare_cached(&format!("SELECT {}", dispute_match("?1", "?2", direct)))?
+        .query_row((path, path.as_bytes()), |row| row.get(0))
+}
+
 // A matching published row is already in scope. Reject a second journal
 // row before grouping events or spending a playback slot. Like publication,
 // use the journal's collation and include pending rows and binary paths.
@@ -459,7 +537,7 @@ fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
     // Older archives have no dispute table. When present, use the same
     // path collation and byte representations as the final publication check.
     let undisputed = if has_disputes {
-        format!("AND NOT EXISTS (SELECT 1 FROM motion_disputes d WHERE d.path IN {paths})")
+        format!("AND NOT {}", dispute_match("m.path", bytes, false))
     } else {
         String::new()
     };
@@ -650,6 +728,7 @@ impl Archive {
             ensure!(moved == 0, "Recording index changed while opening");
             if native {
                 use rusqlite::{functions::FunctionFlags, types::ValueRef};
+                register_dispute_paths(connection, &root)?;
                 connection.create_scalar_function(
                     "kestrel_path_bytes",
                     1,
@@ -1274,11 +1353,7 @@ impl Archive {
     fn disputed(&self, path: &str) -> Result<bool> {
         Ok(self.identity.native
             && self.has_table("motion_disputes")?
-            && self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM motion_disputes WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
-                (path, path.as_bytes()),
-                |r| r.get::<_, bool>(0),
-            )?)
+            && motion_disputed(&self.db, path, false)?)
     }
 
     fn check_publication(&self, clip: &Clip, now: &Metadata) -> Result<()> {
@@ -1621,10 +1696,7 @@ impl Archive {
         ) else {
             return Ok(None);
         };
-        let rel = Path::new(&indexed)
-            .strip_prefix("/media/frigate/recordings")
-            .unwrap_or(Path::new(&indexed));
-        let path = self.root.join(rel);
+        let path = recording_path(&self.root, Path::new(&indexed));
         if !start.is_finite()
             || !end.is_finite()
             || start >= end
@@ -1837,6 +1909,23 @@ mod tests {
     }
 
     #[test]
+    fn disputes_cover_both_readings_of_an_absolute_path_under_the_import_prefix() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        register_dispute_paths(&db, Path::new("/media/frigate/recordings/store"))?;
+        db.execute_batch(
+            "CREATE TABLE motion_disputes(path TEXT PRIMARY KEY);
+             INSERT INTO motion_disputes VALUES('/media/frigate/recordings/store/clip.mp4');",
+        )?;
+        assert!(motion_disputed(&db, "clip.mp4", true)?);
+        assert!(motion_disputed(&db, "store/clip.mp4", false)?);
+        db.execute_batch("UPDATE motion_disputes SET path='./clip.mp4'")?;
+        let path = "/media/frigate/recordings/store/clip.mp4";
+        assert!(motion_disputed(&db, path, true)?);
+        assert!(!motion_disputed(&db, path, false)?);
+        Ok(())
+    }
+
+    #[test]
     fn restored_native_catalog_checks_journal_keys_and_revalidates_tables() -> Result<()> {
         for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
             check_restored_journal(encoding)?;
@@ -1890,6 +1979,15 @@ mod tests {
         )?;
         assert!(reader.disputed(&key.path)?, "{encoding}");
         assert!(recheck().is_err());
+        // A legacy continuous entry may use a different spelling of the
+        // same native file. Recheck even on a previously opened reader.
+        db.execute(
+            "UPDATE motion_disputes SET path=?1",
+            [clip.path.to_str().unwrap()],
+        )?;
+        assert!(recheck().is_err(), "{encoding}");
+        db.execute_batch("UPDATE motion_disputes SET path='other/clip.mp4'")?;
+        recheck()?;
         db.execute_batch("DELETE FROM motion_disputes")?;
         db.execute(
             "INSERT INTO motion_clips VALUES(?1,'gate',1,5,4,?2,?3,1)",
@@ -2665,6 +2763,21 @@ mod tests {
             [b"clip.mp4".as_slice()],
         )?;
         assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        for alias in [
+            "/media/frigate/recordings/clip.mp4",
+            "./clip.mp4",
+            "sub/../clip.mp4",
+            clip.path.to_str().unwrap(),
+        ] {
+            db.execute("UPDATE motion_disputes SET path=?1", [alias])?;
+            assert_eq!(check()?, (0, false, false, true), "{encoding} {alias}");
+            db.execute_batch("UPDATE motion_disputes SET path=CAST(path AS BLOB)")?;
+            assert_eq!(check()?, (0, false, false, true), "{encoding} {alias}");
+            db.execute("UPDATE motion_disputes SET path=?1", [alias.as_bytes()])?;
+            assert_eq!(check()?, (0, false, false, true), "{encoding} {alias}");
+        }
+        db.execute_batch("UPDATE motion_disputes SET path='/other/clip.mp4'")?;
+        assert_eq!(check()?, (1, true, true, true));
         db.execute_batch("UPDATE motion_disputes SET path='other.mp4'")?;
         assert_eq!(check()?, (1, true, true, true));
         Ok(())
