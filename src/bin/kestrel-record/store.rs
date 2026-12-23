@@ -273,6 +273,7 @@ impl Store {
         ensure!(journal == "wal", "Recording index requires WAL support");
         db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE; ROLLBACK;")?;
         verify()?;
+        kestrel_wall::model::register_dispute_paths(&db, &self.root)?;
         Ok(db)
     }
 

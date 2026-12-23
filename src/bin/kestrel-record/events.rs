@@ -552,11 +552,9 @@ impl Version {
     // Restoring a journal or a claim must never override an unresolved
     // dispute, including when its path was restored as binary data.
     fn disputed(db: &Connection, path: &str) -> rusqlite::Result<bool> {
-        db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM main.motion_disputes
-                           WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
-        )?
-        .query_row((path, path.as_bytes()), |row| row.get(0))
+        // The writer always addresses the literal absolute store path.
+        // Restored disputes may use any spelling accepted by playback.
+        kestrel_wall::model::motion_disputed(db, path, true)
     }
 
     fn claimed(&self, tx: &Transaction<'_>, path: &str) -> Result<bool> {
@@ -2793,6 +2791,48 @@ mod tests {
                 .get::<_, String>(0))?,
             "old"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_dispute_aliases_hold_replay_and_new_expiry() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..5 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time<2;
+             INSERT INTO motion_disputes SELECT * FROM motion_clips;
+             UPDATE motion_disputes SET path=CASE start_time
+               WHEN 0 THEN './motion-clip-0.mp4'
+               WHEN 1 THEN CAST('/media/frigate/recordings/motion-clip-1.mp4' AS BLOB)
+               WHEN 2 THEN CAST('motion-clip-2.mp4' AS BLOB)
+               WHEN 3 THEN replace(path,'/motion-','/./motion-')
+               ELSE '/other/store/motion-clip-4.mp4' END;",
+        )?;
+        persist_claims(&db)?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        let expired = expire(&db, &store, 10.)?;
+        let remaining: Vec<_> = (0..5)
+            .filter(|i| store.media.join(format!("motion-clip-{i}.mp4")).exists())
+            .collect();
+        assert_eq!(remaining, [0, 1, 2, 3]);
+        assert_eq!(expired, 1);
+        for i in remaining {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        let counts: (u32, u32, u32, u32) = db.query_one(
+            "SELECT (SELECT count(*) FROM recordings), (SELECT count(*) FROM motion_clips),
+                    (SELECT count(*) FROM kestrel_motion_expiry), (SELECT count(*) FROM motion_disputes)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(counts, (4, 4, 2, 5));
         Ok(())
     }
 
