@@ -506,17 +506,32 @@ pub fn register_dispute_paths(db: &Connection, root: &Path) -> rusqlite::Result<
 // the extra set once per statement, not once per clip. A restored binary
 // key can use either filesystem UTF-8 or the catalog's text encoding.
 // Include both meanings if the store itself is under the Frigate prefix.
-fn dispute_match(path: &str, bytes: &str, direct: bool) -> String {
+fn alias_match(path: &str, direct: bool, rows: &str) -> String {
     let direct = u8::from(direct);
     format!(
+        "COALESCE(kestrel_dispute_key({path},{direct}) IN (
+             SELECT kestrel_dispute_key(p.value,mode.direct)
+             FROM (SELECT path AS value FROM ({rows})
+                   UNION ALL SELECT CAST(path AS TEXT) FROM ({rows}) WHERE typeof(path)='blob') p
+             CROSS JOIN (SELECT 0 AS direct UNION ALL SELECT 1) mode),0)"
+    )
+}
+
+fn dispute_match(path: &str, bytes: &str, direct: bool) -> String {
+    let aliases = alias_match(path, direct, "SELECT path FROM main.motion_disputes");
+    format!(
         "(EXISTS (SELECT 1 FROM main.motion_disputes d
-                 WHERE d.path IN ({path},{bytes},CAST({path} AS BLOB)))
-             OR COALESCE(kestrel_dispute_key({path},{direct}) IN (
-                 SELECT kestrel_dispute_key(p.value,mode.direct)
-                 FROM (SELECT path AS value FROM main.motion_disputes
-                       UNION ALL SELECT CAST(path AS TEXT) FROM main.motion_disputes
-                       WHERE typeof(path)='blob') p
-                 CROSS JOIN (SELECT 0 AS direct UNION ALL SELECT 1) mode),0))"
+                 WHERE d.path IN ({path},{bytes},CAST({path} AS BLOB))) OR {aliases})"
+    )
+}
+
+// Pending publications and retirements are holds even without a dispute.
+// Use the recorder's (state,end_time) index to skip published history.
+fn pending_match(path: &str) -> String {
+    alias_match(
+        path,
+        false,
+        "SELECT path FROM main.motion_clips WHERE state IN (0,2)",
     )
 }
 
@@ -534,6 +549,7 @@ fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
     let bytes = "kestrel_path_bytes(m.path)";
     let origin = origin_match(source, bytes);
     let paths = format!("(m.path,{bytes},CAST(m.path AS BLOB))");
+    let pending = pending_match("m.path");
     // Older archives have no dispute table. When present, use the same
     // path collation and byte representations as the final publication check.
     let undisputed = if has_disputes {
@@ -543,7 +559,7 @@ fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
     };
     format!(
         "{origin} AND NOT EXISTS (SELECT 1 FROM motion_clips j
-            WHERE j.path IN {paths} LIMIT 1 OFFSET 1) {undisputed}"
+            WHERE j.path IN {paths} LIMIT 1 OFFSET 1) AND NOT {pending} {undisputed}"
     )
 }
 
@@ -1236,6 +1252,9 @@ impl Archive {
         } else {
             "NULL".into()
         };
+        // An alias supplies only an invalid row. Check it in the same
+        // snapshot even when the exact lookup returns no rows.
+        let pending = pending_match("?1");
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT state=1 AND path COLLATE BINARY=?1 AND typeof(path)='text'
                 AND camera COLLATE BINARY=?2 AND typeof(camera)='text'
@@ -1245,7 +1264,8 @@ impl Archive {
                            AND r.camera COLLATE BINARY=m.camera AND typeof(r.camera)='text'
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
                 AND {origin}, {offsets}, modified
-             FROM motion_clips m WHERE path IN (?1,?8,CAST(?1 AS BLOB)) LIMIT 2",
+             FROM motion_clips m WHERE path IN (?1,?8,CAST(?1 AS BLOB))
+             UNION ALL SELECT 0,NULL,NULL WHERE {pending} LIMIT 2",
         ))?;
         let mut rows = stmt.query((
             &key.path,
@@ -1375,7 +1395,11 @@ impl Archive {
                     && !(*native
                         && self.has_table("motion_clips")?
                         && self.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM motion_clips WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM motion_clips
+                                 WHERE path IN (?1,?2,CAST(?1 AS BLOB))) OR {}",
+                                pending_match("?1")
+                            ),
                             (path, path.as_bytes()),
                             |r| r.get::<_, bool>(0)
                         )?)
@@ -1988,7 +2012,24 @@ mod tests {
         assert!(recheck().is_err(), "{encoding}");
         db.execute_batch("UPDATE motion_disputes SET path='other/clip.mp4'")?;
         recheck()?;
-        db.execute_batch("DELETE FROM motion_disputes")?;
+        // An interrupted publication or retirement can predate the dispute
+        // table. Neither a new lookup nor a cached continuous clip may use it.
+        db.execute_batch("DROP TABLE motion_disputes")?;
+        for state in [0, 2] {
+            db.execute(
+                "INSERT INTO motion_clips(path,state) VALUES(?1,?2)",
+                (clip.path.to_str().unwrap(), state),
+            )?;
+            assert!(recheck().is_err(), "{encoding} {state}");
+            assert!(publication()?.unwrap().stamp.is_none());
+            db.execute_batch("UPDATE motion_clips SET path=CAST(path AS BLOB)")?;
+            assert!(recheck().is_err(), "{encoding} {state} BLOB");
+            assert!(publication()?.unwrap().stamp.is_none());
+            db.execute_batch("UPDATE motion_clips SET path='elsewhere/clip.mp4'")?;
+            recheck()?;
+            assert!(publication()?.is_none());
+            db.execute_batch("DELETE FROM motion_clips")?;
+        }
         db.execute(
             "INSERT INTO motion_clips VALUES(?1,'gate',1,5,4,?2,?3,1)",
             (
@@ -2745,6 +2786,15 @@ mod tests {
             [b"clip.mp4".as_slice()],
         )?;
         assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        for alias in ["sub/../clip.mp4", "/media/frigate/recordings/clip.mp4"] {
+            db.execute("UPDATE motion_clips SET path=?1 WHERE state=2", [alias])?;
+            assert_eq!(check()?, (0, false, false, true), "{encoding} {alias}");
+            db.execute(
+                "UPDATE motion_clips SET path=?1 WHERE state=2",
+                [alias.as_bytes()],
+            )?;
+            assert_eq!(check()?, (0, false, false, true), "{encoding} {alias}");
+        }
         db.execute_batch("UPDATE motion_clips SET path='other.mp4' WHERE state=2")?;
         assert_eq!(check()?, (1, true, true, true));
         // A restored catalog can retain a published row alongside a dispute.
