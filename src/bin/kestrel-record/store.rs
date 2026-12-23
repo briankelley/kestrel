@@ -120,6 +120,7 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
             "CREATE INDEX IF NOT EXISTS main.camera_time
              ON recordings(camera,start_time,end_time,path DESC)",
         )?;
+        super::events::index_aliases(&tx)?;
         tx.commit()
     };
     match install() {

@@ -232,7 +232,7 @@ pub(super) fn save_from(
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
     require_motion_tables(&tx)?;
-    ensure!(!Version::disputed(&tx, path)?, "Disputed motion path");
+    ensure!(!Version::blocked(&tx, path)?, "Disputed motion path");
     ensure!(
         origin(&tx, path)? == PathKey::Vacant,
         "Motion stream binding already exists"
@@ -431,6 +431,61 @@ fn remove_indexed(tx: &Transaction<'_>, path: &str) -> Result<u64> {
     Ok(version.bytes)
 }
 
+// local_name requires a clean absolute filename directly under the store.
+// A different spelling of it must be binary, relative, contain redundant
+// components or use the import prefix. Include trailing dot components too.
+const POSSIBLE_ALIAS: &str = "typeof(path)='blob' OR substr(path,1,1)<>'/'
+    OR instr(path||'/','//') OR instr(path||'/','/./') OR instr(path||'/','/../')
+    OR instr(path,'/media/frigate/recordings/')=1";
+const CLAIM_TABLES: [&str; 4] = [
+    "recordings",
+    "motion_clips",
+    "motion_origins",
+    "kestrel_motion_expiry",
+];
+
+// Build sparse indexes with the optional camera index after recovery.
+// Only built-in functions appear in the schema so older writers still work.
+// Low-space and pre-upgrade stores run the same checks without the indexes.
+pub(super) fn index_aliases(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let motion: bool = tx.query_row(
+        "SELECT count(*)=4 FROM main.sqlite_schema WHERE type='table'
+         AND name COLLATE NOCASE IN ('recordings','motion_clips','motion_origins','kestrel_motion_expiry')",
+        [],
+        |r| r.get(0),
+    )?;
+    if motion {
+        for table in CLAIM_TABLES {
+            tx.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS main.kestrel_aliases_{table}
+                 ON {table}(path) WHERE {POSSIBLE_ALIAS}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+// Existing exact checks handle the literal key in both encodings, including
+// conflicting BLOBs and the original column collation. Additional spellings
+// can only hold a file. Never use a normalized name to act on it.
+fn alias_claim(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+    for table in CLAIM_TABLES {
+        let mut query = db.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM main.{table} WHERE ({POSSIBLE_ALIAS})
+             AND path COLLATE BINARY NOT IN (?1,?2,CAST(?1 AS BLOB))
+             AND (kestrel_dispute_key(?1,1) IN
+                    (kestrel_dispute_key(path,0),kestrel_dispute_key(path,1))
+                  OR (typeof(path)='blob' AND kestrel_dispute_key(?1,1) IN
+                    (kestrel_dispute_key(CAST(path AS TEXT),0),
+                     kestrel_dispute_key(CAST(path AS TEXT),1)))))"
+        ))?;
+        if query.query_row((path, path.as_bytes()), |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn origin(db: &Connection, path: &str) -> rusqlite::Result<PathKey> {
     PathKey::lookup(db, "motion_origins", path)
 }
@@ -551,10 +606,10 @@ impl Version {
 
     // Restoring a journal or a claim must never override an unresolved
     // dispute, including when its path was restored as binary data.
-    fn disputed(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+    fn blocked(db: &Connection, path: &str) -> rusqlite::Result<bool> {
         // The writer always addresses the literal absolute store path.
         // Restored disputes may use any spelling accepted by playback.
-        kestrel_wall::model::motion_disputed(db, path, true)
+        Ok(kestrel_wall::model::motion_disputed(db, path, true)? || alias_claim(db, path)?)
     }
 
     fn claimed(&self, tx: &Transaction<'_>, path: &str) -> Result<bool> {
@@ -761,7 +816,7 @@ fn finish_while(
         return Ok(Outcome::Held);
     };
     if version.state == 1
-        || Version::disputed(&tx, path)?
+        || Version::blocked(&tx, path)?
         || origin(&tx, path)? == PathKey::Ambiguous
         || (version.state == 2 && !version.claimed(&tx, path)?)
         || (version.state == 0 && Version::pending(&tx, path)?)
@@ -907,6 +962,7 @@ fn finish_while(
             crate::store::indexed(&tx, path, &intent.camera, intent.start, intent.end, bytes)?
                 == Some(true)
                 && origin(&tx, path)? != PathKey::Ambiguous
+                && !Version::blocked(&tx, path)?
                 && Intent::read(&tx, path, 1)? == intent,
             "Motion recording changed during publication"
         );
@@ -1213,7 +1269,7 @@ impl Retention {
                 // of eligible clips. Recheck both under the writer lock.
                 if !matches!(local_name(&store.root, path), Ok(Some(_)))
                     || Version::pending(db, path)?
-                    || Version::disputed(db, path)?
+                    || Version::blocked(db, path)?
                     || origin(db, path)? == PathKey::Ambiguous
                 {
                     held = true;
@@ -1242,7 +1298,7 @@ impl Retention {
             };
             if &original != expected
                 || Version::pending(&tx, path)?
-                || Version::disputed(&tx, path)?
+                || Version::blocked(&tx, path)?
                 || origin(&tx, path)? == PathKey::Ambiguous
             {
                 held = true;
@@ -1264,6 +1320,7 @@ impl Retention {
                 changed == 1
                     && eligible
                     && origin(&tx, path)? != PathKey::Ambiguous
+                    && !Version::blocked(&tx, path)?
                     && original.claimed(&tx, path)?
                     && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original),
                 "Motion journal changed during expiry"
@@ -2294,6 +2351,9 @@ mod tests {
     fn changed_motion_index_writes_leave_a_replayable_intent() -> Result<()> {
         for trigger in [
             "AFTER INSERT ON recordings BEGIN DELETE FROM recordings; END",
+            "AFTER INSERT ON recordings BEGIN
+                INSERT INTO motion_clips SELECT './motion-clip-0.mp4',camera,start_time,end_time,
+                    bytes,inode,modified,0 FROM motion_clips; END",
             "AFTER INSERT ON recordings BEGIN UPDATE recordings SET end_time=0; END",
             "AFTER UPDATE ON motion_clips BEGIN UPDATE recordings SET bytes=0; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN
@@ -2795,6 +2855,78 @@ mod tests {
     }
 
     #[test]
+    fn sparse_alias_indexes_track_changes_without_scanning_published_history() -> Result<()> {
+        let (_temp, _cfg, store, mut db) = setup()?;
+        let target = store.root.join("motion-example.mp4");
+        let path = target.to_str().unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5000)
+             INSERT INTO recordings SELECT 'gate','/store/motion-'||i||'.mp4',i,i+1,6 FROM n;",
+        )?;
+        crate::store::prepare_camera_time(&db, u64::MAX)?;
+        // A full scan of even one table exceeds this instruction budget.
+        db.progress_handler(10000, Some(|| true))?;
+        assert!(!alias_claim(&db, path)?);
+        db.progress_handler(0, None::<fn() -> bool>)?;
+        db.execute(
+            "INSERT INTO recordings VALUES('other',?1,1,2,6)",
+            [format!("{path}/.")],
+        )?;
+        assert!(alias_claim(&db, path)?);
+        db.execute_batch("UPDATE recordings SET path='other.mp4' WHERE camera='other'")?;
+        assert!(!alias_claim(&db, path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn restored_claims_under_other_names_preserve_motion_files() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..7 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch("UPDATE motion_clips SET state=2 WHERE start_time<3;")?;
+        persist_claims(&db)?;
+        db.execute_batch(
+            "INSERT INTO recordings
+               SELECT 'other','./motion-clip-0.mp4',100,101,bytes FROM recordings WHERE start_time=0;
+             INSERT INTO motion_clips
+               SELECT CAST('/media/frigate/recordings/motion-clip-1.mp4' AS BLOB),
+                      camera,start_time,end_time,bytes,inode,modified,0 FROM motion_clips WHERE start_time=1;
+             INSERT INTO kestrel_motion_expiry
+               SELECT 'motion-clip-2.mp4',camera,start_time,end_time,bytes,inode,modified,state,cutoff
+               FROM kestrel_motion_expiry WHERE start_time=2;
+             INSERT INTO motion_origins VALUES('old/../motion-clip-3.mp4','other',NULL);
+             INSERT INTO recordings
+               SELECT 'other',replace(path,'/motion-','//motion-'),100,101,bytes
+               FROM recordings WHERE start_time=4;
+             INSERT INTO motion_clips
+               SELECT 'motion-clip-5.mp4',camera,start_time,end_time,bytes,inode,modified,1
+               FROM motion_clips WHERE start_time=5;
+             INSERT INTO recordings VALUES('other','old/motion-clip-6.mp4',100,101,6);",
+        )?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        crate::store::prepare_camera_time(&db, u64::MAX)?;
+        let expired = expire(&db, &store, 10.)?;
+        let file = |i| store.media.join(format!("motion-clip-{i}.mp4"));
+        let kept: Vec<_> = (0..7).filter(|&i| file(i).exists()).collect();
+        assert_eq!(kept, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(expired, 1);
+        for i in kept {
+            assert_eq!(fs::read(file(i))?, b"motion");
+        }
+        let rows: (u32, u32, u32, u32) = db.query_one(
+            "SELECT (SELECT count(*) FROM recordings), (SELECT count(*) FROM motion_clips),
+                    (SELECT count(*) FROM motion_origins), (SELECT count(*) FROM kestrel_motion_expiry)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(rows, (9, 8, 7, 4));
+        Ok(())
+    }
+
+    #[test]
     fn restored_dispute_aliases_hold_replay_and_new_expiry() -> Result<()> {
         let (temp, cfg, store, db) = setup()?;
         for i in 0..5 {
@@ -3066,6 +3198,7 @@ mod tests {
         for edit in [
             "UPDATE motion_clips SET end_time=20; UPDATE recordings SET end_time=20;",
             "UPDATE motion_clips SET state=1;",
+            "INSERT INTO recordings VALUES('other','./motion-clip-0.mp4',20,21,6);",
         ] {
             let (temp, cfg, store, db) = setup()?;
             save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
