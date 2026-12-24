@@ -52,6 +52,8 @@ The default configuration remembers layout and label choices in `view.toml`. Eac
 
 ## Record
 
+Keep each native recording under a single filename. Playback skips files with extra hard links because another name could be under dispute. Use independent copies for backups. Imported Frigate archives retain their own link handling.
+
 Set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
 ```sh
