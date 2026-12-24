@@ -1316,6 +1316,9 @@ impl Retention {
                 continue;
             }
             let (end, stamp) = (expected.end, &expected.stamp);
+            // A trigger on either claim write could make a missing or
+            // conflicting recording match the journal before replay.
+            let indexed = original.indexed(&tx, path)?;
             original.claim(&tx, path, cutoff)?;
             let changed = tx.execute(
                 "UPDATE OR ABORT motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
@@ -1333,6 +1336,7 @@ impl Retention {
                     && origin(&tx, path)? != PathKey::Ambiguous
                     && !Version::expiry_blocked(&tx, path)?
                     && original.claimed(&tx, path)?
+                    && original.indexed(&tx, path)? == indexed
                     && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original),
                 "Motion journal changed during expiry"
             );
@@ -3201,6 +3205,46 @@ mod tests {
             },
         )?;
         assert_eq!(counts, (1, 1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_cannot_create_its_own_recording_match() -> Result<()> {
+        for (initial, trigger, remaining) in [
+            (
+                "UPDATE recordings SET camera='other'",
+                "AFTER UPDATE OF state ON motion_clips WHEN NEW.state=2
+                 BEGIN UPDATE recordings SET camera=NEW.camera WHERE path=NEW.path; END",
+                1,
+            ),
+            (
+                "DELETE FROM recordings",
+                "AFTER INSERT ON kestrel_motion_expiry BEGIN
+                 INSERT INTO recordings VALUES(NEW.camera,NEW.path,NEW.start_time,NEW.end_time,NEW.bytes); END",
+                0,
+            ),
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch(&format!("{initial}; CREATE TRIGGER sync_index {trigger};"))?;
+            let result = expire(&db, &store, 10.);
+            let clip = store.media.join("motion-clip-0.mp4");
+            assert!(clip.exists(), "lost footage for {initial}: {result:?}");
+            assert!(result.is_err());
+            assert_eq!(recover(&db, &store)?, 0);
+            assert_eq!(fs::read(&clip)?, b"motion");
+            let rows: (i64, i64, i64, i64) = db.query_one(
+                "SELECT state,(SELECT count(*) FROM kestrel_motion_expiry),
+                        (SELECT count(*) FROM recordings),
+                        (SELECT count(*) FROM recordings WHERE camera='other') FROM motion_clips",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(rows, (1, 0, remaining, remaining));
+            db.execute_batch("DROP TRIGGER sync_index")?;
+            assert_eq!(expire(&db, &store, 10.)?, 1);
+            assert_eq!(fs::read(&clip)?, b"motion");
+        }
         Ok(())
     }
 
