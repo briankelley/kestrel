@@ -507,14 +507,20 @@ pub fn register_dispute_paths(db: &Connection, root: &Path) -> rusqlite::Result<
 // the extra set once per statement, not once per clip. A restored binary
 // key can use either filesystem UTF-8 or the catalog's text encoding.
 // Include both meanings if the store itself is under the Frigate prefix.
+fn alias_paths(rows: &str) -> String {
+    format!(
+        "(SELECT path AS raw,path AS value FROM ({rows})
+               UNION ALL SELECT path,CAST(path AS TEXT) FROM ({rows}) WHERE typeof(path)='blob') p
+         CROSS JOIN (SELECT 0 AS direct UNION ALL SELECT 1) mode"
+    )
+}
+
 fn alias_match(path: &str, direct: bool, rows: &str) -> String {
     let direct = u8::from(direct);
+    let paths = alias_paths(rows);
     format!(
         "COALESCE(kestrel_dispute_key({path},{direct}) IN (
-             SELECT kestrel_dispute_key(p.value,mode.direct)
-             FROM (SELECT path AS value FROM ({rows})
-                   UNION ALL SELECT CAST(path AS TEXT) FROM ({rows}) WHERE typeof(path)='blob') p
-             CROSS JOIN (SELECT 0 AS direct UNION ALL SELECT 1) mode),0)"
+             SELECT kestrel_dispute_key(p.value,mode.direct) FROM {paths}),0)"
     )
 }
 
@@ -523,16 +529,6 @@ fn dispute_match(path: &str, bytes: &str, direct: bool) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM main.motion_disputes d
                  WHERE d.path IN ({path},{bytes},CAST({path} AS BLOB))) OR {aliases})"
-    )
-}
-
-// Pending publications and retirements are holds even without a dispute.
-// Use the recorder's (state,end_time) index to skip published history.
-fn pending_match(path: &str) -> String {
-    alias_match(
-        path,
-        false,
-        "SELECT path FROM main.motion_clips WHERE state IN (0,2)",
     )
 }
 
@@ -550,10 +546,32 @@ pub const POSSIBLE_ALIAS: &str = "typeof(path)='blob' OR substr(path,1,1)<>'/'
     OR instr(path||'/','//') OR instr(path||'/','/./') OR instr(path||'/','/../')
     OR instr(path,'/media/frigate/recordings/')=1";
 
-// Only used when there is no literal journal entry. Even a published
-// alias must veto the unsealed continuous fallback. A noncanonical input
-// may itself refer to an ordinary absolute journal key.
-fn fallback_alias(root: &Path, indexed: &str) -> String {
+// A second journal name can assign the same footage to another camera,
+// even if both rows are published and match the file stamp. For ordinary
+// absolute names, only noncanonical entries can conflict. For other names,
+// group all spellings once per statement, counting each original path only
+// once across the two mappings and both possible binary encodings. Literal
+// duplicates are checked separately with the journal's own collation.
+fn scoped_journal_alias() -> String {
+    let sparse = alias_match(
+        "m.path",
+        false,
+        &format!("SELECT path FROM main.motion_clips WHERE {POSSIBLE_ALIAS}"),
+    );
+    let all = alias_paths("SELECT path FROM main.motion_clips");
+    format!(
+        "CASE WHEN ({POSSIBLE_ALIAS}) THEN
+            COALESCE(kestrel_dispute_key(m.path,0) IN (
+                SELECT kestrel_dispute_key(p.value,mode.direct) FROM {all}
+                GROUP BY 1 HAVING COUNT(DISTINCT p.raw COLLATE BINARY)>1),0)
+         ELSE {sparse} END"
+    )
+}
+
+// For a single lookup, stop at the first other name instead of grouping
+// the journal. The caller checks literal rows in the same snapshot, even
+// when deciding whether an unjournaled continuous clip can be played.
+fn journal_alias(root: &Path, indexed: &str) -> String {
     let canonical = dispute_key(root, Path::new(indexed), false)
         .is_some_and(|key| root.join(key).as_os_str() == indexed);
     let rows = if canonical {
@@ -561,7 +579,11 @@ fn fallback_alias(root: &Path, indexed: &str) -> String {
     } else {
         "SELECT path FROM main.motion_clips".into()
     };
-    alias_match("?1", false, &rows)
+    let paths = alias_paths(&rows);
+    format!(
+        "EXISTS(SELECT 1 FROM {paths} WHERE p.raw COLLATE BINARY IS NOT ?1
+             AND kestrel_dispute_key(p.value,mode.direct)=kestrel_dispute_key(?1,0))"
+    )
 }
 
 // A matching published row is already in scope. Reject a second journal
@@ -571,7 +593,7 @@ fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
     let bytes = "kestrel_path_bytes(m.path)";
     let origin = origin_match(source, bytes);
     let paths = format!("(m.path,{bytes},CAST(m.path AS BLOB))");
-    let pending = pending_match("m.path");
+    let alias = scoped_journal_alias();
     // Older archives have no dispute table. When present, use the same
     // path collation and byte representations as the final publication check.
     let undisputed = if has_disputes {
@@ -581,7 +603,7 @@ fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
     };
     format!(
         "{origin} AND NOT EXISTS (SELECT 1 FROM motion_clips j
-            WHERE j.path IN {paths} LIMIT 1 OFFSET 1) AND NOT {pending} {undisputed}"
+            WHERE j.path IN {paths} LIMIT 1 OFFSET 1) AND NOT ({alias}) {undisputed}"
     )
 }
 
@@ -1276,8 +1298,7 @@ impl Archive {
         };
         // An alias supplies only an invalid row. Check it in the same
         // snapshot even when the exact lookup returns no rows.
-        let pending = pending_match("?1");
-        let fallback = fallback_alias(&self.root, &key.path);
+        let alias = journal_alias(&self.root, &key.path);
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT state=1 AND path COLLATE BINARY=?1 AND typeof(path)='text'
                 AND camera COLLATE BINARY=?2 AND typeof(camera)='text'
@@ -1288,9 +1309,7 @@ impl Archive {
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
                 AND {origin}, {offsets}, modified
              FROM motion_clips m WHERE path IN (?1,?8,CAST(?1 AS BLOB))
-             UNION ALL SELECT 0,NULL,NULL WHERE CASE
-                WHEN EXISTS(SELECT 1 FROM motion_clips WHERE path IN (?1,?8,CAST(?1 AS BLOB)))
-                THEN {pending} ELSE {fallback} END LIMIT 2",
+             UNION ALL SELECT 0,NULL,NULL WHERE {alias} LIMIT 2",
         ))?;
         let mut rows = stmt.query((
             &key.path,
@@ -1430,7 +1449,7 @@ impl Archive {
                             &format!(
                                 "SELECT EXISTS(SELECT 1 FROM motion_clips
                                  WHERE path IN (?1,?2,CAST(?1 AS BLOB))) OR {}",
-                                fallback_alias(&self.root, path)
+                                journal_alias(&self.root, path)
                             ),
                             (path, path.as_bytes()),
                             |r| r.get::<_, bool>(0)
@@ -1993,11 +2012,21 @@ mod tests {
              INSERT INTO motion_clips SELECT '/store/'||i||'.mp4' FROM n;"
         ))?;
         let path = "/store/clip.mp4";
-        let query = format!("SELECT {}", fallback_alias(root, path));
+        let query = format!("SELECT {}", journal_alias(root, path));
+        let published = format!(
+            "SELECT {} FROM motion_clips m WHERE m.path=?1",
+            scoped_journal_alias()
+        );
         db.progress_handler(10000, Some(|| true))?;
         assert!(!db.query_row(&query, [path], |row| row.get::<_, bool>(0))?);
+        db.execute("INSERT INTO motion_clips VALUES(?1)", [path])?;
+        assert!(!db.query_row(&query, [path], |row| row.get::<_, bool>(0))?);
+        assert!(!db.query_row(&published, [path], |row| row.get::<_, bool>(0))?);
         db.execute("INSERT INTO motion_clips VALUES('./clip.mp4')", [])?;
+        assert!(db.query_row(&published, [path], |row| row.get::<_, bool>(0))?);
         assert!(db.query_row(&query, [path], |row| row.get::<_, bool>(0))?);
+        db.progress_handler(0, None::<fn() -> bool>)?;
+        assert!(db.query_row(&published, ["./clip.mp4"], |row| row.get::<_, bool>(0))?);
         Ok(())
     }
 
@@ -2801,6 +2830,26 @@ mod tests {
                 candidate(&Archive::motion_reader(&cfg)?)?,
             ))
         };
+        assert_eq!(check()?, (1, true, true, true));
+        // A restored second publication can match all file metadata
+        // while assigning the same footage to a different camera.
+        db.execute_batch(
+            "INSERT INTO motion_clips SELECT './clip.mp4','other',start_time,end_time,
+                bytes,inode,modified,1 FROM motion_clips;
+             INSERT INTO recordings VALUES('./clip.mp4','other',1.,2.);
+             INSERT INTO motion_origins VALUES('./clip.mp4','another stream');",
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute(
+            "UPDATE motion_clips SET path=?1 WHERE camera='other'",
+            [clip.path.to_str().unwrap()],
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute_batch(
+            "DELETE FROM motion_clips WHERE camera='other';
+             DELETE FROM recordings WHERE path='./clip.mp4';
+             DELETE FROM motion_origins WHERE path='./clip.mp4';",
+        )?;
         assert_eq!(check()?, (1, true, true, true));
         for (change, desktop) in [
             ("UPDATE recordings SET path=upper(path)", false),
