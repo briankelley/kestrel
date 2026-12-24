@@ -2,7 +2,7 @@
 //! published and whose names, sizes, filesystem identities and contents still match.
 use super::{motion::Segment, seal, store::PathKey, Camera, Config, Store};
 use anyhow::{ensure, Context, Result};
-use kestrel_wall::model::{stream_identity, MAX_MARKS};
+use kestrel_wall::model::{stream_identity, MAX_MARKS, POSSIBLE_ALIAS};
 use nix::{
     errno::Errno,
     fcntl::{renameat2, OFlag, RenameFlags, AT_FDCWD},
@@ -431,12 +431,6 @@ fn remove_indexed(tx: &Transaction<'_>, path: &str) -> Result<u64> {
     Ok(version.bytes)
 }
 
-// local_name requires a clean absolute filename directly under the store.
-// A different spelling of it must be binary, relative, contain redundant
-// components or use the import prefix. Include trailing dot components too.
-const POSSIBLE_ALIAS: &str = "typeof(path)='blob' OR substr(path,1,1)<>'/'
-    OR instr(path||'/','//') OR instr(path||'/','/./') OR instr(path||'/','/../')
-    OR instr(path,'/media/frigate/recordings/')=1";
 const CLAIM_TABLES: [&str; 4] = [
     "recordings",
     "motion_clips",
@@ -610,6 +604,23 @@ impl Version {
         // The writer always addresses the literal absolute store path.
         // Restored disputes may use any spelling accepted by playback.
         Ok(kestrel_wall::model::motion_disputed(db, path, true)? || alias_claim(db, path)?)
+    }
+
+    // The public key authorizes the original operation only. After a crash
+    // the private name can be the sole remaining copy. No journal, binding
+    // or recording should claim that name, even with the exact spelling.
+    fn expiry_blocked(db: &Connection, path: &str) -> Result<bool> {
+        let (parent, name) = path.rsplit_once('/').context("Missing motion directory")?;
+        let private = format!("{parent}/{RETIRING}/{name}");
+        if Self::blocked(db, path)? || Self::blocked(db, &private)? {
+            return Ok(true);
+        }
+        for table in CLAIM_TABLES {
+            if PathKey::lookup(db, table, &private)? != PathKey::Vacant {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn claimed(&self, tx: &Transaction<'_>, path: &str) -> Result<bool> {
@@ -816,10 +827,10 @@ fn finish_while(
         return Ok(Outcome::Held);
     };
     if version.state == 1
-        || Version::blocked(&tx, path)?
         || origin(&tx, path)? == PathKey::Ambiguous
-        || (version.state == 2 && !version.claimed(&tx, path)?)
-        || (version.state == 0 && Version::pending(&tx, path)?)
+        || (version.state == 2
+            && (Version::expiry_blocked(&tx, path)? || !version.claimed(&tx, path)?))
+        || (version.state == 0 && (Version::blocked(&tx, path)? || Version::pending(&tx, path)?))
     {
         return Ok(Outcome::Held);
     }
@@ -1269,7 +1280,7 @@ impl Retention {
                 // of eligible clips. Recheck both under the writer lock.
                 if !matches!(local_name(&store.root, path), Ok(Some(_)))
                     || Version::pending(db, path)?
-                    || Version::blocked(db, path)?
+                    || Version::expiry_blocked(db, path)?
                     || origin(db, path)? == PathKey::Ambiguous
                 {
                     held = true;
@@ -1298,7 +1309,7 @@ impl Retention {
             };
             if &original != expected
                 || Version::pending(&tx, path)?
-                || Version::blocked(&tx, path)?
+                || Version::expiry_blocked(&tx, path)?
                 || origin(&tx, path)? == PathKey::Ambiguous
             {
                 held = true;
@@ -1320,7 +1331,7 @@ impl Retention {
                 changed == 1
                     && eligible
                     && origin(&tx, path)? != PathKey::Ambiguous
-                    && !Version::blocked(&tx, path)?
+                    && !Version::expiry_blocked(&tx, path)?
                     && original.claimed(&tx, path)?
                     && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original),
                 "Motion journal changed during expiry"
@@ -3510,6 +3521,63 @@ mod tests {
         assert!(!retire(&target, Identity::Owned, true, raced, || Ok(()))?);
         assert_eq!(fs::read(held)?, b"replacement");
         assert_eq!(fs::read(target)?, b"second");
+        Ok(())
+    }
+
+    #[test]
+    fn private_expiry_claims_hold_interrupted_moves_and_new_retirements() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        let private = store.media.join(RETIRING);
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let clip = |i| store.media.join(format!("motion-clip-{i}.mp4"));
+        let held = |i| private.join(format!("motion-clip-{i}.mp4"));
+        for i in 0..5 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch("UPDATE motion_clips SET state=2 WHERE start_time<2")?;
+        persist_claims(&db)?;
+        fs::rename(clip(0), held(0))?;
+        fs::rename(clip(1), held(1))?;
+        db.execute_batch(
+            "INSERT INTO motion_disputes
+               SELECT '.kestrel-expiring/motion-clip-0.mp4',camera,start_time,end_time,bytes,inode,modified,state
+               FROM motion_clips WHERE start_time=0;
+             INSERT INTO recordings
+               SELECT 'other',replace(path,'/motion-','/.kestrel-expiring/motion-'),100,101,bytes
+               FROM recordings WHERE start_time=1;
+             INSERT INTO motion_origins VALUES(CAST('./.kestrel-expiring/motion-clip-2.mp4' AS BLOB),'other',NULL);
+             INSERT INTO motion_disputes
+               SELECT CAST(replace(path,'/motion-','/.kestrel-expiring/motion-') AS BLOB),
+                      camera,start_time,end_time,bytes,inode,modified,state
+               FROM motion_clips WHERE start_time=3;",
+        )?;
+        drop(db);
+        let db = store.open_index()?;
+        recover(&db, &store)?;
+        crate::store::prepare_camera_time(&db, u64::MAX)?;
+        let expired = expire(&db, &store, 10.)?;
+        recover(&db, &store)?;
+        assert_eq!(
+            (
+                held(0).exists(),
+                held(1).exists(),
+                clip(2).exists(),
+                clip(3).exists(),
+                clip(4).exists()
+            ),
+            (true, true, true, true, false)
+        );
+        for file in [held(0), held(1), clip(2), clip(3)] {
+            assert_eq!(fs::read(file)?, b"motion");
+        }
+        assert_eq!(expired, 1);
+        let counts: (u32, u32, u32, u32) = db.query_one(
+            "SELECT (SELECT count(*) FROM recordings), (SELECT count(*) FROM motion_clips),
+                    (SELECT count(*) FROM kestrel_motion_expiry), (SELECT count(*) FROM motion_disputes)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(counts, (5, 4, 2, 2));
         Ok(())
     }
 
