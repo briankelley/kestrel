@@ -460,7 +460,7 @@ fn recording_path(root: &Path, indexed: &Path) -> PathBuf {
 // Only for vetoing access. Never use a normalized path to establish a
 // binding, open media, or authorize removal. Native opens forbid symlinks
 // and mount crossings, so compare components without touching the disk.
-fn dispute_key(root: &Path, path: &Path, direct: bool) -> Option<Vec<u8>> {
+fn dispute_key(root: &Path, path: &Path, direct: bool) -> Option<PathBuf> {
     use std::path::Component;
     let mapped = if direct {
         root.join(path)
@@ -476,7 +476,7 @@ fn dispute_key(root: &Path, path: &Path, direct: bool) -> Option<Vec<u8>> {
             _ => return None,
         }
     }
-    Some(key.into_os_string().into_encoded_bytes())
+    Some(key)
 }
 
 /// Install the native dispute comparison on a pinned catalog connection.
@@ -497,7 +497,8 @@ pub fn register_dispute_paths(db: &Connection, root: &Path) -> rusqlite::Result<
             let direct = ctx.get::<bool>(1)?;
             Ok(std::str::from_utf8(bytes)
                 .ok()
-                .and_then(|s| dispute_key(&root, Path::new(s), direct)))
+                .and_then(|s| dispute_key(&root, Path::new(s), direct))
+                .map(|key| key.into_os_string().into_encoded_bytes()))
         },
     )
 }
@@ -540,6 +541,27 @@ fn pending_match(path: &str) -> String {
 pub fn motion_disputed(db: &Connection, path: &str, direct: bool) -> rusqlite::Result<bool> {
     db.prepare_cached(&format!("SELECT {}", dispute_match("?1", "?2", direct)))?
         .query_row((path, path.as_bytes()), |row| row.get(0))
+}
+
+// All spellings except an ordinary absolute path. Keep this predicate
+// identical to the recorder's partial index so mixed stores can skip
+// published history when probing a continuous file by its absolute name.
+pub const POSSIBLE_ALIAS: &str = "typeof(path)='blob' OR substr(path,1,1)<>'/'
+    OR instr(path||'/','//') OR instr(path||'/','/./') OR instr(path||'/','/../')
+    OR instr(path,'/media/frigate/recordings/')=1";
+
+// Only used when there is no literal journal entry. Even a published
+// alias must veto the unsealed continuous fallback. A noncanonical input
+// may itself refer to an ordinary absolute journal key.
+fn fallback_alias(root: &Path, indexed: &str) -> String {
+    let canonical = dispute_key(root, Path::new(indexed), false)
+        .is_some_and(|key| root.join(key).as_os_str() == indexed);
+    let rows = if canonical {
+        format!("SELECT path FROM main.motion_clips WHERE {POSSIBLE_ALIAS}")
+    } else {
+        "SELECT path FROM main.motion_clips".into()
+    };
+    alias_match("?1", false, &rows)
 }
 
 // A matching published row is already in scope. Reject a second journal
@@ -1255,6 +1277,7 @@ impl Archive {
         // An alias supplies only an invalid row. Check it in the same
         // snapshot even when the exact lookup returns no rows.
         let pending = pending_match("?1");
+        let fallback = fallback_alias(&self.root, &key.path);
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT state=1 AND path COLLATE BINARY=?1 AND typeof(path)='text'
                 AND camera COLLATE BINARY=?2 AND typeof(camera)='text'
@@ -1265,7 +1288,9 @@ impl Archive {
                            AND r.start_time=m.start_time AND r.end_time=m.end_time)
                 AND {origin}, {offsets}, modified
              FROM motion_clips m WHERE path IN (?1,?8,CAST(?1 AS BLOB))
-             UNION ALL SELECT 0,NULL,NULL WHERE {pending} LIMIT 2",
+             UNION ALL SELECT 0,NULL,NULL WHERE CASE
+                WHEN EXISTS(SELECT 1 FROM motion_clips WHERE path IN (?1,?8,CAST(?1 AS BLOB)))
+                THEN {pending} ELSE {fallback} END LIMIT 2",
         ))?;
         let mut rows = stmt.query((
             &key.path,
@@ -1376,7 +1401,14 @@ impl Archive {
             && motion_disputed(&self.db, path, false)?)
     }
 
+    // A hard link can have a completely unrelated name in the journal.
+    // Imported archives have no native ownership or dispute contract.
+    fn eligible_media(&self, info: &Metadata) -> bool {
+        info.is_file() && (!self.identity.native || info.nlink() == 1)
+    }
+
     fn check_publication(&self, clip: &Clip, now: &Metadata) -> Result<()> {
+        ensure!(self.eligible_media(now), "Ambiguous recording identity");
         if let Some((key, stamp)) = &clip.journal {
             ensure!(
                 self.identity.native
@@ -1398,7 +1430,7 @@ impl Archive {
                             &format!(
                                 "SELECT EXISTS(SELECT 1 FROM motion_clips
                                  WHERE path IN (?1,?2,CAST(?1 AS BLOB))) OR {}",
-                                pending_match("?1")
+                                fallback_alias(&self.root, path)
                             ),
                             (path, path.as_bytes()),
                             |r| r.get::<_, bool>(0)
@@ -1733,7 +1765,7 @@ impl Archive {
             return Ok(None);
         };
         let identity = file.metadata()?;
-        if !identity.is_file() {
+        if !self.eligible_media(&identity) {
             return Ok(None);
         }
         let mut clip = Clip {
@@ -1950,6 +1982,26 @@ mod tests {
     }
 
     #[test]
+    fn continuous_fallback_checks_aliases_without_scanning_indexed_history() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let root = Path::new("/store");
+        register_dispute_paths(&db, root)?;
+        db.execute_batch(&format!(
+            "CREATE TABLE motion_clips(path TEXT PRIMARY KEY);
+             CREATE INDEX aliases ON motion_clips(path) WHERE {POSSIBLE_ALIAS};
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5000)
+             INSERT INTO motion_clips SELECT '/store/'||i||'.mp4' FROM n;"
+        ))?;
+        let path = "/store/clip.mp4";
+        let query = format!("SELECT {}", fallback_alias(root, path));
+        db.progress_handler(10000, Some(|| true))?;
+        assert!(!db.query_row(&query, [path], |row| row.get::<_, bool>(0))?);
+        db.execute("INSERT INTO motion_clips VALUES('./clip.mp4')", [])?;
+        assert!(db.query_row(&query, [path], |row| row.get::<_, bool>(0))?);
+        Ok(())
+    }
+
+    #[test]
     fn restored_native_catalog_checks_journal_keys_and_revalidates_tables() -> Result<()> {
         for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
             check_restored_journal(encoding)?;
@@ -2012,10 +2064,25 @@ mod tests {
         assert!(recheck().is_err(), "{encoding}");
         db.execute_batch("UPDATE motion_disputes SET path='other/clip.mp4'")?;
         recheck()?;
-        // An interrupted publication or retirement can predate the dispute
-        // table. Neither a new lookup nor a cached continuous clip may use it.
+        // A second name need not have a common lexical path at all.
+        let other = temp.path().join("held.mp4");
+        fs::hard_link(&clip.path, &other)?;
+        db.execute_batch("UPDATE motion_disputes SET path='held.mp4'")?;
+        assert!(reader
+            .check_publication(&clip, &clip.path.metadata()?)
+            .is_err());
+        fs::remove_file(other)?;
+        recheck()?;
+        // Even without disputes, a published row under another spelling
+        // cannot release the same file for unverified continuous playback.
         db.execute_batch("DROP TABLE motion_disputes")?;
-        for state in [0, 2] {
+        db.execute_batch(
+            "INSERT INTO motion_clips(path,camera,state) VALUES('./clip.mp4','other',1)",
+        )?;
+        assert!(recheck().is_err());
+        assert!(publication()?.unwrap().stamp.is_none());
+        db.execute_batch("DELETE FROM motion_clips")?;
+        for state in [0, 1, 2] {
             db.execute(
                 "INSERT INTO motion_clips(path,state) VALUES(?1,?2)",
                 (clip.path.to_str().unwrap(), state),
@@ -2078,8 +2145,15 @@ mod tests {
         reader.open_clip(&clip)?;
         db.execute_batch(
             "CREATE TABLE motion_disputes(path TEXT PRIMARY KEY);
-          INSERT INTO motion_disputes VALUES ('clip.mp4');",
+          INSERT INTO motion_disputes VALUES ('held.mp4');",
         )?;
+        let held = temp.path().join("held.mp4");
+        fs::hard_link(&clip.path, &held)?;
+        assert!(lookup()?.is_empty());
+        assert!(reader.open_clip(&clip).is_err());
+        fs::remove_file(held)?;
+        reader.open_clip(&clip)?;
+        db.execute_batch("UPDATE motion_disputes SET path='clip.mp4';")?;
         assert!(lookup()?.is_empty());
         assert!(reader.open_clip(&clip).is_err());
         db.execute_batch("CREATE TABLE motion_clips(path PRIMARY KEY,camera,start_time,end_time,bytes,inode,modified,state);")?;
@@ -3117,6 +3191,7 @@ mod tests {
         fs::write(root.join("first.mp4"), b"first")?;
         fs::write(root.join("second.mp4"), b"wrong")?;
         fs::write(root.join("other.txt"), b"private")?;
+        fs::hard_link(root.join("first.mp4"), root.join("backup.mp4"))?;
         symlink("first.mp4", root.join("alias"))?;
         symlink("other.txt", root.join("invalid.mp4"))?;
         symlink(root.join("first.mp4"), root.join("absolute.mp4"))?;
