@@ -664,6 +664,9 @@ impl Version {
 fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     let original =
         Version::load(&tx, "motion_clips", path)?.context("Missing motion dispute intent")?;
+    // A dispute trigger can rewrite either side of a conflict to make
+    // an unrelated recording look eligible for removal.
+    let indexed = original.indexed(&tx, path)?;
     // A restored unique index can conflict on a different clip. Never
     // replace its dispute. Keep our original journal for a later replay.
     let preserved = tx.execute(
@@ -675,11 +678,18 @@ fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     if preserved == 0 {
         return Ok(Outcome::Held);
     }
-    ensure!(preserved == 1, "Ambiguous motion dispute");
+    ensure!(
+        preserved == 1
+            && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original)
+            && original.indexed(&tx, path)? == indexed,
+        "Motion dispute changed the journal or recording"
+    );
     let removed = remove_indexed(&tx, path)?;
     clear_journal(&tx, path)?;
+    let expected = if removed == 0 { indexed } else { None };
     ensure!(
-        Version::load(&tx, "motion_disputes", path)? == Some(original),
+        original.indexed(&tx, path)? == expected
+            && Version::load(&tx, "motion_disputes", path)? == Some(original),
         "Motion dispute changed during publication"
     );
     tx.commit()?;
@@ -2403,6 +2413,57 @@ mod tests {
                 "SELECT kestrel_trigger_ms FROM motion_origins", [], |r| r.get(0),
             )?;
             assert_eq!(marks, 500u32.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispute_cannot_create_its_own_recording_match() -> Result<()> {
+        for change in [
+            "AFTER INSERT ON motion_disputes BEGIN
+             UPDATE motion_clips SET camera='other' WHERE path=NEW.path; END",
+            "AFTER INSERT ON motion_disputes BEGIN
+             UPDATE recordings SET camera=NEW.camera WHERE path=NEW.path; END",
+            "AFTER DELETE ON motion_clips BEGIN
+             DELETE FROM recordings WHERE path=OLD.path; END",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch(&format!(
+                "UPDATE recordings SET camera='other';
+                 CREATE TEMP TRIGGER rewrite {change};"
+            ))?;
+            let result = expire(&db, &store, 10.);
+            let file = store.media.join("motion-clip-0.mp4");
+            let check = || -> Result<()> {
+                assert_eq!(fs::read(&file)?, b"motion");
+                assert_eq!(
+                    db.query_one(
+                        "SELECT count(*) FROM recordings WHERE camera='other'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    1,
+                    "{change}"
+                );
+                Ok(())
+            };
+            check()?;
+            assert!(result.is_err());
+            assert!(recover(&db, &store).is_err());
+            check()?;
+            assert_eq!(
+                db.query_one("SELECT state FROM motion_clips", [], |r| r.get::<_, u8>(0))?,
+                2
+            );
+            db.execute_batch("DROP TRIGGER rewrite")?;
+            recover(&db, &store)?;
+            check()?;
+            assert_eq!(
+                db.query_one("SELECT camera FROM motion_disputes", [], |r| r
+                    .get::<_, String>(0))?,
+                cfg.camera[0].id
+            );
         }
         Ok(())
     }
