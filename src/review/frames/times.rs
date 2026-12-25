@@ -31,7 +31,6 @@ pub(super) fn read(file: &File, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
 
 // For a still we need a small region around one point, even in a long
 // import. Demux from the preceding keyframe to retain original PTS values.
-#[cfg(test)]
 pub(super) fn around(file: &File, offset: f64, active: &dyn Fn() -> bool) -> Result<Vec<f64>> {
     let target = gst::ClockTime::try_from_seconds_f64(offset)?;
     index(file, active, Some(target.nseconds()))

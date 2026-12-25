@@ -486,7 +486,15 @@ fn decode_to_row(
     if !working() {
         return None;
     }
-    let decoder = match cam.codec.as_str() {
+    let fallback = match cam.codec.as_str() {
+        codec @ ("h264" | "h265") => codec,
+        _ => return None,
+    };
+    let codec = kestrel_wall::mp4::playback_codec(file).unwrap_or(fallback);
+    if !working() {
+        return None;
+    }
+    let decoder = match codec {
         "h264" => "h264parse name=parsed ! avdec_h264",
         "h265" => "h265parse name=parsed ! avdec_h265",
         _ => return None,
@@ -1107,6 +1115,24 @@ mod tests {
                 .pixels;
             let center = (HEIGHT / 2 * STRIDE + STRIDE / 2) as usize;
             assert!(rgb[center] > 220, "{} preview rendered gray", cam.codec);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn previews_follow_the_clip_after_a_profile_codec_change() -> Result<()> {
+        gst::init()?;
+        let temp = tempfile::tempdir()?;
+        let cfg = Config::load(Path::new("cameras.example.toml"))?;
+        for cam in &cfg.camera {
+            let path = temp.path().join(format!("{}.mp4", cam.id));
+            let codec = if cam.codec == "h264" { "h265" } else { "h264" };
+            fixture(&path, codec, false, WHITE)?;
+            let input = File::open(path)?;
+            let rgb = decode(&input, cam, None, || true, deadline())
+                .expect("Missing preview after codec change")
+                .pixels;
+            assert!(rgb[(HEIGHT / 2 * STRIDE + STRIDE / 2) as usize] > 220);
         }
         Ok(())
     }
