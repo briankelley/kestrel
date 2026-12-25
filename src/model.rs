@@ -392,6 +392,8 @@ pub struct Archive {
     playback_cache: PlaybackCache,
     canceled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     stream: Option<StreamScope>,
+    // Imported event pages have an exact camera ID but no native stream journal.
+    imported_camera: Option<String>,
     pub events: Vec<Event>,
     pub overview: Overview,
 }
@@ -828,6 +830,7 @@ impl Archive {
             },
             motion_listing: native,
             stream: None,
+            imported_camera: None,
             events: Vec::new(),
             overview: Overview::default(),
         })
@@ -1007,8 +1010,12 @@ impl Archive {
             archive.db.progress_handler(4096, cancelled)?;
         }
         archive.motion_listing = matches!(listing, Listing::Motion);
-        if native && matches!(scope, Scope::Web { .. }) {
-            archive.stream = camera.map(StreamScope::new);
+        if matches!(scope, Scope::Web { .. }) {
+            if native {
+                archive.stream = camera.map(StreamScope::new);
+            } else {
+                archive.imported_camera = camera.map(|cam| cam.id.clone());
+            }
         }
         let thumbs = cfg
             .thumbnails
@@ -1377,6 +1384,14 @@ impl Archive {
                     .is_some_and(|(key, _)| key.camera == stream.camera
                         && key.source.as_ref() == Some(&stream.source)),
                 "Clip does not belong to this stream"
+            );
+        }
+        if let Some(camera) = &self.imported_camera {
+            ensure!(
+                clip.indexed
+                    .as_ref()
+                    .is_some_and(|(native, id, _)| !native && id == camera),
+                "Clip does not belong to this camera"
             );
         }
         let file = self.open_media(&clip.path, OFlag::O_RDONLY | OFlag::O_NONBLOCK)?;
@@ -1765,7 +1780,15 @@ impl Archive {
         Ok(false)
     }
 
+    fn check_imported_camera(&self, cam: &Camera) -> Result<()> {
+        if let Some(camera) = &self.imported_camera {
+            ensure!(*camera == cam.id, "Unexpected archive camera");
+        }
+        Ok(())
+    }
+
     fn clip_journal(&self, cam: &Camera) -> Result<Option<bool>> {
+        self.check_imported_camera(cam)?;
         let journal = self.identity.native && self.has_table("motion_clips")?;
         if let Some(stream) = &self.stream {
             ensure!(*stream == StreamScope::new(cam), "Unexpected camera stream");
@@ -1874,6 +1897,7 @@ impl Archive {
     /// Returns None only when the camera has no eligible index row.
     /// Propagate errors opening or verifying an indexed recording.
     pub fn sample_file_if_indexed(&self, cam: &Camera) -> Result<Option<File>> {
+        self.check_imported_camera(cam)?;
         let t: Option<i64> = self.db.query_row(
             &format!(
                 "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
@@ -2360,6 +2384,46 @@ mod tests {
     }
 
     #[test]
+    fn imported_event_page_keeps_its_camera_after_a_config_reorder() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
+        cfg.archive_db = Some(temp.path().join("index.db"));
+        cfg.recordings = Some(temp.path().to_owned());
+        let db = Connection::open(cfg.archive_db.as_ref().unwrap())?;
+        db.execute_batch(
+            "CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES ('a','gate','person',10,30);
+             CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('garage','garage.mp4',10,30);",
+        )?;
+        let path = temp.path().join("garage.mp4");
+        fs::write(&path, b"garage")?;
+        let page = Archive::camera_events(&cfg, false, 0, 1)?;
+        assert_eq!(page.events.len(), 1);
+        cfg.camera.swap(0, 1);
+        let other = &cfg.camera[0];
+        assert!(page.page_clips(other, 0, None, 1, || true).is_err());
+        assert!(page.clip_at(other, 15., || true).is_err());
+        assert!(page.clips(other, 10, 30).is_err());
+        assert!(page
+            .page_clips(&cfg.camera[1], 0, None, 1, || true)?
+            .is_empty());
+        let desktop = Archive::imported_reader(&cfg)?;
+        desktop.clips(other, 10, 30)?;
+        let cached = Clip {
+            identity: path.metadata()?,
+            path,
+            start: 10.,
+            end: 30.,
+            journal: None,
+            trigger_ms: Box::default(),
+            indexed: Some((false, other.id.clone(), "garage.mp4".into())),
+        };
+        assert!(matches!(page.open_clip(&cached), Err(e) if e.to_string().contains("camera")));
+        Ok(())
+    }
+
+    #[test]
     fn imported_points_respect_both_limits_of_the_search_hour() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::parse(include_str!("../cameras.example.toml"))?;
@@ -2383,6 +2447,10 @@ mod tests {
         assert_eq!(latest.page_clips(cam, 0, None, 10, || true)?.len(), 3);
         let selected = latest.page_clips(cam, 0, Some(at), 10, || true)?;
         assert_eq!(selected.len(), 1);
+        assert_eq!(
+            io::read_to_string(latest.open_clip(&selected[0].1)?)?,
+            "clip"
+        );
         assert_eq!(latest.events[selected[0].0].label, "start");
         for event in &latest.events {
             assert_eq!(

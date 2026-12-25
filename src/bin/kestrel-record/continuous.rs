@@ -222,6 +222,30 @@ impl Stage {
         Ok(())
     }
 
+    fn intent(&self, start: f64, end: f64) -> impl rusqlite::Params + '_ {
+        (
+            &self.path,
+            &self.camera,
+            start,
+            end,
+            self.identity.bytes,
+            self.identity.inode,
+            self.identity
+                .pending_stamp(&self.path, &self.camera, start, end),
+            self.identity.directory,
+        )
+    }
+
+    fn intact(&self, db: &Connection, start: f64, end: f64) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending
+             WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4
+               AND bytes=?5 AND inode=?6 AND modified=?7 AND directory_inode=?8)",
+            self.intent(start, end),
+            |row| row.get(0),
+        )
+    }
+
     // A private receipt may retire an existing claim but can never create
     // one. Preserve conflicting rows for inspection and surface write errors.
     fn claim(
@@ -258,35 +282,13 @@ impl Stage {
                 anyhow::bail!("Unrecognized continuous journal. Preserving the existing catalog")
             }
         }
-        let pending = self
-            .identity
-            .pending_stamp(&self.path, &self.camera, start, end);
-        let intent = (
-            &self.path,
-            &self.camera,
-            start,
-            end,
-            self.identity.bytes,
-            self.identity.inode,
-            &pending,
-            self.identity.directory,
-        );
-        let intact = || -> rusqlite::Result<bool> {
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM main.kestrel_continuous_pending
-                WHERE path=?1 AND camera=?2 AND start_time=?3 AND end_time=?4
-                  AND bytes=?5 AND inode=?6 AND modified=?7 AND directory_inode=?8)",
-                intent,
-                |row| row.get(0),
-            )
-        };
         // A receipt can outlive a committed claim. Neither a conflicting
         // recording nor a second binary key may authorize its retirement.
-        if PathKey::lookup(&tx, "recordings", &self.path)? != PathKey::Vacant {
+        if !recording_vacant(&tx, &self.path)? {
             return Ok(false);
         }
         match pending_key(&tx, &self.path)? {
-            PathKey::Exact if intact()? => return still_named(),
+            PathKey::Exact if self.intact(&tx, start, end)? => return still_named(),
             PathKey::Vacant if create => (),
             _ => return Ok(false),
         }
@@ -294,15 +296,15 @@ impl Stage {
             "INSERT INTO main.kestrel_continuous_pending
                 (path,camera,start_time,end_time,bytes,inode,modified,directory_inode)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            intent,
+            self.intent(start, end),
         )?;
         // SQLite's change count excludes AFTER triggers. A different row
         // could claim this file with a different time or identity on replay.
         ensure!(
             inserted == 1
-                && intact()?
+                && self.intact(&tx, start, end)?
                 && pending_key(&tx, &self.path)? == PathKey::Exact
-                && PathKey::lookup(&tx, "recordings", &self.path)? == PathKey::Vacant,
+                && recording_vacant(&tx, &self.path)?,
             "Continuous journal insert suppressed, changed or path occupied"
         );
         // Keeping the descriptor open pins the inode, not the directory entry.
@@ -346,9 +348,7 @@ fn finish(
 ) -> Result<bool> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     store.check_catalog(&tx)?;
-    if pending_key(&tx, path)? != PathKey::Exact
-        || PathKey::lookup(&tx, "recordings", path)? != PathKey::Vacant
-    {
+    if pending_key(&tx, path)? != PathKey::Exact || !recording_vacant(&tx, path)? {
         return Ok(false);
     }
     let pending = tx
@@ -445,11 +445,19 @@ fn finish(
     // A trigger can silently change the row after a successful INSERT.
     ensure!(
         crate::store::indexed(&tx, path, &camera, start, end, identity.bytes)? == Some(true)
+            && !events::recording_alias(&tx, path)?
             && !has_pending(&tx, path)?,
         "Continuous index changed during publication"
     );
     tx.commit()?;
     Ok(true)
+}
+
+// Playback can resolve a relative or imported path to the final name.
+// Keep the stage private if another recording already claims that file.
+fn recording_vacant(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+    Ok(PathKey::lookup(db, "recordings", path)? == PathKey::Vacant
+        && !events::recording_alias(db, path)?)
 }
 
 fn pending_key(db: &Connection, path: &str) -> rusqlite::Result<PathKey> {
@@ -953,6 +961,35 @@ mod tests {
     }
 
     #[test]
+    fn continuous_claim_and_replay_hold_recording_aliases() -> Result<()> {
+        let (_temp, _cfg, store, db) = setup()?;
+        let (stage, target) = claim(&db, &store, 0)?;
+        let name = target.file_name().unwrap().to_str().unwrap();
+        claim(&db, &store, 1)?;
+        for alias in [
+            format!("./{name}"),
+            format!("/media/frigate/recordings/{name}"),
+        ] {
+            db.execute("INSERT INTO recordings VALUES('other',?1,1,2,4)", [&alias])?;
+            recover(&db, &store)?;
+            assert_eq!(counts(&db)?, (2, 1));
+            assert_eq!(fs::read(&stage)?, b"clip");
+            assert!(!target.exists());
+            assert!(!Stage::open(&store, CAMERA, &stage)?.claim(&db, &store, 10.25, 18.5, true)?);
+            db.execute_batch("UPDATE recordings SET path=CAST(path AS BLOB) WHERE camera='other'")?;
+            crate::store::prepare_camera_time(&db, u64::MAX)?;
+            recover(&db, &store)?;
+            assert_eq!(counts(&db)?, (2, 1));
+            assert_eq!(fs::read(&stage)?, b"clip");
+            db.execute_batch("DELETE FROM recordings WHERE camera='other'")?;
+        }
+        recover(&db, &store)?;
+        assert_eq!(counts(&db)?, (2, 0));
+        assert_eq!(fs::read(target)?, b"clip");
+        Ok(())
+    }
+
+    #[test]
     fn continuous_replay_requires_the_writer_lock_and_an_unclaimed_index_row() -> Result<()> {
         let (_temp, _cfg, store, db) = setup()?;
         let (stage, target) = claim(&db, &store, 0)?;
@@ -993,6 +1030,8 @@ mod tests {
         for sql in [
             "BEFORE INSERT ON recordings BEGIN SELECT RAISE(IGNORE); END;",
             "BEFORE DELETE ON kestrel_continuous_pending BEGIN SELECT RAISE(IGNORE); END;",
+            "AFTER DELETE ON kestrel_continuous_pending BEGIN
+             INSERT INTO recordings VALUES('other',replace(OLD.path,'/','//'),1,2,4); END;",
             "AFTER INSERT ON recordings BEGIN UPDATE recordings SET bytes=0; END;",
             "AFTER INSERT ON recordings BEGIN UPDATE recordings SET camera=upper(camera); END;",
             "AFTER INSERT ON recordings BEGIN UPDATE recordings SET path=upper(path); END;",
