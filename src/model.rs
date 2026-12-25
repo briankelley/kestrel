@@ -546,19 +546,19 @@ pub const POSSIBLE_ALIAS: &str = "typeof(path)='blob' OR substr(path,1,1)<>'/'
     OR instr(path||'/','//') OR instr(path||'/','/./') OR instr(path||'/','/../')
     OR instr(path,'/media/frigate/recordings/')=1";
 
-// A second journal name can assign the same footage to another camera,
+// A second journal or origin name can assign footage to another camera,
 // even if both rows are published and match the file stamp. For ordinary
 // absolute names, only noncanonical entries can conflict. For other names,
 // group all spellings once per statement, counting each original path only
 // once across the two mappings and both possible binary encodings. Literal
-// duplicates are checked separately with the journal's own collation.
-fn scoped_journal_alias() -> String {
+// duplicates are checked separately using each table's exact lookup.
+fn scoped_alias(table: &str) -> String {
     let sparse = alias_match(
         "m.path",
         false,
-        &format!("SELECT path FROM main.motion_clips WHERE {POSSIBLE_ALIAS}"),
+        &format!("SELECT path FROM main.{table} WHERE {POSSIBLE_ALIAS}"),
     );
-    let all = alias_paths("SELECT path FROM main.motion_clips");
+    let all = alias_paths(&format!("SELECT path FROM main.{table}"));
     format!(
         "CASE WHEN ({POSSIBLE_ALIAS}) THEN
             COALESCE(kestrel_dispute_key(m.path,0) IN (
@@ -571,13 +571,13 @@ fn scoped_journal_alias() -> String {
 // For a single lookup, stop at the first other name instead of grouping
 // the journal. The caller checks literal rows in the same snapshot, even
 // when deciding whether an unjournaled continuous clip can be played.
-fn journal_alias(root: &Path, indexed: &str) -> String {
+fn catalog_alias(table: &str, root: &Path, indexed: &str) -> String {
     let canonical = dispute_key(root, Path::new(indexed), false)
         .is_some_and(|key| root.join(key).as_os_str() == indexed);
     let rows = if canonical {
-        format!("SELECT path FROM main.motion_clips WHERE {POSSIBLE_ALIAS}")
+        format!("SELECT path FROM main.{table} WHERE {POSSIBLE_ALIAS}")
     } else {
-        "SELECT path FROM main.motion_clips".into()
+        format!("SELECT path FROM main.{table}")
     };
     let paths = alias_paths(&rows);
     format!(
@@ -592,8 +592,11 @@ fn journal_alias(root: &Path, indexed: &str) -> String {
 fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
     let bytes = "kestrel_path_bytes(m.path)";
     let origin = origin_match(source, bytes);
+    // A restored stream binding can outlive its journal row. Check the
+    // remaining names independently before grouping or ranking clips.
+    let other_origin = scoped_alias("motion_origins");
     let paths = format!("(m.path,{bytes},CAST(m.path AS BLOB))");
-    let alias = scoped_journal_alias();
+    let alias = scoped_alias("motion_clips");
     // Older archives have no dispute table. When present, use the same
     // path collation and byte representations as the final publication check.
     let undisputed = if has_disputes {
@@ -602,7 +605,7 @@ fn scoped_journal_match(source: &str, has_disputes: bool) -> String {
         String::new()
     };
     format!(
-        "{origin} AND NOT EXISTS (SELECT 1 FROM motion_clips j
+        "{origin} AND NOT ({other_origin}) AND NOT EXISTS (SELECT 1 FROM motion_clips j
             WHERE j.path IN {paths} LIMIT 1 OFFSET 1) AND NOT ({alias}) {undisputed}"
     )
 }
@@ -1287,7 +1290,11 @@ impl Archive {
         // A restored journal can lack a unique key or store the same path
         // bytes as both TEXT and BLOB. Two rows suffice to detect ambiguity.
         let origin = if key.source.is_some() {
-            origin_match("?7", "?8")
+            format!(
+                "{} AND NOT ({})",
+                origin_match("?7", "?8"),
+                catalog_alias("motion_origins", &self.root, &key.path)
+            )
         } else {
             "?7 IS NULL".into()
         };
@@ -1298,7 +1305,7 @@ impl Archive {
         };
         // An alias supplies only an invalid row. Check it in the same
         // snapshot even when the exact lookup returns no rows.
-        let alias = journal_alias(&self.root, &key.path);
+        let alias = catalog_alias("motion_clips", &self.root, &key.path);
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT state=1 AND path COLLATE BINARY=?1 AND typeof(path)='text'
                 AND camera COLLATE BINARY=?2 AND typeof(camera)='text'
@@ -1449,7 +1456,7 @@ impl Archive {
                             &format!(
                                 "SELECT EXISTS(SELECT 1 FROM motion_clips
                                  WHERE path IN (?1,?2,CAST(?1 AS BLOB))) OR {}",
-                                journal_alias(&self.root, path)
+                                catalog_alias("motion_clips", &self.root, path)
                             ),
                             (path, path.as_bytes()),
                             |r| r.get::<_, bool>(0)
@@ -2012,10 +2019,10 @@ mod tests {
              INSERT INTO motion_clips SELECT '/store/'||i||'.mp4' FROM n;"
         ))?;
         let path = "/store/clip.mp4";
-        let query = format!("SELECT {}", journal_alias(root, path));
+        let query = format!("SELECT {}", catalog_alias("motion_clips", root, path));
         let published = format!(
             "SELECT {} FROM motion_clips m WHERE m.path=?1",
-            scoped_journal_alias()
+            scoped_alias("motion_clips")
         );
         db.progress_handler(10000, Some(|| true))?;
         assert!(!db.query_row(&query, [path], |row| row.get::<_, bool>(0))?);
@@ -2830,6 +2837,21 @@ mod tests {
                 candidate(&Archive::motion_reader(&cfg)?)?,
             ))
         };
+        assert_eq!(check()?, (1, true, true, true));
+        // An orphaned binding can still claim the same file for another
+        // stream, even when only one journal entry survived restoration.
+        db.execute_batch("INSERT INTO motion_origins VALUES('./clip.mp4','another stream')")?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute_batch(
+            "UPDATE motion_origins SET path=CAST('./clip.mp4' AS BLOB) WHERE source='another stream'",
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute(
+            "UPDATE motion_origins SET path=?1 WHERE source='another stream'",
+            [clip.path.to_str().unwrap()],
+        )?;
+        assert_eq!(check()?, (0, false, false, true), "{encoding}");
+        db.execute_batch("DELETE FROM motion_origins WHERE source='another stream'")?;
         assert_eq!(check()?, (1, true, true, true));
         // A restored second publication can match all file metadata
         // while assigning the same footage to a different camera.
