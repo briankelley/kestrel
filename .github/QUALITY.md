@@ -40,6 +40,13 @@ direction require attention. Remove retired entries from
 blindly. A proposed exception needs a concrete impact assessment and removal
 plan. Dependabot proposes weekly Cargo updates.
 
+The GTK 3 bindings currently require glib 0.18.5, which is affected by
+[RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html).
+Clippy rejects direct use of `Variant::array_iter_str` and `VariantStrIter`
+in Kestrel. This check does not cover calls inside dependencies. Keep the
+warning visible until the GTK and GStreamer bindings can move together to
+a patched glib version (0.20 or later). Recheck downstream uses on upgrades.
+
 The required quality result is feedback from the proposed revision. The PR
 can change the workflow itself. Before giving a go-ahead, independently check
 the exact head with a trusted installation of the policy outside the PR.

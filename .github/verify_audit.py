@@ -13,8 +13,6 @@ KNOWN = {
     # Legacy GTK / GStreamer transitive dependencies.
     ("unmaintained", "RUSTSEC-2024-0370", "proc-macro-error", "1.0.4"),
     ("unmaintained", "RUSTSEC-2024-0436", "paste", "1.0.15"),
-    # Replacing the time library needs timestamp and timezone regression tests.
-    ("unmaintained", "RUSTSEC-2026-0543", "chrono", "0.4.46"),
 }
 
 

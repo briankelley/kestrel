@@ -52,6 +52,8 @@ The default configuration remembers layout and label choices in `view.toml`. Eac
 
 ## Record
 
+Keep each native recording under a single filename. Playback skips files with extra hard links because another name could be under dispute. When restoring a catalog, keep only one journal path per file. Conflicting names such as `clip.mp4` and `./clip.mp4` block playback even if both entries are published. Keep a single stream binding per file as well. A second binding under another path blocks stream-specific access even when its journal entry is missing. Use independent copies for backups. Imported Frigate archives retain their own link handling.
+
 Set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
 ```sh
@@ -70,7 +72,9 @@ Use a cleanly stopped Frigate database or an offline SQLite backup. Run the impo
 python3 tools/import-frigate.py /path/to/frigate.db /path/to/archive.db
 ```
 
-Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. Restart Kestrel after refreshing the snapshot.
+Set `archive_db` to that snapshot, `recordings` to the original recordings directory, and optionally `thumbnails` to the clips/thumbs directory. Match the camera IDs and codecs to the archive. IDs must match exactly, including case and leading zeros. Restart Kestrel after refreshing the snapshot.
+
+For thumbnails, use regular files under `<camera ID>/<event ID>.webp`. Kestrel skips links inside the thumbnail directory and images larger than 4 MiB or 4,194,304 pixels. An unavailable thumbnail leaves the event in the list.
 
 **Recordings** groups segments by camera in five-minute windows. **Events** shows imported detections with thumbnails and playback around the event. Each list includes up to 5,000 recent items and uses local time. Run `kestrel --sample` to loop an archived clip per camera with no live connections.
 

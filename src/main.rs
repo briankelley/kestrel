@@ -8,18 +8,33 @@ use model::{Archive, Config};
 use std::{cell::Cell, rc::Rc};
 use wall::Wall;
 use widgets::*;
+fn live_preferences(path: &std::path::Path, default_path: &std::path::Path, samples: bool) -> bool {
+    !samples && Config::resolve(default_path).is_ok_and(|default| path == default)
+}
+
 fn main() -> anyhow::Result<()> {
     let Some(options) = kestrel_wall::options::Program::Viewer.options()? else {
         return Ok(());
     };
     let samples = options.samples;
-    let path = options.path;
-    let cfg = Rc::new(Config::load(&path)?);
+    let path = Config::resolve(&options.path)?;
+    let cfg = Rc::new(kestrel_wall::accounts::load_resolved(&path)?);
+    if let Some((id, file)) = options.import_device {
+        let camera = cfg
+            .camera
+            .iter()
+            .find(|camera| camera.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown camera ID"))?;
+        kestrel_wall::inventory::import(&path, camera, &file)?;
+        println!("Device survey saved.");
+        return Ok(());
+    }
     if !samples {
         cfg.check_transport()?;
     }
     gst::init()?;
     gtk::init().map_err(|_| anyhow::anyhow!("No desktop session"))?;
+    let thumbnails = cfg.thumbnails.as_deref().and_then(review::Thumbnails::open);
     let archive = Archive::open(&cfg).ok();
     let clips = if samples {
         let a = archive
@@ -27,7 +42,7 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("No recordings indexed"))?;
         cfg.camera
             .iter()
-            .map(|cam| a.sample(cam))
+            .map(|cam| a.sample_file(cam).map(Rc::new))
             .collect::<anyhow::Result<Vec<_>>>()?
     } else {
         vec![]
@@ -89,8 +104,8 @@ fn main() -> anyhow::Result<()> {
     let pages = gtk::Stack::new();
     pages.set_homogeneous(false);
     pages.add_named(&wall.view, "live");
-    let review = review::Review::new(cfg.clone(), archive, false);
-    let library = review::Review::new(cfg.clone(), None, true);
+    let review = review::Review::new(cfg.clone(), archive, thumbnails, false);
+    let library = review::Review::new(cfg.clone(), None, None, true);
     pages.add_named(&library.view, "recordings");
     pages.add_named(&review.view, "review");
     root.pack_start(&pages, true, true, 0);
@@ -226,17 +241,24 @@ fn main() -> anyhow::Result<()> {
     window.show_all();
     wall.select(None);
     let default_path = glib::user_config_dir().join("kestrel/cameras.toml");
-    let preferences = default_path.with_file_name("view.toml");
-    if path == default_path {
-        wall.restore_view(&preferences);
-    }
+    // An archive-only launch must never rewrite the live wall settings.
+    let preferences = if live_preferences(&path, &default_path, samples) {
+        wall::preferences::Session::restore(&wall, default_path.with_file_name("view.toml"))
+            .inspect_err(|_| {
+                eprintln!("Display preferences unavailable. Keeping the existing file.")
+            })
+            .ok()
+    } else {
+        None
+    };
     let wa = wall.clone();
     let r = review.clone();
     let lib = library.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(125), move || {
-        let now = chrono::Local::now().format("%H:%M:%S").to_string();
-        if clock.text() != now {
-            clock.set_text(&now);
+        if let Ok(now) = glib::DateTime::now_local().and_then(|t| t.format("%H:%M:%S")) {
+            if clock.text() != now {
+                clock.set_text(&now);
+            }
         }
         wa.tick();
         r.tick();
@@ -245,11 +267,34 @@ fn main() -> anyhow::Result<()> {
     });
     gtk::main();
     window.hide();
-    if path == default_path {
-        wall.save_view(&preferences);
+    if let Some(session) = preferences {
+        if session.finish(&wall).is_err() {
+            eprintln!("Could not save display preferences.");
+        }
     }
     review.leave();
     library.leave();
     wall.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn linked_default_restores_only_its_live_profile() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("live.toml");
+        std::fs::write(&file, "")?;
+        let default = root.path().join("cameras.toml");
+        std::os::unix::fs::symlink(&file, &default)?;
+        let path = Config::resolve(&default)?;
+        assert!(live_preferences(&path, &default, false));
+        assert!(!live_preferences(&path, &default, true));
+        std::fs::remove_file(&default)?;
+        assert!(!live_preferences(&path, &default, false));
+        std::fs::write(&default, "")?;
+        assert!(!live_preferences(&path, &default, false));
+        Ok(())
+    }
 }
