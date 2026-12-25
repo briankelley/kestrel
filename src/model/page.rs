@@ -296,6 +296,7 @@ impl Archive {
             return Ok(None);
         };
         let filter = self.clip_filter(false);
+        let camera = self.camera_match(cam);
         let limit = if self.stream.is_some() {
             format!("LIMIT {}", MAX_CANDIDATES + 1)
         } else {
@@ -303,7 +304,7 @@ impl Archive {
         };
         let mut query = self.search.prepare_cached(&format!(
             "SELECT r.path,r.start_time,r.end_time FROM recordings r
-             WHERE r.camera COLLATE BINARY=?1 AND typeof(r.camera)='text'
+             WHERE {camera}
                 AND r.start_time<=?2 AND r.end_time>?2 {filter}
                AND {VALID_BOUNDS} AND {VALID_PATH}
              ORDER BY r.start_time DESC,r.end_time DESC,r.path {limit}"
@@ -654,9 +655,10 @@ impl Archive {
                 continue;
             }
             examined_per_event[index] += 1;
-            if let Some(clip) =
+            if let Some(mut clip) =
                 self.checked_media(cam, journal, self.motion_listing, row, with_marks)?
             {
+                clip.exact_index = true;
                 // Jump and Compare verify the winner before it consumes
                 // a slot. The rest are checked on demand at playback.
                 if (jump || compare)

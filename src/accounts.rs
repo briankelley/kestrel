@@ -1,6 +1,6 @@
 //! Local web accounts are separate from camera credentials. Management
 //! callers receive only the grants and a revision, never the stored key proof.
-use crate::model::Config;
+use crate::{model::Config, LockedDirectory};
 use anyhow::{ensure, Context, Result};
 use nix::{fcntl::OFlag, unistd::Uid};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ impl Change {
 }
 
 fn finish_change(
-    locked: DirectoryLock,
+    locked: LockedDirectory,
     clean: bool,
     sync: impl FnOnce() -> std::io::Result<()>,
 ) -> Change {
@@ -360,28 +360,9 @@ fn create_sidecar(
     Ok(())
 }
 
-// A concurrently spawned process can briefly inherit the open file
-// description before close-on-exec. Closing our own descriptor alone can
-// then leave the lock held past the end of the account operation.
-struct DirectoryLock(File);
-
-impl std::ops::Deref for DirectoryLock {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        &self.0
-    }
-}
-
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 // In particular a writer can already have staged a private key. Give it a
 // chance to roll back instead of holding the desktop open indefinitely.
-fn acquire(dir: &Path, file: File, shared: bool) -> Result<DirectoryLock> {
+fn acquire(dir: &Path, file: File, shared: bool) -> Result<LockedDirectory> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let attempt = if shared {
@@ -391,9 +372,9 @@ fn acquire(dir: &Path, file: File, shared: bool) -> Result<DirectoryLock> {
         };
         match attempt {
             Ok(()) => {
-                let lock = DirectoryLock(file);
-                verify_directory(dir, &lock)?;
-                return Ok(lock);
+                let locked = LockedDirectory(file);
+                verify_directory(dir, &locked)?;
+                return Ok(locked);
             }
             Err(TryLockError::WouldBlock) => (),
             Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => (),
@@ -407,7 +388,7 @@ fn acquire(dir: &Path, file: File, shared: bool) -> Result<DirectoryLock> {
     }
 }
 
-fn lock_directory(dir: &Path) -> Result<DirectoryLock> {
+fn lock_directory(dir: &Path) -> Result<LockedDirectory> {
     let file = open_directory(dir)?.context("Missing web access directory")?;
     acquire(dir, file, false)
 }
@@ -592,7 +573,7 @@ fn stage_profile(profiles: &File, body: &str) -> Result<StagedProfile> {
     Ok(StagedProfile { fresh, path })
 }
 
-fn lock_current(dir: &Path, profiles: &File) -> Result<DirectoryLock> {
+fn lock_current(dir: &Path, profiles: &File) -> Result<LockedDirectory> {
     let locked = lock_directory(dir)?;
     let original = profiles.metadata()?;
     let current = locked.metadata()?;
@@ -1759,6 +1740,25 @@ camera = [
     }
 
     #[test]
+    fn publication_unlock_is_not_delayed_by_a_duplicate_directory_descriptor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, dir) = issue_test_account(root.path())?;
+        for shared in [false, true] {
+            let locked = acquire(&dir, open_directory(&dir)?.unwrap(), shared)?;
+            // Model a concurrent child between fork and close-on-exec. The
+            // duplicate shares the same open file description as the parent.
+            let inherited = locked.try_clone()?;
+            let other = open_directory(&dir)?.unwrap();
+            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+            drop(locked);
+            other.try_lock()?;
+            drop(inherited);
+            other.unlock()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lock_timeout_rolls_back_new_keys_and_leaves_grants_usable() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (cfg, dir) = issue_test_account(root.path())?;
@@ -1952,25 +1952,6 @@ camera = [
                 assert_eq!(change.sync_failed(), !durable);
                 assert_eq!(change.cleanup_pending(), !clean);
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn publication_unlock_is_not_delayed_by_a_duplicate_directory_descriptor() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let (_, dir) = issue_test_account(root.path())?;
-        for shared in [false, true] {
-            let locked = acquire(&dir, open_directory(&dir)?.unwrap(), shared)?;
-            // Model a concurrent child between fork and close-on-exec. The
-            // duplicate shares the same open file description as the parent.
-            let inherited = locked.try_clone()?;
-            let other = open_directory(&dir)?.unwrap();
-            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
-            drop(locked);
-            other.try_lock()?;
-            drop(inherited);
-            other.unlock()?;
         }
         Ok(())
     }

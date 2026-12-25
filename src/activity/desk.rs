@@ -13,7 +13,10 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Action {
+    // Do not create a hold through a recorder without guarded release.
+    #[serde(rename = "BookmarkV2")]
     Bookmark {
+        generation: [u8; 16],
         camera: usize,
         start: f64,
         end: f64,
@@ -22,10 +25,16 @@ pub enum Action {
     },
     Protect {
         id: i64,
-        protect: bool,
+        generation: [u8; 16],
+    },
+    Release {
+        id: i64,
+        generation: [u8; 16],
+        activation: [u8; 16],
     },
     Remove {
         id: i64,
+        generation: [u8; 16],
     },
     Classify {
         camera: usize,
@@ -37,6 +46,8 @@ pub enum Action {
 pub enum Answer {
     Saved,
     Missing,
+    Changed,
+    HoldChanged,
     Unavailable,
     Invalid,
     Failed,
@@ -47,6 +58,12 @@ impl Answer {
         match self {
             Self::Saved => "Saved.",
             Self::Missing => "This selection is no longer available. Refresh the list.",
+            Self::Changed => {
+                "The recorder or archive changed. Review the updated list before trying again."
+            }
+            Self::HoldChanged => {
+                "Protection changed. Check the refreshed bookmark before confirming release again."
+            }
             Self::Unavailable => {
                 "The GPU worker or model is unavailable. Check the local installation."
             }
@@ -122,7 +139,7 @@ fn name(cfg: &Config) -> Result<String> {
 
 /// A timeout is not a cancellation. The recorder owns this connection
 /// through the end of the write transaction. A reply or close is a fence
-/// after which the viewer can safely reload the classifier policy.
+/// after which the viewer can safely reload the affected settings or bookmarks.
 pub struct Pending(OwnedFd);
 pub enum Confirmation {
     Done(Answer),
@@ -155,7 +172,24 @@ pub fn confirm(cfg: &Config, action: &Action) -> Result<Confirmation> {
     request(cfg, action, Duration::from_secs(4))
 }
 
-fn request(cfg: &Config, action: &Action, wait: Duration) -> Result<Confirmation> {
+#[derive(Serialize, Deserialize)]
+enum Query {
+    // Mixed versions keep review and export, but neither desktop can
+    // infer a safe release capability from the old barrier.
+    BookmarkBarrierV2,
+}
+
+/// A viewer that exited may have lost its pending socket. Wait for the
+/// same serial recorder to finish earlier writes before enabling retries.
+/// This does not imply that the earlier edit succeeded. Read the list next.
+pub fn bookmarks_settled(cfg: &Config) -> bool {
+    matches!(
+        request(cfg, &Query::BookmarkBarrierV2, Duration::from_secs(4)),
+        Ok(Confirmation::Done(Answer::Saved))
+    )
+}
+
+fn request(cfg: &Config, action: &impl Serialize, wait: Duration) -> Result<Confirmation> {
     let client = Endpoint::client(cfg).context(NotSent)?;
     let packet = serde_json::to_vec(action)?;
     ensure!(packet.len() <= MAX_PACKET, "Edit too long");
@@ -247,9 +281,14 @@ impl Desk {
             }
             _ => return,
         };
-        let status = serde_json::from_slice(&data[..size])
-            .map(apply)
-            .unwrap_or(Answer::Invalid);
+        // The writer calls next_edit synchronously, after the previous
+        // transaction has committed or rolled back. A read barrier never
+        // invokes the edit callback or touches the catalog itself.
+        let status = match serde_json::from_slice(&data[..size]) {
+            Ok(action) => apply(action),
+            Err(_) if serde_json::from_slice::<Query>(&data[..size]).is_ok() => Answer::Saved,
+            Err(_) => Answer::Invalid,
+        };
         if let Ok(packet) = serde_json::to_vec(&status) {
             let _ = send(peer.as_raw_fd(), &packet, MsgFlags::MSG_NOSIGNAL);
         }
@@ -299,34 +338,144 @@ mod tests {
     #[test]
     fn a_timeout_preserves_the_same_edit_until_reply_or_cancellation() -> Result<()> {
         let (_temp, cfg) = fixture()?;
-        let edit = Action::Classify {
-            camera: 0,
-            threshold: Some(55),
-        };
-        let failed = confirm(&cfg, &edit).err().context("No listener")?;
-        assert!(failed.is::<NotSent>());
-        for cancelled in [false, true] {
-            let mut desk = Desk::listen(&cfg)?;
-            let Confirmation::Pending(pending) = request(&cfg, &edit, Duration::from_millis(10))?
-            else {
-                anyhow::bail!("Unprocessed change appeared complete");
-            };
-            assert!(pending.poll().is_none());
-            if !cancelled {
-                desk.next_edit(|action| {
-                    assert_eq!(action, edit);
-                    assert!(pending.poll().is_none());
-                    Answer::Saved
-                });
-            }
-            drop(desk);
-            let reply = pending.poll().context("Lost completion")?;
-            if cancelled {
-                assert!(!reply.unwrap_err().is::<NotSent>());
-            } else {
-                assert_eq!(reply?, Answer::Saved);
+        for edit in [
+            Action::Classify {
+                camera: 0,
+                threshold: Some(55),
+            },
+            Action::Bookmark {
+                generation: [7; 16],
+                camera: 0,
+                start: 1.,
+                end: 2.,
+                title: "Door".into(),
+                protect: true,
+            },
+        ] {
+            let failed = confirm(&cfg, &edit).err().context("No listener")?;
+            assert!(failed.is::<NotSent>());
+            for cancelled in [false, true] {
+                let mut desk = Desk::listen(&cfg)?;
+                let Confirmation::Pending(pending) =
+                    request(&cfg, &edit, Duration::from_millis(10))?
+                else {
+                    anyhow::bail!("Unprocessed change appeared complete");
+                };
+                assert!(pending.poll().is_none());
+                if !cancelled {
+                    desk.next_edit(|action| {
+                        assert_eq!(action, edit);
+                        assert!(pending.poll().is_none());
+                        Answer::Saved
+                    });
+                }
+                drop(desk);
+                let reply = pending.poll().context("Lost completion")?;
+                if cancelled {
+                    assert!(!reply.unwrap_err().is::<NotSent>());
+                } else {
+                    assert_eq!(reply?, Answer::Saved);
+                }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_barrier_follows_a_previous_viewers_abandoned_edit() -> Result<()> {
+        let (_temp, cfg) = fixture()?;
+        let mut desk = Desk::listen(&cfg)?;
+        let prior = Action::Bookmark {
+            generation: [5; 16],
+            camera: 0,
+            start: 2.,
+            end: 5.,
+            title: "Door".into(),
+            protect: true,
+        };
+        let wait = Duration::from_millis(10);
+        let Confirmation::Pending(lost) = request(&cfg, &prior, wait)? else {
+            anyhow::bail!("Previous edit did not wait");
+        };
+        drop(lost);
+        let Confirmation::Pending(barrier) = request(&cfg, &Query::BookmarkBarrierV2, wait)? else {
+            anyhow::bail!("Barrier completed early");
+        };
+        let mut edits = 0;
+        desk.next_edit(|action| {
+            assert_eq!(action, prior);
+            assert!(barrier.poll().is_none());
+            edits += 1;
+            Answer::Saved
+        });
+        assert_eq!(edits, 1);
+        assert!(barrier.poll().is_none());
+        desk.next_edit(|_| panic!("A read barrier cannot apply an edit"));
+        assert_eq!(barrier.poll().context("Missing barrier")??, Answer::Saved);
+        drop(desk);
+        assert!(!bookmarks_settled(&cfg));
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_bookmark_edits_are_rejected() {
+        for request in [
+            r#"{"Bookmark":{"camera":0,"start":1,"end":2,"title":"Door","protect":true}}"#,
+            r#"{"Protect":{"id":1,"protect":false}}"#,
+            r#"{"Remove":{"id":1}}"#,
+            r#"{"Protect":{"id":1,"protect":true,"generation":[0]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Action>(request).is_err());
+        }
+    }
+
+    #[test]
+    fn only_guarded_releases_cross_the_bookmark_protocol() -> Result<()> {
+        let generation = [1_u8; 16];
+        for protect in [true, false] {
+            let legacy =
+                serde_json::json!({"Protect":{"id":4,"generation":generation,"protect":protect}});
+            assert!(serde_json::from_value::<Action>(legacy).is_err());
+        }
+        let missing = serde_json::json!({"Release":{"id":4,"generation":generation}});
+        assert!(serde_json::from_value::<Action>(missing).is_err());
+        assert!(serde_json::from_str::<Query>(r#""BookmarkBarrier""#).is_err());
+        let edit = Action::Release {
+            id: 4,
+            generation,
+            activation: [7; 16],
+        };
+        let packet = serde_json::to_vec(&edit)?;
+        assert_eq!(serde_json::from_slice::<Action>(&packet)?, edit);
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_recorder_cannot_create_a_hold_it_cannot_release() -> Result<()> {
+        // The first desktop protocol rejected unknown fields. Even if the
+        // store still has a generation after a downgrade, the request fails.
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        enum Legacy {
+            Bookmark {
+                camera: usize,
+                start: f64,
+                end: f64,
+                title: String,
+                protect: bool,
+            },
+        }
+        let edit = Action::Bookmark {
+            generation: [7; 16],
+            camera: 0,
+            start: 1.,
+            end: 2.,
+            title: "Door".into(),
+            protect: true,
+        };
+        let packet = serde_json::to_vec(&edit)?;
+        assert_eq!(serde_json::from_slice::<Action>(&packet)?, edit);
+        assert!(serde_json::from_slice::<Legacy>(&packet).is_err());
         Ok(())
     }
 

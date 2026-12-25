@@ -1,6 +1,6 @@
 //! Desktop archive queries use the workstation's local civil clock.
 mod day;
-use super::{page::VALID_BOUNDS, Archive, Camera, Clip, ClipScan, Event, CAMERA_MATCH};
+use super::{page::VALID_BOUNDS, Archive, Camera, Clip, ClipScan, Event};
 use anyhow::{ensure, Result};
 pub use day::{Coverage, RecordingDay};
 use glib::{DateTime, TimeType, TimeZone};
@@ -209,8 +209,9 @@ impl Archive {
         } else {
             "start_time>?2 ORDER BY start_time,end_time DESC,path"
         };
+        let scope = self.camera_match(camera);
         let mut query = self.search.prepare_cached(&format!(
-            "SELECT path,start_time,end_time FROM recordings r WHERE {CAMERA_MATCH} AND {VALID_BOUNDS} AND {side}"
+            "SELECT path,start_time,end_time FROM recordings r WHERE {scope} AND {VALID_BOUNDS} AND {side}"
         ))?;
         let mut rows = query.query((&camera.id, at))?;
         while let Some(row) = rows.next()? {
@@ -278,19 +279,30 @@ impl Archive {
         let truncated = self.visit_clips(cam, scan, &active, |clip| clips.push(clip))?;
         // Only reaching the row budget permits this fallback. I/O errors,
         // cancellation and changes since discovery must still abort.
-        if truncated {
-            let target = wanted.ok_or_else(|| anyhow::anyhow!("Too many comparison recordings"))?;
-            self.open_clip_active(target, active)?;
-            return Ok(vec![target.clone()]);
-        }
         if let Some(target) = wanted {
-            ensure!(
-                clips
-                    .iter()
-                    .any(|clip| clip.end == target.end && clip.same_recording(target)),
-                "Comparison target is no longer available"
-            );
-            self.open_clip_active(target, active)?;
+            ensure!(active(), "Time search canceled");
+            if !truncated {
+                ensure!(
+                    clips
+                        .iter()
+                        .any(|clip| clip.end == target.end && clip.same_recording(target)),
+                    super::LookupFailure::ClipGone
+                );
+            }
+            if let Err(error) = self.open_clip_active(target, &active) {
+                ensure!(active(), "Time search canceled");
+                // Only proven expiry can advance a bookmark to its next
+                // overlap. Do not hide I/O errors or a changed archive.
+                if error.downcast_ref() == Some(&nix::errno::Errno::ENOENT) {
+                    return Err(super::LookupFailure::ClipGone.into());
+                }
+                return Err(error);
+            }
+            if truncated {
+                return Ok(vec![target.clone()]);
+            }
+        } else {
+            ensure!(!truncated, "Too many comparison recordings");
         }
         Ok(clips)
     }
@@ -846,6 +858,42 @@ mod tests {
         assert!(Archive::stream_reader(&cfg, 0)?
             .desktop_read(|| false, |_| Ok(()))
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn import_camera_scope_applies_before_day_and_gap_file_probes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.recordings = Some(dir.path().to_owned());
+        cfg.archive_db = Some(dir.path().join("index.db"));
+        cfg.camera[1].id = "GATE".into();
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch(
+            "CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path TEXT COLLATE NOCASE,start_time,end_time);
+             INSERT INTO recordings VALUES ('GATE','A.mp4',100,200);",
+        )?;
+        std::fs::write(dir.path().join("A.mp4"), b"other camera")?;
+        let archive = Archive::imported_reader(&cfg)?;
+        let cam = &cfg.camera[0];
+        // A denied row must not reach the per-candidate callback, even
+        // when its file would fail a later membership check.
+        let calls = Cell::new(0);
+        let active = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        assert!(archive.first_in_hour(cam, 100., 200., active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 90., false, active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 210., true, active)?.is_none());
+        assert_eq!(calls.get(), 3);
+
+        // The actual gate file is missing. Its catalog row must never
+        // validate the other camera's file with a case-equivalent path.
+        db.execute("INSERT INTO recordings VALUES ('gate','a.mp4',100,200)", [])?;
+        assert!(archive.first_in_hour(cam, 100., 200., active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 90., false, active)?.is_none());
+        assert!(archive.adjacent_clip(cam, 210., true, active)?.is_none());
         Ok(())
     }
 
