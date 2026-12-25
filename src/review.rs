@@ -258,6 +258,19 @@ fn seek_target(
     previous
 }
 
+// Imported timestamps can outlast the media. Bound forward playback
+// without changing the catalog times used to verify a clip on reopen.
+fn next_forward(
+    mut intervals: impl Iterator<Item = (f64, f64)>,
+    active: usize,
+    span: Option<f64>,
+) -> Option<(usize, f64)> {
+    let (start, end) = intervals.nth(active)?;
+    let cut = span.map_or(end, |seconds| end.min(start + seconds));
+    let (delta, offset) = next_unseen(intervals, cut)?;
+    Some((active + 1 + delta, offset))
+}
+
 /// Skip any nested segments, then skip the already-viewed prefix of
 /// a partial overlap. Gaps start at the first frame after the hole.
 fn next_unseen(
@@ -299,6 +312,16 @@ fn open_transition<T>(
         return Ok(Transition::Advance(cut));
     }
     anyhow::bail!("Recording unavailable")
+}
+
+// Resume can arrive before preroll completes. Let the queued seek
+// establish the requested offset and speed before playing.
+fn playback_state(paused: bool, seek: Option<f64>) -> gst::State {
+    if paused || seek.is_some() {
+        gst::State::Paused
+    } else {
+        gst::State::Playing
+    }
 }
 
 struct Playback {
@@ -344,10 +367,14 @@ impl Playback {
     fn next_clip(&self, rescan: bool) -> Option<(usize, f64)> {
         // A comparison or motion mark can select a nested segment. Revisit
         // earlier tails only in bounded comparison and native motion windows.
-        let rest = if rescan { 0 } else { self.active + 1 };
-        let intervals = self.clips[rest..].iter().map(|clip| (clip.start, clip.end));
-        let (delta, offset) = next_unseen(intervals, self.clips[self.active].end)?;
-        Some((rest + delta, offset))
+        let intervals = self.clips.iter().map(|clip| (clip.start, clip.end));
+        if rescan {
+            // These windows can revisit the active row. Keep the indexed
+            // cut so that a short file cannot select itself again.
+            return next_unseen(intervals, self.clips[self.active].end);
+        }
+        let span = self.feed.as_ref().and_then(Feed::ended_span);
+        next_forward(intervals, self.active, span)
     }
 }
 
@@ -1833,11 +1860,7 @@ impl Review {
         }
         p.paused = !p.paused;
         if let Some(f) = &p.feed {
-            let _ = f.pipeline.set_state(if p.paused {
-                gst::State::Paused
-            } else {
-                gst::State::Playing
-            });
+            let _ = f.pipeline.set_state(playback_state(p.paused, p.seek));
         }
         self.play
             .set_image(Some(&icon(if p.paused { "play" } else { "pause" }, 17)));
@@ -2022,12 +2045,11 @@ impl Review {
                     self.blank("Cannot seek in this recording");
                     return;
                 }
-                let target = if paused {
-                    gst::State::Paused
-                } else {
-                    gst::State::Playing
-                };
-                if feed.pipeline.set_state(target).is_err() {
+                if feed
+                    .pipeline
+                    .set_state(playback_state(paused, None))
+                    .is_err()
+                {
                     drop(p);
                     self.blank("Playback failed");
                     return;
@@ -2113,6 +2135,45 @@ mod tests {
         assert!(advance(None, 0).is_err());
         assert_eq!(advance(Some(10.), 0)?, Transition::Open(3, 0.5, 3));
         assert_eq!(advance(Some(10.), 3)?, Transition::Open(4, 0., 4));
+        Ok(())
+    }
+
+    #[test]
+    fn early_end_keeps_playable_overlaps() {
+        let clips = [(90., 100.), (100., 120.), (105., 115.), (118., 125.)];
+        let after = |span| next_forward(clips.into_iter(), 1, span);
+        assert_eq!(after(Some(5.)), Some((2, 0.)));
+        assert_eq!(after(Some(7.5)), Some((2, 2.5)));
+        assert_eq!(after(Some(15.)), Some((3, 0.)));
+        assert_eq!(after(Some(25.)), Some((3, 2.)));
+        assert_eq!(after(None), Some((3, 2.)));
+    }
+
+    #[test]
+    fn resume_waits_for_the_queued_seek_before_playing() -> anyhow::Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse_launch("videotestsrc ! fakesink sync=true")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let wait = gst::ClockTime::from_seconds(3);
+        let states = (|| -> anyhow::Result<_> {
+            pipeline.set_state(gst::State::Paused)?;
+            // Resume while the newly attached clip still has a seek queued.
+            pipeline.set_state(playback_state(false, Some(0.5)))?;
+            let (ready, before, _) = pipeline.state(wait);
+            ready?;
+            pipeline.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::from_mseconds(500),
+            )?;
+            pipeline.set_state(playback_state(false, None))?;
+            let (ready, after, _) = pipeline.state(wait);
+            ready?;
+            Ok((before, after))
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        assert_eq!(states?, (gst::State::Paused, gst::State::Playing));
+        assert_eq!(playback_state(true, None), gst::State::Paused);
         Ok(())
     }
 

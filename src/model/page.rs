@@ -177,7 +177,7 @@ impl Archive {
         let Some(journal) = self.clip_journal(cam)? else {
             return Ok(None);
         };
-        let filter = self.clip_filter(false);
+        let filter = self.clip_filter(false)?;
         let limit = if self.stream.is_some() {
             format!("LIMIT {}", MAX_CANDIDATES + 1)
         } else {
@@ -305,7 +305,7 @@ impl Archive {
                 AND r.end_time>w.lo AND {VALID_BOUNDS} {}
              ORDER BY {order} LIMIT {}",
             spans.join(","),
-            self.clip_filter(journal && self.motion_listing),
+            self.clip_filter(journal && self.motion_listing)?,
             MAX_CANDIDATES + 1
         ))?;
         let mut rows = query.query(params_from_iter(args))?;

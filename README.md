@@ -86,6 +86,8 @@ Choose **Settings** in the footer or press **Ctrl+,** to change the grid and cam
 
 ## Record
 
+Keep each native recording under a single filename. Playback skips files with extra hard links because another name could be under dispute. When restoring a catalog, keep only one journal path per file. Conflicting names such as `clip.mp4` and `./clip.mp4` block playback even if both entries are published. Keep a single stream binding per file as well. A second binding under another path blocks stream-specific access even when its journal entry is missing. Use independent copies for backups. Imported Frigate archives retain their own link handling.
+
 Choose **Settings → Recording setup** to check the recording disk or prepare a change for the next launch. Start the recorder separately. Saving a profile leaves the running wall, recorder, web companion and existing files alone. Reopen the viewer after saving. Each program uses the new profile when it next starts.
 
 1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
