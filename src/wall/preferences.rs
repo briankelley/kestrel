@@ -1,4 +1,5 @@
-//! Keep unedited settings intact across viewer versions.
+//! Save committed wall preferences on change. A scheduled reboot can end a
+//! desktop session without ever delivering the window's normal close event.
 use super::Wall;
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -6,6 +7,13 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex, Weak,
+    },
+    time::Duration,
 };
 
 const MAX_BYTES: u64 = 256 * 1024;
@@ -66,7 +74,7 @@ impl Store {
         // Lock the directory only for the comparison and rename. The file
         // itself changes inode on each save. Another viewer may also be open.
         let dir = File::open(parent)?;
-        dir.try_lock()?;
+        let _guard = crate::desktop_io::DirectoryLock::acquire(&dir)?;
         ensure!(read(&self.path)? == self.previous, "Preferences changed");
         if self.previous.is_some() {
             file.persist(&self.path)?;
@@ -79,39 +87,213 @@ impl Store {
     }
 }
 
-pub(crate) struct Session {
-    store: Store,
-    original: ViewSettings,
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct WallEdits {
+    pub labels: bool,
+    pub layout: bool,
+    pub order: bool,
 }
 
-impl Session {
-    pub fn restore(wall: &Wall, path: PathBuf) -> Result<Self> {
-        let (store, view) = Store::open(path)?;
-        let original = view.unwrap_or_else(|| ViewSettings {
-            balanced: wall.balanced.get(),
-            labels: wall.labels.get(),
-            order: Vec::new(),
-            alerts: Vec::new(),
-        });
-        if wall.balanced.get() != original.balanced {
-            wall.toggle_layout();
+impl ViewSettings {
+    // A click made during the read wins over the corresponding saved
+    // value. Other settings can still be restored independently.
+    fn preserve_changes(&mut self, before: &Self, now: &Self, edits: &WallEdits) {
+        if edits.labels || before.labels != now.labels {
+            self.labels = now.labels;
         }
-        if wall.labels.get() != original.labels {
-            wall.toggle_labels();
+        if edits.layout || before.balanced != now.balanced {
+            self.balanced = now.balanced;
         }
-        Ok(Self { store, original })
+        if edits.order || before.order != now.order {
+            self.order.clone_from(&now.order);
+        }
     }
 
-    pub fn finish(mut self, wall: &Wall) -> Result<()> {
-        let updated = ViewSettings {
-            balanced: wall.balanced.get(),
-            labels: wall.labels.get(),
-            ..self.original.clone()
-        };
-        if self.original != updated {
-            self.store.write(&updated)?;
+    fn apply(&self, wall: &Wall) {
+        wall.restore_order(&self.order);
+        wall.restore_layout(self.balanced);
+        if wall.labels.get() != self.labels {
+            wall.toggle_labels();
         }
-        Ok(())
+    }
+
+    fn capture(wall: &Wall, previous: Option<&Self>) -> Self {
+        // The grid omits absent cameras and only ten-camera walls expose the
+        // layout choice. Keep the stored values across unrelated edits until
+        // the operator explicitly commits a replacement.
+        Self {
+            balanced: wall
+                .layout_choice()
+                .unwrap_or_else(|| previous.is_some_and(|p| p.balanced)),
+            labels: wall.labels.get(),
+            order: match previous {
+                Some(p) if !wall.edited.get().order => p.order.clone(),
+                _ => wall.saved_order(),
+            },
+            alerts: previous.map(|p| p.alerts.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+// One pending snapshot and a single serial writer. The GTK heartbeat never
+// reads a file, waits for fsync or commits a tile arrangement being edited.
+pub struct Preferences {
+    last: ViewSettings,
+    changes: SyncSender<()>,
+    latest: Weak<Mutex<Pending>>,
+    unsaved: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Pending {
+    view: Option<ViewSettings>,
+    flush: Option<mpsc::Sender<bool>>,
+}
+
+fn write_pending(
+    pending: Receiver<()>,
+    latest: &Mutex<Pending>,
+    unsaved: &AtomicBool,
+    mut write: impl FnMut(&ViewSettings) -> Result<()>,
+) -> bool {
+    let mut retry = None;
+    let mut waiting = None;
+    loop {
+        let closing = if retry.is_some() {
+            matches!(
+                pending.recv_timeout(Duration::from_secs(3)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            )
+        } else {
+            pending.recv().is_err()
+        };
+        // A newer edit supersedes a failed snapshot. Never hold the lock
+        // while touching the filesystem or waiting for another viewer.
+        let Pending { view, flush } = std::mem::take(&mut *latest.lock().unwrap());
+        // A retryable error leaves the current close request pending. A
+        // new request can replace one the operator already cancelled.
+        waiting = flush.or(waiting);
+        let next = view.or(retry.take());
+        if let Some(view) = next {
+            let result = write(&view);
+            unsaved.store(result.is_err(), Ordering::Relaxed);
+            if let Err(err) = result {
+                // Conflicts and invalid data require reopening the profile.
+                // A retry must use the same Store, retaining its prior value.
+                if closing || !(err.is::<std::io::Error>() || err.is::<tempfile::PersistError>()) {
+                    if let Some(reply) = waiting {
+                        let _ = reply.send(false);
+                    }
+                    return false;
+                }
+                retry = Some(view);
+                continue;
+            }
+        }
+        if let Some(reply) = waiting.take() {
+            let _ = reply.send(true);
+        }
+        if closing {
+            return true;
+        }
+    }
+}
+
+impl Preferences {
+    pub fn restore(
+        path: PathBuf,
+        wall: Rc<Wall>,
+        samples: bool,
+        done: impl FnOnce(Result<Option<Self>>) + 'static,
+    ) {
+        wall.edited.take();
+        let before = ViewSettings::capture(&wall, None);
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let task = gtk::gio::spawn_blocking(move || Store::open(path));
+            let opened = glib::future_with_timeout(Duration::from_secs(5), task).await;
+            let apply = || -> Result<Option<Self>> {
+                let (store, previous) = opened
+                    .context("View settings timed out")?
+                    .map_err(|_| anyhow::anyhow!("Cannot open view settings"))??;
+                let now = ViewSettings::capture(&wall, None);
+                // Keep an early Arrange commit visible to the first autosave.
+                let edits = wall.edited.get();
+                if let Some(mut view) = previous.clone() {
+                    view.preserve_changes(&before, &now, &edits);
+                    view.apply(&wall);
+                }
+                if samples {
+                    return Ok(None);
+                }
+                let last = previous.unwrap_or(before);
+                Ok(Some(Self::writer(store, last)?))
+            };
+            done(apply());
+        });
+    }
+
+    fn writer(mut store: Store, last: ViewSettings) -> Result<Self> {
+        // Only the worker owns the queue. A failed worker disconnects
+        // outstanding flush receivers even if the wall stays open.
+        let current = Arc::new(Mutex::new(Pending::default()));
+        let latest = Arc::downgrade(&current);
+        let (changes, pending) = mpsc::sync_channel(1);
+        let unsaved = Arc::new(AtomicBool::new(false));
+        let failed = unsaved.clone();
+        std::thread::Builder::new()
+            .name("wall-preferences".into())
+            .spawn(move || {
+                write_pending(pending, &current, &failed, |view| store.write(view));
+            })?;
+        Ok(Self {
+            last,
+            changes,
+            latest,
+            unsaved,
+        })
+    }
+
+    pub fn update(&mut self, wall: &Wall) -> bool {
+        self.submit(ViewSettings::capture(wall, Some(&self.last)))
+    }
+
+    fn submit(&mut self, view: ViewSettings) -> bool {
+        let Some(latest) = self.latest.upgrade() else {
+            return false;
+        };
+        if view != self.last {
+            latest.lock().unwrap().view = Some(view.clone());
+            self.last = view;
+            // A queued wakeup always reads the latest snapshot.
+            if matches!(
+                self.changes.try_send(()),
+                Err(mpsc::TrySendError::Disconnected(_))
+            ) {
+                return false;
+            }
+        }
+        !self.unsaved.load(Ordering::Relaxed)
+    }
+
+    pub fn finish(&mut self, wall: &Wall, send: mpsc::Sender<bool>) {
+        self.update(wall);
+        self.flush_to(send);
+    }
+
+    // Wake any delayed retry immediately. Cancelling a close drops only
+    // the response, preserving the writer's conflict checks and next edits.
+    fn flush_to(&self, send: mpsc::Sender<bool>) {
+        if let Some(latest) = self.latest.upgrade() {
+            latest.lock().unwrap().flush = Some(send);
+            let _ = self.changes.try_send(());
+        }
+    }
+
+    #[cfg(test)]
+    fn flush(&self) -> Receiver<bool> {
+        let (send, receive) = mpsc::channel();
+        self.flush_to(send);
+        receive
     }
 }
 
@@ -121,6 +303,183 @@ mod tests {
 
     fn settings() -> ViewSettings {
         toml::from_str("balanced = true\nlabels = false\norder = ['side','porch']").unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn label_saves_keep_hidden_cameras_and_layout_until_an_explicit_arrangement() -> Result<()> {
+        use crate::{model::Config, widgets::row, Screen, ScreenMode};
+        use gtk::prelude::*;
+        gtk::init()?;
+        for early_swap in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("view.toml");
+            let mut original = settings();
+            original.order = ["missing", "gate", "garage"].map(String::from).into();
+            Store::open(path.clone())?.0.write(&original)?;
+            let cfg = Config::parse(include_str!("../../cameras.example.toml"))?;
+            let screen = Rc::new(Screen {
+                window: gtk::Window::new(gtk::WindowType::Toplevel),
+                top: row(0),
+                bottom: row(0),
+                button: gtk::Button::new(),
+                mode: std::cell::Cell::new(ScreenMode::Window),
+            });
+            let window = screen.window.clone();
+            let wall = Wall::new(
+                Rc::new(cfg),
+                vec![None, None],
+                screen,
+                dir.path().join("test.toml"),
+            );
+            window.add(&wall.view);
+            window.show_all();
+            let swap = |apply| {
+                wall.begin_arrange();
+                assert!(wall.arranging());
+                wall.pick_tile(0);
+                wall.pick_tile(1);
+                wall.finish_arrange(apply);
+            };
+            let (send, restored) = tokio::sync::oneshot::channel();
+            Preferences::restore(path.clone(), wall.clone(), false, move |settings| {
+                let _ = send.send(settings);
+            });
+            if early_swap {
+                swap(true);
+            }
+            let mut writer = glib::MainContext::default().block_on(restored)??.unwrap();
+            let mut save = || -> Result<ViewSettings> {
+                assert!(writer.update(&wall));
+                assert!(writer.flush().recv_timeout(Duration::from_secs(3))?);
+                Ok(Store::open(path.clone())?.1.unwrap())
+            };
+            if !early_swap {
+                swap(false);
+                wall.toggle_labels();
+                let saved = save()?;
+                assert!(saved.labels);
+                assert_eq!(saved.order, original.order);
+                assert!(saved.balanced);
+                swap(true);
+            }
+            let saved = save()?;
+            assert_eq!(saved.order, ["garage", "gate"]);
+            assert!(saved.balanced);
+            swap(true);
+            assert!(save()?.order.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_view_read_preserves_new_choices_and_restores_untouched_fields() {
+        let before = settings();
+        let mut now = before.clone();
+        now.labels = !before.labels;
+        now.order.reverse();
+        let mut saved = before.clone();
+        saved.balanced = !before.balanced;
+        saved.preserve_changes(&before, &now, &WallEdits::default());
+        assert_eq!(saved.labels, now.labels);
+        assert_eq!(saved.order, now.order);
+        assert_ne!(saved.balanced, before.balanced);
+    }
+
+    #[test]
+    fn explicit_choices_can_return_to_their_starting_value_during_restore() {
+        let before = settings();
+        let mut saved = before.clone();
+        saved.labels = !before.labels;
+        saved.balanced = !before.balanced;
+        saved.order.reverse();
+        let edits = WallEdits {
+            layout: true,
+            labels: true,
+            order: true,
+        };
+        saved.preserve_changes(&before, &before, &edits);
+        assert_eq!(saved.labels, before.labels);
+        assert_eq!(saved.balanced, before.balanced);
+        assert_eq!(saved.order, before.order);
+    }
+
+    #[test]
+    fn close_stays_pending_while_another_viewer_holds_the_directory_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("view.toml");
+        let lock = File::open(temp.path())?;
+        let guard = crate::desktop_io::DirectoryLock::acquire(&lock)?;
+        let _inherited = lock.try_clone()?;
+        let (store, _) = Store::open(path.clone())?;
+        let mut prefs = Preferences::writer(store, settings())?;
+        let mut view = settings();
+        view.labels = !view.labels;
+        assert!(prefs.submit(view.clone()));
+        let finished = prefs.flush();
+        assert!(matches!(
+            finished.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!path.exists());
+        drop(guard);
+        drop(lock);
+        assert!(finished.recv_timeout(Duration::from_secs(3))?);
+        assert!(Store::open(path.clone())?.1 == Some(view.clone()));
+        view.balanced = !view.balanced;
+        assert!(prefs.submit(view.clone()));
+        assert!(prefs.flush().recv_timeout(Duration::from_secs(3))?);
+        assert!(Store::open(path)?.1 == Some(view));
+        Ok(())
+    }
+
+    #[test]
+    fn closing_retries_the_latest_snapshot_without_overwriting_another_viewer() -> Result<()> {
+        for (replace, conflict) in [(false, false), (true, false), (true, true)] {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("view.toml");
+            let (mut store, _) = Store::open(path.clone())?;
+            let mut newer = settings();
+            newer.labels = replace;
+            let (reply, finished) = mpsc::channel();
+            let latest = Mutex::new(Pending {
+                view: Some(settings()),
+                flush: Some(reply),
+            });
+            let failed = AtomicBool::new(false);
+            let (changes, pending) = mpsc::sync_channel(1);
+            changes.send(())?;
+            drop(changes);
+            let mut attempts = 0;
+            let success = write_pending(pending, &latest, &failed, |view| {
+                attempts += 1;
+                if attempts == 1 {
+                    if replace {
+                        latest.lock().unwrap().view = Some(newer.clone());
+                    }
+                    if conflict {
+                        std::fs::write(&path, "external")?;
+                    }
+                    return Err(std::io::Error::other("temporary failure").into());
+                }
+                assert!(matches!(
+                    finished.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                assert!(failed.load(Ordering::Relaxed));
+                store.write(view)
+            });
+            assert_eq!(attempts, 2);
+            assert_eq!(success, !conflict);
+            assert_eq!(finished.recv()?, !conflict);
+            assert_eq!(failed.load(Ordering::Relaxed), conflict);
+            if conflict {
+                assert_eq!(std::fs::read_to_string(path)?, "external");
+            } else {
+                assert!(Store::open(path)?.1 == Some(newer));
+            }
+        }
+        Ok(())
     }
 
     #[test]

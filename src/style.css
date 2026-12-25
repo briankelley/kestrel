@@ -1,6 +1,6 @@
 * { font-family: "Ubuntu", "Noto Sans", sans-serif; font-size: 14px; }
 window, .base { background:#0d1015; color:#ecf0f6; }
-.top { background:#15191f; border-bottom:1px solid #292f37; padding:0 15px; }
+.app-header { background:#15191f; border-bottom:1px solid #292f37; padding:0 15px; }
 .brand { color:#f4f6fa; font-size:21px; font-weight:700; letter-spacing:0.3px; }
 .dot { color:#60e1ac; font-size:10px; }
 .dim { color:#9ba6b6; font-size:13px; }
@@ -24,7 +24,7 @@ button label { font-weight:500; }
 .blank { color:#a7b5c6; }
 .blank label {font-size:15px;}
 .blank .heading {color:#e9edf3;font-weight:500;font-size:19px;}
-.bottom { background:#15191f; padding:0 17px; border-top:1px solid #252b33; }
+.app-footer { background:#15191f; padding:0 17px; border-top:1px solid #252b33; }
 .foot { color:#93a0b0; font-size:13px; }
 .footstrong {color:#e1e7ee;font-size:13px;font-weight:500;}
 separator { background-color:#313943; min-width:1px; min-height:1px;}
@@ -42,3 +42,126 @@ scale highlight { background:#60e1ac;}
 scale slider {background:#e2fff4;border:1px solid #5be0aa;min-width:12px;min-height:12px;}
 .sampledot { color:#f1bd7c; font-size:10px; }
 .pager { padding:5px 12px; background:#15191f; border-top:1px solid #292f37; }
+.zone-panel { background:#15191f; border-left:1px solid #303842; padding:19px 20px; min-width:265px; }
+.zone-camera { color:#81ebc1; font-weight:600; font-size:15px; }
+.zone-copy { color:#b2becb; font-size:14px; }
+.zone-warning { color:#ffb674; font-size:13px; }
+.zone-panel button.active { color:#81ebc1; background:#193a32; border-color:#378d73; }
+.zone-panel button.ignore.active { color:#ffae92; background:#402822; border-color:#9f594b; }
+button.primary { color:#e9fff6; background:#126249; border-color:#2f916f; }
+button.primary:hover { background:#19785a; }
+button.primary:disabled { color:#839689; background:#263c35; border-color:#344a42; }
+popover.activity, popover.activity viewport { background:#15191f; color:#ecf0f6; }
+popover.activity { border:1px solid #343d49; }
+.status-head label { color:#98a9bb; font-weight:500; }
+.status-row { padding:3px 0; border-top:1px solid #292f37; }
+.status-field { font-size:13px; }
+button.history-link { padding:2px 6px; }
+.healthy { color:#7ae2bb; }
+.signal, .pill.motion label { color:#ffcc83; }
+button.signal, .pill.motion { background:#58371c; box-shadow:inset 0 0 0 1px #dc9352; }
+button.attention { background:#392922; border-color:#8a5632; }
+.draft-preview checkbutton check, .status-row checkbutton check { border:1px solid #506070; border-radius:4px; background:#1b232c; color:#11231d; box-shadow:none; }
+.draft-preview checkbutton:hover check, .status-row checkbutton:hover check { border-color:#86e7c4; }
+.draft-preview checkbutton check:checked, .status-row checkbutton check:checked { background:#79e1b9; border-color:#96f2cd; }
+.draft-preview { padding:10px 12px; background:#1c232d; border:1px solid #303b49; border-radius:7px; }
+.draft-preview progressbar trough { min-height:4px; background:#35404d; border:0; }
+.draft-preview progressbar progress { min-height:4px; background:#80a3c8; border:0; }
+.draft-preview.triggered progressbar progress { background:#65e1ac; }
+.draft-preview.triggered .dim { color:#81ebc1; }
+.draft-preview checkbutton label { color:#c2ccd8; font-size:13px; }
+.zone-panel scrolledwindow, .zone-panel viewport { background:#15191f; border:none; }
+.zone-panel.compact { padding:10px 16px; }
+.app-header.compact { padding:0 8px; }
+.app-header.compact button.tab { padding:7px 9px; }
+.app-header.compact.narrow { padding:0 4px; }
+.app-header.compact.narrow button { padding:7px 3px; }
+.copy-strip { background:#192a2c; border-top:1px solid #2c4e4b; padding:5px 17px; }
+.copy-strip progressbar trough { background:#394a4d; border:0; min-height:5px; }
+.copy-strip progressbar progress { background:#67dab2; border:0; min-height:5px; }
+.copy-info { padding:8px 0; }
+.arrange { background:#172b2a; border-bottom:1px solid #2e524d; padding:6px 17px; }
+.arrange .evtitle { color:#dafff0; }
+.swap-target { box-shadow:inset 0 0 0 4px #66ebbc; }
+.arrange-focus { margin:5px; box-shadow:inset 0 0 0 2px white, inset 0 0 0 3px #131922; }
+.arrange button:focus { border-color:#81ebc1; }
+.sharing { background:#15191f; color:#edf1f7; border:1px solid #45525f; }
+.sharing viewport { background:#15191f; border:none; }
+.sharing .grant-row { padding:3px 0; border-bottom:1px solid #282e37; }
+.sharing entry { border:1px solid #394250; border-radius:6px; padding:3px 9px; background:#1e242c; color:#ecf0f6; }
+.sharing entry:focus { border-color:#65dcb2; }
+.sharing checkbutton check { border:1px solid #526573; border-radius:4px; background:#1b232c; color:#11231d; }
+.sharing checkbutton check:checked { background:#7ce6bb; border-color:#8cf2cb; }
+.sharing checkbutton check:disabled { background:#171c22; border-color:#323a45; }
+.sharing checkbutton check:checked:disabled { background:#58b696; border-color:#6cc9ac; }
+.sharing button.danger { background:#8e343d; color:white; }
+.sharing button.danger:hover { background:#b04350; }
+button.device-link { color:#82e3bf; }
+button.device-link label { font-size:13px; }
+button.device-link:focus { border-color:#7ae2bb; }
+.device-card { padding:12px 14px; border-radius:7px; border:1px solid #303a45; background:#1b222b; }
+.device-title { font-size:13px; font-weight:500; color:#87e4c2; }
+combobox.playback-speed button { padding:5px 7px; }
+.playbar.compact { padding:8px; }
+.playbar.compact button { padding:5px; }
+.playbar.compact .evtitle { font-size:13px; }
+.playbar.compact .clock { font-size:14px; }
+button.compare-camera { padding:6px 10px; }
+button.compare-camera:focus { border-color:#81ebc1; }
+button.compare-camera:disabled label { color:#8b97a9; }
+button.preferences { padding:2px 6px; font-size:13px; }
+.wall-settings checkbutton { color:#e9eef5; padding:4px 0; }
+.wall-settings checkbutton:disabled { color:#98a5b4; }
+.wall-settings button:focus, button.preferences:focus { border-color:#81ebc1; }
+.setup list { background:#11151b; }
+.setup list row { padding:6px 12px; }
+.setup .evtitle { color:#ccd5e2; font-size:14px; }
+.setup list row:selected .evtitle { color:#81ebc1; }
+popover.activity button:focus, .setup button:focus { border-color:#81ebc1; }
+.setup checkbutton { padding:3px 0; }
+.setup checkbutton:disabled { color:#98a5b4; }
+.time-search calendar { background:#11151b; color:#e4ebf3; border:1px solid #323e4d; border-radius:6px; padding:4px; }
+.time-search calendar.header { background:#1e2732; color:#e5eef5; }
+.time-search calendar.button { color:#a5bfd4; }
+.time-search calendar.button:hover { color:#81ebc1; }
+.time-search calendar.highlight { color:#92a8bf; }
+.time-search calendar:indeterminate { color:#5c7085; }
+.time-search calendar:selected { color:#10271f; background:#81ebc1; border-radius:4px; }
+.draft-preview button { padding:3px 6px; font-size:13px; }
+.draft-preview button:focus, .zone-panel button:focus { border-color:#81ebc1; }
+.day-name { color:#e3ebf4; font-size:14px; }
+button.hour { padding:0; min-height:22px; min-width:22px; border-radius:4px; border:1px solid transparent; }
+button.hour:focus, button.hour.recorded:hover { border-color:white; box-shadow: inset 0 0 0 1px white; }
+.swatch { min-width:13px; min-height:13px; margin-left:6px; border-radius:3px; }
+.empty-hour, button.hour.empty-hour { background:#262f39; }
+.brief, button.hour.brief { background:#28625f; }
+.minutes, button.hour.minutes { background:#318d7b; }
+.quarter, button.hour.quarter { background:#4dc09a; }
+.half, button.hour.half { background:#8ef5c9; }
+scrolledwindow undershoot, scrolledwindow overshoot { background:none; border:none; box-shadow:none; }
+.day-scroll scrollbar, .day-scroll trough { background:#15191f; border:none; }
+.day-scroll slider { background:#4a5867; border:3px solid #15191f; border-radius:6px; min-width:7px; }
+.day-scroll slider:hover { background:#8495aa; }
+button.motion-link { background:#172f48; border-color:#295278; color:#91d2ff; padding:5px 9px; }
+button.motion-link:hover { background:#254462; color:#ceebff; }
+
+/* Keep the folder chooser's breadcrumbs and sort controls readable on
+   both the light and dark system file views. */
+.copy-dialog filechooser button.image-button,
+.copy-dialog filechooser pathbar button,
+.copy-dialog filechooser .path-bar button,
+.copy-dialog filechooser .path-bar-box button,
+.copy-dialog filechooser treeview header button { color:@theme_fg_color; background:@theme_bg_color; }
+.copy-dialog filechooser button.image-button:hover,
+.copy-dialog filechooser pathbar button:hover,
+.copy-dialog filechooser .path-bar button:hover,
+.copy-dialog filechooser .path-bar-box button:hover,
+.copy-dialog filechooser treeview header button:hover { color:@theme_selected_fg_color; background:@theme_selected_bg_color; }
+
+/* GTK puts combo choices in a separate popup window. Match its surface
+   and ink explicitly even when the desktop uses a light theme. */
+menu, menu menuitem { color:#e8eef5; background:#1e242c; }
+menu { border:1px solid #455161; padding:4px; }
+menu menuitem { padding:5px 7px; border-radius:4px; }
+menu menuitem:hover { color:#91f5d2; background:#214c40; }
+menu menuitem:disabled { color:#8997a8; }

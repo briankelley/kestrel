@@ -1530,9 +1530,13 @@ impl Archive {
                 return Ok(clips);
             }
         }
-        clips.clear();
+        self.later_motion(cam, event, event.exact_start + Self::WINDOW_SECONDS)
+    }
+
+    fn later_motion(&self, cam: &Camera, event: &Event, from: f64) -> Result<Vec<Clip>> {
+        let active = || !self.canceled.as_ref().is_some_and(|cancel| cancel());
         ensure!(active(), "Archive scan canceled");
-        let from = event.exact_start + Self::WINDOW_SECONDS;
+        let mut clips = Vec::new();
         if from >= event.exact_end {
             return Ok(clips);
         }
@@ -1578,6 +1582,27 @@ impl Archive {
     /// Only open files around the requested time. Bound file probes even
     /// on an irregular journal full of overlapping or unreadable rows.
     pub fn motion_window(&self, cam: &Camera, event: &Event, at: f64) -> Result<Vec<Clip>> {
+        self.read_motion_window(cam, event, at, false)
+    }
+
+    /// Continuous playback and forward frame steps may skip a missing
+    /// region. Explicit seeks and refreshes never use this fallback.
+    pub fn advancing_motion_window(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        at: f64,
+    ) -> Result<Vec<Clip>> {
+        self.read_motion_window(cam, event, at, true)
+    }
+
+    fn read_motion_window(
+        &self,
+        cam: &Camera,
+        event: &Event,
+        at: f64,
+        advance: bool,
+    ) -> Result<Vec<Clip>> {
         ensure!(
             self.identity.native && self.stream.is_none() && self.motion_listing,
             "Desktop motion archive required"
@@ -1598,12 +1623,28 @@ impl Archive {
             motion: true,
             max_rows: Some(Self::WINDOW_ROWS),
         };
-        self.visit_clips(cam, scan, active, |clip| {
+        let truncated = self.visit_clips(cam, scan, active, |clip| {
             if clip.start >= start && clip.end <= end {
                 clips.push(clip);
             }
         })?;
         ensure!(active(), "Archive scan canceled");
+        // A seek normally snaps to the last clip across a gap. With a
+        // truncated scan, unseen rows may cover the requested instant.
+        // Never present the end of the inspected prefix as that position.
+        ensure!(
+            !truncated || at <= start || clips.iter().any(|clip| clip.end > at),
+            "Too many overlapping recordings to locate this time"
+        );
+        if advance && !truncated && at < end && hi < end {
+            for clip in clips.iter().filter(|clip| clip.end > at) {
+                ensure!(active(), "Archive scan canceled");
+                if self.open_clip(clip).is_ok() {
+                    return Ok(clips);
+                }
+            }
+            return self.later_motion(cam, event, hi);
+        }
         Ok(clips)
     }
 
@@ -1850,11 +1891,14 @@ impl Archive {
         Ok(Some(clip))
     }
     pub fn sample_file(&self, cam: &Camera) -> Result<File> {
-        self.open_clip(&self.sample_clip(cam)?)
+        self.sample_file_if_indexed(cam)?.context("Sample missing")
     }
-    fn sample_clip(&self, cam: &Camera) -> Result<Clip> {
+
+    /// Returns None only when the camera has no eligible index row.
+    /// Propagate errors opening or verifying an indexed recording.
+    pub fn sample_file_if_indexed(&self, cam: &Camera) -> Result<Option<File>> {
         self.check_imported_camera(cam)?;
-        let t: i64 = self.db.query_row(
+        let t: Option<i64> = self.db.query_row(
             &format!(
                 "SELECT CAST(MAX(start_time) AS INTEGER) FROM recordings r
              WHERE {CAMERA_MATCH} AND end_time-start_time>8 AND {}",
@@ -1863,10 +1907,13 @@ impl Archive {
             [&cam.id],
             |r| r.get(0),
         )?;
-        self.clips(cam, t, t.saturating_add(2))?
+        let Some(t) = t else { return Ok(None) };
+        let clip = self
+            .clips(cam, t, t.saturating_add(2))?
             .into_iter()
             .rfind(|clip| clip.end - clip.start > 8.)
-            .context("Sample missing")
+            .context("Sample missing")?;
+        self.open_clip(&clip).map(Some)
     }
 }
 
