@@ -154,10 +154,26 @@ impl Receipt {
         {
             return Ok(false);
         }
-        self.retire(&tx, store)
+        self.retire_locked(&tx, store)
     }
 
     fn retire(&self, db: &Connection, store: &Store) -> Result<bool> {
+        // The claim must commit before unlink. A catalog edit can win
+        // the gap after that commit, so pin the exact intent through removal.
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        store.check_catalog(&tx)?;
+        let stage = &self.stage;
+        if !matches!(super::journal(&tx)?, super::Journal::Present)
+            || super::pending_key(&tx, &stage.path)? != super::PathKey::Exact
+            || !stage.intact(&tx, self.start, self.end)?
+            || !super::recording_vacant(&tx, &stage.path)?
+        {
+            return Ok(false);
+        }
+        self.retire_locked(&tx, store)
+    }
+
+    fn retire_locked(&self, db: &Transaction<'_>, store: &Store) -> Result<bool> {
         let record = Record::new(&self.stage, self.start, self.end);
         let name = marker(store, &record.path);
         let identify = |path: &Path| -> Result<events::Identity> {
@@ -540,6 +556,48 @@ mod tests {
         let time = path.metadata()?.modified()?;
         fs::write(path, bytes)?;
         File::open(path)?.set_modified(time)?;
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_requires_the_committed_claim_to_still_match() -> Result<()> {
+        for change in [
+            "DELETE FROM kestrel_continuous_pending",
+            "UPDATE kestrel_continuous_pending SET end_time=end_time+1",
+            "INSERT INTO recordings VALUES('other','continuous-sample-1-00000000.mp4',1,2,4)",
+        ] {
+            let (_dir, _cfg, store, db) = super::super::tests::setup()?;
+            let (part, receipt) = receipt(&store, 0)?;
+            let path = marker(&store, &receipt.stage.path);
+            receipt
+                .stage
+                .journal(&db, &store, receipt.start, receipt.end)?;
+            // Simulate a catalog edit between the durable commit and unlink.
+            store.open_index()?.execute_batch(change)?;
+            assert!(!receipt.retire(&db, &store)?, "{change}");
+            assert!(path.exists());
+            assert_eq!(fs::read(&part)?, b"clip");
+            db.execute_batch("DELETE FROM recordings; DELETE FROM kestrel_continuous_pending")?;
+            drop(db);
+            let db = store.open_index()?;
+            for _ in 0..2 {
+                super::super::recover(&db, &store)?;
+                assert!(!path.exists() && !part.exists());
+                assert_eq!(fs::read(part.with_extension("mp4"))?, b"clip");
+                assert_eq!(
+                    db.query_one(
+                        "SELECT camera,start_time,end_time FROM recordings",
+                        [],
+                        |r| Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, f64>(2)?
+                        ))
+                    )?,
+                    ("sample".into(), receipt.start, receipt.end)
+                );
+            }
+        }
         Ok(())
     }
 
