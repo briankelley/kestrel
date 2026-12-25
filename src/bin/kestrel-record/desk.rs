@@ -2,7 +2,7 @@
 //! A hold covers recordings in a half-open range, including fragments still
 //! waiting for the muxer when the bookmark was created.
 use super::{objects::Objects, Config, Store};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use kestrel_wall::{
     activity::desk::{Action, Answer, Desk},
     model::stream_identity,
@@ -297,7 +297,9 @@ fn verify_pins(
 ) -> Result<()> {
     let matches: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.kestrel_bookmarks WHERE id=?1 AND protected=?2
-               AND camera=?3 AND start_time=?4 AND end_time=?5 AND (?6 IS NULL OR title=?6))",
+               AND typeof(camera)='text' AND camera COLLATE BINARY=?3
+               AND start_time=?4 AND end_time=?5
+               AND (?6 IS NULL OR (typeof(title)='text' AND title COLLATE BINARY=?6)))",
         (id, protect, scope.0, scope.1, scope.2, scope.3),
         |r| r.get(0),
     )?;
@@ -321,6 +323,35 @@ fn verify_pins(
     }
     ensure!(rows.next()?.is_none(), "Unexpected bookmark protection");
     Ok(())
+}
+
+// A partial restore can leave pins whose bookmark no longer exists. Reusing
+// their ID would let releasing the new bookmark delete an unrelated hold.
+// Start above both live and previously issued IDs. Walk only the contiguous
+// reserved IDs so a stray high pin cannot exhaust AUTOINCREMENT.
+fn new_bookmark_id(tx: &Transaction<'_>) -> Result<i64> {
+    let mut last: i64 = tx.query_one(
+        "SELECT coalesce(max(id),0) FROM main.kestrel_bookmarks",
+        [],
+        |r| r.get(0),
+    )?;
+    if tx.table_exists(Some("main"), "sqlite_sequence")? {
+        let issued: i64 = tx.query_one(
+            "SELECT coalesce(max(seq),0) FROM main.sqlite_sequence
+             WHERE name COLLATE NOCASE='kestrel_bookmarks'",
+            [],
+            |r| r.get(0),
+        )?;
+        last = last.max(issued);
+    }
+    let mut pins = tx.prepare("SELECT 1 FROM main.kestrel_protected WHERE bookmark_id=?1")?;
+    let mut id = last.max(0);
+    loop {
+        id = id.checked_add(1).context("Bookmark IDs exhausted")?;
+        if !pins.exists([id])? {
+            return Ok(id);
+        }
+    }
 }
 
 fn edit(
@@ -359,9 +390,9 @@ fn edit(
                 siblings(&tx, &cam.id, start, end, None)?;
             }
             let id: i64 = tx.query_row(
-                "INSERT INTO main.kestrel_bookmarks(camera,title,start_time,end_time,protected)
-                 VALUES(?1,?2,?3,?4,?5) RETURNING id",
-                (&cam.id, title, start, end, protect),
+                "INSERT INTO main.kestrel_bookmarks(id,camera,title,start_time,end_time,protected)
+                 VALUES(?1,?2,?3,?4,?5,?6) RETURNING id",
+                (new_bookmark_id(&tx)?, &cam.id, title, start, end, protect),
                 |r| r.get(0),
             )?;
             let Some(paths) = clips(&tx, store, id, protect)? else {
@@ -641,6 +672,77 @@ mod tests {
         repair(&db)?;
         assert!(pinned("same")?);
         assert!(!pinned("different")?);
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_a_new_bookmark_preserves_a_standalone_pin() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        let stage = store.media.join("continuous-a-1-00000001.part");
+        std::fs::write(&stage, b"clip")?;
+        crate::continuous::Stage::open(&store, "a", &stage)?.publish(&db, &store, 8., 9.)?;
+        let file = stage.with_extension("mp4");
+        db.execute_batch(
+            "INSERT INTO kestrel_protected SELECT path,1 FROM kestrel_continuous_clips;",
+        )?;
+        let expire = || crate::continuous::expire(&db, &store, "a", 100.);
+        assert_eq!(expire()?.removed_bytes, 0);
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        let id = db.query_one("SELECT id FROM kestrel_bookmarks", [], |r| r.get(0))?;
+        let release = Action::Protect { id, protect: false };
+        assert_eq!(edit(&db, &cfg, &store, release, false)?, Answer::Saved);
+        assert_eq!(expire()?.removed_bytes, 0);
+        assert_eq!(std::fs::read(&file)?, b"clip");
+        assert_eq!(
+            db.execute("DELETE FROM kestrel_protected WHERE bookmark_id=1", [])?,
+            1
+        );
+        assert_eq!(expire()?.removed_bytes, 4);
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_pins_do_not_rewind_the_bookmark_sequence() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        db.execute_batch(
+            "INSERT INTO kestrel_bookmarks VALUES(10,'a','Old',1,9,0);
+             DELETE FROM kestrel_bookmarks;
+             INSERT INTO kestrel_protected VALUES('other',1),('far',9223372036854775807);",
+        )?;
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        let id: i64 = db.query_one("SELECT id FROM kestrel_bookmarks", [], |r| r.get(0))?;
+        assert_eq!(id, 11);
+        Ok(())
+    }
+
+    #[test]
+    fn restored_bookmark_collation_cannot_hide_a_changed_camera_or_title() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        db.execute_batch(
+            "DROP TABLE kestrel_bookmarks;
+             CREATE TABLE kestrel_bookmarks(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, camera TEXT COLLATE NOCASE,
+                title TEXT COLLATE NOCASE, start_time REAL, end_time REAL, protected INTEGER);
+             INSERT INTO recordings VALUES('different','A',8,9,4);",
+        )?;
+        for change in ["title='DOOR'", "camera='A'"] {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER rewrite AFTER INSERT ON kestrel_bookmarks BEGIN
+                 UPDATE kestrel_bookmarks SET {change} WHERE id=NEW.id; END"
+            ))?;
+            let result = edit(&db, &cfg, &store, pin(), false);
+            assert!(result.is_err(), "{change} returned {result:?}");
+            assert!(!db.prepare("SELECT 1 FROM kestrel_bookmarks")?.exists([])?);
+            assert!(!db.prepare("SELECT 1 FROM kestrel_protected")?.exists([])?);
+            db.execute_batch("DROP TRIGGER rewrite")?;
+        }
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        let paths = db
+            .prepare("SELECT path FROM kestrel_protected ORDER BY path")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(paths, ["a1", "a2"]);
         Ok(())
     }
 
