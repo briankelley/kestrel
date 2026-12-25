@@ -448,8 +448,8 @@ pub(super) fn index_aliases(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if motion {
-        for table in CLAIM_TABLES {
+    for table in CLAIM_TABLES {
+        if motion || table == "recordings" {
             tx.execute_batch(&format!(
                 "CREATE INDEX IF NOT EXISTS main.kestrel_aliases_{table}
                  ON {table}(path) WHERE {POSSIBLE_ALIAS}"
@@ -464,20 +464,28 @@ pub(super) fn index_aliases(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 // can only hold a file. Never use a normalized name to act on it.
 fn alias_claim(db: &Connection, path: &str) -> rusqlite::Result<bool> {
     for table in CLAIM_TABLES {
-        let mut query = db.prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM main.{table} WHERE ({POSSIBLE_ALIAS})
-             AND path COLLATE BINARY NOT IN (?1,?2,CAST(?1 AS BLOB))
-             AND (kestrel_dispute_key(?1,1) IN
-                    (kestrel_dispute_key(path,0),kestrel_dispute_key(path,1))
-                  OR (typeof(path)='blob' AND kestrel_dispute_key(?1,1) IN
-                    (kestrel_dispute_key(CAST(path AS TEXT),0),
-                     kestrel_dispute_key(CAST(path AS TEXT),1)))))"
-        ))?;
-        if query.query_row((path, path.as_bytes()), |r| r.get::<_, bool>(0))? {
+        if table_alias(db, table, path)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+pub(super) fn recording_alias(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+    table_alias(db, "recordings", path)
+}
+
+fn table_alias(db: &Connection, table: &str, path: &str) -> rusqlite::Result<bool> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM main.{table} WHERE ({POSSIBLE_ALIAS})
+         AND path COLLATE BINARY NOT IN (?1,?2,CAST(?1 AS BLOB))
+         AND (kestrel_dispute_key(?1,1) IN
+                (kestrel_dispute_key(path,0),kestrel_dispute_key(path,1))
+              OR (typeof(path)='blob' AND kestrel_dispute_key(?1,1) IN
+                (kestrel_dispute_key(CAST(path AS TEXT),0),
+                 kestrel_dispute_key(CAST(path AS TEXT),1)))))"
+    ))?;
+    query.query_row((path, path.as_bytes()), |r| r.get(0))
 }
 
 fn origin(db: &Connection, path: &str) -> rusqlite::Result<PathKey> {

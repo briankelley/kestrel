@@ -141,6 +141,7 @@ impl Receipt {
         if !matches!(super::journal(&tx)?, super::Journal::Present)
             || super::inspect(&path.with_extension("part"))?.is_some()
             || super::has_pending(&tx, &stage.path)?
+            || events::recording_alias(&tx, &stage.path)?
             || crate::store::indexed(
                 &tx,
                 &stage.path,
@@ -678,6 +679,13 @@ mod tests {
         super::super::recover(&db, &store)?;
         assert!(held.exists());
         replace_bytes(&final_name, b"clip")?;
+        db.execute(
+            "INSERT INTO recordings VALUES('other',?1,1,2,4)",
+            [final_name.file_name().unwrap().to_str().unwrap()],
+        )?;
+        super::super::recover(&db, &store)?;
+        assert!(held.exists());
+        db.execute_batch("DELETE FROM recordings WHERE camera='other'")?;
         super::super::recover(&db, &store)?;
         assert!(!held.exists());
         assert_eq!(fs::read(&final_name)?, b"clip");
