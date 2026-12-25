@@ -938,6 +938,7 @@ mod tests {
              FROM ids CROSS JOIN kestrel_continuous_clips WHERE start_time>10",
             [store.root.to_str().unwrap()])?;
         db.execute("INSERT INTO recordings SELECT camera,path,start_time,end_time,bytes FROM kestrel_continuous_clips WHERE start_time=1",[])?;
+        crate::store::prepare_camera_time(&db, u64::MAX)?;
         // Existing stores can retain the older, unscoped expiry index.
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS kestrel_continuous_by_camera
@@ -1098,6 +1099,101 @@ mod tests {
     }
 
     #[test]
+    fn expiry_holds_competing_names_and_retries_after_repair() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        for moved in [true, false] {
+            let (_temp, cfg, store, db) = setup()?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            if !moved {
+                crate::store::prepare_camera_time(&db, u64::MAX)?;
+            }
+            let mut files = Vec::new();
+            for i in 0..6 {
+                files.push(claim(&db, &store, i)?.1);
+            }
+            recover(&db, &store)?;
+            if moved {
+                let private = store.media.join(".kestrel-expiring");
+                fs::DirBuilder::new().mode(0o700).create(&private)?;
+                db.execute_batch("UPDATE kestrel_continuous_clips SET state=2")?;
+                for file in &mut files {
+                    let held = private.join(file.file_name().unwrap());
+                    fs::rename(&*file, &held)?;
+                    *file = held;
+                }
+            }
+            let name = |i: usize| files[i].file_name().unwrap().to_str().unwrap();
+            db.execute(
+                "INSERT INTO recordings VALUES('other',?1,1,2,4),('other',?2,1,2,4)",
+                (
+                    format!("./{}", name(0)),
+                    format!("/media/frigate/recordings/.kestrel-expiring/{}", name(1)).as_bytes(),
+                ),
+            )?;
+            db.execute(
+                "INSERT INTO kestrel_protected VALUES(?1,1),(CAST(?2 AS BLOB),2)",
+                (
+                    format!("sub/../{}", name(2)),
+                    store
+                        .root
+                        .join(".kestrel-expiring")
+                        .join(name(3))
+                        .to_str()
+                        .unwrap(),
+                ),
+            )?;
+            db.execute(
+                "INSERT INTO kestrel_continuous_clips SELECT ?1,camera,start_time,end_time,bytes,
+                 inode,modified,directory_inode,3 FROM kestrel_continuous_clips WHERE start_time=50.25",
+                [format!("{}//{}", store.root.display(), name(4))],
+            )?;
+            let sweep = || -> Result<()> {
+                if moved {
+                    recover_expiry(&db, &store, || false, || Ok(()))
+                } else {
+                    expire(&db, &store, CAMERA, 100.).map(|_| ())
+                }
+            };
+            sweep()?;
+            assert!(!files[5].exists());
+            for file in &files[..5] {
+                assert_eq!(
+                    fs::read(file).ok().as_deref(),
+                    Some(b"clip".as_slice()),
+                    "{file:?}"
+                );
+            }
+            assert_eq!(counts(&db)?, (7, 0));
+            db.execute_batch(
+                "DELETE FROM recordings WHERE camera='other';
+                 DELETE FROM kestrel_protected;
+                 DELETE FROM kestrel_continuous_clips WHERE state=3;",
+            )?;
+            sweep()?;
+            assert!(files.iter().all(|f| !f.exists()));
+            assert_eq!(counts(&db)?, (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_replay_rejects_a_recordings_view_before_unlink() -> Result<()> {
+        let (_temp, cfg, store, db) = setup()?;
+        events::prepare(&db, &cfg, &store, 100)?;
+        let (_, file) = claim(&db, &store, 0)?;
+        recover(&db, &store)?;
+        db.execute_batch(
+            "UPDATE kestrel_continuous_clips SET state=2;
+             ALTER TABLE recordings RENAME TO saved;
+             CREATE VIEW recordings AS SELECT * FROM saved;",
+        )?;
+        assert!(recover_expiry(&db, &store, || false, || Ok(())).is_err());
+        assert_eq!(fs::read(&file)?, b"clip");
+        assert_eq!(counts(&db)?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
     fn continuous_expiry_preserves_ambiguous_ownership_before_and_after_claim() -> Result<()> {
         for replay in [false, true] {
             for conflict in [
@@ -1174,6 +1270,8 @@ mod tests {
         recover(&db, &store)?;
         for sql in [
             "INSERT INTO kestrel_protected VALUES(NEW.path,1)",
+            "INSERT INTO kestrel_protected VALUES(replace(NEW.path,'/continuous-','/./continuous-'),1)",
+            "INSERT INTO recordings VALUES('other',replace(NEW.path,'/continuous-','//continuous-'),1,2,4)",
             "UPDATE kestrel_continuous_clips SET camera='different'",
         ] {
             db.execute_batch(&format!("CREATE TEMP TRIGGER change AFTER UPDATE OF state ON kestrel_continuous_clips BEGIN {sql}; END;"))?;

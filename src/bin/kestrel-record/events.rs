@@ -28,7 +28,7 @@ pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) 
 
 // SQLite resolves table names without regard to ASCII case. A restore can
 // change the spelling, but a view cannot prove that a journal or hold exists.
-fn has_table(db: &Connection, name: &str) -> Result<bool> {
+pub(super) fn has_table(db: &Connection, name: &str) -> Result<bool> {
     let table: Option<bool> = db
         .prepare_cached(
             "SELECT type='table' FROM main.sqlite_schema
@@ -188,6 +188,88 @@ pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
         .exists([path])?)
 }
 
+// Ordinary absolute paths have exact indexed lookups. Use the same sparse
+// predicate for the optional index and for pre-upgrade or low-space stores.
+const RETENTION_ALIAS: &str = "typeof(path)='blob' OR substr(path,1,1)<>'/'
+    OR instr(path||'/','//') OR instr(path||'/','/./') OR instr(path||'/','/../')
+    OR instr(path,'/media/frigate/recordings/')=1";
+
+pub(super) fn index_retention_paths(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    for table in [
+        "recordings",
+        "kestrel_continuous_clips",
+        "kestrel_protected",
+    ] {
+        if tx.table_exists(Some("main"), table)? {
+            tx.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS main.kestrel_aliases_{table}
+                 ON {table}(path) WHERE {RETENTION_ALIAS}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+// A restored path can veto retirement, never authorize it. Check both
+// the writer's literal spelling and the mapping accepted by playback.
+// Native media lookups forbid symlinks and traversal above the store.
+fn names_clip(root: &Path, name: &Path, candidate: &Path) -> bool {
+    use std::path::{Component, PathBuf};
+    let matches = |relative: &Path| {
+        let mut key = PathBuf::new();
+        for part in relative.components() {
+            match part {
+                Component::Normal(component) => key.push(component),
+                Component::CurDir => (),
+                Component::ParentDir if key.pop() => (),
+                _ => return false,
+            }
+        }
+        key == name || key.strip_prefix(RETIRING) == Ok(name)
+    };
+    if candidate.is_relative() {
+        return matches(candidate);
+    }
+    candidate.strip_prefix(root).is_ok_and(matches)
+        || candidate
+            .strip_prefix("/media/frigate/recordings")
+            .is_ok_and(matches)
+}
+
+// The caller checks the exact public key. A competing row for the
+// private name also matters: it may be the only copy after a crash.
+pub(super) fn competing_path(db: &Connection, table: &str, path: &str) -> Result<bool> {
+    let Some((root, name)) = path.rsplit_once('/') else {
+        return Ok(false);
+    };
+    let private = format!("{root}/{RETIRING}/{name}");
+    if PathKey::lookup(db, table, &private)? != PathKey::Vacant {
+        return Ok(true);
+    }
+    let root = Path::new(path)
+        .parent()
+        .context("Missing recording directory")?;
+    let mut query = db.prepare_cached(&format!(
+        "SELECT path,CASE WHEN typeof(path)='blob' THEN CAST(path AS TEXT) END
+         FROM main.{table} WHERE ({RETENTION_ALIAS}) AND path COLLATE BINARY<>?1"
+    ))?;
+    let mut rows = query.query([path])?;
+    while let Some(row) = rows.next()? {
+        // BLOBs may use filesystem UTF-8 or SQLite's database encoding.
+        for column in 0..2 {
+            let Ok(raw) = row.get_ref(column)?.as_bytes() else {
+                continue;
+            };
+            if std::str::from_utf8(raw)
+                .is_ok_and(|value| names_clip(root, Path::new(name), Path::new(value)))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn pinned(db: &Connection, path: &str) -> Result<bool> {
     ensure!(
         has_table(db, "kestrel_protected")?,
@@ -198,7 +280,8 @@ fn pinned(db: &Connection, path: &str) -> Result<bool> {
             "SELECT EXISTS(SELECT 1 FROM main.kestrel_protected
              WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
         )?
-        .query_row((path, path.as_bytes()), |r| r.get(0))?)
+        .query_row((path, path.as_bytes()), |r| r.get::<_, bool>(0))?
+        || competing_path(db, "kestrel_protected", path)?)
 }
 
 // During a failed repair, require an indexed candidate and check the
@@ -3778,6 +3861,65 @@ mod tests {
                 1
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn retention_paths_check_both_blob_encodings_without_holding_neighbors() -> Result<()> {
+        let path = "/media/frigate/recordings/store/gate.mp4";
+        for encoding in ["UTF-16le", "UTF-16be"] {
+            let mut db = Connection::open_in_memory()?;
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}';
+                 CREATE TABLE recordings(path TEXT PRIMARY KEY);
+                 INSERT INTO recordings VALUES('/old/gate.mp4'),('other/gate.mp4'),(x'ff');"
+            ))?;
+            db.execute("INSERT INTO recordings VALUES(?1)", [path])?;
+            let tx = db.transaction()?;
+            index_retention_paths(&tx)?;
+            tx.commit()?;
+            for alias in [
+                "./gate.mp4",
+                "/media/frigate/recordings/gate.mp4",
+                "/media/frigate/recordings/store/.kestrel-expiring/gate.mp4",
+            ] {
+                for encoded in [false, true] {
+                    let tx = db.transaction()?;
+                    assert!(!competing_path(&tx, "recordings", path)?);
+                    if encoded {
+                        tx.execute("INSERT INTO recordings VALUES(CAST(?1 AS BLOB))", [alias])?;
+                    } else {
+                        tx.execute("INSERT INTO recordings VALUES(?1)", [alias.as_bytes()])?;
+                    }
+                    assert!(competing_path(&tx, "recordings", path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_pin_aliases_hold_motion_expiry_and_replay() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time=0;
+             INSERT INTO kestrel_protected VALUES
+               ('./.kestrel-expiring/motion-clip-0.mp4',1),
+               (CAST('motion-clip-1.mp4' AS BLOB),2);",
+        )?;
+        persist_claims(&db)?;
+        recover(&db, &store)?;
+        assert_eq!(expire(&db, &store, 10.)?, 1);
+        for i in 0..2 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        assert!(!store.media.join("motion-clip-2.mp4").exists());
         Ok(())
     }
 

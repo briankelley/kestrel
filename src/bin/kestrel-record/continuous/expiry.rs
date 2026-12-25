@@ -193,6 +193,12 @@ impl Claim {
     }
 
     fn matches(&self, tx: &Transaction<'_>, state: u8) -> Result<bool> {
+        // A replacement view could manufacture a match and fail on DELETE
+        // only after unlink. Verify both tables under this writer lock.
+        ensure!(
+            existing(tx)? && events::has_table(tx, "recordings")?,
+            "Missing continuous retention tables"
+        );
         Ok(matches(
             tx,
             &self.path,
@@ -201,7 +207,8 @@ impl Claim {
             self.end,
             &self.identity,
             state,
-        )?)
+        )? && !events::competing_path(tx, "recordings", &self.path)?
+            && !events::competing_path(tx, "kestrel_continuous_clips", &self.path)?)
     }
 
     fn claim(&self, db: &Connection, store: &Store) -> Result<bool> {
