@@ -259,9 +259,12 @@ fn competing_path(db: &Connection, table: &str, path: &str) -> Result<bool> {
         .context("Missing recording directory")?;
     let mut query = db.prepare_cached(&format!(
         "SELECT path,CASE WHEN typeof(path)='blob' THEN CAST(path AS TEXT) END
-         FROM main.{table} WHERE ({RETENTION_ALIAS}) AND path COLLATE BINARY<>?1"
+         FROM main.{table} WHERE ({RETENTION_ALIAS})
+         AND path COLLATE BINARY NOT IN (?1,?2,CAST(?1 AS BLOB))"
     ))?;
-    let mut rows = query.query([path])?;
+    // Leave exact binary collisions to the caller's ownership checks.
+    // Motion expiry records those in motion_disputes for inspection.
+    let mut rows = query.query((path, path.as_bytes()))?;
     while let Some(row) = rows.next()? {
         // BLOBs may use filesystem UTF-8 or SQLite's database encoding.
         for column in 0..2 {
