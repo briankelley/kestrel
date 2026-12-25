@@ -20,13 +20,16 @@ const CIVIL_TIME: Range<i64> = -62_135_596_800..253_402_300_800;
 impl Archive {
     /// A sort or an unindexed scan can spend the entire request inside
     /// SQLite before returning a single row. Scope cancellation to this
-    /// desktop read only. Stream readers already have their own deadline.
+    /// desktop read only. Camera pages and stream readers have their own deadline.
     pub fn desktop_read<T>(
         &mut self,
         canceled: impl Fn() -> bool + Send + Sync + 'static,
         read: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
-        ensure!(self.stream.is_none(), "Desktop archive required");
+        ensure!(
+            self.stream.is_none() && self.imported_camera.is_none(),
+            "Desktop archive required"
+        );
         let canceled = std::sync::Arc::new(canceled);
         let check = canceled.clone();
         self.db.progress_handler(4096, Some(move || check()))?;

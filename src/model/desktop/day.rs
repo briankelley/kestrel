@@ -95,6 +95,12 @@ impl Archive {
         active: impl Fn() -> bool,
     ) -> Result<RecordingDay> {
         ensure!(self.stream.is_none(), "Desktop archive required");
+        if let Some(selected) = &self.imported_camera {
+            ensure!(
+                cameras == std::slice::from_ref(selected),
+                "Unexpected archive camera"
+            );
+        }
         ensure!(active(), "Day search canceled");
         ensure!((1..=36).contains(&cameras.len()), "Invalid camera list");
         let hours = hours(day, zone)?;
@@ -171,6 +177,33 @@ mod tests {
         );
         assert!(hours("2011-12-30", TimeZone::new(Some("Pacific/Apia")))?.is_empty());
         assert!(hours("2026-02-29", ny()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn imported_day_coverage_stays_with_the_selected_camera() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::parse(include_str!("../../../cameras.example.toml"))?;
+        cfg.recordings = Some(temp.path().to_owned());
+        cfg.archive_db = Some(temp.path().join("import.db"));
+        Connection::open(cfg.archive_db.as_ref().unwrap())?.execute_batch(
+            "CREATE TABLE event(id,camera,label,start_time,end_time);
+             INSERT INTO event VALUES ('a','gate','person',10,30);
+             CREATE TABLE recordings(camera,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('garage','garage.mp4',10,30);",
+        )?;
+        let mut page = Archive::camera_events(&cfg, false, 0, 1)?;
+        let day = |db: &Archive, ids: &[String]| {
+            db.recording_day_in(ids, "1970-01-01", TimeZone::utc(), || true)
+        };
+        let ids = [cfg.camera[0].id.clone(), cfg.camera[1].id.clone()];
+        let desktop = Archive::imported_reader(&cfg)?;
+        assert_eq!(day(&desktop, &ids)?.cameras[1][0].seconds, 20.);
+        assert_eq!(day(&page, &ids[..1])?.cameras[0][0].seconds, 0.);
+        assert!(page.desktop_read(|| false, |_| Ok(())).is_err());
+        assert!(day(&page, &ids[1..]).is_err());
+        assert!(day(&page, &ids).is_err());
+        assert!(day(&page, &["GATE".into()]).is_err());
         Ok(())
     }
 
