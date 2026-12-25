@@ -55,6 +55,8 @@ The default configuration remembers the grid order, layout and label choices in 
 
 ## Record
 
+Keep each native recording under a single filename. Playback skips files with extra hard links because another name could be under dispute. When restoring a catalog, keep only one journal path per file. Conflicting names such as `clip.mp4` and `./clip.mp4` block playback even if both entries are published. Keep a single stream binding per file as well. A second binding under another path blocks stream-specific access even when its journal entry is missing. Use independent copies for backups. Imported Frigate archives retain their own link handling.
+
 Set `store` to a dedicated absolute directory on a disk with space for video. Let Kestrel create it, or use an existing directory owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
 ```sh

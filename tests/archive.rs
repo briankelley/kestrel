@@ -535,7 +535,7 @@ fn missing_candidates_cannot_publish_a_false_page_boundary_or_gap() -> anyhow::R
         "DELETE FROM event; DELETE FROM recordings;
          INSERT INTO event VALUES ('e','gate','person',0,3600);
          WITH RECURSIVE times(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM times WHERE n<1024)
-         INSERT INTO recordings SELECT 'gate','missing.mp4',n,3600 FROM times;",
+         INSERT INTO recordings SELECT 'gate','missing-'||n||'.mp4',n,3600 FROM times;",
     )?;
     let at = Moment::new(1800);
     let page = Archive::camera_events_near(&cfg, false, 0, 50, at)?;
@@ -554,9 +554,11 @@ fn missing_candidates_cannot_publish_a_false_page_boundary_or_gap() -> anyhow::R
         assert!(result.is_err());
         assert!(visits.get() <= 1026);
     }
-    // One comparison must use the same bound for a stream-scoped reader.
+    // Use distinct paths so each missing file has one unambiguous journal
+    // row and counts toward the same bound for a stream-scoped reader.
     db.execute_batch(
         "CREATE TABLE motion_clips AS SELECT *,1 AS state FROM recordings;
+         CREATE UNIQUE INDEX journal_path ON motion_clips(path);
          CREATE TABLE motion_origins(path TEXT PRIMARY KEY,source TEXT);",
     )?;
     db.execute(
