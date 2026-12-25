@@ -1098,30 +1098,35 @@ mod tests {
         Ok(())
     }
 
+    fn expiry_files(db: &Connection, store: &Store, moved: bool) -> Result<Vec<PathBuf>> {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut files = Vec::new();
+        for i in 0..6 {
+            files.push(claim(db, store, i)?.1);
+        }
+        recover(db, store)?;
+        if moved {
+            let private = store.media.join(".kestrel-expiring");
+            fs::DirBuilder::new().mode(0o700).create(&private)?;
+            db.execute_batch("UPDATE kestrel_continuous_clips SET state=2")?;
+            for file in &mut files {
+                let held = private.join(file.file_name().unwrap());
+                fs::rename(&*file, &held)?;
+                *file = held;
+            }
+        }
+        Ok(files)
+    }
+
     #[test]
     fn expiry_holds_competing_names_and_retries_after_repair() -> Result<()> {
-        use std::os::unix::fs::DirBuilderExt;
         for moved in [true, false] {
             let (_temp, cfg, store, db) = setup()?;
             events::prepare(&db, &cfg, &store, 100)?;
             if !moved {
                 crate::store::prepare_camera_time(&db, u64::MAX)?;
             }
-            let mut files = Vec::new();
-            for i in 0..6 {
-                files.push(claim(&db, &store, i)?.1);
-            }
-            recover(&db, &store)?;
-            if moved {
-                let private = store.media.join(".kestrel-expiring");
-                fs::DirBuilder::new().mode(0o700).create(&private)?;
-                db.execute_batch("UPDATE kestrel_continuous_clips SET state=2")?;
-                for file in &mut files {
-                    let held = private.join(file.file_name().unwrap());
-                    fs::rename(&*file, &held)?;
-                    *file = held;
-                }
-            }
+            let files = expiry_files(&db, &store, moved)?;
             let name = |i: usize| files[i].file_name().unwrap().to_str().unwrap();
             db.execute(
                 "INSERT INTO recordings VALUES('other',?1,1,2,4),('other',?2,1,2,4)",
@@ -1171,6 +1176,69 @@ mod tests {
             )?;
             sweep()?;
             assert!(files.iter().all(|f| !f.exists()));
+            assert_eq!(counts(&db)?, (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_expiry_holds_other_journals_until_repair() -> Result<()> {
+        for moved in [true, false] {
+            let (_temp, cfg, store, db) = setup()?;
+            events::prepare(&db, &cfg, &store, 100)?;
+            events::init(&db)?;
+            let files = expiry_files(&db, &store, moved)?;
+            if !moved {
+                crate::store::prepare_camera_time(&db, u64::MAX)?;
+            }
+            let path = |i: usize| {
+                let relative = files[i].strip_prefix(&store.media).unwrap();
+                store.root.join(relative).to_str().unwrap().to_owned()
+            };
+            db.execute(
+                "INSERT INTO motion_disputes VALUES(?1,'other',1,2,4,1,'old',1)",
+                [path(0)],
+            )?;
+            db.execute(
+                "INSERT INTO motion_clips VALUES(?1,'other',1,2,4,1,'old',1)",
+                [path(1).as_bytes()],
+            )?;
+            db.execute(
+                "INSERT INTO motion_origins(path,source) VALUES(?1,'other')",
+                [path(2).replace("/continuous-", "/./continuous-")],
+            )?;
+            db.execute(
+                "INSERT INTO kestrel_motion_expiry VALUES(?1,'other',1,2,4,1,'old',2,3)",
+                [path(3)],
+            )?;
+            db.execute(
+                "INSERT INTO kestrel_continuous_pending VALUES(?1,'other',1,2,4,1,'old',1)",
+                [path(4)],
+            )?;
+            let sweep = || -> Result<()> {
+                if moved {
+                    recover_expiry(&db, &store, || false, || Ok(()))
+                } else {
+                    expire(&db, &store, CAMERA, 100.).map(|_| ())
+                }
+            };
+            sweep()?;
+            assert!(!files[5].exists());
+            for file in &files[..5] {
+                assert_eq!(
+                    fs::read(file).ok().as_deref(),
+                    Some(b"clip".as_slice()),
+                    "{file:?}"
+                );
+            }
+            assert_eq!(counts(&db)?, (5, 1));
+            db.execute_batch(
+                "DELETE FROM motion_disputes; DELETE FROM motion_clips;
+                DELETE FROM motion_origins; DELETE FROM kestrel_motion_expiry;
+                DELETE FROM kestrel_continuous_pending;",
+            )?;
+            sweep()?;
+            assert!(files.iter().all(|p| !p.exists()));
             assert_eq!(counts(&db)?, (0, 0));
         }
         Ok(())

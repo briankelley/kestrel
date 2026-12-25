@@ -207,8 +207,7 @@ impl Claim {
             self.end,
             &self.identity,
             state,
-        )? && !events::competing_path(tx, "recordings", &self.path)?
-            && !events::competing_path(tx, "kestrel_continuous_clips", &self.path)?)
+        )? && !events::continuous_conflict(tx, &self.path)?)
     }
 
     fn claim(&self, db: &Connection, store: &Store) -> Result<bool> {
