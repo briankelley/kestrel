@@ -4,6 +4,8 @@ Kestrel is a native Linux camera wall and recorder written in Rust. Click a tile
 
 The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording. An optional [local web companion](docs/web.md) provides browser viewing, per-camera access and motion zone editing. For temporary viewing from another computer, use [Away with PuTTY or OpenSSH](docs/away.md).
 
+Press **Ctrl+,** for Settings. The six sections cover the camera wall, cameras, recording, motion zones, object labels, and alerts and access. Press **F1** or **?** for the mouse and keyboard guide.
+
 ## Try it without cameras
 
 Use a current stable Rust toolchain. On Ubuntu 24.04 or Linux Mint 22, install the build and playback dependencies plus the local test server.
@@ -22,9 +24,11 @@ The demo connects ten tiles to two local test sources. It binds only to loopback
 
 ## Connect cameras
 
+Use **Settings → Cameras → Camera controls** to [adjust picture and stream settings or draw the camera’s own motion grid](docs/camera-controls.md) over live video. Each write needs confirmation.
+
 On first launch, enter a camera name and RTSP stream address and choose H.264 or H.265. **Add camera** lets you set up more than one. **Save and open** creates a private file at `~/.config/kestrel/cameras.toml` and connects the viewer. Setup makes no camera connections while you edit. Recording stays off until you configure storage and launch the recorder.
 
-Choose **Settings → Camera setup** to add cameras, rename them, correct their video format or adjust pixel shape. When the profile uses a shared login, only add trusted addresses. The new cameras will receive that login. Existing stream addresses, IDs and credentials stay private and unchanged. Changes apply the next time each program starts. Saving a camera profile never restarts the recorder or changes settings on a camera.
+Choose **Settings → Cameras → Camera setup** to add cameras, rename them, correct their video format or adjust pixel shape. When the profile uses a shared login, only add trusted addresses. The new cameras will receive that login. Existing stream addresses, IDs and credentials stay private and unchanged. Changes apply the next time each program starts. Saving a camera profile never restarts the recorder or changes settings on a camera.
 
 You can also run `kestrel --setup [CONFIG]`, or copy [the example](cameras.example.toml) to `~/.config/kestrel/cameras.toml` and edit it directly. Use a private directory and file mode 600. The graphical editor requires a separate `[[camera]]` table per camera. Open the file directly to edit it if the default path is a symbolic link. The default viewer and setup accept files up to 1 MiB.
 
@@ -86,12 +90,14 @@ Choose **Settings** in the footer or press **Ctrl+,** to change the grid and cam
 
 ## Record
 
-Choose **Settings → Recording setup** to check the recording disk or prepare a change for the next launch. Start the recorder separately. Saving a profile leaves the running wall, recorder, web companion and existing files alone. Reopen the viewer after saving. Each program uses the new profile when it next starts.
+Use **Settings → Recording → Per-camera recording** to [mix continuous and motion recording](docs/recording-settings.md), set each camera’s retention and choose pre- and post-trigger buffers.
+
+Choose **Settings → Recording → Storage and defaults** to check the recording disk or prepare a change for the next launch. Start the recorder separately. Saving a profile leaves the running wall, recorder, web companion and existing files alone. Reopen the viewer after saving. Each program uses the new profile when it next starts.
 
 1. Choose a dedicated private folder. To change locations, choose an existing empty folder you own with mode 700. Kestrel checks the folder, disk identity and 10 GiB free-space threshold. It leaves footage in the old location. Check web access before switching archives.
 2. Choose **Motion only** or **Continuous**. For motion, you can opt into automatic deletion after 1 to 8,760 hours. The editor defaults to motion with deletion off for a new store.
 3. Choose **Check folder** to review the policy. A new location uses the detected filesystem UUID when available. An existing disk check stays in place. Even without a UUID, setup pins the selected folder with a saved directory identity.
-4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording schedules no new deletions. Restarting can still finish previously committed deletions.
+4. Choose **Save for next launch** to update the camera file. Enabling or shortening retention requires explicit confirmation. When the recorder next starts, it can permanently remove eligible motion clips across the folder. Continuous recording has no default deletion period. A per-camera override can enable one. A deletion already committed to the recovery journal can still finish at startup.
 
 For manual setup, set `store` to a dedicated absolute directory on a disk with space for video. Before running `--check-store`, create the directory on the intended disk. It must be owned by the recorder user with mode 700. Run the recorder separately and stop it with Ctrl+C to finalize open segments.
 
@@ -111,6 +117,8 @@ By default the recorder continuously copies compressed H.264 or H.265 video into
 If video arrives but no segment closes for a minute, Kestrel drains and reconnects that camera. If the recorder cannot establish a start time or length for a segment, it also reconnects that camera. It drops the untimed motion segment or leaves an unfinished continuous file for inspection. Other cameras continue independently. Check the camera's keyframe interval and the recording disk if this happens repeatedly. A camera that intentionally sends keyframes more than a minute apart can hit this limit.
 
 ### Motion events
+
+[Advanced motion controls](docs/advanced-motion.md) include weekly schedules, independent sensitivity for each Watch area, minimum movement duration, minimum patch size and lighting suppression. [Optional GPU object labels](docs/object-labels.md) add person, vehicle and animal filters to **Events**.
 
 To keep only motion clips, put this setting before the first camera.
 
@@ -203,6 +211,8 @@ The test uses one software decoder and accepts H.264 or H.265 segments up to 30 
 
 ### Check recorder health
 
+The bottom bar separates live video from recorder health. Select the recorder count to inspect a warning or pending work. Select the latest camera and time to review that motion. The storage meter shows budget use alongside free space on wider windows.
+
 Click the bell or press **A** to check each camera independently of the live viewer. **Watching** means the motion detector is receiving frames. **Recording** means continuous capture is receiving video. The panel reports reconnects, rejected credentials, missing frames and unreadable zones. It also shows the last movement seen during the recorder session. A motion indication can precede the appearance of a playable clip.
 
 Choose **Health history** to see up to 60 problems observed since you opened this viewer. Unresolved problems appear first. **Cleared** shows the next healthy report for that camera, the recorder or the disk. Choose **Refresh** to update the list. A missing status report alone cannot tell you whether any video was lost. Check **Recordings** for that time.
@@ -223,11 +233,11 @@ Keep the viewer and recorder on the same version when cameras share a login. The
 
 Continuous recording writes a small hidden `.kestrel-close-v1-…` receipt when a segment closes. Leave these files with the archive and its unfinished clips. On restart Kestrel verifies the completed segments and restores their index entries. Files it cannot verify stay on disk for inspection.
 
-Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. The recorder stops on low space. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording never selects new clips for expiration. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
+Motion mode requires a private runtime directory on tmpfs with enough space for the active segments and pre-roll. The recorder uses anonymous files for the rolling buffer and a bounded queue for publishing selected clips. Keep at least 256 MiB free beyond the video buffer. If the storage limit is reached, Kestrel pauses while protected footage or an interrupted deletion can still free space. It retries unreadable claims and resumes only after confirming enough space is available. Otherwise it stops and needs a restart after space is freed. Closing a stream or restarting the recorder can shorten the pre-roll or tail. After a crash, the recorder resumes verified journaled writes and deletions on the same store, even if you switch to continuous recording. Continuous recording selects new clips for expiration only under a per-camera policy with a deletion deadline. Unclaimed motion partials count toward the budget and stay on disk for inspection. In-memory footage and unfinished copies may be lost.
 
 If an archive moves, the recorder leaves motion entries that still reference the old directory intact. They still count toward the budget. They may appear in the list even though the viewer cannot open them. Restore the original store path to resume recovery and retention for those clips.
 
-Automatic deletion is off by default. In motion mode, `retention_hours` accepts 1 to 8,760 hours and applies across the store. To expire eligible motion clips after three days, set both `motion_only = true` and `retention_hours = 72` before the first camera. Omit the setting to stop scheduling new deletions. Recovery still finishes deletions already committed to the journal. With retention enabled, the recorder expires only its own motion clips after the configured age. It checks file identity before deleting. Continuous recordings and imported media are excluded.
+Automatic deletion is opt-in. The folder default expires only motion clips. For a three-day limit, set `motion_only = true` and `retention_hours = 72` before the first camera. The allowed range is 1 to 8,760 hours. Each per-camera override replaces that default and can also expire eligible continuous recordings. Omit `retention_hours` in a policy to disable automatic deletion for that policy. Omitting it at the top level leaves explicit camera deadlines in effect. Kestrel verifies file identity and protection before deleting. Imported media, unverified continuous files and protected clips are excluded.
 
 Turning off automatic deletion stops new claims. Kestrel finishes an interrupted motion deletion only when the recording still matches the clip version and cutoff saved in `kestrel_motion_expiry`. It holds corrected entries, malformed rows and older deletion requests without that evidence for inspection. Indexed clips still count toward the budget.
 
@@ -237,9 +247,11 @@ For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous
 
 ### Upgrades and rollback
 
+Update the viewer and recorder together. Bookmark and classifier changes use a local socket in the recording folder’s private `.kestrel-control` directory. Keep the directory private and run both programs as the same user.
+
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
 
-Avoid downgrading with pending or held deletions. Older recorders can miss the checks that preserved those files.
+An older recorder may ignore protected bookmarks or lack the checks that preserved disputed files. Keep independent copies of important footage. Avoid downgrading while newer profiles, holds, pending writes or unresolved deletions are present.
 
 If you also plan to downgrade the desktop viewer, back up `view.toml` and follow the [notification rollback instructions](docs/alerts.md#returning-to-an-older-viewer). This applies even when the current profile no longer shows motion controls.
 
@@ -251,7 +263,7 @@ Follow these steps to roll back.
 
 Use a local Linux filesystem with atomic no-overwrite renames. Leave the recorder’s private `.kestrel-expiring` directory in place. It holds files while the recorder verifies them before deletion. The recorder preserves disputed files. Look for motion conflicts in `motion_disputes` and unresolved continuous publications in `kestrel_continuous_pending`. Persistent I/O failures can still lose clips waiting in memory.
 
-This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. There is no audio recording or object classification. A viewer and recorder running together each open a connection per camera.
+This is an early build. Test on your cameras before relying on it for coverage. Motion detection can miss activity or react to weather and lighting. Audio recording is unavailable. Optional object labels require local GPU setup and start disabled. A viewer and recorder running together each open a connection per camera.
 
 ## Review a Frigate archive
 

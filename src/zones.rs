@@ -21,9 +21,30 @@ pub const WIDTH: usize = 160;
 pub const HEIGHT: usize = 90;
 const FORMAT: &str = "kestrel-motion-zones-v1";
 const SCHEDULED_FORMAT: &str = "kestrel-motion-zones-v2";
+const ADVANCED_FORMAT: &str = "kestrel-motion-zones-v3";
 const MAX_BYTES: u64 = 64 * 1024;
 // Two complete legacy rules plus the extra TOML prefix on each night zone.
 const MAX_PAIR_BYTES: u64 = 2 * MAX_BYTES + 16 * 1024;
+pub const MAX_WINDOWS: usize = 8;
+pub const MAX_CUSTOM: usize = 32;
+pub const MAX_HOLD_MS: u16 = 10_000;
+const MAX_PROFILE_BYTES: u64 = MAX_PAIR_BYTES + MAX_WINDOWS as u64 * (MAX_BYTES + 16 * 1024);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Filters {
+    /// Sustained motion after the first qualifying pair of comparisons.
+    pub minimum_ms: u16,
+    /// Connected moving pixels on the 160 × 90 detection grid.
+    pub minimum_area: u16,
+    pub suppress_flashes: bool,
+}
+
+impl Filters {
+    fn disabled(&self) -> bool {
+        self == &Self::default()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +54,8 @@ pub struct Zone {
     pub w: f64,
     pub h: f64,
     pub exclude: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +63,8 @@ pub struct Zone {
 pub struct Settings {
     pub zones: Vec<Zone>,
     pub sensitivity: u8,
+    #[serde(default, skip_serializing_if = "Filters::disabled")]
+    pub filters: Filters,
 }
 
 impl Default for Settings {
@@ -47,17 +72,48 @@ impl Default for Settings {
         Self {
             zones: vec![],
             sensitivity: 50,
+            filters: Filters::default(),
         }
     }
 }
 
 impl Settings {
+    pub fn advanced(&self) -> bool {
+        !self.filters.disabled() || self.zones.iter().any(|z| z.sensitivity.is_some())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=100).contains(&self.sensitivity),
             "Choose a sensitivity from 1 to 100"
         );
+        ensure!(
+            self.filters.minimum_ms <= MAX_HOLD_MS,
+            "Choose a motion duration of up to 10 seconds"
+        );
+        ensure!(
+            usize::from(self.filters.minimum_area) <= WIDTH * HEIGHT,
+            "Choose a smaller minimum object size"
+        );
+        ensure!(
+            !self.filters.suppress_flashes
+                || usize::from(self.filters.minimum_area) < crate::changes::FLASH_AREA,
+            "Choose a smaller minimum object size or turn off Ignore lighting changes"
+        );
+        ensure!(
+            self.zones
+                .iter()
+                .filter(|z| z.sensitivity.is_some())
+                .count()
+                <= MAX_CUSTOM,
+            "Use at most 32 independent zone sensitivities"
+        );
         for zone in &self.zones {
+            ensure!(
+                zone.sensitivity
+                    .is_none_or(|s| !zone.exclude && (1..=100).contains(&s)),
+                "Only Watch zones can have a sensitivity from 1 to 100"
+            );
             ensure!(
                 zone.x >= 0.0
                     && zone.y >= 0.0
@@ -68,9 +124,16 @@ impl Settings {
                 "Draw each motion zone inside the picture"
             );
         }
+        let mask = self.mask();
+        let active = mask.iter().filter(|p| **p).count();
+        ensure!(active != 0, "Leave some visible area for motion detection");
         ensure!(
-            self.mask().contains(&true),
-            "Leave some visible area for motion detection"
+            active >= usize::from(self.filters.minimum_area),
+            "Minimum object size exceeds watched area"
+        );
+        ensure!(
+            self.filters.minimum_area < 2 || crate::changes::CompiledMask::new(self).fits_minimum(),
+            "Watch a larger connected area or reduce minimum object size"
         );
         Ok(())
     }
@@ -78,20 +141,12 @@ impl Settings {
     /// Row-major mask. Each sample belongs to a rectangle if its center falls
     /// between the inclusive top/left and exclusive bottom/right edges.
     pub fn mask(&self) -> Vec<bool> {
-        fn edge(position: f64, size: usize) -> usize {
-            // Adding a normalized origin and width can round an exact center
-            // slightly upward. Keep that boundary on the intended sample.
-            let index = position * size as f64 - 0.5;
-            ((index - size as f64 * f64::EPSILON).ceil() as usize).min(size)
-        }
         let mut mask = vec![self.zones.iter().all(|z| z.exclude); WIDTH * HEIGHT];
         // Apply exclusions last regardless of how the user drew the zones.
         for exclude in [false, true] {
             for z in self.zones.iter().filter(|z| z.exclude == exclude) {
-                let left = edge(z.x, WIDTH);
-                let right = edge(z.x + z.w, WIDTH).max(left);
-                for y in edge(z.y, HEIGHT)..edge(z.y + z.h, HEIGHT) {
-                    mask[y * WIDTH + left..y * WIDTH + right].fill(!exclude);
+                for row in z.rows() {
+                    mask[row].fill(!exclude);
                 }
             }
         }
@@ -100,13 +155,32 @@ impl Settings {
 
     /// Even a tiny watch zone can trigger. Round a quarter of its area up.
     pub fn effective_threshold(&self, watched: usize) -> usize {
-        self.threshold().min(watched.div_ceil(4).max(1))
+        Self::threshold_for(self.sensitivity, watched)
+    }
+
+    pub fn threshold_for(sensitivity: u8, watched: usize) -> usize {
+        let remaining = usize::from(100u8.saturating_sub(sensitivity));
+        (1 + (34 * remaining + 25) / 50).min(watched.div_ceil(4).max(1))
     }
 
     /// Changed pixels needed in a sample. Preserve the original 35 at 50.
     pub fn threshold(&self) -> usize {
-        let remaining = usize::from(100u8.saturating_sub(self.sensitivity));
-        1 + (34 * remaining + 25) / 50
+        Self::threshold_for(self.sensitivity, WIDTH * HEIGHT)
+    }
+}
+
+impl Zone {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        fn edge(position: f64, size: usize) -> usize {
+            // Adding a normalized origin and width can round an exact center
+            // slightly upward. Keep that boundary on the intended sample.
+            let index = position * size as f64 - 0.5;
+            ((index - size as f64 * f64::EPSILON).ceil() as usize).min(size)
+        }
+        let left = edge(self.x, WIDTH);
+        let right = edge(self.x + self.w, WIDTH).max(left);
+        (edge(self.y, HEIGHT)..edge(self.y + self.h, HEIGHT))
+            .map(move |y| y * WIDTH + left..y * WIDTH + right)
     }
 }
 
@@ -159,6 +233,71 @@ pub fn camera_path_resolved(config: &Path, cam: &Camera) -> PathBuf {
 pub struct Profile {
     pub day: Settings,
     pub night: Option<Night>,
+    pub windows: Vec<Window>,
+}
+
+/// Days are the start days of the window. Monday is bit zero. Early
+/// morning after a midnight crossing belongs to the preceding day.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Window {
+    pub days: u8,
+    #[serde(with = "hours::clock")]
+    pub start: u16,
+    #[serde(with = "hours::clock")]
+    pub end: u16,
+    pub settings: Settings,
+}
+
+impl Window {
+    pub fn includes(&self, week_minute: u16) -> bool {
+        let minute = week_minute % hours::DAY;
+        let mut weekday = week_minute / hours::DAY;
+        if self.start > self.end && minute < self.end {
+            weekday = (weekday + 6) % 7;
+        }
+        weekday < 7
+            && self.days & (1 << weekday) != 0
+            && ((self.start == 0 && self.end == 0) || hours::includes(self.start, self.end, minute))
+    }
+}
+
+/// Validate overlapping intervals as a set, including Sunday into Monday.
+/// A midnight-to-midnight window covers the complete selected day.
+pub fn check_windows(windows: impl IntoIterator<Item = (u8, u16, u16)>) -> Result<()> {
+    let mut windows = windows.into_iter().peekable();
+    if windows.peek().is_none() {
+        return Ok(());
+    }
+    let mut occupied = vec![false; 7 * hours::DAY as usize];
+    for (n, (days, start, end)) in windows.enumerate() {
+        ensure!(n < MAX_WINDOWS, "Use at most eight time windows");
+        ensure!(
+            (1..=127).contains(&days),
+            "Choose at least one day per time window"
+        );
+        ensure!(
+            start < hours::DAY && end < hours::DAY && (start == 0 || start != end),
+            "Use different times or 00:00 to 00:00 for a full day"
+        );
+        let span = if start < end {
+            end - start
+        } else {
+            hours::DAY - start + end
+        };
+        for day in 0..7 {
+            if days & (1 << day) == 0 {
+                continue;
+            }
+            let first = day * hours::DAY + start;
+            for offset in 0..span {
+                let i = usize::from((first + offset) % (7 * hours::DAY));
+                ensure!(!occupied[i], "Weekly time windows must not overlap");
+                occupied[i] = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -178,6 +317,10 @@ impl Night {
 }
 
 impl Profile {
+    pub fn desktop_only(&self) -> bool {
+        self.night.is_some() || !self.windows.is_empty() || self.day.advanced()
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.day.validate()?;
         if let Some(night) = &self.night {
@@ -187,18 +330,27 @@ impl Profile {
             );
             night.settings.validate()?;
         }
+        check_windows(self.windows.iter().map(|w| (w.days, w.start, w.end)))?;
+        for w in &self.windows {
+            w.settings.validate()?;
+        }
         Ok(())
     }
 
-    pub fn at(&self, minute: u16) -> &Settings {
+    pub fn at(&self, week_minute: u16) -> &Settings {
+        if let Some(rule) = self.windows.iter().find(|w| w.includes(week_minute)) {
+            return &rule.settings;
+        }
         self.night
             .as_ref()
-            .filter(|n| n.includes(minute))
+            .filter(|n| n.includes(week_minute % hours::DAY))
             .map_or(&self.day, |n| &n.settings)
     }
 
     fn byte_limit(&self) -> u64 {
-        if self.night.is_some() {
+        if self.format() == ADVANCED_FORMAT {
+            MAX_PROFILE_BYTES
+        } else if self.night.is_some() {
             MAX_PAIR_BYTES
         } else {
             MAX_BYTES
@@ -206,7 +358,15 @@ impl Profile {
     }
 
     fn format(&self) -> &'static str {
-        if self.night.is_some() {
+        if !self.windows.is_empty()
+            || self.day.advanced()
+            || self
+                .night
+                .as_ref()
+                .is_some_and(|night| night.settings.advanced())
+        {
+            ADVANCED_FORMAT
+        } else if self.night.is_some() {
             SCHEDULED_FORMAT
         } else {
             FORMAT
@@ -216,7 +376,10 @@ impl Profile {
 
 impl From<Settings> for Profile {
     fn from(day: Settings) -> Self {
-        Self { day, night: None }
+        Self {
+            day,
+            ..Default::default()
+        }
     }
 }
 
@@ -226,6 +389,8 @@ struct Document {
     format: String,
     settings: Settings,
     night: Option<Night>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    windows: Vec<Window>,
 }
 
 // Pin the directory throughout a save, including creation of the temporary file.
@@ -320,7 +485,10 @@ fn read_with_links(path: &Path, links: u64) -> Result<Option<(Profile, File)>> {
 
 fn contents(file: &File) -> Result<Vec<u8>> {
     let size = file.metadata()?.len();
-    ensure!(size <= MAX_PAIR_BYTES, "Motion settings file is too large");
+    ensure!(
+        size <= MAX_PROFILE_BYTES,
+        "Motion settings file is too large"
+    );
     let mut bytes = vec![0; size as usize];
     file.read_exact_at(&mut bytes, 0)?;
     ensure!(
@@ -338,6 +506,7 @@ fn decode(bytes: &[u8]) -> Result<Profile> {
     let profile = Profile {
         day: doc.settings,
         night: doc.night,
+        windows: doc.windows,
     };
     ensure!(
         doc.format == profile.format(),
@@ -681,8 +850,8 @@ fn rollback(
 pub fn load(path: &Path) -> Result<Settings> {
     let profile = load_profile(path)?;
     ensure!(
-        profile.night.is_none(),
-        "Open the day and night rules in the desktop viewer"
+        !profile.desktop_only(),
+        "Open advanced rules in the desktop viewer"
     );
     Ok(profile.day)
 }
@@ -772,12 +941,13 @@ fn publish(
     sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> Result<(SaveOutcome, Option<UnconfirmedSave>)> {
     settings.validate()?;
-    if settings.night.is_some() {
+    if !settings.day.advanced() && (settings.night.is_some() || !settings.windows.is_empty()) {
         // Clearing the night checkbox must leave a writable legacy rule.
         let standalone = Document {
             format: FORMAT.to_owned(),
             settings: settings.day.clone(),
             night: None,
+            windows: Vec::new(),
         };
         ensure!(
             toml::to_string(&standalone)?.len() as u64 <= MAX_BYTES,
@@ -788,6 +958,7 @@ fn publish(
         format: settings.format().to_owned(),
         settings: settings.day.clone(),
         night: settings.night.clone(),
+        windows: settings.windows.clone(),
     })?;
     ensure!(
         text.len() as u64 <= settings.byte_limit(),
@@ -906,11 +1077,13 @@ mod tests {
 
     fn pair() -> Profile {
         Profile {
+            windows: vec![],
             day: Settings::default(),
             night: Some(Night {
                 start: 18 * 60 + 30,
                 end: 6 * 60,
                 settings: Settings {
+                    filters: Default::default(),
                     sensitivity: 80,
                     zones: vec![strip(0.5, 0.5, false)],
                 },
@@ -937,6 +1110,123 @@ mod tests {
         assert!(!rule.includes(59));
         assert!(rule.includes(60));
         assert!(!rule.includes(90));
+    }
+
+    #[test]
+    fn weekly_windows_override_the_matching_day_or_night_and_round_trip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let mut profile = pair();
+        let mut watch = strip(0.0, 0.5, false);
+        watch.sensitivity = Some(25);
+        profile.windows.push(Window {
+            days: 1 << 6,
+            start: 23 * 60,
+            end: 60,
+            settings: Settings {
+                zones: vec![watch, strip(0.0, 0.1, true)],
+                sensitivity: 90,
+                filters: Filters {
+                    minimum_ms: 750,
+                    minimum_area: 5,
+                    suppress_flashes: true,
+                },
+            },
+        });
+        profile.windows.push(Window {
+            days: 1 << 5,
+            start: 0,
+            end: 0,
+            settings: Settings {
+                sensitivity: 30,
+                ..Default::default()
+            },
+        });
+        let sunday = 6 * hours::DAY;
+        for (minute, expected) in [
+            (0, 90),
+            (59, 90),
+            (60, 80),
+            (hours::DAY, 80),
+            (sunday - hours::DAY, 30),
+            (sunday - 1, 30),
+            (sunday, 80),
+            (sunday + 720, 50),
+            (sunday + 1379, 80),
+            (sunday + 1380, 90),
+        ] {
+            assert_eq!(profile.at(minute).sensitivity, expected);
+        }
+        let base = Profile::default();
+        assert_eq!(
+            save_profile_checked(&path, &base, &profile)?,
+            SaveOutcome::Saved
+        );
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains(ADVANCED_FORMAT));
+        assert!(load(&path).is_err());
+        assert_eq!(load_profile(&path)?, profile);
+        assert_eq!(
+            save_profile_checked(&path, &base, &pair())?,
+            SaveOutcome::Conflict
+        );
+        fs::write(&path, text.replace(ADVANCED_FORMAT, SCHEDULED_FORMAT))?;
+        assert!(load_profile(&path).is_err());
+        fs::write(&path, text)?;
+        assert_eq!(
+            save_profile_checked(&path, &profile, &base)?,
+            SaveOutcome::Saved
+        );
+        let restored = fs::read_to_string(&path)?;
+        assert!(restored.contains(FORMAT) && !restored.contains("filters"));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_overlap_including_across_midnight_but_allow_touching_windows() {
+        let sunday = (64, 1380, 60);
+        assert!(check_windows([sunday, (1, 59, 120)]).is_err());
+        assert!(check_windows([sunday, (1, 60, 120)]).is_ok());
+        assert!(check_windows([sunday, (1, 0, 0)]).is_err());
+        assert!(check_windows([(127, 0, 0)]).is_ok());
+        for invalid in [(0, 0, 0), (128, 0, 0), (1, 123, 123), (2, 0, hours::DAY)] {
+            assert!(check_windows([invalid]).is_err());
+        }
+        assert!(check_windows((0..9).map(|i| (1, i, i + 1))).is_err());
+    }
+
+    #[test]
+    fn lighting_filter_must_leave_a_possible_patch_size() {
+        let mut s = Settings::default();
+        s.filters.minimum_area = 10800;
+        assert!(s.validate().is_ok());
+        s.filters.suppress_flashes = true;
+        assert!(s.validate().is_err());
+        s.filters.minimum_area = 10799;
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_custom_sensitivity_and_size_against_independent_regions() {
+        let mut s = Settings {
+            zones: vec![strip(0., 0.5, false), strip(0.5, 0.5, false)],
+            ..Default::default()
+        };
+        s.zones[0].sensitivity = Some(0);
+        assert!(s.validate().is_err());
+        s.zones[0].sensitivity = Some(75);
+        s.zones[0].exclude = true;
+        assert!(s.validate().is_err());
+        s.zones[0].exclude = false;
+        s.filters.minimum_area = (WIDTH * HEIGHT / 2 + 1) as u16;
+        assert!(s.validate().is_err());
+        s.filters.minimum_area -= 1;
+        assert!(s.validate().is_ok());
+        s.filters.minimum_ms = 10001;
+        assert!(s.validate().is_err());
+        s.filters = Filters::default();
+        s.zones = vec![s.zones[0].clone(); MAX_CUSTOM + 1];
+        assert!(s.validate().is_err());
     }
 
     #[test]
@@ -1062,6 +1352,7 @@ mod tests {
 
     fn strip(x: f64, w: f64, exclude: bool) -> Zone {
         Zone {
+            sensitivity: None,
             x,
             w,
             y: 0.0,
@@ -1102,6 +1393,7 @@ mod tests {
             }
         }
         settings.zones = vec![Zone {
+            sensitivity: None,
             x: 0.5 / WIDTH as f64,
             w: 1.0 / WIDTH as f64,
             y: 0.4 / HEIGHT as f64,
@@ -1163,6 +1455,7 @@ mod tests {
         assert_eq!(load(&path)?, Settings::default());
         assert!(!path.parent().unwrap().exists());
         let mut settings = Settings {
+            filters: Default::default(),
             zones: vec![strip(0.1, 0.6, true)],
             sensitivity: 78,
         };
@@ -1261,6 +1554,33 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_descriptor_does_not_keep_a_completed_save_locked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("motion.toml");
+        let base = Profile::default();
+        let changed = pair();
+        let mut inherited = None;
+        let result = save_with_sync(&path, &base, &changed, |dir| {
+            if inherited.is_none() {
+                // Like a subprocess between fork and exec, retain the same open file description.
+                inherited = Some(dir.try_clone()?);
+                assert!(matches!(
+                    File::open(tmp.path())?.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            Ok(())
+        })?;
+        assert_eq!(result, SaveOutcome::Saved);
+        assert!(inherited.is_some());
+        assert_eq!(
+            save_profile_checked(&path, &changed, &base)?,
+            SaveOutcome::Saved
+        );
+        Ok(())
+    }
+
+    #[test]
     fn long_profile_names_do_not_alias_or_exceed_the_directory_limit() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let sidecar = |len| settings_path(&tmp.path().join("a".repeat(len)), "gate");
@@ -1352,6 +1672,7 @@ mod tests {
                 w: 1. / WIDTH as f64,
                 h: 1. / HEIGHT as f64,
                 exclude: false,
+                sensitivity: None,
             }],
             ..Settings::default()
         };

@@ -10,6 +10,7 @@ use nix::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
+    cell::Cell,
     fs,
     io::{self, Seek},
     os::{
@@ -19,27 +20,105 @@ use std::{
     path::Path,
 };
 
-/// The journal belongs to the store, independent of the current recording
-/// mode. Replay already claimed operations before the first budget check.
-/// Only the motion writer can select new rows for expiry.
+#[cfg(test)]
 pub(super) fn prepare(db: &Connection, cfg: &Config, store: &Store, limit: u64) -> Result<u64> {
+    prepare_index(db, cfg, store)?;
+    Ok(limit.saturating_sub(replay(db, store, || false, || Ok(()))?))
+}
+
+// SQLite resolves table names without regard to ASCII case. A restore can
+// change the spelling, but a view cannot prove that a journal or hold exists.
+pub(super) fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    let table: Option<bool> = db
+        .prepare_cached(
+            "SELECT type='table' FROM main.sqlite_schema
+             WHERE name COLLATE NOCASE=?1 AND type IN ('table','view')",
+        )?
+        .query_row([name], |r| r.get(0))
+        .optional()?;
+    ensure!(
+        table != Some(false),
+        "Invalid recording table. Preserving files"
+    );
+    Ok(table.is_some())
+}
+
+pub(super) fn prepare_index(db: &Connection, cfg: &Config, store: &Store) -> Result<()> {
     store.verify_catalog(cfg, db)?;
-    super::continuous::recover_for(db, store, !cfg.motion_only)?;
-    let has_journal: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                       WHERE type='table' AND name='motion_clips' COLLATE NOCASE)",
-        [],
-        |row| row.get(0),
-    )?;
-    let reserved = if cfg.motion_only || has_journal {
-        init(db)?;
-        recover(db, store)?
+    let prepare = || -> Result<()> {
+        // Leave no partial protection schema if an upgrade runs out of
+        // pages. Reclaiming a legacy claim requires proving the old layout.
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        super::desk::schema(&tx)?;
+        tx.commit()?;
+        super::desk::repair(db)?;
+        // Completing a pending continuous publication can itself create
+        // the retention journal and indexes. Include that work in the
+        // disk-full retry, even when the desk schema already fits.
+        super::continuous::recover_for(db, store, cfg.any_continuous())?;
+        if cfg.any_motion() || has_table(db, "motion_clips")? {
+            init(db)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = prepare() {
+        if !db.is_autocommit()
+            || error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                != Some(rusqlite::ErrorCode::DiskFull)
+        {
+            return Err(error);
+        }
+        // Missing pins are not permission to expire anything. Only retry
+        // existing claims with neither a pin nor a matching bookmark, with
+        // both checked under the same writer lock as the actual removal.
+        store.verify_catalog(cfg, db)?;
+        super::continuous::Sweep::reclaim(db, store)?;
+        let mut claims = Interrupted {
+            repairing: true,
+            ..Interrupted::default()
+        };
+        loop {
+            claims.retry(db, store, |_| false)?;
+            if claims.next.is_none() {
+                break;
+            }
+        }
+        store.verify_catalog(cfg, db)?;
+        prepare()?;
+    }
+    Ok(())
+}
+
+/// The journal belongs to the store, independent of the current recording
+/// mode. Replay claims before the first budget check, yielding for desk
+/// commands only between pages with no statement or writer lock held.
+pub(super) fn replay(
+    db: &Connection,
+    store: &Store,
+    stopped: impl Fn() -> bool,
+    mut service: impl FnMut() -> Result<()>,
+) -> Result<u64> {
+    super::continuous::recover_expiry(db, store, &stopped, &mut service)?;
+    if stopped() {
+        return Ok(0);
+    }
+    let reserved = if has_table(db, "motion_clips")? {
+        recover_serviced(db, store, &stopped, service)?
     } else {
         // A rebuilt index can lack the old journal. Leave a clean continuous
         // archive free of motion tables and still account for unknown copies.
         reserve_partials(store, None)?
     };
-    Ok(limit.saturating_sub(reserved))
+    if !stopped() {
+        store.check_catalog(db)?;
+        super::continuous::init_expiry(db)?;
+    }
+    if reserved != 0 {
+        eprintln!("Preserved unindexed motion files. Reserving {reserved} bytes in the recording budget until the files are moved.");
+    }
+    Ok(reserved)
 }
 
 // Exact sqlite_schema definitions from the original journal and the later
@@ -81,6 +160,196 @@ fn origins_schema(db: &Connection) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
+fn init_protection(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS kestrel_protected(
+        path TEXT NOT NULL, bookmark_id INTEGER NOT NULL,
+        PRIMARY KEY(path,bookmark_id)) WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+
+// A pin can be lost independently of its bookmark, for example when
+// publishing another clip in the same interval. Check the active range
+// under the writer lock before either recorder can retire the original.
+// The viewer reads any nonzero integer as protected. An ambiguous flag
+// can veto expiry or low-space reclaim, but only 1 can authorize restore.
+pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
+    if pinned(db, path)? {
+        return Ok(true);
+    }
+    if !has_table(db, "kestrel_bookmarks")? {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM main.recordings r JOIN main.kestrel_bookmarks b
+             ON b.camera=r.camera AND b.start_time<r.end_time AND b.end_time>r.start_time
+             WHERE r.path=?1 AND b.protected IS NOT 0 LIMIT 1",
+        )?
+        .exists([path])?)
+}
+
+// Ordinary absolute paths have exact indexed lookups. Use the same sparse
+// predicate for the optional index and for pre-upgrade or low-space stores.
+const RETENTION_ALIAS: &str = "typeof(path)='blob' OR substr(path,1,1)<>'/'
+    OR instr(path||'/','//') OR instr(path||'/','/./') OR instr(path||'/','/../')
+    OR instr(path,'/media/frigate/recordings/')=1";
+
+const MOTION_TABLES: [&str; 4] = [
+    "motion_clips",
+    "motion_origins",
+    "kestrel_motion_expiry",
+    "motion_disputes",
+];
+const CONTINUOUS_TABLES: [&str; 2] = ["kestrel_continuous_clips", "kestrel_continuous_pending"];
+
+pub(super) fn index_retention_paths(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if tx.table_exists(Some("main"), "kestrel_bookmarks")? {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS main.kestrel_retention_holds
+             ON kestrel_bookmarks(camera,end_time,start_time) WHERE protected IS NOT 0",
+        )?;
+    }
+    for table in ["recordings", "kestrel_protected"]
+        .into_iter()
+        .chain(MOTION_TABLES)
+        .chain(CONTINUOUS_TABLES)
+    {
+        if tx.table_exists(Some("main"), table)? {
+            tx.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS main.kestrel_aliases_{table}
+                 ON {table}(path) WHERE {RETENTION_ALIAS}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+// A restored path can veto retirement, never authorize it. Check both
+// the writer's literal spelling and the mapping accepted by playback.
+// Native media lookups forbid symlinks and traversal above the store.
+fn names_clip(root: &Path, name: &Path, candidate: &Path) -> bool {
+    use std::path::{Component, PathBuf};
+    let matches = |relative: &Path| {
+        let mut key = PathBuf::new();
+        for part in relative.components() {
+            match part {
+                Component::Normal(component) => key.push(component),
+                Component::CurDir => (),
+                Component::ParentDir if key.pop() => (),
+                _ => return false,
+            }
+        }
+        key == name || key.strip_prefix(RETIRING) == Ok(name)
+    };
+    if candidate.is_relative() {
+        return matches(candidate);
+    }
+    candidate.strip_prefix(root).is_ok_and(matches)
+        || candidate
+            .strip_prefix("/media/frigate/recordings")
+            .is_ok_and(matches)
+}
+
+// The caller checks the exact public key. A competing row for the
+// private name also matters: it may be the only copy after a crash.
+fn competing_path(db: &Connection, table: &str, path: &str) -> Result<bool> {
+    let Some((root, name)) = path.rsplit_once('/') else {
+        return Ok(false);
+    };
+    let private = format!("{root}/{RETIRING}/{name}");
+    if PathKey::lookup(db, table, &private)? != PathKey::Vacant {
+        return Ok(true);
+    }
+    let root = Path::new(path)
+        .parent()
+        .context("Missing recording directory")?;
+    let mut query = db.prepare_cached(&format!(
+        "SELECT path,CASE WHEN typeof(path)='blob' THEN CAST(path AS TEXT) END
+         FROM main.{table} WHERE ({RETENTION_ALIAS})
+         AND path COLLATE BINARY NOT IN (?1,?2,CAST(?1 AS BLOB))"
+    ))?;
+    // Leave exact binary collisions to the caller's ownership checks.
+    // Motion expiry records those in motion_disputes for inspection.
+    let mut rows = query.query((path, path.as_bytes()))?;
+    while let Some(row) = rows.next()? {
+        // BLOBs may use filesystem UTF-8 or SQLite's database encoding.
+        for column in 0..2 {
+            let Ok(raw) = row.get_ref(column)?.as_bytes() else {
+                continue;
+            };
+            if std::str::from_utf8(raw)
+                .is_ok_and(|value| names_clip(root, Path::new(name), Path::new(value)))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// A restored journal from another recording mode, or a pending publication,
+// can claim either name. Its presence can veto expiry even when the original
+// recorder's own exact catalog row, journal and content seal still match.
+fn claimed_elsewhere(db: &Connection, table: &str, path: &str) -> Result<bool> {
+    Ok(has_table(db, table)?
+        && (PathKey::lookup(db, table, path)? != PathKey::Vacant
+            || competing_path(db, table, path)?))
+}
+
+pub(super) fn continuous_conflict(db: &Connection, path: &str) -> Result<bool> {
+    for table in MOTION_TABLES {
+        if claimed_elsewhere(db, table, path)? {
+            return Ok(true);
+        }
+    }
+    Ok(claimed_elsewhere(db, "kestrel_continuous_pending", path)?
+        || competing_path(db, "recordings", path)?
+        || competing_path(db, "kestrel_continuous_clips", path)?)
+}
+
+fn pinned(db: &Connection, path: &str) -> Result<bool> {
+    ensure!(
+        has_table(db, "kestrel_protected")?,
+        "Missing clip protection table"
+    );
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.kestrel_protected
+             WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
+        )?
+        .query_row((path, path.as_bytes()), |r| r.get::<_, bool>(0))?
+        || competing_path(db, "kestrel_protected", path)?)
+}
+
+// During a failed repair, require an indexed candidate and check the
+// bookmarks themselves. A standalone pin always prevents deletion too.
+pub(super) fn unheld(tx: &Transaction<'_>, path: &str) -> Result<bool> {
+    if !has_table(tx, "kestrel_protected")? || !has_table(tx, "kestrel_bookmarks")? {
+        // A pre-desk motion journal had neither table. A partial schema,
+        // a replacement view or any later desk table cannot prove absence
+        // of a hold. Only the exact indexed claim is eligible below.
+        return Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.recordings WHERE path=?1)
+              AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
+                 WHERE lower(name) IN ('kestrel_protected','kestrel_bookmarks',
+                   'kestrel_notebook','kestrel_objects','kestrel_classifiers',
+                   'kestrel_continuous_clips'))",
+            [path],
+            |row| row.get(0),
+        )?);
+    }
+    Ok(!pinned(tx, path)?
+        && tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM main.recordings r WHERE r.path=?1
+          AND NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks b WHERE b.protected IS NOT 0
+            AND b.camera=r.camera AND b.start_time<r.end_time AND b.end_time>r.start_time))",
+            )?
+            .query_row([path], |row| row.get(0))?)
+}
+
 // CREATE TABLE IF NOT EXISTS accepts an existing view. A view can synthesize
 // a matching claim from the journal itself and fail on DELETE only after the
 // unlink. Check all participating tables in the transaction that uses them.
@@ -97,6 +366,7 @@ fn require_motion_tables(tx: &Transaction<'_>) -> Result<()> {
 }
 
 pub(super) fn init(db: &Connection) -> Result<()> {
+    init_protection(db)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS motion_clips(
@@ -158,7 +428,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn save(db: &Connection, store: &Store, cam: &Camera, seg: &Segment) -> Result<()> {
-    save_from(db, store, cam, seg, &mut fs::File::open(&seg.path)?).map(|_| ())
+    save_from(db, store, cam, seg, fs::File::open(&seg.path)?).map(|_| ())
 }
 
 // Retry only while the source and private temporary output are the whole
@@ -194,16 +464,31 @@ pub(super) fn motion_stem(camera: &Camera, stamp: u128) -> String {
     format!("{}-{stamp}", super::continuous::file_id(&camera.id))
 }
 
+// Carry the verified publication, never a live capture descriptor or a
+// fresh guess at the interval from a later catalog query.
+#[derive(Clone, Default)]
+pub(super) struct Publication {
+    pub path: String,
+    pub camera: String,
+    pub source: String,
+    pub start: f64,
+    pub end: f64,
+    pub bytes: u64,
+    pub inode: u64,
+    pub stamp: String,
+    pub marks: Option<Vec<u8>>,
+}
+
 /// The source may already be unlinked when the writer handles it.
 /// Only use the fragment path to construct the final filename.
-/// Return the bytes actually indexed, and only after the commit succeeds.
+/// Return the verified binding only after the commit succeeds.
 pub(super) fn save_from(
     db: &Connection,
     store: &Store,
     camera: &Camera,
     seg: &Segment,
-    src: &mut fs::File,
-) -> Result<u64> {
+    mut src: fs::File,
+) -> Result<Publication> {
     let output = &store.media;
     let stem = seg
         .path
@@ -216,10 +501,13 @@ pub(super) fn save_from(
     // A failed copy drops its private temporary file. A crash can still
     // leave a .part file, which recover() counts against the next budget.
     let size = src.metadata()?.len();
-    let (out, stamp) = copy_source(output, src, size)?;
+    let (out, stamp) = copy_source(output, &mut src, size)?;
     let m = out.as_file().metadata()?;
     store.check_catalog(db)?;
     ensure!(size == src.metadata()?.len(), "Motion source size changed");
+    // Once copied and synced, no catalog work or deferred analysis needs
+    // to hold the tmpfs reservation.
+    drop(src);
     out.persist_noclobber(stage)?;
     // The journal must never promise a staged file before its directory
     // entry is durable. Syncing the contents alone is not sufficient.
@@ -289,8 +577,18 @@ pub(super) fn save_from(
     tx.commit()?;
     // From here an interruption leaves a recoverable entry. A disputed
     // publication is still a failure even if recovery can safely skip it.
-    match finish(db, store, path, Some(&intent))? {
-        Outcome::Published(bytes) => Ok(bytes),
+    match finish(db, store, path, Completion::Publish(&intent))? {
+        Outcome::Published(bytes) => Ok(Publication {
+            path: path.to_owned(),
+            camera: intent.camera,
+            source,
+            start: intent.start,
+            end: intent.end,
+            bytes,
+            inode: intent.inode,
+            stamp: content_stamp(0, &intent.stamp).to_owned(),
+            marks: intent.marks,
+        }),
         _ => {
             anyhow::bail!("Could not publish motion clip. Inspect staged files and motion_disputes")
         }
@@ -347,6 +645,113 @@ pub(super) fn retiring_directory(parent: &Path) -> Result<Option<fs::File>> {
     .then_some(dir))
 }
 
+// A failed stat is distinct from an absent clip. In particular it cannot
+// authorize clearing two apparently missing names after a private move.
+pub(super) enum ClipInfo {
+    Present(fs::Metadata),
+    Missing,
+    Unreadable,
+}
+
+pub(super) fn clip_info(
+    metadata: io::Result<fs::Metadata>,
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> Result<ClipInfo> {
+    match metadata {
+        Ok(info) => Ok(ClipInfo::Present(info)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ClipInfo::Missing),
+        Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => {
+            let error = e.into();
+            if unreadable_clip(&error, store, tx)? {
+                return Ok(ClipInfo::Unreadable);
+            }
+            Err(error)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Only per-clip metadata and checksum reads can be deferred. Never
+// downgrade catalog, directory, sync or write failures.
+pub(super) fn unreadable_clip(
+    error: &anyhow::Error,
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> Result<bool> {
+    use nix::sys::statvfs::{fstatvfs, FsFlags};
+    let Some(error) = error.downcast_ref::<io::Error>() else {
+        return Ok(false);
+    };
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return Ok(true);
+    }
+    if error.raw_os_error() != Some(nix::libc::EIO) {
+        return Ok(false);
+    }
+    // A bad block can make a single clip unreadable. Confirm that the
+    // pinned directory still supports reads and sync before deferring it.
+    store.check_catalog(tx)?;
+    let dir = fs::File::open(&store.media)?;
+    ensure!(
+        !fstatvfs(&dir)?.flags().contains(FsFlags::ST_RDONLY),
+        "Recording filesystem is read-only"
+    );
+    fs::read_dir(&store.media)?.next().transpose()?;
+    dir.sync_all()?;
+    store.check_catalog(tx)?;
+    static WARNING: std::sync::Once = std::sync::Once::new();
+    WARNING.call_once(|| eprintln!("Recording read failed during expiry. Holding unreadable clips for retry. Check the recording disk."));
+    Ok(true)
+}
+
+// A standalone pin prevents deletion but cannot authorize a restoration.
+// Check the actual protected bookmark against the indexed recording.
+pub(super) fn active_hold(tx: &Transaction<'_>, path: &str) -> Result<bool> {
+    Ok(has_table(tx, "kestrel_bookmarks")? && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.kestrel_protected p
+           JOIN main.kestrel_bookmarks b ON b.id=p.bookmark_id
+           JOIN main.recordings r ON r.path=p.path AND r.camera COLLATE BINARY=b.camera
+             AND typeof(r.camera)='text' AND typeof(b.camera)='text'
+           WHERE p.path=?1 AND b.protected=1 AND b.start_time<b.end_time
+             AND typeof(b.start_time) IN ('integer','real') AND typeof(b.end_time) IN ('integer','real')
+             AND b.start_time<r.end_time AND b.end_time>r.start_time)",
+           [path], |r| r.get(0))?)
+}
+
+// Restore only a proven original and never overwrite an occupied name.
+// A crash between rename and journal commit leaves the public copy intact.
+pub(super) fn restore_held(
+    path: &Path,
+    identify: impl Fn(&Path) -> Result<Identity>,
+    verify: impl Fn() -> Result<()>,
+    mut sync: impl FnMut(&fs::File) -> io::Result<()>,
+) -> Result<bool> {
+    let parent = path.parent().context("Missing recording directory")?;
+    let public = identify(path)?;
+    let Some(dir) = retiring_directory(parent)? else {
+        return Ok(public == Identity::Owned
+            && fs::symlink_metadata(parent.join(RETIRING))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+    };
+    let held = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .join(path.file_name().context("Missing recording filename")?);
+    match (public, identify(&held)?) {
+        (Identity::Missing, Identity::Owned) => {
+            verify()?;
+            if !move_exclusive(&held, path)? {
+                return Ok(false);
+            }
+        }
+        (Identity::Owned, Identity::Missing) => (),
+        _ => return Ok(false),
+    }
+    sync(&dir)?;
+    sync(&fs::File::open(parent)?)?;
+    verify()?;
+    Ok(identify(path)? == Identity::Owned)
+}
+
 /// Move a candidate out of the public store namespace before the decisive
 /// identity check. On restart the journal and basename identify either side
 /// of the move. Never unlink a path in the public directory.
@@ -357,11 +762,29 @@ pub(super) fn retire(
     identify: impl Fn(&Path) -> Result<Identity>,
     verify: impl Fn() -> Result<()>,
 ) -> Result<bool> {
+    retire_with_sync(
+        path,
+        observed,
+        authorized,
+        identify,
+        verify,
+        fs::File::sync_all,
+    )
+}
+
+fn retire_with_sync(
+    path: &Path,
+    observed: Identity,
+    authorized: bool,
+    identify: impl Fn(&Path) -> Result<Identity>,
+    verify: impl Fn() -> Result<()>,
+    sync: impl Fn(&fs::File) -> io::Result<()>,
+) -> Result<bool> {
     let parent = path.parent().context("Missing motion directory")?;
     let root = fs::File::open(parent)?;
     let private = parent.join(RETIRING);
     match fs::DirBuilder::new().mode(0o700).create(&private) {
-        Ok(()) => root.sync_all()?,
+        Ok(()) => sync(&root)?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e.into()),
     }
@@ -372,7 +795,8 @@ pub(super) fn retire(
         (Identity::Missing, Identity::Missing) => {
             // The previous writer may have unlinked the retired entry but
             // stopped before persisting that change. Keep the journal on error.
-            dir.sync_all()?;
+            sync(&dir)?;
+            sync(&root)?;
             return Ok(true);
         }
         (Identity::Missing, Identity::Owned) if authorized => false, // interrupted move
@@ -393,8 +817,8 @@ pub(super) fn retire(
         if let Err(error) = verify() {
             if moved {
                 move_exclusive(&held, path)?;
-                dir.sync_all()?;
-                root.sync_all()?;
+                sync(&dir)?;
+                sync(&root)?;
             }
             return Err(error.context("Catalog changed during motion expiry. Preserving file"));
         }
@@ -404,8 +828,8 @@ pub(super) fn retire(
         // the original name remains free. Otherwise preserve both for review.
         move_exclusive(&held, path)?;
     }
-    dir.sync_all()?;
-    root.sync_all()?;
+    sync(&dir)?;
+    sync(&root)?;
     Ok(remove)
 }
 
@@ -451,15 +875,11 @@ fn clear_journal(tx: &Transaction<'_>, path: &str) -> Result<()> {
         [path],
     )?;
     // The affected-row count excludes any rows recreated by AFTER triggers.
-    let gone: bool = tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM motion_clips WHERE path=?1)
-            AND NOT EXISTS(SELECT 1 FROM motion_origins WHERE path=?1)
-            AND NOT EXISTS(SELECT 1 FROM main.kestrel_motion_expiry WHERE path=?1)",
-        [path],
-        |row| row.get(0),
-    )?;
     ensure!(
-        cleared == 1 && gone && origin(tx, path)? == PathKey::Vacant,
+        cleared == 1
+            && PathKey::lookup(tx, "motion_clips", path)? == PathKey::Vacant
+            && !Version::pending(tx, path)?
+            && origin(tx, path)? == PathKey::Vacant,
         "Motion journal deletion suppressed or reversed"
     );
     Ok(())
@@ -557,6 +977,20 @@ impl Version {
                            WHERE path IN (?1,?2,CAST(?1 AS BLOB)))",
         )?
         .query_row((path, path.as_bytes()), |row| row.get(0))
+    }
+
+    fn expiry_blocked(db: &Connection, path: &str) -> Result<bool> {
+        for table in CONTINUOUS_TABLES {
+            if claimed_elsewhere(db, table, path)? {
+                return Ok(true);
+            }
+        }
+        for table in MOTION_TABLES {
+            if competing_path(db, table, path)? {
+                return Ok(true);
+            }
+        }
+        Ok(Self::disputed(db, path)? || competing_path(db, "recordings", path)?)
     }
 
     fn claimed(&self, tx: &Transaction<'_>, path: &str) -> Result<bool> {
@@ -726,8 +1160,16 @@ impl Intent {
     }
 }
 
-fn finish(db: &Connection, store: &Store, path: &str, live: Option<&Intent>) -> Result<Outcome> {
-    finish_while(db, store, path, live, || false)
+enum Completion<'a> {
+    Publish(&'a Intent),
+    Recovery,
+    Retry,
+    Reclaim,
+    Expiry,
+}
+
+fn finish(db: &Connection, store: &Store, path: &str, job: Completion<'_>) -> Result<Outcome> {
+    finish_while(db, store, path, job, || false)
 }
 
 #[derive(Debug)]
@@ -743,8 +1185,19 @@ fn finish_while(
     db: &Connection,
     store: &Store,
     path: &str,
-    live: Option<&Intent>,
+    job: Completion<'_>,
     stopped: impl Fn() -> bool,
+) -> Result<Outcome> {
+    finish_with_metadata(db, store, path, job, stopped, |p| fs::symlink_metadata(p))
+}
+
+fn finish_with_metadata(
+    db: &Connection,
+    store: &Store,
+    path: &str,
+    job: Completion<'_>,
+    stopped: impl Fn() -> bool,
+    metadata: impl Fn(&Path) -> io::Result<fs::Metadata>,
 ) -> Result<Outcome> {
     let output = &store.media;
     let name = local_name(&store.root, path)?
@@ -762,11 +1215,22 @@ fn finish_while(
     let Some(version) = Version::load(&tx, "motion_clips", path)? else {
         return Ok(Outcome::Held);
     };
+    let live = match job {
+        Completion::Publish(intent) => Some(intent),
+        Completion::Expiry if version.state != 2 || protected(&tx, path)? => {
+            return Ok(Outcome::Held)
+        }
+        Completion::Reclaim if version.state != 2 || !unheld(&tx, path)? => {
+            return Ok(Outcome::Held)
+        }
+        Completion::Retry if version.state != 2 => return Ok(Outcome::Held),
+        Completion::Recovery | Completion::Retry | Completion::Reclaim | Completion::Expiry => None,
+    };
     if version.state == 1
-        || Version::disputed(&tx, path)?
         || origin(&tx, path)? == PathKey::Ambiguous
-        || (version.state == 2 && !version.claimed(&tx, path)?)
-        || (version.state == 0 && Version::pending(&tx, path)?)
+        || (version.state == 2
+            && (Version::expiry_blocked(&tx, path)? || !version.claimed(&tx, path)?))
+        || (version.state == 0 && (Version::disputed(&tx, path)? || Version::pending(&tx, path)?))
     {
         return Ok(Outcome::Held);
     }
@@ -800,49 +1264,111 @@ fn finish_while(
         state,
         bytes,
         inode,
-        stamp,
+        ref stamp,
         ..
     } = version;
-    let stamp = content_stamp(state, &stamp);
+    let stamp = content_stamp(state, stamp);
     ensure!(
         live.is_none() || state == 0,
         "Unexpected motion publication state"
     );
+    // Reclaim already checked both protections (or the pre-desk layout)
+    // in this same writer transaction. It never restores a held claim.
+    let restoring = state == 2 && !matches!(job, Completion::Reclaim) && protected(&tx, path)?;
+    if restoring && (indexed != Some(true) || !active_hold(&tx, path)?) {
+        return Ok(Outcome::Held);
+    }
     let target = output.join(name);
+    let inaccessible = Cell::new(false);
     let identify = |p: &Path| -> Result<Identity> {
-        let m = match fs::symlink_metadata(p) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
-            result => result?,
+        let lookup = metadata(p);
+        // The final basename can fit when its .part name is one byte too long.
+        if live.is_none()
+            && lookup
+                .as_ref()
+                .is_err_and(|e| e.raw_os_error() == Some(nix::libc::ENAMETOOLONG))
+        {
+            inaccessible.set(true);
+            return Ok(Identity::Changed);
+        }
+        let m = if state == 2 {
+            match clip_info(lookup, store, &tx)? {
+                ClipInfo::Present(m) => m,
+                ClipInfo::Missing => return Ok(Identity::Missing),
+                ClipInfo::Unreadable => {
+                    inaccessible.set(true);
+                    return Ok(Identity::Changed);
+                }
+            }
+        } else {
+            match lookup {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Identity::Missing),
+                result => result?,
+            }
         };
-        if !m.is_file() || m.len() != bytes || m.ino() != inode || !seal::same_time(&m, stamp) {
+        if !m.is_file()
+            || m.len() != bytes
+            || m.ino() != inode
+            || !seal::same_time(&m, stamp)
+            || (restoring
+                && (m.nlink() != 1
+                    || m.uid() != Uid::effective().as_raw()
+                    || m.dev() != output.metadata()?.dev()))
+        {
             return Ok(Identity::Changed);
         }
         let verified = seal::verify_while(p, &m, stamp, || !stopped());
         running()?;
-        Ok(if verified? {
-            Identity::Owned
-        } else {
-            Identity::Changed
-        })
-    };
-    // A restored name may exceed this filesystem's limit, even when
-    // just the extra byte in the .part extension puts it over the edge.
-    let restored = |p: &Path| -> Result<Option<Identity>> {
-        match identify(p) {
-            Err(error)
-                if live.is_none()
-                    && error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.raw_os_error() == Some(nix::libc::ENAMETOOLONG)) =>
-            {
-                Ok(None)
+        match verified {
+            Ok(true) => Ok(Identity::Owned),
+            Ok(false) => Ok(Identity::Changed),
+            Err(error) if state == 2 && unreadable_clip(&error, store, &tx)? => {
+                // Restore a file already moved by retire. Keep the claim for
+                // retry. Directory, catalog and durability errors stay fatal.
+                inaccessible.set(true);
+                Ok(Identity::Changed)
             }
-            other => other.map(Some),
+            Err(error) => Err(error),
         }
     };
-    let Some(identity) = restored(&target)? else {
+    if restoring {
+        if !restore_held(&target, identify, verify, fs::File::sync_all)? {
+            return Ok(Outcome::Held);
+        }
+        // Motion playback requires state 1. Cancel only this exact, still
+        // protected retirement. A future release follows current retention.
+        verify()?;
+        let changed = tx.execute(
+            "UPDATE OR ABORT motion_clips SET state=1 WHERE path=?1 AND state=2",
+            [path],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM main.kestrel_motion_expiry WHERE path=?1",
+            [path],
+        )?;
+        ensure!(
+            changed == 1
+                && removed == 1
+                && version.indexed(&tx, path)? == Some(true)
+                && !Version::expiry_blocked(&tx, path)?
+                && origin(&tx, path)? != PathKey::Ambiguous
+                && active_hold(&tx, path)?
+                && !Version::pending(&tx, path)?
+                && Version::load(&tx, "motion_clips", path)?
+                    == Some(Version {
+                        state: 1,
+                        ..version
+                    }),
+            "Protected motion recording changed during recovery"
+        );
+        verify()?;
+        tx.commit()?;
+        return Ok(Outcome::Published(0));
+    }
+    let identity = identify(&target)?;
+    if inaccessible.get() {
         return Ok(Outcome::Held);
-    };
+    }
     // Publication atomically inserts the index row and sets state 1. Any
     // existing row in state 0 belongs to a different operation. To expire a
     // file, require a matching row. If both are gone, just clear the journal.
@@ -857,9 +1383,10 @@ fn finish_while(
     if state == 0 {
         let stage = target.with_extension("part");
         if identity == Identity::Missing {
-            let Some(staged) = restored(&stage)? else {
+            let staged = identify(&stage)?;
+            if inaccessible.get() {
                 return Ok(Outcome::Held);
-            };
+            }
             if staged != Identity::Owned
                 || !move_exclusive(&stage, &target)?
                 || identify(&target)? != Identity::Owned
@@ -885,6 +1412,9 @@ fn finish_while(
             }
         }
     } else if !retire(&target, identity, indexed == Some(true), identify, verify)? {
+        if inaccessible.get() {
+            return Ok(Outcome::Held);
+        }
         return dispute(tx, path);
     }
     fs::File::open(output)?.sync_all()?;
@@ -892,6 +1422,8 @@ fn finish_while(
     let outcome = if let Some(intent) = publication {
         // A trigger can rewrite both rows to agree on the wrong time range,
         // or remove the stream binding. Compare to the original intent.
+        let holds =
+            super::desk::PublicationHolds::capture(&tx, &intent.camera, intent.start, intent.end)?;
         let inserted = tx.execute(
             "INSERT OR ABORT INTO recordings(camera,path,start_time,end_time,bytes)
              SELECT camera,path,start_time,end_time,bytes FROM motion_clips WHERE path=?1",
@@ -903,11 +1435,15 @@ fn finish_while(
             (path, stamp),
         )?;
         ensure!(published == 1, "Motion publication suppressed");
+        holds.pin(&tx, path)?;
         // RETURNING cannot see trigger effects. Both rows must still agree
         // after the last write, or roll back to the replayable intent.
         ensure!(
             crate::store::indexed(&tx, path, &intent.camera, intent.start, intent.end, bytes)?
                 == Some(true)
+                && PathKey::lookup(&tx, "motion_clips", path)? == PathKey::Exact
+                && !Version::pending(&tx, path)?
+                && !Version::disputed(&tx, path)?
                 && origin(&tx, path)? != PathKey::Ambiguous
                 && Intent::read(&tx, path, 1)? == intent,
             "Motion recording changed during publication"
@@ -916,12 +1452,10 @@ fn finish_while(
     } else {
         let removed = remove_indexed(&tx, path)?;
         clear_journal(&tx, path)?;
-        let gone: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM recordings WHERE path=?1)",
-            [path],
-            |r| r.get(0),
-        )?;
-        ensure!(gone, "Motion recording recreated during expiry");
+        ensure!(
+            PathKey::lookup(&tx, "recordings", path)? == PathKey::Vacant,
+            "Motion recording recreated during expiry"
+        );
         // Obstructed cleanup can leave a second link to the original.
         // Its bytes were covered by the index until this retirement.
         let reserved = if removed == 0 {
@@ -948,34 +1482,74 @@ fn finish_while(
     Ok(outcome)
 }
 
+#[cfg(test)]
 pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
-    // Check every path once on startup, even when retention is off. A hold
-    // leaves the recording, journal and original stream binding intact.
-    let mut paths = Vec::new();
+    recover_serviced(db, store, || false, || Ok(()))
+}
+
+fn recover_serviced(
+    db: &Connection,
+    store: &Store,
+    stopped: impl Fn() -> bool,
+    mut service: impl FnMut() -> Result<()>,
+) -> Result<u64> {
+    // Check every path once on startup, even when retention is off. Count
+    // protected and malformed rows toward the same page limit as claims.
+    const PAGE: usize = 32;
     let mut held = 0usize;
     let mut unverified = 0usize;
-    {
-        let mut query = db.prepare("SELECT path,state,modified FROM motion_clips")?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let Ok(path) = row.get_ref(0)?.as_str() else {
-                unverified += 1;
-                continue;
-            };
-            let Ok(state) = row.get::<_, u8>(1) else {
-                unverified += 1;
-                continue;
-            };
-            if !matches!(local_name(&store.root, path), Ok(Some(_))) {
-                held += 1;
-            } else if !row
-                .get_ref(2)?
-                .as_str()
-                .is_ok_and(|stamp| seal::present(content_stamp(state, stamp)))
-            {
-                unverified += 1;
-            } else if matches!(state, 0 | 2) {
-                paths.push(path.to_owned());
+    let mut invalid = 0usize;
+    let mut attempted = 0usize;
+    let mut next = Some(i64::MIN);
+    while let Some(first) = next.take() {
+        if stopped() {
+            return Ok(0);
+        }
+        service()?;
+        let mut paths = Vec::new();
+        {
+            let mut query = db.prepare_cached(
+                "SELECT path,state,modified,rowid
+                 FROM motion_clips WHERE rowid>=?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let mut rows = query.query((first, PAGE))?;
+            let mut visited = 0;
+            while let Some(row) = rows.next()? {
+                visited += 1;
+                if visited == PAGE {
+                    next = row.get::<_, i64>(3)?.checked_add(1);
+                }
+                let Ok(state) = row.get::<_, u8>(1) else {
+                    unverified += 1;
+                    continue;
+                };
+                let Ok(path) = row.get_ref(0)?.as_str() else {
+                    unverified += 1;
+                    continue;
+                };
+                if !matches!(local_name(&store.root, path), Ok(Some(_))) {
+                    held += 1;
+                } else if !row
+                    .get_ref(2)?
+                    .as_str()
+                    .is_ok_and(|stamp| seal::present(content_stamp(state, stamp)))
+                {
+                    unverified += 1;
+                } else if matches!(state, 0 | 2) {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+        attempted += paths.len();
+        for path in paths {
+            if stopped() {
+                return Ok(0);
+            }
+            match finish_while(db, store, &path, Completion::Recovery, &stopped) {
+                Err(e) if e.is::<ExpiryStopped>() => return Ok(0),
+                Err(e) => return Err(e),
+                Ok(Outcome::Held) => invalid += 1,
+                Ok(_) => (),
             }
         }
     }
@@ -985,22 +1559,17 @@ pub(super) fn recover(db: &Connection, store: &Store) -> Result<u64> {
     if unverified != 0 {
         eprintln!("Holding {unverified} motion entries without a content digest. Automatic recovery and expiry skip them. Indexed clips still count toward the recording budget.");
     }
-    if !paths.is_empty() {
-        eprintln!(
-            "Resuming {} interrupted motion journal operation(s).",
-            paths.len()
-        );
-    }
-    let mut invalid = 0;
-    for path in paths {
-        if matches!(finish(db, store, &path, None)?, Outcome::Held) {
-            invalid += 1;
-        }
+    if attempted > 0 {
+        eprintln!("Retried {attempted} interrupted motion journal operation(s).");
     }
     if invalid > 0 {
         eprintln!("Holding {invalid} malformed motion entries or unconfirmed journal claims. Files were preserved.");
     }
     reserve_partials(store, Some(db))
+}
+
+pub(super) fn refresh_reserve(store: &Store, db: &Connection) -> Result<u64> {
+    reserve_partials(store, has_table(db, "motion_clips")?.then_some(db))
 }
 
 // A dispute retains the journal identity even after the index is cleared.
@@ -1042,14 +1611,12 @@ fn reserve_dispute(store: &Store, db: &Connection, path: &str) -> Result<u64> {
 
 fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
     let mut reserved = 0u64;
-    let mut count = 0;
     let mut linked = std::collections::HashSet::new();
     let mut reserve = |m: &fs::Metadata, indexed: u64| {
         if m.nlink() == 1 || linked.insert((m.dev(), m.ino())) {
             // A conflicting row can already charge part of this file.
             // Mark the inode seen even when the index covers all its bytes.
             let extra = m.len().saturating_sub(indexed);
-            count += usize::from(extra > 0);
             reserved = reserved.saturating_add(extra);
         }
     };
@@ -1109,9 +1676,6 @@ fn reserve_partials(store: &Store, db: Option<&Connection>) -> Result<u64> {
             reserve(&m, indexed);
         }
     }
-    if count != 0 {
-        eprintln!("Preserved {count} unindexed motion file(s). Reserving {reserved} bytes in the recording budget until inspected and restarted.");
-    }
     Ok(reserved)
 }
 
@@ -1120,7 +1684,14 @@ pub(super) struct Retention {
     // A moved archive can have thousands of old entries ahead of any
     // local one. Never rescan that prefix every tick. The bound is local
     // to this writer, and only useful until another connection commits.
-    skipped: Option<(i64, f64)>,
+    skipped: Option<Watermark>,
+}
+
+struct Watermark {
+    version: i64,
+    end: f64,
+    // Present only while paging. Cuts inside a timestamp resume by rowid.
+    after: Option<i64>,
 }
 
 #[derive(Default)]
@@ -1140,7 +1711,7 @@ impl Batch {
         path: &str,
         stopped: impl Fn() -> bool,
     ) -> Result<bool> {
-        let removed = match finish_while(db, store, path, None, stopped) {
+        let removed = match finish_while(db, store, path, Completion::Expiry, stopped) {
             Err(error) if error.is::<ExpiryStopped>() => return Ok(false),
             Err(error) => return Err(error),
             Ok(Outcome::Expired { removed, reserved }) => {
@@ -1165,19 +1736,136 @@ impl Batch {
     }
 }
 
+// A reconstructed hold can defer recovery until well after startup. Walk
+// the small claim table in bounded pages, including held and malformed rows
+// in the limit so an unreadable prefix cannot starve later releases.
+#[derive(Default)]
+pub(super) struct Interrupted {
+    next: Option<i64>,
+    restored: bool,
+    repairing: bool,
+}
+
+impl Interrupted {
+    pub fn scanning(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub fn take_restored(&mut self) -> bool {
+        std::mem::take(&mut self.restored)
+    }
+
+    pub fn unfinished(db: &Connection) -> Result<bool> {
+        Ok(has_table(db, "kestrel_motion_expiry")?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.kestrel_motion_expiry)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?)
+    }
+
+    pub fn retry(
+        &mut self,
+        db: &Connection,
+        store: &Store,
+        stopped: impl Fn(usize) -> bool,
+    ) -> Result<Batch> {
+        const PAGE: usize = 16;
+        let mut batch = Batch::default();
+        if !has_table(db, "kestrel_motion_expiry")? || stopped(0) {
+            return Ok(batch);
+        }
+        let mut paths = Vec::new();
+        let mut count = 0;
+        {
+            let mut query = db.prepare_cached(
+                "SELECT rowid,path FROM main.kestrel_motion_expiry WHERE rowid>=?1 ORDER BY rowid LIMIT ?2"
+            )?;
+            let mut rows = query.query((self.next.unwrap_or(i64::MIN), PAGE))?;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                let rowid = row.get::<_, i64>(0)?;
+                self.next = rowid.checked_add(1);
+                if let Ok(path) = row.get_ref(1)?.as_str() {
+                    if matches!(local_name(&store.root, path), Ok(Some(_))) {
+                        paths.push((rowid, path.to_owned()));
+                    }
+                }
+            }
+        }
+        if count < PAGE {
+            self.next = None;
+        }
+        for (rowid, path) in paths {
+            if stopped(batch.processed) {
+                self.next = Some(rowid);
+                break;
+            }
+            // Re-read the full claim, publication and all pins under the
+            // writer lock before attempting any filesystem operation.
+            let mode = if self.repairing {
+                Completion::Reclaim
+            } else {
+                Completion::Retry
+            };
+            let outcome = match finish_while(db, store, &path, mode, || stopped(0)) {
+                Err(error) if error.is::<ExpiryStopped>() => {
+                    self.next = Some(rowid);
+                    break;
+                }
+                result => result?,
+            };
+            let removed = match outcome {
+                Outcome::Expired { removed, reserved } => {
+                    batch.reserved_bytes = batch.reserved_bytes.saturating_add(reserved);
+                    removed
+                }
+                Outcome::Disputed(bytes) => {
+                    batch.reserved_bytes = batch
+                        .reserved_bytes
+                        .saturating_add(reserve_dispute(store, db, &path)?);
+                    bytes
+                }
+                Outcome::Held => continue,
+                // Retry only accepts state 2. A verified active hold was
+                // restored to state 1, with its bytes still fully indexed.
+                Outcome::Published(_) => {
+                    self.restored = true;
+                    0
+                }
+            };
+            batch.processed += 1;
+            batch.removed_bytes = batch
+                .removed_bytes
+                .checked_add(removed)
+                .context("Invalid expiry byte count")?;
+        }
+        Ok(batch)
+    }
+}
+
 impl Retention {
     pub fn published(&mut self, end: f64) {
         // A clock correction or delayed publication can insert an older clip.
-        if let Some((_, from)) = &mut self.skipped {
-            *from = from.min(end);
+        if let Some(cursor) = &mut self.skipped {
+            if end <= cursor.end {
+                cursor.end = end;
+                cursor.after = None;
+            }
         }
+    }
+
+    pub fn scanning(&self) -> bool {
+        self.skipped
+            .as_ref()
+            .is_some_and(|cursor| cursor.after.is_some())
     }
 
     /// Count only processed entries, including disputes and missing files.
     /// Held rows are never progress towards the free-space requirement.
     #[cfg(test)]
     pub fn expire(&mut self, db: &Connection, store: &Store, cutoff: f64) -> Result<Batch> {
-        self.expire_until(db, store, cutoff, |_| false)
+        self.expire_until(db, store, cutoff, None, |_| false)
     }
 
     pub fn expire_until(
@@ -1185,47 +1873,112 @@ impl Retention {
         db: &Connection,
         store: &Store,
         cutoff: f64,
+        camera: Option<&str>,
         stopped: impl Fn(usize) -> bool,
     ) -> Result<Batch> {
+        // The candidate limit alone cannot bound a scan past a long prefix
+        // of protected, nonlocal or malformed rows. Limit raw index visits
+        // too and yield to the desk even if this page reclaimed no bytes.
         const BATCH: usize = 32;
+        const PAGE: usize = 96;
         let version = db.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))?;
-        let from = self
+        let (from, after) = self
             .skipped
-            .filter(|(seen, _)| *seen == version)
-            .map_or(f64::NEG_INFINITY, |(_, from)| from);
+            .as_ref()
+            .filter(|cursor| cursor.version == version)
+            .map_or((f64::NEG_INFINITY, None), |cursor| {
+                (cursor.end, cursor.after)
+            });
         let mut batch = Vec::new();
         let mut held = false;
-        {
-            let mut query = db.prepare_cached(
-                "SELECT path FROM main.motion_clips
-                 WHERE state=1 AND end_time>=?1 AND end_time<?2
-                 ORDER BY end_time",
+        let mut visited = 0;
+        let mut resume = None;
+        // A full disk can defer the optional per-camera index. Keep
+        // paging raw entries through the original index in that case.
+        let indexed = camera.is_some()
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index'
+             AND sql='CREATE INDEX motion_camera_expiry ON motion_clips(camera,state,end_time)')",
+                [],
+                |r| r.get::<_, bool>(0),
             )?;
-            let mut rows = query.query((from, cutoff))?;
+        let (index, condition) = if indexed {
+            ("motion_camera_expiry", "camera=?3")
+        } else {
+            ("motion_expiry", "?3 IS NULL")
+        };
+        // The fallback also visits other cameras' entries. Keep the total
+        // work bounded when multiple policies scan the same older index.
+        let page = if !indexed && camera.is_some() {
+            PAGE / 2
+        } else {
+            PAGE
+        };
+        // Separate seeks keep both sides of a timestamp tie indexed.
+        let tie = if after.is_some() {
+            "end_time=?1 AND rowid>?4"
+        } else {
+            "end_time=?1 AND rowid>=?4"
+        };
+        for seek in [tie, "end_time>?1"] {
+            let mut query = db.prepare_cached(&format!(
+                "SELECT camera,start_time,end_time,bytes,inode,modified,state,path,rowid,
+                        EXISTS(SELECT 1 FROM main.kestrel_protected p WHERE p.path=m.path)
+                        OR EXISTS(SELECT 1 FROM main.kestrel_motion_expiry claim WHERE claim.path=m.path)
+                 FROM main.motion_clips m INDEXED BY {index}
+                 WHERE state=1 AND {condition} AND {seek} AND end_time<?2
+                 ORDER BY end_time,rowid LIMIT ?5",
+            ))?;
+            let mut rows = query.query((
+                from,
+                cutoff,
+                camera.filter(|_| indexed),
+                after.unwrap_or(i64::MIN),
+                page - visited,
+            ))?;
             while batch.len() < BATCH {
                 let Some(row) = rows.next()? else { break };
                 if stopped(0) {
                     return Ok(Batch::default());
                 }
-                let Ok(path) = row.get_ref(0)?.as_str() else {
+                visited += 1;
+                resume = Some(Watermark {
+                    version,
+                    end: row.get(2)?,
+                    after: Some(row.get(8)?),
+                });
+                // A restored journal can use NOCASE even with the expected
+                // index. Only the exact camera ID can authorize its deadline.
+                if camera
+                    .is_some_and(|id| row.get_ref(0).ok().and_then(|v| v.as_str().ok()) != Some(id))
+                {
+                    continue;
+                }
+                if row.get::<_, bool>(9)? {
+                    held = true;
+                    continue;
+                }
+                let (Ok(path), Some(version)) = (row.get_ref(7)?.as_str(), Version::read(row))
+                else {
                     held = true;
                     continue;
                 };
                 // Pending or ambiguous paths must not fill the batch ahead
                 // of eligible clips. Recheck both under the writer lock.
                 if !matches!(local_name(&store.root, path), Ok(Some(_)))
+                    || protected(db, path)?
                     || Version::pending(db, path)?
-                    || Version::disputed(db, path)?
+                    || Version::expiry_blocked(db, path)?
                     || origin(db, path)? == PathKey::Ambiguous
+                    || Version::load(db, "motion_clips", path)?.as_ref() != Some(&version)
                 {
                     held = true;
                     continue;
                 }
-                let Some(version) = Version::load(db, "motion_clips", path)? else {
-                    held = true;
-                    continue;
-                };
                 batch.push((path.to_owned(), version));
+            }
+            if visited == page || batch.len() == BATCH {
+                break;
             }
         }
         let mut result = Batch::default();
@@ -1239,32 +1992,37 @@ impl Retention {
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
             store.check_catalog(&tx)?;
             require_motion_tables(&tx)?;
+            if protected(&tx, path)? {
+                continue;
+            }
             let Some(mut original) = Version::load(&tx, "motion_clips", path)? else {
                 continue;
             };
             if &original != expected
                 || Version::pending(&tx, path)?
-                || Version::disputed(&tx, path)?
+                || Version::expiry_blocked(&tx, path)?
                 || origin(&tx, path)? == PathKey::Ambiguous
             {
                 held = true;
                 continue;
             }
-            let (end, stamp) = (expected.end, &expected.stamp);
+            let (end, stamp, owner) = (expected.end, &expected.stamp, &expected.camera);
             original.claim(&tx, path, cutoff)?;
             let changed = tx.execute(
-                "UPDATE OR ABORT motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
-                (path, end, stamp),
+                "UPDATE OR ABORT motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3 AND camera=?4",
+                (path, end, stamp, owner),
             )?;
             let eligible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM motion_clips
-                    WHERE path=?1 AND state=2 AND end_time=?2 AND end_time<?3 AND modified=?4)",
-                (path, end, cutoff, stamp),
+                    WHERE path=?1 AND state=2 AND end_time=?2 AND end_time<?3 AND modified=?4 AND camera=?5)",
+                (path, end, cutoff, stamp, owner),
                 |row| row.get(0),
             )?;
             ensure!(
                 changed == 1
                     && eligible
+                    && !protected(&tx, path)?
+                    && !Version::expiry_blocked(&tx, path)?
                     && origin(&tx, path)? != PathKey::Ambiguous
                     && original.claimed(&tx, path)?
                     && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original),
@@ -1275,14 +2033,14 @@ impl Retention {
                 return Ok(result);
             }
         }
-        if held || self.skipped.is_some() {
-            // Keep equal timestamps eligible across a batch boundary.
-            let next = if batch.len() == BATCH {
-                batch[BATCH - 1].1.end
-            } else {
-                cutoff
-            };
-            self.skipped = Some((version, next));
+        if visited == page || batch.len() == BATCH {
+            self.skipped = resume;
+        } else if held || self.skipped.is_some() {
+            self.skipped = Some(Watermark {
+                version,
+                end: cutoff,
+                after: None,
+            });
         }
         Ok(result)
     }
@@ -1407,6 +2165,40 @@ mod tests {
             end: f64::from(i + 1),
             triggers: Some(TriggerWindow::fixture()),
         })
+    }
+
+    #[test]
+    fn motion_expiry_keeps_case_distinct_cameras_with_or_without_the_camera_index() -> Result<()> {
+        for indexed in [false, true] {
+            let (temp, mut cfg, store) = blank()?;
+            let db = store.open_index()?;
+            db.execute_batch(
+                "CREATE TABLE motion_clips(
+                    path TEXT PRIMARY KEY, camera TEXT COLLATE NOCASE NOT NULL,
+                    start_time REAL NOT NULL, end_time REAL NOT NULL, bytes INTEGER NOT NULL,
+                    inode INTEGER NOT NULL, modified TEXT NOT NULL, state INTEGER NOT NULL);",
+            )?;
+            tables(&db)?;
+            if indexed {
+                db.execute_batch(
+                    "CREATE INDEX motion_camera_expiry ON motion_clips(camera,state,end_time)",
+                )?;
+            }
+            let camera = &mut cfg.camera[0];
+            camera.id = "Gate".into();
+            save(&db, &store, camera, &source(temp.path(), 1)?)?;
+            camera.id = "gate".into();
+            save(&db, &store, camera, &source(temp.path(), 2)?)?;
+
+            let batch =
+                Retention::default().expire_until(&db, &store, 10., Some("gate"), |_| false)?;
+            assert_eq!(batch.processed, 1, "indexed={indexed}");
+            assert_eq!(fs::read(store.media.join("motion-clip-1.mp4"))?, b"motion");
+            assert!(!store.media.join("motion-clip-2.mp4").exists());
+            let owner: String = db.query_one("SELECT camera FROM recordings", [], |r| r.get(0))?;
+            assert_eq!(owner, "Gate");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1768,7 +2560,12 @@ mod tests {
              FROM motion_clips WHERE rowid BETWEEN 65 AND 96;",
         )?;
         save(&db, &store, &cfg.camera[0], &source(temp.path(), 5)?)?;
-        assert_eq!(expire(&db, &store, 20.)?, 1);
+        // The raw scan yields after 96 entries, including held clips.
+        let mut sweep = Retention::default();
+        assert_eq!(sweep.expire(&db, &store, 20.)?.processed, 0);
+        assert!(sweep.scanning());
+        assert_eq!(sweep.expire(&db, &store, 20.)?.processed, 1);
+        assert!(!sweep.scanning());
         assert_eq!(
             db.query_one("SELECT count(*) FROM kestrel_motion_expiry", [], |r| r
                 .get::<_, u32>(0))?,
@@ -1901,7 +2698,7 @@ mod tests {
         let mut src = tempfile::tempfile_in(temp.path())?;
         src.write_all(b"queued motion")?;
         fs::write(&seg.path, b"different segment")?;
-        save_from(&db, &store, &cfg.camera[0], &seg, &mut src)?;
+        save_from(&db, &store, &cfg.camera[0], &seg, src)?;
         assert_eq!(
             fs::read(store.media.join("motion-clip.mp4"))?,
             b"queued motion"
@@ -1964,6 +2761,40 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!(counts, (0, 0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_an_unlinked_clip_requires_both_directory_syncs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clip.mp4");
+        let private = dir.path().join(RETIRING);
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        for failed in [dir.path(), private.as_path()] {
+            let inode = failed.metadata()?.ino();
+            let result = retire_with_sync(
+                &path,
+                Identity::Missing,
+                true,
+                |_| Ok(Identity::Missing),
+                || Ok(()),
+                |directory| {
+                    if directory.metadata()?.ino() == inode {
+                        Err(io::Error::from_raw_os_error(nix::libc::EIO))
+                    } else {
+                        directory.sync_all()
+                    }
+                },
+            );
+            assert!(result.is_err());
+        }
+        assert!(retire(
+            &path,
+            Identity::Missing,
+            true,
+            |_| Ok(Identity::Missing),
+            || Ok(())
+        )?);
         Ok(())
     }
 
@@ -2253,7 +3084,7 @@ mod tests {
         fs::write(&stage, b"edited")?;
         fs::File::open(&stage)?.set_modified(modified)?;
         assert!(matches!(
-            finish(&db, &store, path, Some(&intent))?,
+            finish(&db, &store, path, Completion::Publish(&intent))?,
             Outcome::Disputed(_)
         ));
         assert_eq!(fs::read(stage)?, b"edited");
@@ -2293,9 +3124,45 @@ mod tests {
     }
 
     #[test]
+    fn motion_insert_cannot_release_an_existing_hold() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        crate::desk::tables(&db)?;
+        let cam = &cfg.camera[0];
+        db.execute(
+            "INSERT INTO kestrel_bookmarks VALUES(1,?1,'Hold',1,10,1)",
+            [&cam.id],
+        )?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER release AFTER INSERT ON recordings
+                          BEGIN UPDATE kestrel_bookmarks SET protected=0; END",
+        )?;
+        assert!(save(&db, &store, cam, &source(temp.path(), 2)?).is_err());
+        assert_eq!(
+            db.query_one("SELECT state FROM motion_clips", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM recordings", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        db.execute_batch("DROP TRIGGER release")?;
+        recover(&db, &store)?;
+        assert_eq!(
+            db.query_one("SELECT bookmark_id FROM kestrel_protected", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn changed_motion_index_writes_leave_a_replayable_intent() -> Result<()> {
         for trigger in [
             "AFTER INSERT ON recordings BEGIN DELETE FROM recordings; END",
+            "AFTER UPDATE OF state ON motion_clips BEGIN
+                INSERT INTO motion_clips SELECT CAST(path AS BLOB),camera,start_time,end_time,
+                    bytes,inode,modified,state FROM motion_clips; END",
             "AFTER INSERT ON recordings BEGIN UPDATE recordings SET end_time=0; END",
             "AFTER UPDATE ON motion_clips BEGIN UPDATE recordings SET bytes=0; END",
             "AFTER UPDATE OF state ON motion_clips BEGIN
@@ -2521,6 +3388,122 @@ mod tests {
     }
 
     #[test]
+    fn metadata_io_failure_keeps_a_motion_claim_until_replay() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..2 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute("UPDATE motion_clips SET state=2", [])?;
+        persist_claims(&db)?;
+        let path = store.root.join("motion-clip-0.mp4");
+        let name = path.to_str().unwrap();
+        let failed = || io::Error::from_raw_os_error(nix::libc::EIO);
+        for step in [0, 1, 2] {
+            let calls = Cell::new(0);
+            let result = finish_with_metadata(
+                &db,
+                &store,
+                name,
+                Completion::Recovery,
+                || false,
+                |p| {
+                    if calls.replace(calls.get() + 1) == step {
+                        Err(failed())
+                    } else {
+                        fs::symlink_metadata(p)
+                    }
+                },
+            )?;
+            assert!(matches!(result, Outcome::Held));
+            assert_eq!(fs::read(&path)?, b"motion");
+            assert_eq!(
+                db.query_one(
+                    "SELECT count(*) FROM kestrel_motion_expiry JOIN recordings USING(path)",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )?,
+                2
+            );
+        }
+        let next = store.root.join("motion-clip-1.mp4");
+        finish(&db, &store, next.to_str().unwrap(), Completion::Recovery)?;
+        assert!(!next.exists());
+        let moved = temp.path().join("moved");
+        assert!(finish_with_metadata(
+            &db,
+            &store,
+            name,
+            Completion::Recovery,
+            || false,
+            |_| {
+                fs::rename(&store.root, &moved)?;
+                Err(failed())
+            }
+        )
+        .is_err());
+        fs::rename(moved, &store.root)?;
+        recover(&db, &store)?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_shutdown_defers_the_current_hash_and_the_rest_of_each_claim_page() -> Result<()> {
+        for continuous in [false, true] {
+            for moved in [false, true] {
+                let (temp, cfg, store, db) = setup()?;
+                let mut files = Vec::new();
+                let bytes = vec![0x4d; 5 * 65536];
+                for i in 0..2 {
+                    if continuous {
+                        let stage = store.media.join(format!("continuous-gate-1-{i:08}.part"));
+                        fs::write(&stage, &bytes)?;
+                        crate::continuous::Stage::open(&store, "gate", &stage)?
+                            .publish(&db, &store, 1., 2.)?;
+                        files.push(stage.with_extension("mp4"));
+                    } else {
+                        let segment = source(temp.path(), i)?;
+                        fs::write(&segment.path, &bytes)?;
+                        save(&db, &store, &cfg.camera[0], &segment)?;
+                        files.push(store.media.join(format!("motion-clip-{i}.mp4")));
+                    }
+                }
+                let table = if continuous {
+                    "kestrel_continuous_clips"
+                } else {
+                    "motion_clips"
+                };
+                db.execute(&format!("UPDATE {table} SET state=2"), [])?;
+                persist_claims(&db)?;
+                let held = store
+                    .media
+                    .join(RETIRING)
+                    .join(files[0].file_name().unwrap());
+                let checks = Cell::new(0);
+                let stopped = || {
+                    if !db.is_autocommit() && held.exists() == moved {
+                        checks.set(checks.get() + 1);
+                    }
+                    checks.get() >= if moved { 2 } else { 3 }
+                };
+                replay(&db, &store, stopped, || {
+                    assert!(db.is_autocommit() && !stopped());
+                    Ok(())
+                })?;
+                assert!(stopped());
+                assert_eq!((files[0].exists(), held.exists()), (!moved, moved));
+                assert_eq!(fs::read(if moved { &held } else { &files[0] })?, bytes);
+                assert_eq!(fs::read(&files[1])?, bytes);
+                assert_eq!(db.query_one(&format!("SELECT count(*) FROM {table} JOIN recordings USING(path) WHERE state=2"),[],|r|r.get::<_,usize>(0))?,2);
+                replay(&db, &store, || false, || Ok(()))?;
+                assert!(!held.exists() && !files.iter().any(|p| p.exists()));
+                assert!(!db.prepare("SELECT 1 FROM recordings")?.exists([])?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shutdown_during_expiry_hash_keeps_the_claim_replayable() -> Result<()> {
         use std::cell::Cell;
         for moved in [false, true] {
@@ -2531,7 +3514,7 @@ mod tests {
             let file = store.media.join("motion-clip-0.mp4");
             let held = store.media.join(RETIRING).join("motion-clip-0.mp4");
             let checks = Cell::new(0);
-            let batch = Retention::default().expire_until(&db, &store, 10., |_| {
+            let batch = Retention::default().expire_until(&db, &store, 10., None, |_| {
                 // Check for shutdown during the second hash block of
                 // the active transaction, before or after the rename.
                 if !db.is_autocommit() && held.exists() == moved {
@@ -2571,7 +3554,7 @@ mod tests {
             save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
         }
         let mut sweep = Retention::default();
-        let batch = sweep.expire_until(&db, &store, 10., |processed| processed != 0)?;
+        let batch = sweep.expire_until(&db, &store, 10., None, |processed| processed != 0)?;
         assert_eq!((batch.processed, batch.removed_bytes), (1, 6));
         assert_eq!(
             db.query_one("SELECT COUNT(*) FROM motion_clips WHERE state=1", [], |r| r
@@ -2839,6 +3822,7 @@ mod tests {
             "motion_clips",
             "motion_disputes",
             "motion_origins",
+            "kestrel_protected",
         ] {
             let (temp, cfg, store, db) = setup()?;
             save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
@@ -2930,6 +3914,102 @@ mod tests {
                 1
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn retention_paths_check_both_blob_encodings_without_holding_neighbors() -> Result<()> {
+        let path = "/media/frigate/recordings/store/gate.mp4";
+        for encoding in ["UTF-16le", "UTF-16be"] {
+            let mut db = Connection::open_in_memory()?;
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}';
+                 CREATE TABLE recordings(path TEXT PRIMARY KEY);
+                 INSERT INTO recordings VALUES('/old/gate.mp4'),('other/gate.mp4'),(x'ff');"
+            ))?;
+            db.execute("INSERT INTO recordings VALUES(?1)", [path])?;
+            let tx = db.transaction()?;
+            index_retention_paths(&tx)?;
+            tx.commit()?;
+            for alias in [
+                "./gate.mp4",
+                "/media/frigate/recordings/gate.mp4",
+                "/media/frigate/recordings/store/.kestrel-expiring/gate.mp4",
+            ] {
+                for encoded in [false, true] {
+                    let tx = db.transaction()?;
+                    assert!(!competing_path(&tx, "recordings", path)?);
+                    if encoded {
+                        tx.execute("INSERT INTO recordings VALUES(CAST(?1 AS BLOB))", [alias])?;
+                    } else {
+                        tx.execute("INSERT INTO recordings VALUES(?1)", [alias.as_bytes()])?;
+                    }
+                    assert!(competing_path(&tx, "recordings", path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn motion_expiry_holds_other_journals_until_repair() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        crate::continuous::init_expiry(&db)?;
+        for i in 0..4 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time=0;
+             INSERT INTO kestrel_continuous_clips VALUES
+                ('./.kestrel-expiring/motion-clip-0.mp4','other',1,2,4,1,'old',1,3);
+             INSERT INTO kestrel_continuous_clips
+                SELECT path,'other',1,2,4,1,'old',1,2 FROM motion_clips WHERE start_time=1;
+             INSERT INTO recordings VALUES('other','./motion-clip-2.mp4',1,100,6);",
+        )?;
+        persist_claims(&db)?;
+        let file = |i| store.media.join(format!("motion-clip-{i}.mp4"));
+        recover(&db, &store)?;
+        let processed = expire(&db, &store, 10.)?;
+        assert!(!file(3).exists());
+        for i in 0..3 {
+            assert_eq!(
+                fs::read(file(i)).ok().as_deref(),
+                Some(b"motion".as_slice()),
+                "clip {i}"
+            );
+        }
+        assert_eq!(processed, 1);
+        db.execute_batch(
+            "DELETE FROM kestrel_continuous_clips; DELETE FROM recordings WHERE camera='other';",
+        )?;
+        recover(&db, &store)?;
+        assert_eq!(expire(&db, &store, 10.)?, 2);
+        assert!((0..3).all(|i| !file(i).exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_pin_aliases_hold_motion_expiry_and_replay() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        for i in 0..3 {
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), i)?)?;
+        }
+        db.execute_batch(
+            "UPDATE motion_clips SET state=2 WHERE start_time=0;
+             INSERT INTO kestrel_protected VALUES
+               ('./.kestrel-expiring/motion-clip-0.mp4',1),
+               (CAST('motion-clip-1.mp4' AS BLOB),2);",
+        )?;
+        persist_claims(&db)?;
+        recover(&db, &store)?;
+        assert_eq!(expire(&db, &store, 10.)?, 1);
+        for i in 0..2 {
+            assert_eq!(
+                fs::read(store.media.join(format!("motion-clip-{i}.mp4")))?,
+                b"motion"
+            );
+        }
+        assert!(!store.media.join("motion-clip-2.mp4").exists());
         Ok(())
     }
 
@@ -3026,6 +4106,7 @@ mod tests {
         for edit in [
             "UPDATE motion_clips SET end_time=20; UPDATE recordings SET end_time=20;",
             "UPDATE motion_clips SET state=1;",
+            "INSERT INTO motion_disputes SELECT * FROM motion_clips;",
         ] {
             let (temp, cfg, store, db) = setup()?;
             save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
@@ -3054,6 +4135,10 @@ mod tests {
             "INSERT INTO motion_clips VALUES(OLD.path,OLD.camera,OLD.start_time,OLD.end_time,
                 OLD.bytes,OLD.inode,OLD.modified,1);",
             "INSERT INTO motion_origins(path,source) VALUES(OLD.path,'replacement');",
+            "INSERT INTO motion_clips VALUES(CAST(OLD.path AS BLOB),OLD.camera,OLD.start_time,
+                OLD.end_time,OLD.bytes,OLD.inode,OLD.modified,1);",
+            "INSERT INTO recordings VALUES(OLD.camera,CAST(OLD.path AS BLOB),OLD.start_time,
+                OLD.end_time,OLD.bytes);",
             "INSERT INTO recordings VALUES(OLD.camera,OLD.path,OLD.start_time,OLD.end_time,OLD.bytes);",
         ] {
             let (temp, cfg, store, db) = setup()?;
@@ -3564,6 +4649,38 @@ mod tests {
                 .get::<_, i32>(0))?,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_cannot_expose_an_older_clip_if_a_sibling_pin_is_lost() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE recordings(path TEXT PRIMARY KEY,camera,start_time,end_time);
+             INSERT INTO recordings VALUES('first','a',1,10),('other','b',1,10),
+                 ('before','a',0,1),('after','a',20,30);",
+        )?;
+        super::super::desk::schema(&db)?;
+        db.execute_batch(
+            "INSERT INTO kestrel_bookmarks VALUES(1,'a','First',1,20,1);
+             INSERT INTO kestrel_protected VALUES('first',1);
+             CREATE TEMP TRIGGER lose_old_pin AFTER INSERT ON kestrel_protected BEGIN
+                 DELETE FROM kestrel_protected WHERE path='first';
+             END;",
+        )?;
+        let tx = db.transaction()?;
+        let holds = super::super::desk::PublicationHolds::capture(&tx, "a", 10., 20.)?;
+        tx.execute("INSERT INTO recordings VALUES('second','a',10,20)", [])?;
+        holds.pin(&tx, "second")?;
+        tx.commit()?;
+        assert!(protected(&db, "first")?);
+        assert!(protected(&db, "second")?);
+        for path in ["before", "after", "other"] {
+            assert!(!protected(&db, path)?);
+        }
+        db.execute_batch("UPDATE kestrel_bookmarks SET protected=0")?;
+        assert!(!protected(&db, "first")?);
+        assert!(protected(&db, "second")?);
         Ok(())
     }
 }

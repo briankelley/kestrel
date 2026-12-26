@@ -278,6 +278,10 @@ fn login_prompt(camera: &crate::model::Camera, operation: Operation) -> Option<S
     ))
 }
 
+pub(super) fn controls_prompt(camera: &crate::model::Camera) -> Option<String> {
+    login_prompt(camera, Operation::Controls)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Permission {
     Required,
@@ -616,7 +620,7 @@ pub(super) fn attach(
                     return;
                 };
                 panel.popdown();
-                super::camera_controls::show(&parent, &path, &config, i);
+                super::camera_controls::show_confirmed(&parent, &path, &config, i);
             },
         );
     }

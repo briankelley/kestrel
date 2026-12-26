@@ -311,6 +311,7 @@ mod tests {
             }],
             pending: 0,
             storage: None,
+            paused: None,
         }
     }
 

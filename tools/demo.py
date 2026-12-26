@@ -134,7 +134,37 @@ def schedule_fixture(cfg, minute, switched=False):
         tmp.replace(path)
 
 
-def verify_schedule(store, switched_at):
+def weekly_fixture(cfg, now, switched=False):
+    directory = cfg.with_name(cfg.name + ".motion-zones")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    # Start three hours ago in local wall time. The selected weekday is
+    # fixed across the live reload even when this run crosses midnight.
+    day, minute = divmod(now.tm_hour * 60 + now.tm_min - 180, 1440)
+    weekday = (now.tm_wday + day) % 7
+    start = f"{minute // 60:02d}:{minute % 60:02d}"
+    end = f"{(minute // 60 + 6) % 24:02d}:{minute % 60:02d}"
+    for i, camera in enumerate(tomllib.loads(cfg.read_text())["camera"]):
+        key = hashlib.sha256(camera["url"].encode()).hexdigest()[:32]
+        path = directory / f"sim{i}-{key}.toml"
+        # The regular rule sees only still pixels. For the first two pairs
+        # shift the weekday. For the others keep the same window and only
+        # change the minimum size to exclude the moving test pattern.
+        enabled = (2 <= i < 6) != switched
+        days = 1 << (weekday if enabled or i >= 4 else (weekday + 1) % 7)
+        area = 2 if enabled or i < 4 else 4000
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            'format = "kestrel-motion-zones-v3"\n[settings]\nsensitivity = 50\n'
+            '[[settings.zones]]\nx = 0.625\ny = 0.0\nw = 0.375\nh = 1.0\nexclude = false\n'
+            f'[[windows]]\ndays = {days}\nstart = "{start}"\nend = "{end}"\n'
+            '[windows.settings]\nsensitivity = 1\n'
+            '[windows.settings.filters]\nminimum_ms = 200\nsuppress_flashes = true\n'
+            f'minimum_area = {area}\n[[windows.settings.zones]]\nsensitivity = 100\n'
+            'x = 0.0\ny = 0.0\nw = 0.625\nh = 1.0\nexclude = false\n')
+        tmp.replace(path)
+
+
+def verify_schedule(store, switched_at, weekly=False):
     # Buffered clips can straddle the switch by design. Use the recorder's
     # trigger offsets, allowing for decode latency and the 3 s reload poll.
     marks = {f"sim{i}": [] for i in range(COUNT - 2)}
@@ -149,7 +179,8 @@ def verify_schedule(store, switched_at):
             assert first < -8 and last < 6, ("Expected early motion only", camera, first, last)
         else:
             assert first > -6 and last > 8, ("Expected late motion only", camera, first, last)
-    print("Verified opposite day/night masks and live schedule changes on H.264 and H.265.")
+    detail = "weekly overrides, size filters" if weekly else "opposite day/night masks"
+    print(f"Verified {detail} and live schedule changes on H.264 and H.265.")
 
 
 def partial_fingerprints(paths):
@@ -327,12 +358,13 @@ def run(args, root, recorder_env=None):
         zone_fixture(cfg)
     if args.test_schedule:
         now = time.localtime()
-        minute = now.tm_hour * 60 + now.tm_min
-        schedule_fixture(cfg, minute)
+        fixture = weekly_fixture if args.test_weekly else schedule_fixture
+        clock = now if args.test_weekly else now.tm_hour * 60 + now.tm_min
+        fixture(cfg, clock)
         changes = []
 
         def switch_schedule():
-            schedule_fixture(cfg, minute, switched=True)
+            fixture(cfg, clock, switched=True)
             changes.append(time.time())
             return False
     target = Path("target/release" if args.release else "target/debug")
@@ -360,11 +392,21 @@ def run(args, root, recorder_env=None):
     app = subprocess.Popen([target / program, launch], env=recorder_env)
     viewer = None
 
+    stopping = None
+
     def stop():
+        nonlocal stopping
+        stopping = time.monotonic() + 15
         app.terminate()
         return False
 
     def watch():
+        if stopping is not None and time.monotonic() >= stopping and app.poll() is None:
+            # Do not wait for the outer CI timeout when a recorder ignores
+            # shutdown. The failed exit status also prevents verification.
+            app.kill()
+            loop.quit()
+            return False
         if app.poll() is not None:
             loop.quit()
             return False
@@ -390,12 +432,17 @@ def run(args, root, recorder_env=None):
         for process in (app, viewer):
             if process is not None and process.poll() is None:
                 process.terminate()
-                process.wait(timeout=15)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                    raise
     if args.test_recorder and app.returncode == 0:
         verify(root / "store", args.test_motion, args.test_zones)
         if args.test_schedule:
             [switched_at] = changes
-            verify_schedule(root / "store", switched_at)
+            verify_schedule(root / "store", switched_at, args.test_weekly)
         if unique_routes and not args.with_viewer:
             assert len(clients) == COUNT, "Unexpected reconnect or extra RTSP session"
             assert sorted(played) == sorted(route_for(i, True) for i in range(COUNT)), played
@@ -407,11 +454,16 @@ if __name__ == "__main__":
     parser.add_argument("--test-motion", action="store_true", help="Record moving sources and exclude still ones")
     parser.add_argument("--test-zones", action="store_true", help="Verify inclusion, exclusion and live reload")
     parser.add_argument("--test-schedule", action="store_true", help="Verify day/night masks and schedule reload without changing the clock")
+    parser.add_argument("--test-weekly", action="store_true", help="Verify weekly overrides and motion filters on a running recorder")
     parser.add_argument("--test-recorder", action="store_true", help="Check saved segments and exit")
     parser.add_argument("--test-restart", action="store_true", help="Check motion clips across a forced recorder exit and restart")
     parser.add_argument("--with-viewer", action="store_true", help="Display the wall during recording")
     parser.add_argument("--release", action="store_true", help="Use optimized binaries")
     args = parser.parse_args()
+    if args.test_weekly:
+        if args.test_schedule:
+            parser.error("Choose --test-weekly or --test-schedule")
+        args.test_schedule = True
     if args.test_restart and (args.test_zones or args.with_viewer):
         parser.error("--test-restart runs headless with its own motion fixture")
     if args.test_schedule and (args.test_zones or args.test_restart or args.with_viewer):

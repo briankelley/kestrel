@@ -116,6 +116,14 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
         if legacy {
             tx.execute_batch("DROP INDEX main.camera_time")?;
         }
+        // The per-camera and path indexes are optional too. All index
+        // builds run only after replay, under the same space and rollback guard.
+        super::events::index_retention_paths(&tx)?;
+        if tx.table_exists(Some("main"), "motion_clips")? {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS main.motion_camera_expiry ON motion_clips(camera,state,end_time)",
+            )?;
+        }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS main.camera_time
              ON recordings(camera,start_time,end_time,path DESC)",

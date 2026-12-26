@@ -1,5 +1,6 @@
 //! Edit a single part of the private profile, verify the parsed result and
 //! publish atomically. No networking or camera probes here.
+mod policies;
 pub(super) mod recording;
 use crate::model::{Camera, Config};
 use anyhow::{bail, ensure, Context, Result};
@@ -276,13 +277,13 @@ impl Folder {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Saved {
+pub(crate) enum Saved {
     Unchanged,
     Done,
     NotSynced,
 }
 
-pub(super) struct Profile {
+pub(crate) struct Profile {
     path: PathBuf,
     // Pin an existing directory even on first launch with no file yet.
     folder: Option<Folder>,
@@ -348,7 +349,7 @@ impl Profile {
         self.config.as_ref() == Some(running)
     }
 
-    pub fn rows(&self) -> Vec<Row> {
+    pub(super) fn rows(&self) -> Vec<Row> {
         match &self.config {
             None => vec![Row::default()],
             Some(c) => c
@@ -515,7 +516,7 @@ impl Profile {
         Ok(data)
     }
 
-    pub fn save(&self, rows: &[Row], login: &Login) -> Result<Saved> {
+    pub(super) fn save(&self, rows: &[Row], login: &Login) -> Result<Saved> {
         self.save_with_sync(rows, login, |_, parent| parent.sync_all())
     }
 

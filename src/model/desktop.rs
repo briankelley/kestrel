@@ -55,31 +55,72 @@ impl Archive {
             "Native desktop archive required"
         );
         let mut scan = Scan::new(filter, TimeZone::local())?;
-        let mut pending = vec![None::<Range<f64>>; cameras.len()];
+        let mut pending = vec![None::<(Range<f64>, [u8; 3])>; cameras.len()];
         // One open run per camera. A quiet camera's only event may be
         // the newest yet close last. Keep testing filters after the cap.
         let mut latest = BTreeMap::new();
         let mut capped = false;
-        let mut collect = |camera: usize, span: Range<f64>| {
-            let Some(target) = scan.match_time("motion", span.start, span.end) else {
+        let mut collect = |camera: usize, (span, scores): (Range<f64>, [u8; 3])| {
+            // A person can be seen in a clip that also contains a vehicle.
+            // Labels supplement motion, they never replace the event identity.
+            let mut label = "motion";
+            scan.labels.insert(label.into());
+            for (kind, score) in ["person", "vehicle", "animal"].into_iter().zip(scores) {
+                if score > 0 {
+                    scan.labels.insert(kind.into());
+                    if scan.label == Some(kind) {
+                        label = kind;
+                    }
+                }
+            }
+            let Some(target) = scan.match_time(label, span.start, span.end) else {
                 return;
             };
             // Nonnegative finite timestamps have the same ordering as their
             // bits. Normalize signed zero and break ties by camera ID.
             let key = (Reverse(span.start.abs().to_bits()), &cameras[camera].id);
-            latest.insert(key, (camera, span, target));
+            latest.insert(key, (camera, span, target, scores));
             if latest.len() > RESULTS {
                 latest.pop_last();
                 capped = true;
             }
         };
-        let scope = selected
-            .map(|_| format!("AND {CAMERA_MATCH}"))
-            .unwrap_or_default();
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT camera,start_time,end_time FROM motion_clips
-             WHERE state=1 {scope} ORDER BY end_time DESC"
-        ))?;
+        let scope = if selected.is_some() {
+            "AND m.camera COLLATE BINARY=?1 AND typeof(m.camera)='text'"
+        } else {
+            ""
+        };
+        // Optional annotations must never hide unclassified or older footage.
+        let basic = format!(
+            "SELECT m.camera,m.start_time,m.end_time,0,0,0 FROM motion_clips m
+             WHERE m.state=1 {scope} ORDER BY m.end_time DESC"
+        );
+        // Keep the same valid intervals as grouped_motion_sql. Otherwise
+        // one malformed row would force a motion-only fallback for every
+        // camera, losing valid labels on unrelated clips.
+        let annotated=format!("SELECT m.camera,m.start_time,m.end_time,o.person,o.vehicle,o.animal
+             FROM motion_clips m LEFT JOIN kestrel_objects o
+             ON m.path COLLATE BINARY=o.path AND typeof(m.path)='text' AND typeof(o.path)='text'
+               AND m.camera COLLATE BINARY=o.camera AND typeof(o.camera)='text'
+               AND m.modified COLLATE BINARY=o.stamp AND typeof(m.modified)='text' AND typeof(o.stamp)='text'
+               AND m.start_time=o.start_time
+               AND m.end_time=o.end_time AND m.bytes=o.bytes AND m.inode=o.inode
+               AND EXISTS (SELECT 1 FROM recordings r JOIN motion_origins x ON r.path COLLATE BINARY=x.path
+                           WHERE typeof(r.path)='text' AND typeof(x.path)='text'
+                             AND r.path COLLATE BINARY=m.path AND r.camera COLLATE BINARY=m.camera
+                             AND typeof(r.camera)='text' AND r.start_time=m.start_time
+                             AND r.end_time=m.end_time AND r.bytes=m.bytes
+                             AND x.source COLLATE BINARY=o.source AND typeof(x.source)='text'
+                             AND typeof(o.source)='text' AND x.kestrel_trigger_ms=o.trigger_ms)
+             WHERE m.state=1 {scope}
+               AND typeof(m.start_time) IN ('integer','real')
+               AND typeof(m.end_time) IN ('integer','real')
+               AND m.start_time>=0 AND m.end_time>m.start_time AND m.end_time<=253402300800
+             ORDER BY m.end_time DESC");
+        let mut stmt = self
+            .db
+            .prepare(&annotated)
+            .or_else(|_| self.db.prepare(&basic))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(selected.map(|c| &c.id)))?;
         while let Some(row) = rows.next()? {
             let Ok(id) = row.get_ref(0)?.as_str() else {
@@ -99,14 +140,23 @@ impl Archive {
             if start == end {
                 continue;
             }
+            let scores = std::array::from_fn(|i| {
+                row.get::<_, u8>(3 + i)
+                    .ok()
+                    .filter(|&v| v <= 100)
+                    .unwrap_or(0)
+            });
             let open = &mut pending[camera];
-            if let Some(span) = open {
+            if let Some((span, previous)) = open {
                 if end + 1.0 >= span.start {
                     span.start = start.min(span.start);
+                    for (old, score) in previous.iter_mut().zip(scores) {
+                        *old = (*old).max(score);
+                    }
                     continue;
                 }
             }
-            if let Some(closed) = open.replace(start..end) {
+            if let Some(closed) = open.replace((start..end, scores)) {
                 collect(camera, closed);
             }
         }
@@ -116,7 +166,11 @@ impl Archive {
             }
         }
         scan.overview.capped = capped;
-        for (camera, span, target) in latest.into_values() {
+        for (camera, span, target, scores) in latest.into_values() {
+            if scores != [0; 3] {
+                scan.overview.objects.resize(self.events.len(), [0; 3]);
+                scan.overview.objects.push(scores);
+            }
             let start = span.start as i64;
             scan.overview.seek.push((target > start).then_some(target));
             self.events.push(Event {
@@ -195,7 +249,7 @@ impl Archive {
         let camera = wanted
             .journal
             .as_ref()
-            .map(|(key, _)| &key.camera)
+            .map(|key| &key.camera)
             .or_else(|| wanted.indexed.as_ref().map(|(_, id, _)| id));
         ensure!(
             camera == Some(&cam.id) && (wanted.start..wanted.end).contains(&at),
@@ -292,6 +346,8 @@ pub struct Overview {
     pub overview_capped: bool,
     /// Per result, the first matching Unix second if later than its start.
     pub seek: Vec<Option<i64>>,
+    /// Peak person, vehicle and animal confidence per native motion event.
+    pub objects: Vec<[u8; 3]>,
 }
 
 // Work on half-open intervals of Unix seconds. Local calendar boundaries
@@ -501,6 +557,120 @@ mod tests {
 
     fn unix(text: &str) -> i64 {
         DateTime::from_iso8601(text, None).unwrap().to_unix()
+    }
+
+    #[test]
+    fn object_evidence_combines_across_clips_without_relabeling_or_matching_replaced_media(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch("CREATE TABLE motion_clips(camera,start_time REAL,end_time REAL,state,path,modified);
+            INSERT INTO motion_clips VALUES('gate',100,110,1,'a','v1'),('gate',110,120,1,'b','v1'),('gate',150,160,1,'c','v2'),
+                ('gate',-1,5,1,'negative','v1'),('gate',170,1e999,1,'infinite','v1'),('gate',180,'bad',1,'text','v1');
+            ALTER TABLE motion_clips ADD COLUMN bytes DEFAULT 4;
+            ALTER TABLE motion_clips ADD COLUMN inode DEFAULT 10;
+            CREATE TABLE recordings AS SELECT path,camera,start_time,end_time,bytes FROM motion_clips;
+            CREATE TABLE motion_origins AS SELECT path,'stream' source,x'00000000' kestrel_trigger_ms FROM motion_clips;
+            CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms);
+            INSERT INTO kestrel_objects VALUES('gate',100,'a','v1',83,0,0,110,4,10,'stream',x'00000000'),
+                ('gate',110,'b','v1',61,77,0,120,4,10,'stream',x'00000000'),
+                ('gate',150,'c','v1',0,0,98,160,4,10,'stream',x'00000000');")?;
+        for (label, count) in [("person", 1), ("vehicle", 1), ("animal", 0), ("motion", 2)] {
+            let archive = Archive::desktop_filtered(
+                &cfg,
+                true,
+                false,
+                None,
+                &DesktopFilter {
+                    label: Some(label.into()),
+                    ..DesktopFilter::default()
+                },
+            )?;
+            assert_eq!(archive.events.len(), count);
+            if count > 0 {
+                if label == "motion" {
+                    assert_eq!(archive.events[0].start, 150);
+                    assert_eq!(archive.overview.objects[0], [0, 0, 0]);
+                }
+                assert_eq!(archive.events[count - 1].start, 100);
+                assert_eq!(archive.overview.objects[count - 1], [83, 77, 0]);
+                assert!(archive.events.iter().all(|e| e.label == "motion"));
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn object_labels_cannot_outlive_the_publication_they_describe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::load(Path::new("cameras.example.toml"))?;
+        cfg.store = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("index.db"))?;
+        db.execute_batch("CREATE TABLE motion_clips(camera TEXT COLLATE NOCASE,start_time REAL,end_time REAL,state,path TEXT COLLATE NOCASE,modified,bytes,inode);
+            INSERT INTO motion_clips VALUES('gate',1,2,1,'a','v1',10,44);
+            CREATE TABLE motion_origins(path,source TEXT COLLATE NOCASE,kestrel_trigger_ms);
+            INSERT INTO motion_origins VALUES('a','stream',x'00000000');
+            CREATE TABLE recordings(path TEXT COLLATE NOCASE,camera TEXT COLLATE NOCASE,start_time,end_time,bytes);
+            INSERT INTO recordings VALUES('a','gate',1,2,10);
+            CREATE TABLE kestrel_objects(camera,start_time,path,stamp,person,vehicle,animal,end_time,bytes,inode,source,trigger_ms);
+            INSERT INTO kestrel_objects VALUES('gate',1,'a','v1',83,0,0,2,10,44,'stream',x'00000000');")?;
+        let events = |label: &str| -> Result<_> {
+            Ok(Archive::desktop_filtered(
+                &cfg,
+                true,
+                false,
+                None,
+                &DesktopFilter {
+                    label: Some(label.into()),
+                    ..DesktopFilter::default()
+                },
+            )?
+            .events
+            .len())
+        };
+        assert_eq!(events("person")?, 1);
+        for change in [
+            "UPDATE kestrel_objects SET camera='Gate'",
+            "UPDATE kestrel_objects SET path='A'",
+            "UPDATE recordings SET camera='GATE'",
+            "UPDATE recordings SET path='A'",
+            "UPDATE motion_origins SET path='A'",
+            "UPDATE motion_origins SET source='STREAM'",
+            "UPDATE recordings SET end_time=3",
+            "UPDATE recordings SET end_time=3; UPDATE motion_clips SET end_time=3",
+            "UPDATE recordings SET bytes=12; UPDATE motion_clips SET bytes=12",
+            "UPDATE motion_clips SET inode=45",
+            "UPDATE motion_origins SET source='replacement'",
+            "UPDATE motion_origins SET kestrel_trigger_ms=x'01000000'",
+            "UPDATE kestrel_objects SET end_time=NULL",
+        ] {
+            db.execute_batch("BEGIN")?;
+            db.execute_batch(change)?;
+            db.execute_batch("COMMIT")?;
+            assert_eq!(events("person")?, 0, "{change}");
+            assert_eq!(events("motion")?, 1, "{change}");
+            db.execute_batch(
+                "UPDATE recordings SET camera='gate',path='a',bytes=10,end_time=2;
+              UPDATE motion_clips SET bytes=10,inode=44,end_time=2;
+              UPDATE motion_origins SET path='a',source='stream',kestrel_trigger_ms=x'00000000';
+              UPDATE kestrel_objects SET camera='gate',path='a',end_time=2;",
+            )?;
+        }
+        cfg.camera.push(Camera {
+            id: "Gate".into(),
+            ..cfg.camera[0].clone()
+        });
+        db.execute_batch("INSERT INTO motion_clips VALUES('Gate',5,6,1,'b','v2',10,45)")?;
+        for drop_labels in [false, true] {
+            if drop_labels {
+                db.execute_batch("DROP TABLE kestrel_objects")?;
+            }
+            let scoped = Archive::desktop(&cfg, true, false, Some(0))?;
+            assert_eq!(scoped.events.len(), 1);
+            assert_eq!(scoped.events[0].camera, 0);
+        }
+        Ok(())
     }
 
     #[test]

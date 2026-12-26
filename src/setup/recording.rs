@@ -107,13 +107,13 @@ impl Form {
             "dim",
         ));
         let line = row(14);
-        line.add(&text("Capture", "zone-camera"));
+        line.add(&text("Default capture", "zone-camera"));
         let mode = ComboBoxText::new();
         mode.append_text("Motion only");
         mode.append_text("Continuous");
         mode.set_active(Some(u32::from(!initial.motion)));
         if let Some(a) = mode.accessible() {
-            a.set_name("Capture mode");
+            a.set_name("Default capture mode");
         }
         line.add(&mode);
         view.add(&line);
@@ -133,7 +133,10 @@ impl Form {
         retention.set_sensitive(initial.motion);
         view.add(&retention);
         mode.connect_changed(move |mode| retention.set_sensitive(mode.active() == Some(0)));
-        view.add(&text("Only saved motion clips expire. The recorder stops at its storage limit. Its launch settings control that limit.", "dim"));
+        view.add(&text(
+            "Individual camera settings take precedence. Capture can pause or stop if cleanup cannot free enough space.",
+            "dim",
+        ));
         Self {
             view,
             path,
@@ -164,7 +167,11 @@ impl Form {
 }
 
 fn policy(page: &gtk::Box, draft: &Draft) {
-    page.add(&text(&draft.policy(), "heading"));
+    page.add(&text(&format!("Default  ·  {}", draft.policy()), "heading"));
+    page.add(&text(
+        "Individual camera settings can override the default, including automatic deletion. Check Per-camera recording for details.",
+        "dim",
+    ));
     if draft.hours.is_none() {
         page.add(&text(
             "Recovery can finish pending deletions when the recorder starts.",
@@ -216,12 +223,15 @@ fn summary(page: &gtk::Box, draft: &Draft, plan: &Plan) -> CheckButton {
         page.add(&text("This folder has no identity check. If the drive is missing, the recorder can write to the system disk.", "zone-warning"));
     }
     if plan.new_expiry {
-        page.add(&text("On its next start the recorder can permanently delete older motion clips for every camera in this folder.", "zone-warning"));
+        page.add(&text(
+            "On its next start the recorder can permanently delete eligible clips.",
+            "zone-warning",
+        ));
     }
     let missing_uuid = plan.changed_folder && !plan.has_uuid();
     let confirm = CheckButton::with_label(match (plan.new_expiry, missing_uuid) {
         (true, true) => "Allow permanent deletion and recording without a filesystem UUID",
-        (true, false) => "Allow permanent deletion of older motion clips",
+        (true, false) => "Allow permanent deletion of older clips",
         _ => "Allow recording without a filesystem UUID",
     });
     if plan.requires_confirmation() {
@@ -485,6 +495,7 @@ pub(super) fn open(profile: Profile, parent: &Window, running: &Config) {
 #[cfg(test)]
 pub(super) fn check_recovery() -> Result<()> {
     check_section(super::Section::Recording)?;
+    check_section(super::Section::PerCamera)?;
     check_section(super::Section::Cameras)
 }
 
@@ -505,7 +516,7 @@ fn check_section(section: super::Section) -> Result<()> {
     let running = Config::load(&path)?;
     let changed = match section {
         super::Section::Cameras => camera.replace("name='Test'", "name='Updated'"),
-        super::Section::Recording => {
+        super::Section::Recording | super::Section::PerCamera => {
             format!("store='/archive'\nmotion_only=true\nretention_hours=48\n{camera}")
         }
     };
@@ -562,7 +573,8 @@ fn check_section(section: super::Section) -> Result<()> {
     let review = visit(ResponseType::Cancel);
     assert!(
         match section {
-            super::Section::Recording => review.contains("/archive") && review.contains("48 h"),
+            super::Section::Recording | super::Section::PerCamera =>
+                review.contains("/archive") && review.contains("48 h"),
             super::Section::Cameras => review.contains("Updated") && !review.contains("rtsps://"),
         },
         "{review}"
@@ -570,7 +582,9 @@ fn check_section(section: super::Section) -> Result<()> {
     assert!(desktop_io::unconfirmed());
     assert_eq!(visit(ResponseType::Accept), review);
     assert!(!desktop_io::unconfirmed());
-    assert_eq!(visit(ResponseType::Close), "Kestrel · Camera setup");
+    if !matches!(section, super::Section::PerCamera) {
+        assert_eq!(visit(ResponseType::Close), "Kestrel · Camera setup");
+    }
     assert_eq!(fs::read_to_string(&path)?, changed);
     Ok(())
 }
