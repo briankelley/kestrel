@@ -192,6 +192,26 @@ const RANGE: &str =
                AND typeof(r.camera)='text' AND typeof(b.camera)='text'
                WHERE b.id=?1 AND r.end_time>b.start_time AND r.start_time<b.end_time";
 
+// A restored pin can share an ID with an unrelated bookmark. Require
+// evidence for each path before releasing any of them. Missing pins do
+// not prevent release, and an in-range pin may outlive its flag.
+fn verify_release(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    let unrelated = tx
+        .prepare(&format!(
+            "SELECT 1 FROM main.kestrel_protected p WHERE p.bookmark_id=?1
+             AND NOT EXISTS(SELECT 1 {RANGE}
+                 AND r.path COLLATE BINARY=p.path
+                 AND typeof(r.path)='text' AND typeof(p.path)='text'
+                 AND typeof(r.start_time) IN ('integer','real')
+                 AND typeof(r.end_time) IN ('integer','real')
+                 AND r.start_time<r.end_time AND b.start_time<b.end_time)
+             LIMIT 1"
+        ))?
+        .exists([id])?;
+    ensure!(!unrelated, "Cannot verify bookmark pin ownership");
+    Ok(())
+}
+
 fn overlapping(tx: &Transaction<'_>, id: i64) -> Result<Vec<String>> {
     let paths = tx
         .prepare(&format!(
@@ -422,6 +442,7 @@ fn edit(
                 };
                 paths
             } else {
+                verify_release(&tx, id)?;
                 // Pin the other bookmarks' required coverage before DELETE
                 // or UPDATE triggers can change the pins or the holds. Scope
                 // this to the released paths, not the entire archive.
@@ -672,6 +693,112 @@ mod tests {
         repair(&db)?;
         assert!(pinned("same")?);
         assert!(!pinned("different")?);
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_protection_flags_block_expiry_without_authorizing_restore() -> Result<()> {
+        let (_temp, store, db, _) = fixture()?;
+        let stage = store.media.join("continuous-a-1-00000001.part");
+        std::fs::write(&stage, b"clip")?;
+        crate::continuous::Stage::open(&store, "a", &stage)?.publish(&db, &store, 8., 9.)?;
+        let file = stage.with_extension("mp4");
+        let indexed: String =
+            db.query_one("SELECT path FROM kestrel_continuous_clips", [], |row| {
+                row.get(0)
+            })?;
+        let path = indexed.as_str();
+        db.execute_batch("INSERT INTO kestrel_bookmarks VALUES(1,'a','Door',7,20,2)")?;
+        repair(&db)?;
+        let expire = || crate::continuous::expire(&db, &store, "a", 100.);
+        let visible: bool =
+            db.query_one("SELECT protected FROM kestrel_bookmarks", [], |r| r.get(0))?;
+        assert!(visible);
+        assert_eq!(expire()?.removed_bytes, 0);
+        assert_eq!(std::fs::read(&file)?, b"clip");
+        let tx = db.unchecked_transaction()?;
+        assert!(!crate::events::unheld(&tx, path)?);
+        crate::events::index_retention_paths(&tx)?;
+        assert!(!crate::events::unheld(&tx, path)?);
+        tx.execute("INSERT INTO kestrel_protected VALUES(?1,1)", [path])?;
+        assert!(!crate::events::active_hold(&tx, path)?);
+        tx.execute("DELETE FROM kestrel_protected WHERE path=?1", [path])?;
+        tx.execute("UPDATE kestrel_bookmarks SET protected=0", [])?;
+        assert!(crate::events::unheld(&tx, path)?);
+        tx.commit()?;
+        assert_eq!(expire()?.removed_bytes, 4);
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_a_bookmark_cannot_unpin_footage_outside_its_range() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        let stage = store.media.join("continuous-a-1-00000001.part");
+        std::fs::write(&stage, b"clip")?;
+        crate::continuous::Stage::open(&store, "a", &stage)?.publish(&db, &store, 20., 21.)?;
+        let file = stage.with_extension("mp4");
+        db.execute_batch(
+            "INSERT INTO kestrel_protected SELECT path,1 FROM kestrel_continuous_clips;",
+        )?;
+        let expire = || crate::continuous::expire(&db, &store, "a", 100.);
+        assert_eq!(expire()?.removed_bytes, 0);
+        let release = Action::Protect {
+            id: 1,
+            protect: false,
+        };
+        let result = edit(&db, &cfg, &store, release, false);
+        assert_eq!(expire()?.removed_bytes, 0, "release returned {result:?}");
+        assert_eq!(std::fs::read(&file)?, b"clip");
+        assert!(result.is_err());
+        let repaired = db.execute(
+            "DELETE FROM kestrel_protected WHERE path IN (SELECT path FROM kestrel_continuous_clips)",
+            [],
+        )?;
+        assert_eq!(repaired, 1);
+        assert_eq!(expire()?.removed_bytes, 4);
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_a_bookmark_requires_exact_recording_ownership() -> Result<()> {
+        let (_temp, store, db, cfg) = fixture()?;
+        assert_eq!(edit(&db, &cfg, &store, pin(), false)?, Answer::Saved);
+        db.execute_batch(
+            "ALTER TABLE recordings RENAME TO original;
+             CREATE TABLE recordings(path TEXT PRIMARY KEY COLLATE NOCASE, camera TEXT COLLATE NOCASE,
+                start_time, end_time, bytes);
+             INSERT INTO recordings SELECT * FROM original;
+             INSERT INTO recordings VALUES('case','A',8,9,4),('early','a',6,7,4),
+                ('empty','a',8,8,4),('invalid','a',8,'later',4);
+             DROP TABLE original;",
+        )?;
+        let release_hold = || {
+            let release = Action::Protect {
+                id: 1,
+                protect: false,
+            };
+            edit(&db, &cfg, &store, release, false)
+        };
+        for path in [
+            "case", "other", "A1", "missing", "early", "empty", "invalid",
+        ] {
+            db.execute("INSERT INTO kestrel_protected VALUES(?1,1)", [path])?;
+            assert!(release_hold().is_err(), "released {path}");
+            assert!(db
+                .prepare(
+                    "SELECT 1 FROM kestrel_bookmarks WHERE id=1 AND protected=1
+                     AND (SELECT COUNT(*) FROM kestrel_protected WHERE bookmark_id=1)=3",
+                )?
+                .exists([])?);
+            assert_eq!(
+                db.execute("DELETE FROM kestrel_protected WHERE path=?1", [path])?,
+                1
+            );
+        }
+        assert_eq!(release_hold()?, Answer::Saved);
         Ok(())
     }
 

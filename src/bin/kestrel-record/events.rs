@@ -172,6 +172,8 @@ fn init_protection(db: &Connection) -> Result<()> {
 // A pin can be lost independently of its bookmark, for example when
 // publishing another clip in the same interval. Check the active range
 // under the writer lock before either recorder can retire the original.
+// The viewer reads any nonzero integer as protected. An ambiguous flag
+// can veto expiry or low-space reclaim, but only 1 can authorize restore.
 pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
     if pinned(db, path)? {
         return Ok(true);
@@ -183,7 +185,7 @@ pub(super) fn protected(db: &Connection, path: &str) -> Result<bool> {
         .prepare_cached(
             "SELECT 1 FROM main.recordings r JOIN main.kestrel_bookmarks b
              ON b.camera=r.camera AND b.start_time<r.end_time AND b.end_time>r.start_time
-             WHERE r.path=?1 AND b.protected=1 LIMIT 1",
+             WHERE r.path=?1 AND b.protected IS NOT 0 LIMIT 1",
         )?
         .exists([path])?)
 }
@@ -203,6 +205,12 @@ const MOTION_TABLES: [&str; 4] = [
 const CONTINUOUS_TABLES: [&str; 2] = ["kestrel_continuous_clips", "kestrel_continuous_pending"];
 
 pub(super) fn index_retention_paths(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if tx.table_exists(Some("main"), "kestrel_bookmarks")? {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS main.kestrel_retention_holds
+             ON kestrel_bookmarks(camera,end_time,start_time) WHERE protected IS NOT 0",
+        )?;
+    }
     for table in ["recordings", "kestrel_protected"]
         .into_iter()
         .chain(MOTION_TABLES)
@@ -336,7 +344,7 @@ pub(super) fn unheld(tx: &Transaction<'_>, path: &str) -> Result<bool> {
         && tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM main.recordings r WHERE r.path=?1
-          AND NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks b WHERE b.protected=1
+          AND NOT EXISTS(SELECT 1 FROM main.kestrel_bookmarks b WHERE b.protected IS NOT 0
             AND b.camera=r.camera AND b.start_time<r.end_time AND b.end_time>r.start_time))",
             )?
             .query_row([path], |row| row.get(0))?)
