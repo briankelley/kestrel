@@ -1,5 +1,19 @@
 # Kestrel
 
+<p align="center">
+  <a href="https://github.com/user-attachments/assets/20165a08-0579-4360-a79b-05711bb7b601" title="Live"><img src="https://github.com/user-attachments/assets/20165a08-0579-4360-a79b-05711bb7b601" width="100%" alt="Kestrel Live with four outdoor feeds at sunrise and a zoom level on each tile"></a>
+  <br>
+  <a href="https://github.com/user-attachments/assets/bb6243fb-d1cc-45a4-97bf-edec9c7010ca" title="Recordings"><img src="https://github.com/user-attachments/assets/bb6243fb-d1cc-45a4-97bf-edec9c7010ca" width="32%" alt="Recordings with clip thumbnails, motion markers and a time range selected for export"></a>
+  <a href="https://github.com/user-attachments/assets/be0cc655-9b8d-4c47-8e30-d86802cb0e26" title="Events"><img src="https://github.com/user-attachments/assets/be0cc655-9b8d-4c47-8e30-d86802cb0e26" width="32%" alt="Events with six synchronized camera views on a shared timeline"></a>
+  <a href="https://github.com/user-attachments/assets/a6dc4bb1-4125-447a-967e-8e41fb67e8e2" title="Day view"><img src="https://github.com/user-attachments/assets/a6dc4bb1-4125-447a-967e-8e41fb67e8e2" width="32%" alt="Day view showing hourly recording coverage for ten cameras"></a>
+  <br>
+  <a href="https://github.com/user-attachments/assets/78dd2aa5-f694-46bd-b127-e13c2cffeb58" title="Camera wall settings"><img src="https://github.com/user-attachments/assets/78dd2aa5-f694-46bd-b127-e13c2cffeb58" width="32%" alt="Camera wall settings for layout, labels and automatic launch at sign-in"></a>
+  <a href="https://github.com/user-attachments/assets/43922ef1-f6af-4d1b-95ac-482afd30399d" title="Camera controls"><img src="https://github.com/user-attachments/assets/43922ef1-f6af-4d1b-95ac-482afd30399d" width="32%" alt="Camera menu with Disable triggers highlighted above Motion zones"></a>
+  <a href="https://github.com/user-attachments/assets/621c5d54-9262-4a8d-8280-858361de11fe" title="Motion zones"><img src="https://github.com/user-attachments/assets/621c5d54-9262-4a8d-8280-858361de11fe" width="32%" alt="Motion zones with the driveway marked Watch and the street marked Ignore"></a>
+  <br>
+  Development build · <a href="https://github.com/briankelley/kestrel/issues/25">Full HD gallery</a>
+</p>
+
 Kestrel is a native Linux camera wall and recorder written in Rust. Open it to watch RTSP cameras, double-click a tile to focus, or switch to Recordings to find footage by camera and time. The timeline has its own space below the video. **Esc** leaves full screen, and the exit button stays visible.
 
 The viewer and recorder run independently. Closing the window leaves a running recorder alone. Starting the viewer never starts recording.
