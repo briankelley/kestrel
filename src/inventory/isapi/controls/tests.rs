@@ -1080,16 +1080,22 @@ fn unavailable_grid_edits_still_show_the_exact_reported_cells() {
 const TRUNCATED: &str =
     "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n<Response";
 
+fn receive_anonymous_get(socket: &mut BufReader<std::net::TcpStream>) {
+    let (headers, body) = receive(socket, "GET / ");
+    super::super::tests::assert_anonymous(&headers, simulator_password());
+    assert!(body.is_empty());
+}
+
 #[test]
 fn a_truncated_read_cannot_offer_a_transport_downgrade() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let mut socket = BufReader::new(listener.accept().unwrap().0);
-        assert!(receive(&mut socket, "GET / ").1.is_empty());
+        receive_anonymous_get(&mut socket);
         socket.get_mut().write_all(TRUNCATED.as_bytes()).unwrap();
     });
-    let failure = transport::loopback(&url, "", "").unwrap_err();
+    let failure = transport::loopback(&url, "", simulator_password()).unwrap_err();
     server.join().unwrap();
     let cfg = Config::parse(&plain_profile()).unwrap();
     let target = Target::new(Path::new("demo"), &cfg, 0).unwrap();
@@ -1699,12 +1705,12 @@ fn a_stalled_response_cannot_offer_a_transport_downgrade() {
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let mut socket = BufReader::new(listener.accept().unwrap().0);
-        assert!(receive(&mut socket, "GET / ").1.is_empty());
+        receive_anonymous_get(&mut socket);
         socket.get_mut().write_all(TRUNCATED.as_bytes()).unwrap();
         // Keep the response outstanding until curl's transfer timeout.
         assert_eq!(socket.read(&mut [0]).unwrap(), 0);
     });
-    let failure = transport::loopback(&url, "", "").unwrap_err();
+    let failure = transport::loopback(&url, "", simulator_password()).unwrap_err();
     server.join().unwrap();
     let cfg = Config::parse(&plain_profile()).unwrap();
     let target = Target::new(Path::new("demo"), &cfg, 0).unwrap();
