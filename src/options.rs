@@ -11,6 +11,7 @@ pub enum Program {
 pub struct Options {
     pub path: PathBuf,
     pub samples: bool,
+    pub check_store: bool,
     pub import_device: Option<(String, PathBuf)>,
 }
 
@@ -20,7 +21,7 @@ impl Program {
         if options.is_none() {
             println!("{}", match self {
                 Self::Viewer => "Usage: kestrel [CONFIG] [--sample | --import-device ID FILE]\n\n  --sample                   Loop archived clips without opening camera connections\n  --import-device ID FILE    Save an offline device survey from private JSON and exit\n  --import-device=ID FILE    Use this form for IDs starting with --",
-                Self::Recorder => "Usage: kestrel-record [CONFIG]\n\n  Set store in CONFIG before recording. Ctrl+C finalizes active segments.\n  KESTREL_LIMIT_GIB sets the recording budget (default 30).",
+                Self::Recorder => "Usage: kestrel-record [--check-store] [CONFIG]\n\n  --check-store    Verify an existing store without writing or opening cameras\n  Set store in CONFIG before recording. Ctrl+C finalizes active segments.\n  KESTREL_LIMIT_GIB sets the recording budget (default 30).",
             });
             println!("\nDefault config: ~/.config/kestrel/cameras.toml");
         }
@@ -29,6 +30,7 @@ impl Program {
 
     fn parse(self, mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
         let mut samples = false;
+        let mut check_store = false;
         let mut path = None;
         let mut import_device = None;
         while let Some(arg) = args.next() {
@@ -61,6 +63,7 @@ impl Program {
                     );
                     import_device = Some((id, PathBuf::from(file)));
                 }
+                Some("--check-store") if self == Self::Recorder => check_store = true,
                 _ if arg.as_encoded_bytes().starts_with(b"-") => {
                     bail!("Unknown option. See --help.")
                 }
@@ -76,6 +79,7 @@ impl Program {
         );
         Ok(Some(Options {
             samples,
+            check_store,
             import_device,
             path: path.unwrap_or_else(|| glib::user_config_dir().join("kestrel/cameras.toml")),
         }))
@@ -135,6 +139,13 @@ mod tests {
         assert!(Program::Viewer
             .parse(["--check-store".into()].into_iter())
             .is_err());
+        assert!(
+            Program::Recorder
+                .parse(["--check-store".into()].into_iter())
+                .unwrap()
+                .unwrap()
+                .check_store
+        );
         assert!(
             Program::Viewer
                 .parse(["--sample".into()].into_iter())
