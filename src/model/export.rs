@@ -192,7 +192,7 @@ impl Archive {
     /// Recheck every file and journal entry. If any row needs a fallback,
     /// verify all prepared keys together, including for a dynamic view.
     pub fn recheck_export(&self, clips: &[Clip], active: impl Fn() -> bool) -> Result<()> {
-        ensure!(self.stream.is_none(), "Desktop archive required");
+        self.require_desktop_reader()?;
         let deferred = Cell::new(false);
         for clip in clips {
             ensure!(active(), "Export canceled");
@@ -214,7 +214,7 @@ impl Archive {
         clips: &[Clip],
         canceled: impl Fn() -> bool + Send + 'static,
     ) -> Result<()> {
-        ensure!(self.stream.is_none(), "Desktop archive required");
+        self.require_desktop_reader()?;
         self.imported_selection = None;
         if self.identity.native || clips.len() < 2 {
             return Ok(());

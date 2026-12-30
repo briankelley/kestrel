@@ -116,8 +116,9 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
         if legacy {
             tx.execute_batch("DROP INDEX main.camera_time")?;
         }
-        // The per-camera expiry accelerator is optional too. Both index
+        // The per-camera and path indexes are optional too. All index
         // builds run only after replay, under the same space and rollback guard.
+        super::events::index_retention_paths(&tx)?;
         if tx.table_exists(Some("main"), "motion_clips")? {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS main.motion_camera_expiry ON motion_clips(camera,state,end_time)",
@@ -127,6 +128,7 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
             "CREATE INDEX IF NOT EXISTS main.camera_time
              ON recordings(camera,start_time,end_time,path DESC)",
         )?;
+        super::events::index_aliases(&tx)?;
         tx.commit()
     };
     match install() {
@@ -280,6 +282,7 @@ impl Store {
         ensure!(journal == "wal", "Recording index requires WAL support");
         db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE; ROLLBACK;")?;
         verify()?;
+        kestrel_wall::model::register_dispute_paths(&db, &self.root)?;
         Ok(db)
     }
 

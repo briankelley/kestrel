@@ -216,9 +216,15 @@ fn bad_input_stays_private_and_no_more_requests_follow_a_denial() {
     }
 }
 
-fn exchange(responses: Vec<String>) -> (Result<Option<String>>, Vec<String>) {
+pub(super) fn fixture_password() -> String {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).unwrap();
+    format!("{:032x}", u128::from_ne_bytes(random))
+}
+
+fn exchange(responses: Vec<String>, password: &str) -> (Result<Option<String>>, Vec<String>) {
     exchange_with(responses, |url| {
-        transport::loopback(url, "fixture", "secret\\\"value")
+        transport::loopback(url, "fixture", password)
     })
 }
 
@@ -271,11 +277,13 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{INFO}",
         INFO.len()
     );
-    let (result, requests) = exchange(vec![challenge.into(), ok]);
+    let marker = fixture_password();
+    let password = format!(r#"{marker}\"value"#);
+    let (result, requests) = exchange(vec![challenge.into(), ok], &password);
     assert_eq!(result.as_ref().ok().and_then(|s| s.as_deref()), Some(INFO));
     assert!(requests
         .iter()
-        .all(|r| r.starts_with("GET /ISAPI/System/deviceInfo ") && !r.contains("secret")));
+        .all(|r| r.starts_with("GET /ISAPI/System/deviceInfo ") && !r.contains(&marker)));
     assert!(!requests[0].contains("Authorization:"));
     // Verify what curl received after unescaping the config, including
     // the literal backslash and quote in the fixture password.
@@ -290,21 +298,28 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
         .map(|(key, value)| (key, value.trim_matches('"')))
         .collect();
     let hash = |text: &str| format!("{:x}", Sha256::digest(text));
-    let user = hash(r#"fixture:test:secret\"value"#);
+    // Build the server's RFC 7616 A1 from the original test data.
+    // Encode the two special bytes independently of the string passed
+    // to curl so that a mistake in that string cannot change both sides.
+    let a1 = Sha256::new()
+        .chain_update(b"fixture:test:")
+        .chain_update(marker.as_bytes())
+        .chain_update(b"\\\"value")
+        .finalize();
     let request = hash("GET:/ISAPI/System/deviceInfo");
     let (count, nonce) = (fields["nc"], fields["cnonce"]);
     assert_eq!(fields["username"], "fixture");
     assert_eq!(
         fields["response"],
-        hash(&format!("{user}:abc:{count}:{nonce}:auth:{request}"))
+        hash(&format!("{a1:x}:abc:{count}:{nonce}:auth:{request}"))
     );
     let basic = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nConnection: close\r\n\r\n";
-    assert!(exchange(vec![basic.into()])
+    assert!(exchange(vec![basic.into()], &password)
         .0
         .unwrap_err()
         .contains("denied"));
     let redirect = "HTTP/1.1 302 Found\r\nLocation: /other\r\nConnection: close\r\n\r\n";
-    assert!(exchange(vec![redirect.into()])
+    assert!(exchange(vec![redirect.into()], &password)
         .0
         .unwrap_err()
         .contains("redirect"));
@@ -318,7 +333,7 @@ fn plaintext_survey_never_connects_or_exposes_a_login() {
         listener.local_addr().unwrap()
     );
     listener.set_nonblocking(true).unwrap();
-    assert!(transport::get(&url, "fixture", "private").is_err());
+    assert!(transport::get(&url, "fixture", &fixture_password()).is_err());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -327,10 +342,32 @@ fn plaintext_survey_never_connects_or_exposes_a_login() {
 
 #[test]
 fn unsupported_logins_are_refused_before_process_launch() {
-    for (user, pw) in [("u:name", "pw"), ("user", "secret\nnext"), ("user\r", "pw")] {
+    let password = fixture_password();
+    let multiline = format!("{password}\nnext");
+    for (user, pw) in [
+        ("u:name", &password),
+        ("user", &multiline),
+        ("user\r", &password),
+    ] {
         let failure = transport::get("https://127.0.0.1:1/", user, pw).unwrap_err();
-        assert!(failure.contains("format") && !failure.contains("secret"));
+        assert!(failure.contains("format") && !failure.contains(&password));
     }
+}
+
+pub(super) fn assert_anonymous(headers: &str, marker: &str) {
+    assert!(!headers.contains(marker));
+    assert!(!headers.to_ascii_lowercase().contains("\nauthorization:"));
+}
+
+fn anonymous_page(reply: String) -> Result<transport::Response> {
+    // An empty username must omit the login even with a nonempty password.
+    let marker = fixture_password();
+    let (response, requests) = exchange_with(vec![reply], |url| {
+        transport::page(url, "", &marker, transport::WriteMode::LegacyHttp)
+    });
+    assert_eq!(requests.len(), 1);
+    assert_anonymous(&requests[0], &marker);
+    response
 }
 
 #[test]
@@ -339,18 +376,13 @@ fn a_large_etag_never_consumes_the_xml_budget() {
     for n in [256, 257, 16384] {
         let tag = format!("\"{}\"", "z".repeat(n - 2));
         let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\nETag: {tag}\r\n\r\n{xml}", xml.len());
-        let (response, _) = exchange_with(vec![reply], |url| {
-            transport::page(url, "", "", transport::WriteMode::LegacyHttp)
-        });
-        let response = response.unwrap();
+        let response = anonymous_page(reply).unwrap();
         assert_eq!(response.text.len(), xml.len());
         assert!(response.text == xml);
         assert_eq!(response.revision, (n == 256).then_some(tag));
     }
     let oversized = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 65537\r\n\r\n";
-    let (response, _) = exchange_with(vec![oversized.into()], |url| {
-        transport::page(url, "", "", transport::WriteMode::LegacyHttp)
-    });
+    let response = anonymous_page(oversized.into());
     assert_eq!(response.err(), Some(INVALID));
 }
 
@@ -360,9 +392,7 @@ fn unsupported_settings_are_distinct_from_connection_failure() {
         let reply = format!(
             "HTTP/1.1 {status} Unsupported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         );
-        let (response, _) = exchange_with(vec![reply], |url| {
-            transport::page(url, "", "", transport::WriteMode::LegacyHttp)
-        });
+        let response = anonymous_page(reply);
         assert_eq!(response.err(), Some(controls::UNSUPPORTED));
     }
 }

@@ -10,9 +10,9 @@ Verify that the entire change is covered. An author's name or access to the
 repository alone is insufficient. The same checks apply in either case.
 Check the revision again after every push and after changes to the base branch.
 
-- **Wait** if checks are missing, skipped, pending or failing, a review is
-  rate-limited, or a discussion is unresolved. A green CodeRabbit check
-  confirms completion and can accompany actionable findings.
+- **Wait** if required checks are missing, skipped, pending or failing, a review
+  is rate-limited, or a discussion is unresolved. Read existing review comments
+  and summaries even when all checks pass.
 - **Investigate** any finding affecting camera access, recording loss, data
   deletion, dependencies, build scripts, permissions or the checks themselves.
   Ask for evidence and a regression test. Use an isolated runner for outside

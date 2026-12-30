@@ -295,7 +295,7 @@ impl Archive {
         let Some(journal) = self.clip_journal(cam)? else {
             return Ok(None);
         };
-        let filter = self.clip_filter(false);
+        let filter = self.clip_filter(false)?;
         let camera = self.camera_match(cam);
         let limit = if self.stream.is_some() {
             format!("LIMIT {}", MAX_CANDIDATES + 1)
@@ -597,7 +597,7 @@ impl Archive {
         let scope = format!(
             "r.camera COLLATE BINARY=? AND typeof(r.camera)='text'
              AND {bounds} AND {VALID_PATH} {}",
-            self.clip_filter(journal && self.motion_listing)
+            self.clip_filter(journal && self.motion_listing)?
         );
         let candidates = if compare {
             // Compare returns one file. Resolve its first matching window
@@ -796,6 +796,20 @@ mod tests {
         )?;
         assert!(!present()?);
         db.execute_batch("DELETE FROM motion_origins WHERE typeof(path)='blob'")?;
+        assert!(present()?);
+
+        // A disputed or pending alias invalidates the cursor and the group
+        // together. The neighboring clip still makes this page readable.
+        db.execute_batch(
+            "CREATE TABLE motion_disputes(path TEXT PRIMARY KEY);
+             INSERT INTO motion_disputes VALUES('./clip');",
+        )?;
+        assert!(!present()?);
+        db.execute_batch("DELETE FROM motion_disputes")?;
+        assert!(present()?);
+        db.execute_batch("INSERT INTO motion_clips VALUES('garage','./clip',10,20,2)")?;
+        assert!(!present()?);
+        db.execute_batch("DELETE FROM motion_clips WHERE path='./clip'")?;
         assert!(present()?);
         Ok(())
     }
