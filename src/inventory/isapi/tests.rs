@@ -292,13 +292,20 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
         .map(|(key, value)| (key, value.trim_matches('"')))
         .collect();
     let hash = |text: &str| format!("{:x}", Sha256::digest(text));
-    let user = hash(&format!("fixture:test:{password}"));
+    // Build the server's RFC 7616 A1 from the original test data.
+    // Encode the two special bytes independently of the string passed
+    // to curl so that a mistake in that string cannot change both sides.
+    let a1 = Sha256::new()
+        .chain_update(b"fixture:test:")
+        .chain_update(marker.as_bytes())
+        .chain_update(b"\\\"value")
+        .finalize();
     let request = hash("GET:/ISAPI/System/deviceInfo");
     let (count, nonce) = (fields["nc"], fields["cnonce"]);
     assert_eq!(fields["username"], "fixture");
     assert_eq!(
         fields["response"],
-        hash(&format!("{user}:abc:{count}:{nonce}:auth:{request}"))
+        hash(&format!("{a1:x}:abc:{count}:{nonce}:auth:{request}"))
     );
     let basic = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nConnection: close\r\n\r\n";
     assert!(exchange(vec![basic.into()], &password)
