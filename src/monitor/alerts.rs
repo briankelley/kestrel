@@ -1,4 +1,4 @@
-use super::{field, history::History, now, style};
+use super::{field, history::History, notifications::Desktop, now, style};
 use crate::widgets::*;
 use gtk::{prelude::*, Button, Label};
 use kestrel_wall::model::Config;
@@ -10,7 +10,8 @@ use std::{
 
 pub(super) struct Alerts {
     pub view: gtk::Box,
-    pub history: RefCell<History>,
+    pub desktop: Rc<Desktop>,
+    history: RefCell<History>,
     names: Vec<String>,
     list: gtk::Box,
     summary: Label,
@@ -66,7 +67,9 @@ impl Alerts {
             note.set_xalign(0.);
             view.add(&note);
         }
+        let desktop = Desktop::new(&view, cfg.camera.len());
         let alerts = Rc::new(Self {
+            desktop,
             history: RefCell::new(History::new(cfg.camera.len())),
             names: cfg.camera.iter().map(|cam| cam.name.clone()).collect(),
             view,
@@ -100,11 +103,52 @@ impl Alerts {
         let weak = Rc::downgrade(&alerts);
         alerts.pause.connect_clicked(move |_| {
             if let Some(a) = weak.upgrade() {
-                a.history.borrow_mut().toggle(Instant::now(), now());
-                a.tick(super::wall_time());
+                let wall = super::wall_time();
+                a.history
+                    .borrow_mut()
+                    .toggle(Instant::now(), wall.as_secs());
+                if a.tick(wall) {
+                    a.desktop.tick(wall.as_secs(), true);
+                }
             }
         });
         alerts
+    }
+
+    pub(super) fn alert_changed(&self, camera: usize) {
+        self.history.borrow_mut().alert_changed(camera, now());
+    }
+
+    pub fn observe(
+        self: &Rc<Self>,
+        camera: usize,
+        at: Option<u64>,
+        now: u64,
+        enabled: bool,
+        selected: &gtk::CheckButton,
+        timing: (Option<u64>, std::time::Instant),
+    ) -> bool {
+        let mut history = self.history.borrow_mut();
+        let before = history.generation;
+        let lit = history.observe_report(camera, at, now, enabled, timing.0, timing.1);
+        if history.generation != before {
+            let hit = history.entries[0];
+            let weak = Rc::downgrade(self);
+            self.desktop.motion(
+                camera,
+                hit.last,
+                timing.0.filter(|&t| t != 0),
+                selected,
+                move || {
+                    if let Some(alerts) = weak.upgrade() {
+                        if let Some(open) = alerts.open.get() {
+                            open(camera, hit.last as i64);
+                        }
+                    }
+                },
+            );
+        }
+        lit
     }
 
     pub fn connect(&self, open: impl Fn(usize, i64) + 'static) {
@@ -172,6 +216,17 @@ impl Alerts {
             self.list.add(&line);
         }
         self.list.show_all();
+    }
+
+    pub(super) fn schedule_changed(
+        &self,
+        previous: super::AlertHours,
+        current: super::AlertHours,
+        now: u64,
+    ) {
+        self.history
+            .borrow_mut()
+            .schedule_changed(previous, current, now);
     }
 
     pub fn tick(self: &Rc<Self>, now: std::time::Duration) -> bool {

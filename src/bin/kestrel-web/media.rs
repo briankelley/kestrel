@@ -895,7 +895,7 @@ fn span(range: &str, len: u64) -> Option<(u64, u64)> {
 /// Read only on demand. Each blocking read owns the file and the slot together.
 /// If the client disconnects mid-read, the task keeps both until the I/O
 /// finishes. An idle or never-polled response releases them immediately.
-fn download_body<R: Read + Send + 'static>(file: R, bytes: u64, permit: Lease) -> Body {
+pub(super) fn download_body<R: Read + Send + 'static>(file: R, bytes: u64, permit: Lease) -> Body {
     body_with_timeout(file, bytes, permit, Duration::from_secs(10))
 }
 
@@ -915,9 +915,24 @@ fn body_with_timeout<R: Read + Send + 'static>(
             // Apply the timeout only while the client is awaiting disk I/O.
             // Dropping the join handle leaves both limits with the worker.
             let read = tokio::task::spawn_blocking(move || {
+                // A worker can sit queued past sign-out. Also discard a
+                // chunk whose blocking read completed after retirement.
+                let check = || {
+                    if permit
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|grant| !grant.current())
+                    {
+                        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                    } else {
+                        Ok(())
+                    }
+                };
+                check()?;
                 let n = remaining.min(64 * 1024);
                 let mut data = vec![0; n as usize];
                 file.read_exact(&mut data)?;
+                check()?;
                 Ok(Some((data, (file, remaining - n, permit))))
             });
             tokio::time::timeout(timeout, read)

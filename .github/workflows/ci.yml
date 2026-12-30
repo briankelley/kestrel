@@ -63,6 +63,8 @@ jobs:
         run: cargo build --locked
       - name: Verify desktop playback and timeline input on a private display
         run: /usr/bin/python3 -I tools/check_viewer.py
+      - name: Verify temporary terminal access on loopback
+        run: /usr/bin/python3 -I tools/check_away.py
       - name: Record H.264 and H.265 on loopback
         run: /usr/bin/python3 tools/demo.py --test-recorder
       - name: Verify motion and still-camera suppression

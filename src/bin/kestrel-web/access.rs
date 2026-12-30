@@ -14,8 +14,8 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{mpsc, Arc, Mutex, Weak},
+    time::{Duration, Instant, SystemTime},
 };
 use subtle::ConstantTimeEq;
 
@@ -70,9 +70,41 @@ struct Active {
     sessions: HashMap<String, Session>,
     failures: Vec<Instant>,
     last_checked: String,
+    terminal: TerminalState,
+    started: Option<TerminalStart>,
+}
+
+#[derive(Default, PartialEq)]
+enum TerminalState {
+    #[default]
+    Waiting,
+    Paired,
+    Closed,
 }
 
 impl Active {
+    // Keep the first observation of expiry under the same lock as key
+    // redemption. Clock corrections cannot reopen an expired grant or an
+    // in-flight response, even before the shutdown task gets its next turn.
+    fn terminal_open(&mut self) -> bool {
+        let Some(started) = self.started else {
+            return false;
+        };
+        self.terminal_open_after(started.elapsed())
+    }
+
+    fn terminal_open_after(&mut self, elapsed: Duration) -> bool {
+        let open = match self.terminal {
+            TerminalState::Waiting => elapsed < PAIR_WINDOW,
+            TerminalState::Paired => !self.sessions.is_empty() && elapsed < TTL,
+            TerminalState::Closed => false,
+        };
+        if !open {
+            self.terminal = TerminalState::Closed;
+        }
+        open
+    }
+
     // Publish grants, session retirements and quota changes as one operation.
     // Never let a replacement account inherit cookies or old playback handles.
     fn publish(&mut self, mut users: Grants) -> Result<Vec<Session>> {
@@ -207,10 +239,76 @@ impl Active {
 }
 
 pub struct Access {
-    dir: PathBuf,
+    source: Source,
     dummy: KeyDigest,
     active: Arc<Mutex<Active>>,
+}
+
+struct Saved {
+    dir: PathBuf,
     sweep: mpsc::SyncSender<watch::Work>,
+}
+
+enum Source {
+    Saved(Saved),
+    Terminal,
+}
+
+// CLOCK_BOOTTIME counts suspend independently of wall-clock corrections.
+// Retain the existing earlier expiry on a forward wall-clock adjustment.
+#[derive(Clone, Copy)]
+struct TerminalStart {
+    boot: Duration,
+    wall: SystemTime,
+}
+
+impl TerminalStart {
+    fn now() -> Result<Self> {
+        Ok(Self {
+            boot: nix::time::ClockId::CLOCK_BOOTTIME.now()?.into(),
+            wall: SystemTime::now(),
+        })
+    }
+
+    fn elapsed(self) -> Duration {
+        Self::now().map_or(Duration::MAX, |now| self.elapsed_at(now))
+    }
+
+    fn elapsed_at(self, now: Self) -> Duration {
+        now.boot
+            .checked_sub(self.boot)
+            .unwrap_or(Duration::MAX)
+            .max(now.wall.duration_since(self.wall).unwrap_or_default())
+    }
+}
+
+const PAIR_WINDOW: Duration = Duration::from_secs(300);
+
+// A terminal can redeem exactly one key and never replaces the session.
+// Pending requests and slow readers must not keep that session alive.
+#[derive(Clone)]
+pub(crate) struct TerminalGrant {
+    active: Weak<Mutex<Active>>,
+}
+
+impl TerminalGrant {
+    // Latch under the admission lock, leaving all catalog and session
+    // cleanup to the shutdown task after the input thread signals it.
+    pub(super) fn revoke(&self) {
+        if let Some(active) = self.active.upgrade() {
+            if let Ok(mut state) = active.lock() {
+                state.terminal = TerminalState::Closed;
+            }
+        }
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.active.upgrade().is_some_and(|active| {
+            active.lock().is_ok_and(|mut state| {
+                state.terminal_open() && state.terminal == TerminalState::Paired
+            })
+        })
+    }
 }
 
 fn confirm(dir: &Path, active: &Mutex<Active>, profile: &Profile) -> Result<bool, StatusCode> {
@@ -257,11 +355,92 @@ impl Access {
         let active = Arc::new(Mutex::new(state));
         let sweep = watch.start(active.clone())?;
         Ok(Self {
-            dir: accounts::resolved_directory(config),
+            source: Source::Saved(Saved {
+                dir: accounts::resolved_directory(config),
+                sweep,
+            }),
             dummy: KeyDigest::hash(""),
             active,
-            sweep,
         })
+    }
+
+    /// Only the local CLI can request this source. It does not load or watch
+    /// saved accounts. In particular a saved user called "away" is unrelated.
+    pub fn prepare_terminal(cfg: &Config, live: &str, events: &str) -> Result<(Self, String)> {
+        let key = token()?;
+        let proof = KeyDigest::hash(&key);
+        let profile = accounts::temporary_viewer(cfg, live, events, &proof)?;
+        let mut state = Active::default();
+        state.publish(HashMap::from([(
+            profile.username.clone(),
+            Grant { profile, proof },
+        )]))?;
+        Ok((
+            Self {
+                source: Source::Terminal,
+                dummy: KeyDigest::hash(""),
+                active: Arc::new(Mutex::new(state)),
+            },
+            key,
+        ))
+    }
+
+    // Arm exactly once after all startup I/O and the final profile check.
+    // Enter or EOF racing startup must never reopen a closed grant.
+    pub fn begin_pairing(&self) -> Result<()> {
+        let mut state = self
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cannot start pairing"))?;
+        ensure!(
+            matches!(self.source, Source::Terminal)
+                && state.terminal == TerminalState::Waiting
+                && state.started.is_none(),
+            "Pairing is unavailable"
+        );
+        state.started = Some(TerminalStart::now()?);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn terminal(cfg: &Config, live: &str, events: &str) -> Result<(Self, String)> {
+        let (access, key) = Self::prepare_terminal(cfg, live, events)?;
+        access.begin_pairing()?;
+        Ok((access, key))
+    }
+
+    pub fn terminal_done(&self) -> bool {
+        match self.source {
+            Source::Saved(_) => false,
+            Source::Terminal => !self.lock().is_ok_and(|mut state| state.terminal_open()),
+        }
+    }
+
+    pub fn terminal_grant(&self) -> Option<TerminalGrant> {
+        match self.source {
+            Source::Terminal => Some(TerminalGrant {
+                active: Arc::downgrade(&self.active),
+            }),
+            Source::Saved(_) => None,
+        }
+    }
+
+    pub fn stop_terminal(&self) {
+        if matches!(self.source, Source::Terminal) {
+            if let Ok(mut state) = self.lock() {
+                // Stop redemption too, including a login in flight at EOF.
+                state.terminal = TerminalState::Closed;
+                let retired = std::mem::take(&mut state.sessions);
+                drop(state);
+                drop(retired);
+            }
+        }
+    }
+
+    fn current(&self, profile: &Profile) -> Result<bool, StatusCode> {
+        match &self.source {
+            Source::Saved(saved) => confirm(&saved.dir, &self.active, profile),
+            Source::Terminal => Ok(self.lock()?.terminal_open()),
+        }
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Active>, StatusCode> {
@@ -278,7 +457,12 @@ impl Access {
     }
 
     fn media(&self, profile: &Profile, download: bool) -> Result<Lease, StatusCode> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
+        if let Source::Terminal = self.source {
+            if !state.terminal_open() || state.terminal != TerminalState::Paired {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        }
         if state
             .users
             .get(&profile.username)
@@ -299,7 +483,9 @@ impl Access {
     }
 
     pub fn download(&self, profile: &Profile) -> Result<Lease, StatusCode> {
-        self.media(profile, true)
+        let mut lease = self.media(profile, true)?;
+        lease.terminal = self.terminal_grant();
+        Ok(lease)
     }
 
     #[cfg(test)]
@@ -327,13 +513,15 @@ impl Access {
             && input.key.bytes().all(|b| b.is_ascii_hexdigit())
             && !self.lock()?.limited()
         {
-            watch::poll(&self.sweep);
-            profile = matches(&*self.lock()?);
+            if let Source::Saved(saved) = &self.source {
+                watch::poll(&saved.sweep);
+                profile = matches(&*self.lock()?);
+            }
         }
         let Some(profile) = profile else {
             return Err(self.lock()?.failed_login());
         };
-        if !confirm(&self.dir, &self.active, &profile)? {
+        if !self.current(&profile)? {
             return Err(self.lock()?.failed_login());
         }
         let id = token().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -360,6 +548,14 @@ impl Access {
             {
                 return Err(active.failed_login());
             }
+            // Serialize redemption with admission. A concurrent second login
+            // and a replay after sign-out must both fail.
+            if let Source::Terminal = self.source {
+                if !active.terminal_open() || active.terminal != TerminalState::Waiting {
+                    return Err(active.failed_login());
+                }
+                active.terminal = TerminalState::Paired;
+            }
             let count = active.users.len();
             let (other, retired) = active.admit(id.clone(), profile.username, count);
             (
@@ -368,8 +564,8 @@ impl Access {
             )
         };
         drop(retired);
-        if let Some(profile) = other {
-            let _ = self.sweep.try_send(watch::Work::Check(profile));
+        if let (Some(profile), Source::Saved(saved)) = (other, &self.source) {
+            let _ = saved.sweep.try_send(watch::Work::Check(profile));
         }
         Ok(format!(
             "kestrel_session={id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age={}",
@@ -397,9 +593,12 @@ impl Access {
                 .ok_or(StatusCode::UNAUTHORIZED)?;
             (grant.profile.clone(), record.catalog.clone())
         };
-        if !confirm(&self.dir, &self.active, &profile)?
-            || self
-                .lock()?
+        if !self.current(&profile)? {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let active = self.lock()?;
+        if active.terminal == TerminalState::Closed
+            || active
                 .sessions
                 .get(id)
                 .is_none_or(|s| s.issued.elapsed() >= TTL || !Arc::ptr_eq(&s.catalog, &catalog))
@@ -423,6 +622,15 @@ mod tests {
     use anyhow::Context;
     use kestrel_wall::accounts::{directory, issue, revoke};
     use std::{fs, os::unix::fs::symlink};
+
+    impl Access {
+        fn saved(&self) -> &Saved {
+            match &self.source {
+                Source::Saved(saved) => saved,
+                Source::Terminal => panic!("Expected saved access"),
+            }
+        }
+    }
 
     fn issue_test_account(root: &Path) -> Result<(Config, PathBuf)> {
         let path = root.join("cameras.toml");
@@ -485,6 +693,354 @@ camera = [
     }
 
     #[test]
+    fn one_terminal_sign_in_does_not_load_or_create_saved_grants() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, dir) = issue_test_account(root.path())?;
+        let before = accounts::list(&cfg, &dir)?;
+        let (access, key) = Access::terminal(&cfg, "a", "b")?;
+        assert!(!access.terminal_done());
+        let saved = fs::read_to_string(root.path().join("key"))?;
+        assert!(access.login(credentials("reader", saved.trim())).is_err());
+        assert!(access.login(credentials("other", &key)).is_err());
+        let first = sign_in(&access, "away", &key);
+        let account = access.user(&first).unwrap().0;
+        let grant = access.terminal_grant().unwrap();
+        assert!(grant.current());
+        assert_eq!(account.live, ["a"]);
+        assert_eq!(account.events, ["b"]);
+        assert!(account.zones.is_empty());
+        assert!(!access.terminal_done());
+        assert!(access.login(credentials("away", &key)).is_err());
+        access.logout(&first).unwrap();
+        assert!(!grant.current());
+        assert!(access.terminal_done());
+        assert!(access.login(credentials("away", &key)).is_err());
+        assert!(access.user(&first).is_err());
+        assert!(before == accounts::list(&cfg, &dir)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_profile_change_drops_late_previews_and_download_chunks() -> Result<()> {
+        use axum::{body::to_bytes, response::IntoResponse};
+        use futures_util::StreamExt;
+        use std::io;
+
+        struct Paused {
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+        impl io::Read for Paused {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.entered.take().unwrap().send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                out.fill(1);
+                Ok(out.len())
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        let (access, key) = Access::terminal(&cfg, "a", "b")?;
+        let path = root.path().join("cameras.toml").canonicalize()?;
+        let location = crate::Location {
+            launch: path.clone(),
+            resolved: path.clone(),
+            terminal_file: Some(path.symlink_metadata()?),
+            changed: Default::default(),
+        };
+        assert!(location.check(&access).is_ok());
+        let cookie = sign_in(&access, "away", &key);
+        let profile = access.user(&cookie).unwrap().0;
+        let grant = access.terminal_grant().unwrap();
+        let preview = || {
+            (
+                [(header::CONTENT_TYPE, "image/jpeg")],
+                b"private frame".as_slice(),
+            )
+                .into_response()
+        };
+        let pending = crate::terminal_response(grant.clone(), preview()).unwrap();
+        let lease = || access.download(&profile).unwrap();
+        let mut partial =
+            crate::media::download_body(io::repeat(1), 180_000, lease()).into_data_stream();
+        assert_eq!(partial.next().await.unwrap()?.len(), 64 * 1024);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, block) = mpsc::channel();
+        let body = crate::media::download_body(
+            Paused {
+                entered: Some(entered),
+                release: block,
+            },
+            128,
+            lease(),
+        );
+        let client = tokio::spawn(to_bytes(body, 128));
+        tokio::time::timeout(Duration::from_secs(3), started).await??;
+        let replacement = root.path().join("new.toml");
+        fs::copy(&path, &replacement)?;
+        fs::rename(replacement, path)?;
+        assert_eq!(location.check(&access), Err(StatusCode::UNAUTHORIZED));
+        release.send(())?;
+        assert!(client.await?.is_err());
+        assert!(partial.next().await.unwrap().is_err());
+        assert!(to_bytes(pending.into_body(), 128).await.is_err());
+        assert_eq!(
+            crate::terminal_response(grant, preview()).unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (stopped, key) = Access::terminal(&cfg, "a", "")?;
+        stopped.stop_terminal();
+        assert!(stopped.login(credentials("away", &key)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn input_closes_checked_logins_and_live_grants_before_async_cleanup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for input in [b"\n".as_slice(), b"".as_slice()] {
+            for paired in [false, true] {
+                let (access, key) = Access::terminal(&cfg, "a", "")?;
+                let checked = access.check_login(credentials("away", &key)).unwrap();
+                let cookie = paired.then(|| sign_in(&access, "away", &key));
+                let grant = access.terminal_grant().unwrap();
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| crate::signal_input_stop(input, Some(grant.clone()), stop));
+                    stopped.blocking_recv().unwrap();
+                    // Deliberately do not call stop_terminal. The async task
+                    // has not taken ownership of session cleanup yet.
+                    assert!(access.terminal_done());
+                    assert!(!grant.current());
+                    assert!(matches!(
+                        access.admit_login(checked, Instant::now() + Duration::from_secs(3)),
+                        Err(StatusCode::UNAUTHORIZED)
+                    ));
+                    if let Some(cookie) = cookie {
+                        assert_eq!(access.lock().unwrap().sessions.len(), 1);
+                        assert!(matches!(
+                            access.user(&cookie),
+                            Err(StatusCode::UNAUTHORIZED)
+                        ));
+                    }
+                });
+                access.stop_terminal();
+                assert!(access.lock().unwrap().sessions.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_waits_for_key_flush_and_cannot_reopen_after_input() -> Result<()> {
+        struct Output<'a> {
+            access: &'a Access,
+            stop: bool,
+            flushed: bool,
+        }
+        impl std::io::Write for Output<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(self.access.lock().unwrap().started.is_none());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                assert!(self.access.lock().unwrap().started.is_none());
+                self.flushed = true;
+                if self.stop {
+                    self.access.terminal_grant().unwrap().revoke();
+                }
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for stop in [false, true] {
+            let (access, key) = Access::prepare_terminal(&cfg, "a", "")?;
+            let mut output = Output {
+                access: &access,
+                stop,
+                flushed: false,
+            };
+            assert_eq!(
+                crate::display_key(&access, &key, &mut output).is_ok(),
+                !stop
+            );
+            assert!(output.flushed);
+            assert_eq!(access.login(credentials("away", &key)).is_ok(), !stop);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_setup_cannot_consume_or_restart_the_pairing_window() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        let (access, key) = Access::prepare_terminal(&cfg, "a", "")?;
+        // No time is charged during potentially slow setup. No one can
+        // redeem the key before the profile is rechecked for display.
+        assert!(access.lock().unwrap().started.is_none());
+        assert!(access.login(credentials("away", &key)).is_err());
+        let before = TerminalStart::now()?;
+        access.begin_pairing()?;
+        assert!(access.lock().unwrap().started.unwrap().boot >= before.boot);
+        assert!(access.begin_pairing().is_err());
+        assert!(access.login(credentials("away", &key)).is_ok());
+        assert!(access.begin_pairing().is_err());
+
+        let (stopped, _) = Access::prepare_terminal(&cfg, "a", "")?;
+        stopped.terminal_grant().unwrap().revoke();
+        assert!(stopped.begin_pairing().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_counts_even_if_the_wall_clock_was_corrected_before_the_first_check() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for limit in [PAIR_WINDOW, TTL] {
+            let (access, key) = Access::terminal(&cfg, "a", "")?;
+            if limit == TTL {
+                sign_in(&access, "away", &key);
+            }
+            let mut state = access.lock().unwrap();
+            let start = state.started.unwrap();
+            let elapsed = |delta| {
+                start.elapsed_at(TerminalStart {
+                    boot: start.boot + delta,
+                    wall: start.wall - Duration::from_secs(60),
+                })
+            };
+            assert!(state.terminal_open_after(elapsed(limit - Duration::from_millis(1))));
+            assert!(!state.terminal_open_after(elapsed(limit)));
+            drop(state);
+            assert!(access.terminal_done());
+            assert!(!access.terminal_grant().unwrap().current());
+            assert!(access.login(credentials("away", &key)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_expiry_observed_by_any_reader_survives_clock_correction() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for check in ["user", "body", "shutdown"] {
+            let (access, key) = Access::terminal(&cfg, "a", "")?;
+            let cookie = sign_in(&access, "away", &key);
+            let profile = access.user(&cookie).unwrap().0;
+            let pending = access.terminal_grant().unwrap();
+            let start = TerminalStart::now()?;
+            access.lock().unwrap().started = Some(TerminalStart {
+                wall: start.wall - TTL,
+                ..start
+            });
+            match check {
+                "user" => assert!(matches!(
+                    access.user(&cookie),
+                    Err(StatusCode::UNAUTHORIZED)
+                )),
+                "body" => assert!(!access.terminal_grant().unwrap().current()),
+                _ => assert!(access.terminal_done()),
+            }
+            access.lock().unwrap().started = Some(start);
+            assert!(!pending.current(), "{check} expiry was reversed");
+            assert!(access.terminal_done());
+            assert!(matches!(
+                access.user(&cookie),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+            assert!(matches!(
+                access.download(&profile),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_expired_during_admission_cannot_be_redeemed_after_clock_correction() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        for check in ["check", "admit", "shutdown", "before", "rollback"] {
+            let (access, key) = Access::terminal(&cfg, "a", "")?;
+            let input = || credentials("away", &key);
+            let checked = access.check_login(input()).unwrap();
+            let start = TerminalStart::now()?;
+            let wall = match check {
+                "before" => start.wall - (PAIR_WINDOW - Duration::from_secs(20)),
+                "rollback" => start.wall + Duration::from_secs(20),
+                _ => start.wall - PAIR_WINDOW,
+            };
+            access.lock().unwrap().started = Some(TerminalStart { wall, ..start });
+            match check {
+                "check" => assert!(matches!(
+                    access.check_login(input()),
+                    Err(StatusCode::UNAUTHORIZED)
+                )),
+                "admit" => assert!(matches!(
+                    access.admit_login(checked, Instant::now() + Duration::from_secs(5)),
+                    Err(StatusCode::UNAUTHORIZED)
+                )),
+                "before" | "rollback" => assert!(!access.terminal_done()),
+                _ => assert!(access.terminal_done()),
+            }
+            access.lock().unwrap().started = Some(start);
+            let valid = matches!(check, "before" | "rollback");
+            assert_eq!(access.login(input()).is_ok(), valid, "{check}");
+            assert_eq!(access.terminal_done(), !valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sleeping_through_the_limit_ends_existing_browser_access() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        let (access, key) = Access::terminal(&cfg, "a", "")?;
+        let cookie = sign_in(&access, "away", &key);
+        access.lock().unwrap().started = Some(TerminalStart {
+            wall: SystemTime::now() - TTL,
+            ..TerminalStart::now()?
+        });
+        assert!(access.terminal_done());
+        assert!(!access.terminal_grant().unwrap().current());
+        assert!(matches!(
+            access.user(&cookie),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_key_has_a_short_window_and_one_winner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, _) = issue_test_account(root.path())?;
+        assert!(Access::terminal(&cfg, "unknown", "").is_err());
+        assert!(Access::terminal(&cfg, "b,b", "").is_err());
+        let (access, key) = Access::terminal(&cfg, "*", "")?;
+        let attempts = std::thread::scope(|s| {
+            let try_key = || access.login(credentials("away", &key)).is_ok();
+            let first = s.spawn(try_key);
+            let second = s.spawn(try_key);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_ne!(attempts[0], attempts[1]);
+        assert!(!access.lock().unwrap().terminal_open_after(TTL));
+        assert!(access.terminal_done());
+
+        let (access, key) = Access::terminal(&cfg, "*", "")?;
+        access.lock().unwrap().started = Some(TerminalStart {
+            wall: SystemTime::now() - PAIR_WINDOW,
+            ..TerminalStart::now()?
+        });
+        assert!(access.terminal_done());
+        assert!(access.login(credentials("away", &key)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn invalid_names_share_a_bounded_limit_without_locking_out_valid_keys() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (access, reader, operator) = two_accounts(root.path())?;
@@ -500,7 +1056,7 @@ camera = [
         let cookie = sign_in(&access, "operator", &operator);
         assert_eq!(access.user(&cookie).unwrap().0.username, "operator");
         assert_eq!(invalid("missing"), StatusCode::TOO_MANY_REQUESTS);
-        revoke(&access.dir, "reader")?;
+        revoke(&access.saved().dir, "reader")?;
         assert_eq!(
             access.login(credentials("reader", &reader)),
             Err(StatusCode::TOO_MANY_REQUESTS)
@@ -637,6 +1193,7 @@ camera = [
         let (ready, blocked) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         access
+            .saved()
             .sweep
             .send(watch::Work::Pause(ready, resume))
             .unwrap();
@@ -676,7 +1233,7 @@ camera = [
         let stale = sign_in(&access, "reader", &reader);
         assert_eq!(access.active.lock().unwrap().sessions.len(), 1);
         sign_in(&access, "reader", &reader);
-        revoke(&access.dir, "reader")?;
+        revoke(&access.saved().dir, "reader")?;
         let retained = sign_in(&access, "operator", &operator);
         let deadline = Instant::now() + Duration::from_secs(2);
         while access.active.lock().unwrap().sessions.len() > 1 && Instant::now() < deadline {
@@ -696,8 +1253,8 @@ camera = [
         let other = sign_in(&access, "reader", &reader);
         // Block directory access without modifying the profiles themselves.
         let backup = root.path().join("saved");
-        fs::rename(&access.dir, &backup)?;
-        fs::write(&access.dir, b"unavailable")?;
+        fs::rename(&access.saved().dir, &backup)?;
+        fs::write(&access.saved().dir, b"unavailable")?;
         assert!(matches!(
             access.user(&first),
             Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -707,10 +1264,10 @@ camera = [
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert_eq!(access.active.lock().unwrap().sessions.len(), 2);
-        fs::remove_file(&access.dir)?;
-        fs::rename(backup, &access.dir)?;
+        fs::remove_file(&access.saved().dir)?;
+        fs::rename(backup, &access.saved().dir)?;
         assert!(access.user(&other).is_ok() && access.user(&first).is_ok());
-        revoke(&access.dir, "reader")?;
+        revoke(&access.saved().dir, "reader")?;
         assert!(matches!(access.user(&first), Err(StatusCode::UNAUTHORIZED)));
         assert!(access.active.lock().unwrap().sessions.is_empty());
         Ok(())
@@ -721,7 +1278,10 @@ camera = [
         let root = tempfile::tempdir()?;
         let (mut access, reader, operator) = two_accounts(root.path())?;
         let (tx, rx) = mpsc::sync_channel(1);
-        access.sweep = tx;
+        let Source::Saved(saved) = &mut access.source else {
+            anyhow::bail!("Expected saved access")
+        };
+        saved.sweep = tx;
         let existing = sign_in(&access, "reader", &reader);
         sign_in(&access, "operator", &operator);
         let (send, receive) = mpsc::channel();
@@ -998,9 +1558,9 @@ camera = [
         let root = tempfile::tempdir()?;
         let (access, reader, operator) = two_accounts(root.path())?;
         let existing = sign_in(&access, "reader", &reader);
-        let lock = fs::File::open(&access.dir)?;
+        let lock = fs::File::open(&access.saved().dir)?;
         lock.lock()?;
-        fs::write(access.dir.join("staging"), [])?;
+        fs::write(access.saved().dir.join("staging"), [])?;
         let (done, result) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1025,11 +1585,11 @@ camera = [
         let (access, reader, operator) = two_accounts(root.path())?;
         let cookie = sign_in(&access, "reader", &reader);
         let other = sign_in(&access, "operator", &operator);
-        let file = access.dir.join("reader.toml");
+        let file = access.saved().dir.join("reader.toml");
         let copy = root.path().join("restore");
         fs::copy(&file, &copy)?;
         fs::rename(&copy, &file)?;
-        watch::poll(&access.sweep);
+        watch::poll(&access.saved().sweep);
         assert!(matches!(
             access.user(&cookie),
             Err(StatusCode::UNAUTHORIZED)

@@ -1,7 +1,11 @@
-//! Optional, local snapshots. Reading happens only when the Cameras tab opens.
+//! Opening Cameras loads local snapshots. Only Refresh contacts a device.
 use crate::{model::Config, widgets::*};
 use gtk::{prelude::*, Button, Label, Stack};
-use kestrel_wall::inventory::{self, Motion, Survey};
+use kestrel_wall::inventory::{
+    self,
+    isapi::{self, SaveState},
+    Motion, Survey,
+};
 use std::{
     cell::{Cell, RefCell},
     path::Path,
@@ -96,7 +100,13 @@ pub(super) struct Card {
     model: Label,
     stream: Label,
     live: Label,
-    selected: Cell<Option<(usize, Format)>>,
+    selected: Cell<Option<usize>>,
+    compared: Cell<Option<Format>>,
+    reading: Cell<Option<usize>>,
+    status: Label,
+    page_error: Label,
+    page_request: Cell<u64>,
+    levels: Label,
     formats: Vec<Cell<Option<Format>>>,
     motion: Label,
     image: Label,
@@ -106,7 +116,11 @@ impl Card {
     pub(super) fn observe(&self, i: usize, codec: &'static str, size: Option<(i32, i32)>) {
         let live = size.map(|size| Format { size, codec });
         if self.formats[i].replace(live) != live {
-            if let Some((_, survey)) = self.selected.get().filter(|(id, _)| *id == i) {
+            if let Some(survey) = self
+                .compared
+                .get()
+                .filter(|_| self.selected.get() == Some(i))
+            {
                 self.compare(survey, live);
             }
         }
@@ -118,9 +132,57 @@ impl Card {
         super::style(&self.live, "signal", live.is_some_and(|f| f != survey));
     }
 
-    fn update(&self, i: usize, name: &str, survey: &Survey) {
-        self.name.set_text(name);
-        self.name.set_tooltip_text(Some(name));
+    fn select(&self, i: usize, camera: &crate::model::Camera, survey: Option<&Survey>) {
+        self.selected.set(Some(i));
+        self.name.set_text(&camera.name);
+        self.name.set_tooltip_text(Some(&camera.name));
+        self.levels.hide();
+        self.message(
+            match self.reading.get() {
+                Some(index) if index == i => "Reading details from this camera…",
+                Some(_) => "A survey is running on another camera.",
+                None if !isapi::supported(camera) => {
+                    "Live refresh requires an ISAPI stream on a private IPv4 address."
+                }
+                None => "Read-only survey over verified HTTPS using this stream’s login.",
+            },
+            false,
+        );
+        if let Some(survey) = survey {
+            self.update(survey);
+        } else {
+            self.compared.set(None);
+            self.date.set_text("No saved survey");
+            self.model.set_text("No device details yet");
+            self.stream.set_text(if isapi::supported(camera) {
+                "Refresh to read settings from an ISAPI camera."
+            } else {
+                "Import a survey or visit the camera page."
+            });
+            self.live.set_text("");
+            super::style(&self.live, "healthy", false);
+            super::style(&self.live, "signal", false);
+            self.motion.set_text("Not reported");
+            self.image.set_text("Not reported");
+        }
+    }
+
+    fn message(&self, text: &str, warning: bool) {
+        self.status.set_text(text);
+        super::style(&self.status, "signal", warning);
+    }
+
+    // A retry or leaving the card invalidates earlier browser callbacks,
+    // even if the user opens the same camera again before they finish.
+    fn reset_page(&self) -> u64 {
+        let request = self.page_request.get().wrapping_add(1);
+        self.page_request.set(request);
+        self.page_error.hide();
+        request
+    }
+
+    fn update(&self, survey: &Survey) {
+        let Some(i) = self.selected.get() else { return };
         let date = glib::DateTime::from_unix_local(survey.observed_at)
             .and_then(|date| date.format("%b %d, %Y   %H:%M"))
             .map(|date| format!("Surveyed {date}"))
@@ -136,7 +198,7 @@ impl Card {
         };
         self.stream
             .set_text(&format!("Survey    {}", saved.description()));
-        self.selected.set(Some((i, saved)));
+        self.compared.set(Some(saved));
         self.compare(saved, self.formats[i].get());
         self.motion
             .set_text(&motion_description(survey.motion.as_ref()));
@@ -180,6 +242,239 @@ impl Refresh {
     }
 }
 
+type Saved = Rc<RefCell<Vec<Option<Survey>>>>;
+
+// A new panel visit can load a more recent disk snapshot while a read is in flight.
+fn remember(entry: &mut Option<Survey>, reading: &isapi::Reading) -> bool {
+    if entry
+        .as_ref()
+        .is_some_and(|old| old.observed_at > reading.survey.observed_at)
+    {
+        return false;
+    }
+    match &reading.state {
+        SaveState::Saved => *entry = Some(reading.survey.clone()),
+        SaveState::Unconfirmed(active) => entry.clone_from(active),
+        SaveState::Partial | SaveState::NotSaved => {}
+    }
+    true
+}
+
+fn survey_prompt(camera: &crate::model::Camera) -> Option<String> {
+    let origin = isapi::survey_origin(camera)?;
+    Some(format!(
+        "Use the stream login at {}:443? Only continue if this web service belongs to the same camera.",
+        origin.trim_end_matches('/')
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Permission {
+    Required,
+    Asking(usize),
+    Granted(usize),
+}
+
+// The camera list, stream URLs and login are immutable for this panel. A
+// grant covers just the selected entry and expires when its card is hidden.
+fn connect_refresh(
+    footer: &Stack,
+    read: &Button,
+    cameras: &[crate::model::Camera],
+    selected: impl Fn() -> Option<usize> + 'static,
+    start: impl Fn(&Button, usize) + 'static,
+) {
+    let prompts = cameras.iter().map(survey_prompt).collect::<Vec<_>>();
+    let question = row(10);
+    let message = text(&question, "status-field");
+    message.set_max_width_chars(46);
+    let cancel = Button::with_label("Cancel");
+    let allow = Button::with_label("Use login and refresh");
+    class(&cancel, "outline");
+    class(&allow, "primary");
+    for choice in [&cancel, &allow] {
+        choice.set_valign(gtk::Align::Center);
+        question.add(choice);
+    }
+    footer.add_named(&question, "confirm");
+    let permission = Rc::new(Cell::new(Permission::Required));
+    let reset = permission.clone();
+    footer.connect_unmap(move |footer| {
+        reset.set(Permission::Required);
+        footer.set_visible_child_name("actions");
+    });
+    let selected = Rc::new(selected);
+    let start = Rc::new(start);
+    for (button, accept) in [(&cancel, false), (&allow, true)] {
+        let permission = permission.clone();
+        let footer = footer.downgrade();
+        let read = read.downgrade();
+        let selected = selected.clone();
+        let start = start.clone();
+        button.connect_clicked(move |button| {
+            let (Some(footer), Some(read)) = (footer.upgrade(), read.upgrade()) else {
+                return;
+            };
+            if !button.is_mapped() {
+                return;
+            }
+            let Permission::Asking(i) = permission.replace(Permission::Required) else {
+                return;
+            };
+            footer.set_visible_child_name("actions");
+            read.grab_focus();
+            if accept && selected() == Some(i) && read.is_mapped() && read.is_sensitive() {
+                permission.set(Permission::Granted(i));
+                start(&read, i);
+            }
+        });
+    }
+    let footer = footer.downgrade();
+    read.connect_clicked(move |button| {
+        let (Some(footer), Some(i)) = (footer.upgrade(), selected()) else {
+            return;
+        };
+        let Some(Some(prompt)) = prompts.get(i) else {
+            return;
+        };
+        if !button.is_mapped() || !button.is_sensitive() {
+            return;
+        }
+        if permission.get() == Permission::Granted(i) {
+            start(button, i);
+            return;
+        }
+        permission.set(Permission::Asking(i));
+        message.set_text(prompt);
+        footer.set_visible_child_name("confirm");
+        cancel.grab_focus();
+    });
+}
+
+fn connect_actions(
+    path: &Path,
+    cfg: &Config,
+    card: &Rc<Card>,
+    saved: &Saved,
+    (read, open, footer): (&Button, &Button, &Stack),
+    pending: Rc<Cell<Refresh>>,
+) {
+    let cameras = Rc::new(cfg.camera.clone());
+    let selected = card.clone();
+    let devices = cameras.clone();
+    open.connect_clicked(move |_| {
+        let Some(i) = selected.selected.get() else {
+            return;
+        };
+        let Some(url) = isapi::portal(&devices[i]) else {
+            return;
+        };
+        let request = selected.reset_page();
+        let view = selected.clone();
+        gtk::gio::AppInfo::launch_default_for_uri_async(
+            &url,
+            None::<&gtk::gio::AppLaunchContext>,
+            None::<&gtk::gio::Cancellable>,
+            move |result| {
+                if result.is_err()
+                    && view.selected.get() == Some(i)
+                    && view.page_request.get() == request
+                {
+                    view.page_error.show();
+                }
+            },
+        );
+    });
+    let path = path.to_owned();
+    let (user, password) = (cfg.username.clone(), cfg.password.clone());
+    let display = card.clone();
+    let saved = saved.clone();
+    let start = move |button: &Button, i: usize| {
+        display.reading.set(Some(i));
+        button.set_sensitive(false);
+        display.message("Reading details from this camera…", false);
+        let button = button.downgrade();
+        let view = display.clone();
+        let saved = saved.clone();
+        let camera = cameras[i].clone();
+        let path = path.clone();
+        let (user, password) = (user.clone(), password.clone());
+        let devices = cameras.clone();
+        let pending = pending.clone();
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let result =
+                gtk::gio::spawn_blocking(move || isapi::refresh(&path, &camera, &user, &password))
+                    .await
+                    .unwrap_or(Err("Could not finish the survey."));
+            view.reading.set(None);
+            let Some(button) = button.upgrade() else {
+                return;
+            };
+            button.set_sensitive(true);
+            let result = result.and_then(|reading| {
+                // A disk batch started before publication must not restore stale data.
+                if matches!(reading.state, SaveState::Saved | SaveState::Unconfirmed(_))
+                    && pending.get() != Refresh::Idle
+                {
+                    pending.set(Refresh::Queued);
+                }
+                if remember(&mut saved.borrow_mut()[i], &reading) {
+                    Ok(reading)
+                } else {
+                    Err("A newer survey was loaded.")
+                }
+            });
+            let Some(current) = view.selected.get() else {
+                return;
+            };
+            if current != i {
+                view.select(current, &devices[current], saved.borrow()[current].as_ref());
+                return;
+            }
+            match result {
+                Ok(reading) => {
+                    view.update(&reading.survey);
+                    let levels = reading
+                        .levels
+                        .into_iter()
+                        .map(|(name, n)| format!("{name} {n}"))
+                        .collect::<Vec<_>>()
+                        .join("    /    ");
+                    view.levels.set_text(&levels);
+                    view.levels.set_visible(!levels.is_empty());
+                    match reading.state {
+                        SaveState::Partial => {
+                            view.message("Partial survey. No saved details were replaced.", true)
+                        }
+                        SaveState::NotSaved => {
+                            view.message("Survey read. The local snapshot was not replaced.", true)
+                        }
+                        SaveState::Unconfirmed(_) => {
+                            view.message("Survey read. Could not confirm the local save.", true)
+                        }
+                        SaveState::Saved if levels.is_empty() => {
+                            view.message("Survey saved.", false)
+                        }
+                        SaveState::Saved => view.message(
+                            "Survey saved. Picture levels are shown for this visit only.",
+                            false,
+                        ),
+                    }
+                }
+                Err(message) => view.message(message, true),
+            }
+        });
+    };
+    let card = card.clone();
+    connect_refresh(
+        footer,
+        read,
+        &cfg.camera,
+        move || card.selected.get().filter(|_| card.reading.get().is_none()),
+        start,
+    );
+}
+
 /// Only the video format can be checked against the active stream.
 pub(super) fn attach(
     path: &Path,
@@ -203,7 +498,7 @@ pub(super) fn attach(
     let date = label("", "dim");
     title.add(&date);
     detail.add(&title);
-    let scroll = super::panel_scroll(panel, 360);
+    let scroll = super::panel_scroll(panel, 340);
     let body = col(10);
     let device = group(&body, "Device");
     let model = text(&device, "evtitle");
@@ -215,15 +510,45 @@ pub(super) fn attach(
         "Kestrel detects motion separately. Right-click this camera on the wall to edit its zones.",
     );
     let controls = group(&body, "Image controls reported by the camera");
+    let levels = text(&controls, "evtitle");
+    levels.set_no_show_all(true);
     let image = text(&controls, "status-field");
     scroll.add(&body);
     detail.pack_start(&scroll, true, true, 0);
-    let note = label(
-        "Read-only survey. Only the video format is checked live.",
-        "dim",
+    let actions = row(8);
+    let read = button(
+        "pulse",
+        "Refresh details",
+        "Read this device over ISAPI and save a complete survey locally",
     );
-    note.set_xalign(0.);
-    detail.add(&note);
+    let open = button(
+        "globe",
+        "Camera page",
+        "Open this camera in the default browser without sending a login",
+    );
+    class(&read, "primary");
+    class(&open, "outline");
+    for action in [&read, &open] {
+        action.set_can_focus(true);
+        action.set_no_show_all(true);
+        actions.add(action);
+    }
+    let messages = col(2);
+    messages.set_valign(gtk::Align::Center);
+    let status = text(&messages, "dim");
+    status.set_max_width_chars(40);
+    let page_error = text(&messages, "dim");
+    class(&page_error, "signal");
+    page_error.set_no_show_all(true);
+    page_error.set_max_width_chars(40);
+    page_error.set_text("Could not open the camera page in a browser.");
+    if let Some(accessible) = page_error.accessible() {
+        accessible.set_role(gtk::atk::Role::Alert);
+    }
+    actions.add(&messages);
+    let footer = Stack::new();
+    footer.add_named(&actions, "actions");
+    detail.add(&footer);
     stack.add_named(&detail, "device");
     let display = Rc::new(Card {
         name,
@@ -232,15 +557,36 @@ pub(super) fn attach(
         stream,
         live,
         selected: Cell::new(None),
+        compared: Cell::new(None),
+        reading: Cell::new(None),
+        status,
+        page_error,
+        page_request: Cell::new(0),
+        levels,
         formats: vec![Cell::new(None); cfg.camera.len()],
         motion,
         image,
     });
+    let card = display.clone();
+    detail.connect_unmap(move |_| {
+        card.reset_page();
+    });
     let surveys = Rc::new(RefCell::new(Vec::<Option<Survey>>::new()));
+    let pending = Rc::new(Cell::new(Refresh::Idle));
+    connect_actions(
+        path,
+        cfg,
+        &display,
+        &surveys,
+        (&read, &open, &footer),
+        pending.clone(),
+    );
     for (i, link) in buttons.iter().enumerate() {
         let target = stack.downgrade();
         let display = display.clone();
-        let name = cfg.camera[i].name.clone();
+        let camera = cfg.camera[i].clone();
+        let read = read.clone();
+        let open = open.clone();
         let surveys = surveys.clone();
         let back = back.downgrade();
         let adjustment = scroll.vadjustment();
@@ -248,8 +594,10 @@ pub(super) fn attach(
             let Some(stack) = target.upgrade() else {
                 return;
             };
-            if let Some(Some(data)) = surveys.borrow().get(i) {
-                display.update(i, &name, data);
+            if let Some(data) = surveys.borrow().get(i) {
+                read.set_visible(isapi::supported(&camera));
+                open.set_visible(isapi::portal(&camera).is_some());
+                display.select(i, &camera, data.as_ref());
                 stack.set_visible_child_name("device");
                 adjustment.set_value(0.);
                 if let Some(button) = back.upgrade() {
@@ -265,7 +613,7 @@ pub(super) fn attach(
     back.connect_clicked(move |_| {
         if let Some(stack) = target.upgrade() {
             stack.set_visible_child_name("streams");
-            if let Some((i, _)) = card.selected.take() {
+            if let Some(i) = card.selected.take() {
                 if let Some(link) = restore[i].upgrade() {
                     link.grab_focus();
                 }
@@ -283,7 +631,6 @@ pub(super) fn attach(
     // No concurrent refreshes or unbounded work on repeated open/close.
     let path = path.to_owned();
     let cameras = cfg.camera.clone();
-    let pending = Rc::new(Cell::new(Refresh::Idle));
     stack.connect_map(move |_| {
         if !Refresh::request(&pending) {
             return;
@@ -312,8 +659,8 @@ pub(super) fn attach(
                 }
             };
             if let Ok(data) = result {
-                for (link, entry) in links.iter().zip(&data) {
-                    link.set_visible(entry.is_some());
+                for ((link, entry), camera) in links.iter().zip(&data).zip(&cameras) {
+                    link.set_visible(entry.is_some() || isapi::portal(camera).is_some());
                 }
                 surveys.replace(data);
             }
@@ -325,6 +672,115 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cameras() -> Vec<crate::model::Camera> {
+        let mut cameras = Config::parse(include_str!("../../cameras.example.toml"))
+            .unwrap()
+            .camera;
+        cameras[0].url = "rtsp://192.168.1.2:8554/Streaming/Channels/101?token=hidden".into();
+        cameras[1].url = "rtsps://192.168.1.2:322/Streaming/Channels/102".into();
+        cameras
+    }
+
+    #[test]
+    fn consent_shows_only_the_validated_web_service() {
+        let cameras = cameras();
+        for camera in cameras.iter().take(2) {
+            let text = survey_prompt(camera).unwrap();
+            assert!(text.contains("https://192.168.1.2:443"));
+            assert!(
+                !text.contains("hidden") && !text.contains("8554") && !text.contains("Channels")
+            );
+            assert!(!text.contains("http://"));
+        }
+        let mut unsupported = cameras[0].clone();
+        unsupported.url = "rtsp://192.168.1.2/stream".into();
+        assert!(survey_prompt(&unsupported).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn survey_waits_for_device_specific_consent() {
+        use std::net::{TcpListener, TcpStream};
+        gtk::init().unwrap();
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let footer = Stack::new();
+        let read = Button::with_label("Refresh details");
+        footer.add_named(&read, "actions");
+        window.add(&footer);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let selected = Rc::new(Cell::new(Some(0)));
+        let device = selected.clone();
+        // Substitute loopback for the worker. No connection may reach this
+        // socket on cancel, stale selection, or a hidden confirmation.
+        connect_refresh(
+            &footer,
+            &read,
+            &cameras(),
+            move || device.get(),
+            move |_, _| {
+                let _ = TcpStream::connect(address).unwrap();
+            },
+        );
+        window.show_all();
+        let page = footer
+            .child_by_name("confirm")
+            .unwrap()
+            .downcast::<gtk::Box>()
+            .unwrap();
+        let buttons = page
+            .children()
+            .into_iter()
+            .filter_map(|w| w.downcast::<Button>().ok())
+            .collect::<Vec<_>>();
+        let (cancel, allow) = (&buttons[0], &buttons[1]);
+        let quiet = || {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            )
+        };
+
+        read.emit_clicked();
+        assert!(cancel.is_mapped() && cancel.is_focus());
+        quiet();
+        cancel.emit_clicked();
+        allow.emit_clicked();
+        quiet();
+        read.emit_clicked();
+        selected.set(Some(1));
+        allow.emit_clicked();
+        quiet();
+        read.emit_clicked();
+        quiet();
+        allow.emit_clicked();
+        listener.accept().unwrap();
+        read.emit_clicked();
+        listener.accept().unwrap();
+        selected.set(Some(0));
+        read.emit_clicked();
+        quiet();
+        allow.emit_clicked();
+        listener.accept().unwrap();
+        footer.hide();
+        footer.show();
+        read.emit_clicked();
+        quiet();
+        footer.hide();
+        allow.emit_clicked();
+        quiet();
+        footer.show();
+        assert!(read.is_mapped() && !allow.is_mapped());
+        read.emit_clicked();
+        assert!(!read.is_mapped() && allow.is_mapped());
+        quiet();
+        allow.emit_clicked();
+        listener.accept().unwrap();
+        quiet();
+        window.close();
+    }
 
     #[test]
     fn rapid_reopens_coalesce_without_losing_the_last_refresh() {
@@ -373,6 +829,40 @@ mod tests {
             assert!(text.contains(&live.description()));
             assert!(text.ends_with(reason), "{text}");
         }
+    }
+
+    #[test]
+    fn preview_only_and_superseded_readings_keep_the_saved_card() {
+        let mut reading = isapi::Reading {
+            survey: Survey {
+                observed_at: 100,
+                model: "TEST".to_owned(),
+                firmware: "V1".to_owned(),
+                width: 1280,
+                height: 720,
+                codec: "h265".to_owned(),
+                motion: None,
+                image: vec![],
+            },
+            levels: vec![],
+            state: SaveState::Saved,
+        };
+        let mut entry = None;
+        assert!(remember(&mut entry, &reading));
+        reading.survey.observed_at = 99;
+        assert!(!remember(&mut entry, &reading));
+        reading.survey.observed_at = 101;
+        for state in [SaveState::Partial, SaveState::NotSaved] {
+            reading.state = state;
+            assert!(remember(&mut entry, &reading));
+        }
+        assert_eq!(entry.as_ref().unwrap().observed_at, 100);
+        reading.state = SaveState::Unconfirmed(Some(reading.survey.clone()));
+        assert!(remember(&mut entry, &reading));
+        assert_eq!(entry.as_ref().unwrap().observed_at, 101);
+        reading.state = SaveState::Unconfirmed(None);
+        assert!(remember(&mut entry, &reading));
+        assert!(entry.is_none());
     }
 
     #[test]

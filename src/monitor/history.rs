@@ -28,7 +28,7 @@ struct Observation {
 // boundary for older recorders whose Unix timestamps are ambiguous after
 // a backward step. Modern reports can establish that a hit was truly new.
 #[derive(Clone, Copy)]
-struct Boundary {
+pub(super) struct Boundary {
     original: u64,
     through: u64,
     tick: u64,
@@ -36,7 +36,7 @@ struct Boundary {
 }
 
 impl Boundary {
-    fn new(now: u64) -> Self {
+    pub(super) fn new(now: u64) -> Self {
         Self {
             original: now,
             through: now,
@@ -45,7 +45,11 @@ impl Boundary {
         }
     }
 
-    fn allows(self, at: u64, tick: Option<u64>) -> bool {
+    pub(super) fn observe_clock(&mut self, now: u64) {
+        self.through = self.through.min(now);
+    }
+
+    pub(super) fn allows(self, at: u64, tick: Option<u64>) -> bool {
         match tick {
             Some(tick) => tick > self.tick && (self.automatic || at > self.through),
             None => at > self.original,
@@ -123,7 +127,7 @@ impl History {
         // Never discard the boundary based on age alone. The recorder
         // can send a retained hit after a later wall-clock rollback.
         if let Some(boundary) = &mut self.muted_through {
-            boundary.through = boundary.through.min(now);
+            boundary.observe_clock(now);
         }
         Duration::ZERO
     }
@@ -182,7 +186,7 @@ impl History {
         self.forget_old_edits(glib::monotonic_time() as u64);
         let cutoff = &mut self.enabled_after[camera];
         if let Some(boundary) = cutoff {
-            boundary.through = boundary.through.min(now);
+            boundary.observe_clock(now);
         }
         let seen = &mut self.seen[camera];
         seen.lit_until = seen.lit_until.filter(|&end| clock < end);

@@ -1,5 +1,7 @@
-//! Private, offline device observations. Never opens a camera or changes its
-//! settings. Camera motion data here is independent of the recorder's zones.
+//! Private device observations. Loading and importing surveys are offline.
+//! Only an explicit ISAPI refresh contacts a camera.
+pub mod isapi;
+
 use crate::model::{stream_identity, Camera};
 use anyhow::{anyhow, ensure, Context, Result};
 use nix::{
@@ -50,6 +52,14 @@ pub struct Motion {
     pub columns: u16,
     pub rows: u16,
     pub sensitivity: Option<u8>,
+}
+
+impl Motion {
+    fn valid(&self) -> bool {
+        (1..=256).contains(&self.columns)
+            && (1..=256).contains(&self.rows)
+            && self.sensitivity.is_none_or(|s| s <= 100)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -105,12 +115,7 @@ impl Survey {
             "Invalid surveyed video format"
         );
         if let Some(m) = &self.motion {
-            ensure!(
-                (1..=256).contains(&m.columns)
-                    && (1..=256).contains(&m.rows)
-                    && m.sensitivity.is_none_or(|s| s <= 100),
-                "Invalid camera motion grid"
-            );
+            ensure!(m.valid(), "Invalid camera motion grid");
         }
         ensure!(
             self.image.len() <= CONTROLS.len()
@@ -247,6 +252,25 @@ fn existing(folder: &File, id: &str) -> Result<Option<Survey>> {
 
 fn save(state: &Path, id: String, input: &Path) -> Result<()> {
     let survey = read::<Survey>(AT_FDCWD, input)?.context("Missing survey file")?;
+    match publish(state, id, survey, finish_save)? {
+        Publication::Confirmed => Ok(()),
+        Publication::Unconfirmed(error) => Err(error),
+    }
+}
+
+// After a successful rename the new snapshot may already be visible.
+// Preserve that distinction even if syncing or validating the folder fails.
+enum Publication {
+    Confirmed,
+    Unconfirmed(anyhow::Error),
+}
+
+fn publish(
+    state: &Path,
+    id: String,
+    survey: Survey,
+    finish: impl FnOnce(&Path, &File) -> Result<()>,
+) -> Result<Publication> {
     survey.validate()?;
     let document = Document {
         version: 1,
@@ -273,12 +297,17 @@ fn save(state: &Path, id: String, input: &Path) -> Result<()> {
         stage.persist_noclobber(target)
     };
     publish.map_err(|_| anyhow!("Cannot publish survey"))?;
-    finish_save(state, &folder)?;
-    ensure!(
-        existing(&folder, &document.binding)?.as_ref() == Some(&document.survey),
-        "Cannot verify the published survey"
-    );
-    Ok(())
+    let confirmed = finish(state, &folder).and_then(|()| {
+        ensure!(
+            existing(&folder, &document.binding)?.as_ref() == Some(&document.survey),
+            "Cannot verify the published survey"
+        );
+        Ok(())
+    });
+    Ok(match confirmed {
+        Ok(()) => Publication::Confirmed,
+        Err(error) => Publication::Unconfirmed(error),
+    })
 }
 
 fn finish_save(state: &Path, folder: &File) -> Result<()> {
@@ -304,10 +333,14 @@ pub fn import(config_path: &Path, cam: &Camera, input: &Path) -> Result<()> {
 
 /// Read only this camera's snapshot. A missing survey creates no directories.
 pub fn load(config_path: &Path, cam: &Camera) -> Result<Option<Survey>> {
-    let Some(folder) = directory(&state_dir(), false)? else {
+    load_at(&state_dir(), &binding(config_path, cam))
+}
+
+fn load_at(state: &Path, binding: &str) -> Result<Option<Survey>> {
+    let Some(folder) = directory(state, false)? else {
         return Ok(None);
     };
-    existing(&folder, &binding(config_path, cam))
+    existing(&folder, binding)
 }
 
 #[cfg(test)]
@@ -440,6 +473,7 @@ mod tests {
                 json!({"enabled":false,"columns":22,"rows":1,"sensitivity":101}),
             ),
             ("motion", json!({"enabled":true,"columns":0,"rows":1})),
+            ("motion", json!({"enabled":true,"columns":1,"rows":257})),
             (
                 "motion",
                 json!({"enabled":true,"columns":1,"rows":1,"SECRET":"extra"}),

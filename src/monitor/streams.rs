@@ -92,7 +92,10 @@ impl Streams {
             line.add(&open);
             if !samples {
                 let device = Button::with_label("Device");
-                device.set_tooltip_text(Some(&format!("Last saved survey of {}", camera.name)));
+                device.set_tooltip_text(Some(&format!(
+                    "Device details and camera page for {}",
+                    camera.name
+                )));
                 device.set_no_show_all(true);
                 class(&device, "history-link");
                 class(&device, "device-link");

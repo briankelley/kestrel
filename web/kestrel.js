@@ -11,6 +11,7 @@ let session = null, epoch = 0, tiles = [], focusTile = null, editor = null;
 let noticeTimer, clockTimer, eventRequest, selectedEvent, activeClip;
 let eventAt = null, followedClip = null, eventPage = null, eventBounds = {};
 let activityOn = false, activityRequest, activityTimer, highlightTimer;
+let dataSaver = false;
 let zoneTest = null;
 const accessStatus = $("access-status");
 const viewBlocked = () => document.hidden || !accessStatus.hidden;
@@ -132,6 +133,8 @@ function signIn(message = "", pendingLogout = false) {
   $("editor").hidden = true;
   $("zone-number").textContent = $("editor-message").textContent = "";
   activityOn = false;
+  $("show-motion-bar").checked = true;
+  setDataSaver(false);
   $("activity-dialog").close();
   clearJump();
   setEventAt(null);
@@ -175,7 +178,7 @@ async function openSession() {
     const live = session.cameras.filter(c => c.live);
     $("activity-controls").hidden = session.sample || !live.length;
     $("activity-label").textContent = session.motion_only ? "Motion" : "Recorder";
-    $("activity-title").textContent = session.motion_only ? "Motion highlights" : "Recorder status";
+    $("activity-title").textContent = session.motion_only ? "Motion alerts" : "Recorder status";
     $("activity-help").hidden = !session.motion_only;
     $("show-activity").title = session.motion_only
       ? "Show recorder status and recent motion on this wall" : "Show recorder status on this wall";
@@ -517,14 +520,128 @@ const recorderStates = {
   retry: "Reconnecting", denied: "Login failed", stalled: "No frames"
 };
 
+// The sound is generated here, only after a gesture in this tab. Never
+// queue audio across a reconnect or leave a context running off the wall.
+let audio, nextChime = 0;
+function soundState(enabled) {
+  $("chime").setAttribute("aria-pressed", String(enabled));
+  $("chime").title = enabled ? "Mute motion sound" : "Enable motion sound";
+  $("chime").querySelector("use").setAttribute("href", enabled ? "#audible" : "#muted");
+  $("chime").querySelector("span").textContent = enabled ? "Sound on" : "Sound off";
+}
+
+function muteChime() {
+  if (!audio) return;
+  const context = audio;
+  audio = null;
+  context.close().catch(() => {});
+  soundState(false);
+}
+
+$("chime").onclick = async () => {
+  if (audio) return muteChime();
+  if ($("motion-bar").hidden || viewBlocked()) return;
+  let context;
+  try {
+    context = audio = new AudioContext();
+    await context.resume();
+    if (audio !== context) return;
+    if (context.state !== "running") throw new Error();
+    soundState(true);
+    context.onstatechange = () => {
+      if (audio === context && context.state !== "running") muteChime();
+    };
+  } catch {
+    if (context && audio !== context) return;
+    muteChime();
+    notice("Sound unavailable in this browser.");
+  }
+};
+
+function chime() {
+  const now = performance.now();
+  if (audio?.state !== "running" || $("motion-bar").hidden || viewBlocked() ||
+      now < nextChime || Date.now() > accessDue + accessTimeout) return;
+  try {
+    const tone = audio.createOscillator(), volume = audio.createGain();
+    const start = audio.currentTime;
+    tone.frequency.value = 740;
+    volume.gain.setValueAtTime(0, start);
+    volume.gain.linearRampToValueAtTime(0.09, start + 0.012);
+    volume.gain.exponentialRampToValueAtTime(0.0001, start + 0.28);
+    tone.connect(volume);
+    volume.connect(audio.destination);
+    tone.start(start);
+    tone.stop(start + 0.3);
+    nextChime = now + 15000;
+  } catch {
+    muteChime();
+    notice("Sound unavailable in this browser.");
+  }
+}
+
+function activeMotion(tile, now) {
+  return Boolean(session?.motion_only && tile.highlight && tile.status?.state === "watching"
+    && tile.motionUntil > now && tile.motionExpiry > Date.now());
+}
+
+const motionLinks = $("motion-links");
+function motionEdges() {
+  const right = motionLinks.scrollWidth - motionLinks.clientWidth - motionLinks.scrollLeft;
+  motionLinks.classList.toggle("more-left", motionLinks.scrollLeft > 1);
+  motionLinks.classList.toggle("more-right", right > 1);
+}
+motionLinks.onscroll = motionEdges;
+new ResizeObserver(motionEdges).observe(motionLinks);
+motionLinks.onwheel = event => {
+  if (event.ctrlKey || event.metaKey || event.deltaX || !event.deltaY) return;
+  const unit = event.deltaMode === 2 ? motionLinks.clientWidth : event.deltaMode === 1 ? 16 : 1;
+  motionLinks.scrollLeft += event.deltaY * unit;
+};
+
+function motionLink(tile, active) {
+  // Keep each button stable under a pointer or keyboard focus until expiry.
+  if (!active) {
+    tile.link?.remove();
+    tile.link = null;
+  } else if (!tile.link) {
+    const button = $("motion-link").content.firstElementChild.cloneNode(true);
+    button.querySelector("span").textContent = tile.camera.name;
+    button.title = "Watch " + tile.camera.name + " live";
+    button.setAttribute("aria-label", button.title);
+    button.onclick = () => {
+      if (!viewBlocked() && !$("motion-bar").hidden && tile.link === button &&
+          activeMotion(tile, performance.now())) showWall(tile);
+    };
+    tile.link = button;
+    motionLinks.append(button);
+  }
+}
+
+function motionSummary(active, watched, unavailable) {
+  if (active) return "Motion · " + active;
+  if (unavailable) return "Recorder unavailable";
+  if (!tiles.some(t => t.highlight)) return "No cameras selected";
+  if (watched) return "Waiting for motion";
+  return tiles.some(t => t.status) ? "Check recorder" : "Checking recorder…";
+}
+
 function renderActivity() {
   clearTimeout(highlightTimer);
   const now = performance.now();
   const unavailable = !$("recorder-warning").hidden;
-  let next = Infinity;
+  const bar = activityOn && session?.motion_only && $("show-motion-bar").checked &&
+    !viewBlocked() && !$("live").hidden && !editor;
+  $("motion-bar").hidden = !bar;
+  $("motion-options").hidden = !focusTile;
+  if (!bar) muteChime();
+  let next = Infinity, active = 0, watched = 0;
   for (const tile of tiles) {
     const status = tile.status;
-    const motion = Boolean(session?.motion_only && status && tile.highlight && tile.motionUntil > now);
+    const motion = activeMotion(tile, now);
+    if (tile.highlight && status?.state === "watching") watched++;
+    if (motion) active++;
+    motionLink(tile, bar && motion);
     if (motion) next = Math.min(next, tile.motionUntil - now);
     const fault = ["retry", "denied", "stalled"].includes(status?.state);
     const issue = fault || Boolean(status?.invalid_zones) || unavailable;
@@ -544,6 +661,11 @@ function renderActivity() {
       tile.statusLabel.classList.toggle("issue", issue);
     }
   }
+  const count = $("motion-count");
+  const text = bar ? motionSummary(active, watched, unavailable) : "";
+  if (count.textContent !== text) count.textContent = text;
+  count.classList.toggle("active", active > 0);
+  if (bar) motionEdges();
   // A slow or failed next request cannot extend a motion highlight.
   if (next < Infinity) highlightTimer = setTimeout(renderActivity, Math.ceil(next));
 }
@@ -557,6 +679,7 @@ function syncActivity() {
     activityRequest = null;
     $("recorder-warning").hidden = true;
     for (const tile of tiles) tile.status = null;
+    if (!session) nextChime = 0;
   } else if (!activityRequest) {
     pollActivity();
   }
@@ -566,18 +689,27 @@ function syncActivity() {
 async function pollActivity() {
   const request = new AbortController();
   activityRequest = request;
-  // Count time in transit against each short window, independent of clock skew.
-  const start = performance.now();
+  // Count transit time against each window. Also bound it by wall time
+  // because the monotonic clock on some phones pauses during sleep.
+  const start = performance.now(), wallStart = Date.now();
   let delay = 2000;
   try {
     const result = await api("/activity", {controller: request, timeout: 3000});
     if (activityRequest !== request) return;
     const statuses = new Map(result.cameras.map(status => [status.id, status]));
+    let ring = false;
     for (const tile of tiles) {
+      // Only a transition from a known quiet camera can make a sound.
+      // Initial and post-outage snapshots may already contain motion.
+      const quiet = tile.status?.state === "watching" && tile.motionUntil <= start;
       tile.status = statuses.get(tile.camera.id);
-      tile.motionUntil = start + clamp(tile.status?.motion_ms || 0, 0, 8000);
+      const duration = clamp(tile.status?.motion_ms || 0, 0, 8000);
+      tile.motionUntil = start + duration;
+      tile.motionExpiry = wallStart + duration;
+      if (quiet && activeMotion(tile, performance.now())) ring = true;
     }
     $("recorder-warning").hidden = true;
+    if (ring) chime();
   } catch (error) {
     if (activityRequest !== request) return;
     for (const tile of tiles) tile.status = null;
@@ -593,7 +725,8 @@ $("show-activity").onclick = () => {
   activityOn = !activityOn;
   syncActivity();
 };
-$("activity-options").onclick = () => {
+$("show-motion-bar").onchange = renderActivity;
+$("motion-options").onclick = $("activity-options").onclick = () => {
   $("activity-list").replaceChildren();
   for (const tile of tiles) {
     const row = $("activity-row").content.firstElementChild.cloneNode(true);
@@ -637,8 +770,11 @@ function stopPreview(tile) {
   tile.canvas.width = tile.canvas.height = 0;
 }
 
-function setFrame(tile, frame) {
-  const changed = Boolean(tile.bitmap) !== Boolean(frame);
+function setFrame(tile, frame, compact = false) {
+  // The requested mode changes before decoding finishes. Editing must
+  // follow the actual picture, even if two variants have the same size.
+  const changed = Boolean(tile.bitmap) !== Boolean(frame) || tile.compact !== compact;
+  tile.compact = compact;
   if (!frame && gesture?.tile === tile) cancelPicture();
   if (frame && (!tile.bitmap || tile.bitmap.width !== frame.width || tile.bitmap.height !== frame.height)) {
     tile.canvas.style.setProperty("--aspect", frame.width / frame.height);
@@ -656,16 +792,31 @@ function setFrame(tile, frame) {
   paint(tile);
 }
 
+function setDataSaver(enabled) {
+  dataSaver = enabled;
+  $("data-saver").setAttribute("aria-pressed", String(enabled));
+  $("data-saver").title = enabled ? "Restore normal preview quality and speed" :
+    "Use smaller, less frequent previews";
+}
+
+$("data-saver").onclick = () => {
+  setDataSaver(!dataSaver);
+  syncTiles();
+  notice(dataSaver ? "Data saver on · Zoom for detail" : "Normal previews restored");
+};
+
 function syncTiles(scrolling = false) {
   const visible = session && !viewBlocked() && !$("live").hidden;
   const bounds = visible && $("wall").getBoundingClientRect();
   // Read the layout in one pass. A tall wall should only open streams
-  // for the part in view. A focused camera always gets the full picture.
+  // for the part in view. In data saver, request detail on zoom or edit.
   const modes = tiles.map(tile => {
     if (!visible || tile.button.hidden) return null;
-    if (tile === focusTile) return "focus";
+    const small = dataSaver && !editor && tile.zoom === 1;
+    if (tile === focusTile) return small ? "compact-focus" : "focus";
     const rect = tile.button.getBoundingClientRect();
     if (!rect.height || rect.bottom <= bounds.top || rect.top >= bounds.bottom) return null;
+    if (small) return "compact-wall";
     const pixels = Math.max(rect.width, rect.height) * Math.min(2, window.devicePixelRatio || 1);
     return tile.zoom === 1 && pixels <= 512 ? "tile" : "wall";
   });
@@ -695,9 +846,11 @@ async function poll(tile) {
   tile.request = request;
   const start = performance.now();
   let frame = null, tag = null, unchanged = false, message = "Waiting for feed";
+  const compact = tile.mode === "tile" || tile.mode.startsWith("compact-");
   try {
     const reply = await api(cameraPath(tile.camera.id) + "/preview.jpg", {
-      controller: request, jpeg: true, tagged: true, compact: tile.mode === "tile", seen: tile.etag
+      controller: request, jpeg: true, tagged: true,
+      compact, seen: compact === tile.compact ? tile.etag : null
     });
     if (tile.request !== request) return;
     if (reply.unchanged) unchanged = true;
@@ -717,7 +870,7 @@ async function poll(tile) {
     tile.etag = tag;
     tile.button.classList.toggle("ready", Boolean(frame));
     tile.button.querySelector(".placeholder").textContent = message;
-    setFrame(tile, frame);
+    setFrame(tile, frame, compact);
     if (!focusTile) updateHealth();
   }
   // Poll promptly while a fresh pipeline negotiates its first keyframe.
@@ -725,7 +878,8 @@ async function poll(tile) {
   if (tile.bitmap) tile.connectingSince = null;
   else tile.connectingSince ??= start;
   const fast = tile.bitmap ? focusTile : start - tile.connectingSince < 3000;
-  const interval = fast ? 250 : 1000;
+  const interval = tile.bitmap && dataSaver && !editor ? (focusTile ? 1000 : 3000)
+    : fast ? 250 : 1000;
   tile.timer = setTimeout(() => poll(tile), Math.max(0, interval - (performance.now() - start)));
 }
 
@@ -790,7 +944,7 @@ function zoom(tile, value, at) {
   setCrop(tile, value, at);
   paint(tile);
   updateZoom(tile);
-  if (!focusTile) syncTiles();
+  if (!focusTile || dataSaver) syncTiles();
 }
 
 // Live gestures only redraw the current frame. Keep ordinary wall swipes
@@ -862,6 +1016,7 @@ function movePicture(tile, event) {
   if (scale !== tile.zoom) {
     tile.zoom = scale;
     updateZoom(tile);
+    if (dataSaver) syncTiles();
   }
   paint(tile);
 }
@@ -2211,14 +2366,18 @@ async function testDraft(test) {
   test.timer = setTimeout(() => testDraft(test), Math.max(50, interval - (performance.now() - start)));
 }
 
+function canEditZones() {
+  return editor?.ready && !editor.saving && focusTile?.bitmap && !focusTile.compact;
+}
+
 function syncZoneTest() {
   const enabled = editor?.ready && session?.motion_only && !session.sample && focusTile?.camera.zones;
   $("zone-test").hidden = !enabled;
-  if (!enabled || editor.saving || viewBlocked() || !focusTile.bitmap) {
+  if (!enabled || viewBlocked() || !canEditZones()) {
     clearTimeout(zoneTest?.timer);
     zoneTest?.request?.abort();
     if (enabled || zoneTest) showScore(null, !enabled ? "" :
-      editor.saving || viewBlocked() ? "Paused" : "Waiting for feed");
+      editor.saving || viewBlocked() ? "Paused" : focusTile.bitmap ? "Loading detail…" : "Waiting for feed");
     zoneTest = null;
     return;
   }
@@ -2234,8 +2393,8 @@ function syncZoneTest() {
 function updateEditor(retest = true) {
   const {zones, selected, drag, exclude} = editor;
   const editing = selected !== null;
-  $("tools").disabled = !editor.ready || editor.saving;
-  $("save").disabled = editor.loading || (!editor.stale && ($("tools").disabled || Boolean(drag) || !focusTile.bitmap));
+  $("tools").disabled = !canEditZones();
+  $("save").disabled = editor.loading || (!editor.stale && ($("tools").disabled || Boolean(drag)));
   $("save").textContent = editor.stale ? "Reload zones" : "Save zones";
   $("cancel").disabled = editor.saving;
   $("cancel").textContent = editor.ready ? "Cancel" : "Close";
@@ -2307,13 +2466,15 @@ function setTool(exclude) {
 // A keyboard user can start from a small, centered rectangle, then use
 // the existing move, resize, delete and undo controls before saving.
 function addZone() {
-  if (!editor.ready || editor.saving || editor.drag || editor.selected !== null || !focusTile.bitmap) return;
+  if (!canEditZones() || editor.drag || editor.selected !== null) return;
   const zone = {x: .375, y: .375, w: .25, h: .25, exclude: editor.exclude};
   setDraft([...editor.zones, zone], editor.zones.length);
 }
 
 function zoneKey(event) {
   const key = event.key;
+  // A lost preview leaves the draft and selection intact. Escape can
+  // finish that selection even while frame-dependent edits are paused.
   if (key === "Escape" && !event.ctrlKey && !event.metaKey) {
     if (event.repeat) return true;
     if (editor.drag) cancelZoneDrag();
@@ -2321,6 +2482,7 @@ function zoneKey(event) {
     else return false;
     return true;
   }
+  if (!canEditZones()) return false;
   const modifier = event.ctrlKey || event.metaKey;
   if (!(event.target instanceof Element) || (!event.target.matches("body, #tools button, .tile") &&
       !(modifier && event.target === $("sensitivity")))) return false;
@@ -2351,7 +2513,7 @@ function frameMoved(a, b) {
 }
 
 function beginZone(tile, event) {
-  if (!editor?.ready || editor.saving || editor.drag || !tile.bitmap || !event.isPrimary) return;
+  if (!canEditZones() || editor.drag || !event.isPrimary) return;
   const p = point(tile.canvas, event);
   if (!inPicture(p)) return;
   if (event.button === 2) return deleteZone(zoneAt(p));
@@ -2369,7 +2531,7 @@ function beginZone(tile, event) {
 }
 
 function moveZone(tile, event) {
-  if (!editor?.ready || editor.saving || !tile.bitmap) return;
+  if (!canEditZones()) return;
   const {drag, selected, zones} = editor;
   if (!drag && selected === null) return;
   const p = point(tile.canvas, event);
@@ -2425,6 +2587,7 @@ function openEditor() {
   $("notice").hidden = true;
   editor = {zones: [], history: [], selected: null, exclude: false, ready: false, saving: false};
   syncActivity();
+  if (dataSaver) syncTiles();
   $("editor-camera").textContent = focusTile.camera.name;
   $("editor").hidden = false;
   $("wall").classList.add("editing");
@@ -2484,6 +2647,7 @@ function closeEditor() {
   editor = null;
   syncZoneTest();
   syncActivity();
+  if (dataSaver) syncTiles();
   $("editor").hidden = true;
   $("wall").classList.remove("editing");
   focusTile.button.style.cursor = "";
@@ -2504,7 +2668,7 @@ $("sensitivity").oninput = () => {
 };
 // Test every adjustment, but keep one undo step per slider gesture.
 $("sensitivity").onchange = () => {
-  if (editor?.ready && !editor.saving) setDraft(editor.zones, editor.selected, false);
+  if (canEditZones()) setDraft(editor.zones, editor.selected, false);
 };
 $("cancel").onclick = closeEditor;
 $("clear-zones").onclick = () => setDraft([], null);
