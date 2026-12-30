@@ -1,11 +1,11 @@
 //! Re-score the recorder's latest two comparisons against a draft. Only
-//! change bits travel over the local socket, never video or raw luma.
+//! change bits, sequence and time travel over the local socket.
 use super::{trail::Trail, Frame, Settings};
 use crate::widgets::*;
 use gtk::{cairo, prelude::*, Button, Label, ProgressBar};
 use kestrel_wall::{
     activity::Probe,
-    changes::{CompiledMask, Sample},
+    changes::{CompiledMask, Decision, Sample, Suppressed, Tracker},
     zones::{HEIGHT, WIDTH},
 };
 use std::{
@@ -18,10 +18,24 @@ use std::{
 struct Reading {
     at: Instant,
     id: Option<u64>,
+    running: Option<Duration>,
     sample: Option<Sample>,
 }
 
 impl Reading {
+    fn read(probe: &Probe, at: Instant) -> Self {
+        let (id, running, sample) = match probe.read_timed() {
+            Ok((id, running, sample)) => (id, running, Some(sample)),
+            Err(_) => (None, None, None),
+        };
+        Self {
+            at,
+            id,
+            running,
+            sample,
+        }
+    }
+
     fn fresh(&self) -> Option<&Sample> {
         self.sample
             .as_ref()
@@ -37,7 +51,7 @@ impl Reading {
         // Only Latest has the shorter freshness requirement.
         let mut newest = None;
         for reading in incoming {
-            trail.update_live(reading.at, reading.id, reading.sample);
+            trail.update_timed(reading.at, reading.id, reading.running, reading.sample);
             newest = Some(reading);
         }
         let changed = Self::update(last, newest);
@@ -102,6 +116,7 @@ pub(super) struct Preview {
     next_trigger: Option<Button>,
     practice: bool,
     frame: RefCell<Option<Sample>>,
+    frame_index: Cell<usize>,
     trail: RefCell<Trail>,
     inbox: RefCell<Option<Receiver<Reading>>>,
     last: RefCell<Option<Reading>>,
@@ -158,6 +173,7 @@ impl Preview {
             next_trigger: next_trigger.cloned(),
             practice,
             frame: RefCell::default(),
+            frame_index: Cell::new(0),
             trail: RefCell::new(Trail::new(&Settings::default())),
             inbox: RefCell::new(None),
             last: RefCell::new(None),
@@ -174,16 +190,13 @@ impl Preview {
             .name("zone-preview".into())
             .spawn(move || loop {
                 let at = Instant::now();
-                let (id, sample) = match probe.read_numbered() {
-                    Ok((id, sample)) => (id, Some(sample)),
-                    Err(_) => (None, None),
-                };
-                let delay = if sample.is_some() {
+                let reading = Reading::read(&probe, at);
+                let delay = if reading.sample.is_some() {
                     Duration::from_millis(300)
                 } else {
                     Duration::from_secs(1)
                 };
-                if send.send(Reading { at, id, sample }).is_err() {
+                if send.send(reading).is_err() {
                     break;
                 }
                 std::thread::sleep(delay.saturating_sub(at.elapsed()));
@@ -194,13 +207,13 @@ impl Preview {
         }
     }
 
-    pub fn recorded<'a>(&self, samples: impl Iterator<Item = &'a Sample>, original: &Settings) {
+    pub fn recorded<'a>(
+        &self,
+        samples: impl Iterator<Item = (Duration, Option<&'a Sample>)>,
+        original: &Settings,
+    ) {
         let mut trail = Trail::new(original);
-        let at = Instant::now();
-        for sample in samples {
-            trail.update(at, Some(*sample));
-        }
-        trail.toggle();
+        trail.recorded(samples);
         self.trail.replace(trail);
         self.modes[1].set_label("Frame");
         self.modes[1].set_tooltip_text(Some("Movement at the selected frame."));
@@ -218,8 +231,13 @@ impl Preview {
         self.trail.borrow_mut().published(settings);
     }
 
-    pub fn show_sample(&self, sample: Option<Sample>) {
+    pub fn show_sample(&self, index: usize, sample: Option<Sample>) {
+        self.frame_index.set(index);
         self.frame.replace(sample);
+    }
+
+    pub fn next_hit(&self, settings: &Settings, index: usize) -> Option<usize> {
+        self.trail.borrow().next_hit(&self.mask(settings), index)
     }
 
     pub fn stop(&self) {
@@ -295,28 +313,40 @@ impl Preview {
             return;
         }
         let observation = self.last.borrow();
-        let recorded = self.frame.borrow();
+        let trail = self.trail.borrow();
         let mask = self.mask(settings);
-        let score = recorded
-            .as_ref()
-            .or_else(|| observation.as_ref().and_then(Reading::fresh))
-            .filter(|_| ready)
-            .map(|sample| mask.score(sample));
+        let index = self.next_trigger.as_ref().map(|_| self.frame_index.get());
+        let score = if !ready {
+            None
+        } else if trail.held() {
+            trail.decision(&mask, index)
+        } else {
+            observation.as_ref().and_then(|reading| {
+                let sample = reading.fresh()?;
+                if reading.id.is_some() || trail.legacy_polls() {
+                    if let Some(decision) = trail.decision(&mask, index) {
+                        return Some(decision);
+                    }
+                }
+                // Resume clears the trail but may leave a fresh pair. As with
+                // a legacy fallback, give it no elapsed Hold time or new mark.
+                Some(Tracker::default().observe(&mask, sample, Duration::ZERO))
+            })
+        };
         let (status, ratio, hit) = match &score {
             None if self.next_trigger.is_some() => ("Baseline", 0., false),
             None if observation.is_none() => ("Waiting…", 0., false),
             None => ("Unavailable", 0., false),
-            Some(score) => {
-                let caption = if score.triggered {
-                    "Would trigger"
-                } else if score.changed >= score.threshold {
-                    "Needs repeat"
-                } else if score.changed > 0 {
-                    "Below threshold"
-                } else if score.ignored > 0 {
-                    "Ignored"
-                } else {
-                    "Quiet"
+            Some(Decision { score, suppressed }) => {
+                let caption = match suppressed {
+                    Some(Suppressed::Brief) => "Too short",
+                    Some(Suppressed::Flash) => "Light change",
+                    Some(Suppressed::Small) => "Too small",
+                    None if score.triggered => "Would trigger",
+                    None if score.changed >= score.threshold => "Needs repeat",
+                    None if score.changed > 0 => "Below threshold",
+                    None if score.ignored > 0 => "Ignored",
+                    None => "Quiet",
                 };
                 (
                     caption,
@@ -331,7 +361,6 @@ impl Preview {
         } else {
             self.panel.style_context().remove_class("triggered");
         }
-        let trail = self.trail.borrow();
         if let Some(next) = &self.next_trigger {
             let counts = trail.summary_for(&mask);
             let available = counts.is_some_and(|(_, draft, _)| draft > 0);
@@ -429,6 +458,42 @@ mod tests {
     use kestrel_wall::changes::BYTES;
 
     #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn resume_scores_fresh_pairs_without_recounting_or_crediting_hold() {
+        gtk::init().unwrap();
+        let preview = Preview::new(None, false);
+        preview.panel.show();
+        let mut settings = Settings::default();
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        let id = Some(1 << 63);
+        let at = Instant::now();
+        preview
+            .trail
+            .borrow_mut()
+            .update_timed(at, id, Some(Duration::ZERO), Some(sample));
+        preview.last.replace(Some(Reading {
+            at,
+            id,
+            running: Some(Duration::ZERO),
+            sample: Some(sample),
+        }));
+        preview.toggle_hold();
+        preview.toggle_hold();
+        preview.score(&settings, true);
+        assert_eq!(preview.state.text(), "Would trigger");
+        settings.filters.minimum_ms = 100;
+        preview.score(&settings, true);
+        assert_eq!(preview.state.text(), "Too short");
+        assert!(preview.trail.borrow().summary(&settings).is_none());
+        preview.last.borrow_mut().as_mut().unwrap().at -= Duration::from_secs(3);
+        preview.score(&settings, true);
+        assert_eq!(preview.state.text(), "Unavailable");
+    }
+
+    #[test]
     fn one_compiled_mask_per_effective_draft_including_live_drags() {
         use crate::zone_editor::Draft;
         let mut draft = Draft::default();
@@ -455,6 +520,44 @@ mod tests {
     }
 
     #[test]
+    fn preview_polls_receive_stream_time_from_the_private_probe() -> anyhow::Result<()> {
+        use kestrel_wall::activity::Address;
+        use std::thread;
+        let cfg = toml::from_str(
+            r#"camera = [
+            { id = "a", name = "Test", codec = "h264", url = "rtsps://127.0.0.1/local" }
+        ]"#,
+        )?;
+        let path = tempfile::NamedTempFile::new()?;
+        let probe = Address::new(path.path(), &cfg)?.probe(0)?;
+        let server = probe.listen_timed()?;
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 650;
+        let mut trail = Trail::new(&settings);
+        let mut last = None;
+        let now = Instant::now();
+        let sample = Sample {
+            previous: [255; BYTES],
+            current: [255; BYTES],
+        };
+        for n in 0..3 {
+            let client = probe.clone();
+            let poll = now + Duration::from_millis(n * 300);
+            let running = Duration::from_millis(n * 333);
+            let reader = thread::spawn(move || Reading::read(&client, poll));
+            while !reader.is_finished() {
+                server.publish_timed(|| Some(((1 << 63) + n, running, sample)))?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            let reading = reader.join().unwrap();
+            assert_eq!(reading.running, Some(running));
+            Reading::poll(&mut last, &mut trail, [reading]);
+        }
+        assert_eq!(trail.summary(&settings), Some((1, 1, 3)));
+        Ok(())
+    }
+
+    #[test]
     fn resume_rejects_inflight_or_queued_checks_but_keeps_latest() {
         let settings = Settings::default();
         let mut trail = Trail::new(&settings);
@@ -466,6 +569,7 @@ mod tests {
         let read = |at, id| Reading {
             at,
             id: Some(id),
+            running: None,
             sample: Some(sample),
         };
         let now = Instant::now();
@@ -489,6 +593,7 @@ mod tests {
         let mut trail = Trail::new(&settings);
         let mut last = None;
         let read = |id| Reading {
+            running: None,
             at: Instant::now(),
             id: Some(id),
             sample: Some(Sample {
@@ -518,6 +623,7 @@ mod tests {
         let reading = |id, age| Reading {
             at: now - Duration::from_secs(age),
             id: Some(id),
+            running: None,
             sample: Some(sample),
         };
         let settings = Settings::default();
@@ -550,6 +656,7 @@ mod tests {
             Some(Reading {
                 at,
                 id: Some(1),
+                running: None,
                 sample: Some(sample),
             })
         };

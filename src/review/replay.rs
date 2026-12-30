@@ -230,7 +230,7 @@ impl Replay {
         }
         self.window.present();
         let weak = Rc::downgrade(self);
-        let motion = review.cfg.motion_only;
+        let motion = review.cfg.is_motion(&cam.id);
         let config = self.config.clone();
         self.reader.request_private_timed(
             index,
@@ -429,7 +429,9 @@ impl Session {
         self.editor.recorded(
             name,
             draft,
-            self.frames.iter().filter_map(|f| f.sample.as_ref()),
+            self.frames
+                .iter()
+                .map(|f| (Duration::from_secs_f64(f.offset), f.sample.as_ref())),
         );
         if nearest == 0 {
             self.show()
@@ -453,7 +455,8 @@ impl Session {
         let valid = image.is_some();
         self.still.replace(image);
         if valid {
-            self.editor.replay_frame(frame.aspect, frame.sample);
+            self.editor
+                .replay_frame(self.index(), frame.aspect, frame.sample);
             let time = self.start + frame.offset;
             self.clock.set_text(&timeline::format_timestamp(
                 time,
@@ -475,16 +478,7 @@ impl Session {
 
     fn next_hit(&self) {
         self.stop();
-        let mask = self.editor.draft_mask();
-        let n = self.frames.len();
-        let start = self.index();
-        let found = (1..=n).map(|i| (start + i) % n).find(|&i| {
-            self.frames[i]
-                .sample
-                .as_ref()
-                .is_some_and(|f| mask.would_trigger(f))
-        });
-        if let Some(i) = found {
+        if let Some(i) = self.editor.next_hit(self.index()) {
             self.seek.set_value(i as f64);
         }
     }
@@ -549,7 +543,7 @@ fn initial_frame(frames: &[Frame], start: f64, offset: f64) -> (usize, Option<u1
         let (seconds, _) = timeline::timestamp_parts(start + frame.offset);
         glib::DateTime::from_unix_local(seconds)
             .ok()
-            .map(|t| (t.hour() * 60 + t.minute()) as u16)
+            .map(|t| kestrel_wall::hours::week_minute(&t))
     });
     (nearest, minute)
 }
@@ -566,8 +560,15 @@ fn recorded_motion_period_tracks_the_displayed_frame_at_dusk() {
         sample: None,
     };
     let frames = [frame(0.50), frame(0.999_9)];
-    assert_eq!(initial_frame(&frames, start, 0.55), (0, Some(17 * 60 + 59)));
-    assert_eq!(initial_frame(&frames, start, 0.95), (1, Some(18 * 60)));
+    let thursday = 3 * kestrel_wall::hours::DAY;
+    assert_eq!(
+        initial_frame(&frames, start, 0.55),
+        (0, Some(thursday + 17 * 60 + 59))
+    );
+    assert_eq!(
+        initial_frame(&frames, start, 0.95),
+        (1, Some(thursday + 18 * 60))
+    );
 }
 
 fn sample_delay(start: f64, next: f64, elapsed: Duration) -> Duration {

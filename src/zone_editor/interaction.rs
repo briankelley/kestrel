@@ -148,6 +148,7 @@ fn transform(z: &Zone, (dx, dy): Point, corner: Option<Corner>) -> Zone {
         w,
         h,
         exclude: z.exclude,
+        sensitivity: z.sensitivity,
     }
 }
 
@@ -435,6 +436,7 @@ mod tests {
                             w,
                             h,
                             exclude: false,
+                            sensitivity: None,
                         };
                         assert!(Corner::hit(&z, F, (x + w / 2., y + h / 2.)).is_none());
                         for corner in Corner::ALL {

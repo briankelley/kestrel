@@ -13,7 +13,8 @@ use gtk::{
     gdk, prelude::*, Button, CheckButton, ComboBoxText, Dialog, Entry, Label, ListBox,
     ResponseType, Stack, Window,
 };
-use profile::{Login, Profile, Row, Saved};
+use profile::{Login, Row};
+pub(crate) use profile::{Profile, Saved};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -21,7 +22,7 @@ use std::{
     sync::Arc,
 };
 
-fn text(value: &str, style: &str) -> Label {
+pub(crate) fn text(value: &str, style: &str) -> Label {
     let l = label(value, style);
     l.set_xalign(0.);
     l.set_line_wrap(true);
@@ -29,7 +30,7 @@ fn text(value: &str, style: &str) -> Label {
     l
 }
 
-fn input(title: &str, placeholder: &str) -> Entry {
+pub(crate) fn input(title: &str, placeholder: &str) -> Entry {
     let e = Entry::new();
     e.set_placeholder_text(Some(placeholder));
     e.set_width_chars(12);
@@ -321,7 +322,7 @@ fn heading(dialog: &Dialog, body: &gtk::Box, new: bool) -> Button {
     cancel
 }
 
-fn quit(dialog: &Dialog) {
+pub(crate) fn quit(dialog: &Dialog) {
     if let Some(settings) = dialog.transient_for() {
         glib::idle_add_local_once(move || {
             let parent = settings.transient_for();
@@ -337,7 +338,7 @@ fn quit(dialog: &Dialog) {
 // The nested GTK loop continues dispatching redraws, Escape and Ctrl+Q.
 // Read-only checks can drop their reply immediately. They retain their
 // worker slot until the syscall returns, even after cancellation.
-fn check<T: Send + 'static>(
+pub(crate) fn check<T: Send + 'static>(
     dialog: &Dialog,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Option<anyhow::Result<T>> {
@@ -357,7 +358,7 @@ fn check<T: Send + 'static>(
     output.take()
 }
 
-fn save(
+pub(crate) fn save(
     dialog: &Dialog,
     section: Section,
     dismissible: bool,
@@ -383,7 +384,9 @@ fn save(
     };
     match section {
         Section::Cameras => desktop_io::save(work, complete),
-        Section::Recording => desktop_io::save_for(desktop_io::Setting::Recording, work, complete),
+        Section::Recording | Section::PerCamera => {
+            desktop_io::save_for(desktop_io::Setting::Recording, work, complete)
+        }
     }
     let mut quitting = false;
     loop {
@@ -622,7 +625,7 @@ fn editor(profile: Arc<Profile>, parent: Option<&Window>) -> Option<Saved> {
     result
 }
 
-fn note(parent: Option<&Window>, message: &str) {
+pub(crate) fn note(parent: Option<&Window>, message: &str) {
     let dialog = Dialog::new();
     dialog.set_title("Kestrel · Camera setup");
     dialog.set_transient_for(parent);
@@ -784,11 +787,12 @@ fn read(path: &Path, parent: Option<&Window>, loaded: Option<&Path>) -> Option<P
 pub enum Section {
     Cameras,
     Recording,
+    PerCamera,
 }
 
 pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, section: Section) {
     let setting = match section {
-        Section::Recording => desktop_io::Setting::Recording,
+        Section::Recording | Section::PerCamera => desktop_io::Setting::Recording,
         Section::Cameras => desktop_io::Setting::Profile,
     };
     if let Some(revision) = desktop_io::profile_warning(&setting) {
@@ -800,7 +804,9 @@ pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, secti
     let Some(profile) = read(path, Some(parent), Some(loaded)) else {
         return;
     };
-    if !profile.matches(running) {
+    // The per-camera editor checks recording_config so it can reopen
+    // pending policies. All editors require the same direct launch path.
+    if !matches!(section, Section::PerCamera) && !profile.matches(running) {
         note(
             Some(parent),
             "The saved profile has changed. Close and reopen Kestrel before editing it.",
@@ -812,6 +818,7 @@ pub fn open(path: &Path, parent: &Window, loaded: &Path, running: &Config, secti
             edit(profile, Some(parent));
         }
         Section::Recording => recording::open(profile, parent, running),
+        Section::PerCamera => crate::recording_settings::present(parent, profile, running),
     }
 }
 

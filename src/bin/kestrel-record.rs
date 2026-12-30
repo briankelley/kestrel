@@ -13,10 +13,14 @@ use nix::sys::stat::{umask, Mode};
 mod buffer;
 #[path = "kestrel-record/continuous.rs"]
 mod continuous;
+#[path = "kestrel-record/desk.rs"]
+mod desk;
 #[path = "kestrel-record/events.rs"]
 mod events;
 #[path = "kestrel-record/motion.rs"]
 mod motion;
+#[path = "kestrel-record/objects.rs"]
+mod objects;
 #[path = "kestrel-record/publish.rs"]
 mod publish;
 use publish::{Admission, Closed, Finalized, Output};
@@ -334,11 +338,17 @@ impl State {
         ))
     }
 
-    fn lost_finalization(self, shutting_down: bool) -> bool {
-        match self {
-            Self::TimedOut { unfinished } => unfinished || shutting_down,
-            _ => false,
-        }
+    fn finalization_error(self, stop: &AtomicBool) -> Option<anyhow::Error> {
+        // Paused feeds can reconnect. Missing EOS alone is fatal only
+        // on actual shutdown, but unfinished fragments always matter.
+        let Self::TimedOut { unfinished } = self else {
+            return None;
+        };
+        (unfinished || stop.load(Ordering::Relaxed)).then(|| {
+            anyhow::anyhow!(
+                "Video finalization timed out. Check the store for unfinished segments."
+            )
+        })
     }
 }
 
@@ -375,7 +385,7 @@ impl Capture {
             "h265" => "h265parse",
             _ => bail!("Unknown codec"),
         };
-        let analyze = if cfg.motion_only {
+        let analyze = if cfg.is_motion(&cam.id) {
             motion::branch(&cam.codec)
         } else {
             String::new()
@@ -393,7 +403,11 @@ impl Capture {
             cam,
         );
         stream::wait_for_keyframe(&pipe.by_name("parsed").context("Missing parser")?)?;
-        Self::start(pipe, cam, session, settings)
+        let mut capture = Self::start(pipe, cam, session, settings)?;
+        if let Some(motion) = &mut capture.motion {
+            motion.configure_buffer(cfg.policy(&cam.id));
+        }
+        Ok(capture)
     }
     fn start(
         pipe: gst::Pipeline,
@@ -555,10 +569,12 @@ impl Capture {
             // A burst may include more closes after the one that started
             // the drain. Leave them on this camera's bus, with their tmpfs
             // descriptors pinned, until the writer accepts a selected clip.
-            if let Some(motion) = self.motion.as_mut().filter(|m| m.drain_slot_occupied()) {
-                motion.flush(output.motion()?, cam, true)?;
-                if motion.drain_slot_occupied() {
-                    break;
+            if let Some(motion) = &mut self.motion {
+                if motion.drain_slot_occupied()? {
+                    motion.flush(output.motion()?, cam, true)?;
+                    if motion.drain_slot_occupied()? {
+                        break;
+                    }
                 }
             }
             let Some(m) = bus.pop() else { break };
@@ -658,9 +674,9 @@ impl Capture {
                             // Several close messages can arrive together after
                             // a stall. Process older candidates before admission.
                             motion.flush(output.motion()?, cam, false)?;
-                            let full = motion.full();
+                            let full = motion.full()?;
                             if full {
-                                // The decoder can lag by four entire fragments
+                                // The decoder can exhaust the pre-roll queue
                                 // before its frame watchdog fires. Drain selected
                                 // clips, retaining refused saves for normal retry.
                                 motion.flush(output.motion()?, cam, true)?;
@@ -724,7 +740,17 @@ impl Capture {
                 // A partially written MP4 must never enter the publication
                 // queue. Give already selected complete clips a final drain.
                 m.flush(output.motion()?, cam, true)?;
-                return State::cutoff_status(m.awaiting_writer(), self.drain_until);
+                let waiting = m.awaiting_writer();
+                if m.reserve_refused() {
+                    output.buffer_refused();
+                    // Only already closed, selected clips may drain. Drop
+                    // all open fragments with the exhausted pipeline.
+                    if !waiting {
+                        return Ok(State::Closed);
+                    }
+                    self.drain();
+                }
+                return State::cutoff_status(waiting, self.drain_until);
             }
             m.flush(
                 output.motion()?,
@@ -970,14 +996,12 @@ fn main() -> Result<()> {
     gst::init()?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(camera TEXT NOT NULL,path TEXT PRIMARY KEY,start_time REAL NOT NULL,end_time REAL NOT NULL,bytes INTEGER NOT NULL);
  CREATE VIEW IF NOT EXISTS event AS SELECT camera,'footage' AS label,MIN(start_time) AS start_time,MAX(end_time) AS end_time FROM recordings GROUP BY camera,CAST(start_time/300 AS INTEGER);")?;
-    let limit = events::prepare(&db, &cfg, &store, limit)?;
-    // The optional covering index must not consume space needed for recovery.
-    store::prepare_camera_time(&db, store.check_space().unwrap_or_default())?;
+    events::prepare_index(&db, &cfg, &store)?;
     let mut sources = cfg
         .camera
         .iter()
         .map(|c| {
-            let reader = if cfg.motion_only {
+            let reader = if cfg.is_motion(&c.id) {
                 let sidecar = zones::camera_path_resolved(&path, c);
                 Some(ZoneReader::spawn(move || zones::load_profile(&sidecar))?)
             } else {
@@ -993,12 +1017,15 @@ fn main() -> Result<()> {
     // A status channel failure never interferes with recording.
     let address = Address::from_resolved(&path, &cfg).ok();
     let status = address.as_ref().and_then(|a| a.listen().ok());
-    let probes = if cfg.motion_only {
+    let probes = if cfg.any_motion() {
         (0..sources.len())
             .map(|i| {
+                if !cfg.is_motion(&sources[i].cam.id) {
+                    return None;
+                }
                 address
                     .as_ref()
-                    .and_then(|a| a.probe(i).and_then(|p| p.listen()).ok())
+                    .and_then(|a| a.probe(i).and_then(|p| p.listen_timed()).ok())
             })
             .collect::<Vec<_>>()
     } else {
@@ -1024,6 +1051,9 @@ fn main() -> Result<()> {
         }
         if stop.load(Ordering::Relaxed) && exit.is_none() {
             exit = Some(Instant::now() + Duration::from_secs(8));
+        }
+        let paused = output.paused();
+        if paused || exit.is_some() {
             for s in &mut sources {
                 if let Some(f) = &mut s.feed {
                     f.drain();
@@ -1032,7 +1062,7 @@ fn main() -> Result<()> {
         }
         // Read the clock only when updating motion rules. Cameras
         // on this tick must agree even if the minute changes in the loop.
-        let minute = LazyCell::new(hours::local_minute);
+        let minute = LazyCell::new(hours::local_week_minute);
         for s in &mut sources {
             match s.reap(&output) {
                 Ok(true) => {}
@@ -1049,9 +1079,16 @@ fn main() -> Result<()> {
             if s.denied {
                 continue;
             }
-            let connecting =
-                s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
-            if cfg.motion_only && !s.reload(refresh || connecting, || *minute) {
+            let connecting = !paused
+                && !output.paused()
+                && s.feed.is_none()
+                && !stop.load(Ordering::Relaxed)
+                && Instant::now() >= s.retry;
+            if s.reader
+                .as_ref()
+                .is_some_and(|r| refresh || connecting || r.pending)
+                && !s.reload(refresh || connecting, || *minute)
+            {
                 continue;
             }
             if connecting {
@@ -1091,7 +1128,8 @@ fn main() -> Result<()> {
                     "One or more segments lack usable timestamps. Check the store for unfinished files."
                 ));
             }
-            if state.lost_finalization(stop.load(Ordering::Relaxed)) {
+            let failure = state.finalization_error(&stop);
+            if matches!(state, State::TimedOut { .. }) && (paused || failure.is_some()) {
                 eprintln!(
                     "{}: video finalization timed out (received video {}, EOS {}, open fragments {}, awaiting index {}, buffered motion {})",
                     s.cam.id,
@@ -1101,11 +1139,9 @@ fn main() -> Result<()> {
                     f.finalizing.len()+usize::from(f.waiting.is_some()),
                     f.motion.as_ref().is_some_and(motion::Motion::pending)
                 );
-                reason.get_or_insert_with(|| {
-                    anyhow::anyhow!(
-                        "Video finalization timed out. Check the store for unfinished segments."
-                    )
-                });
+            }
+            if let Some(error) = failure {
+                reason.get_or_insert(error);
             }
             if matches!(state, State::TimedOut { .. }) {
                 s.deferred.extend(f.defer_closes());
@@ -1118,10 +1154,14 @@ fn main() -> Result<()> {
                     s.feed = None;
                 }
                 State::Closed | State::TimedOut { .. } => {
-                    let delay = f.mux.retry_delay(&mut s.mux_retry);
+                    let delay = if paused {
+                        Duration::ZERO
+                    } else {
+                        f.mux.retry_delay(&mut s.mux_retry)
+                    };
                     s.feed = None;
                     s.retry = Instant::now() + delay;
-                    if exit.is_none() {
+                    if !paused && exit.is_none() {
                         eprintln!(
                             "{}: stream ended. Retrying once cleanup finishes, in at least {} seconds.",
                             s.cam.id,
@@ -1133,12 +1173,12 @@ fn main() -> Result<()> {
         }
         for (s, probe) in sources.iter().zip(&probes) {
             if let Some(probe) = probe {
-                let _ = probe.publish_numbered(|| {
+                let _ = probe.publish_timed(|| {
                     let feed = s.feed.as_ref()?;
                     if feed.drain_until.is_some() {
                         return None;
                     }
-                    feed.motion.as_ref()?.numbered_sample()
+                    feed.motion.as_ref()?.timed_sample()
                 });
             }
         }
@@ -1152,6 +1192,7 @@ fn main() -> Result<()> {
                     cameras,
                     pending: output.pending(),
                     storage: output.storage(),
+                    paused: output.pause(),
                 },
                 ticks,
             );
@@ -1437,18 +1478,23 @@ mod tests {
     }
 
     #[test]
-    fn timeout_is_not_a_clean_shutdown() {
+    fn recoverable_pause_does_not_poison_a_later_clean_shutdown() {
+        let stop = AtomicBool::new(false);
+        let no_ack = State::drain_status(false, false, true);
+        let reason = no_ack.finalization_error(&stop);
+        stop.store(true, Ordering::Relaxed);
+        assert!(shutdown_result(reason, Ok(())).is_ok());
+        assert!(no_ack.finalization_error(&stop).is_some());
         for eos in [false, true] {
             let timeout = State::drain_status(eos, true, true);
-            assert!(timeout.lost_finalization(true));
-            assert!(timeout.lost_finalization(false));
+            assert!(timeout.finalization_error(&stop).is_some());
+            assert!(timeout
+                .finalization_error(&AtomicBool::new(false))
+                .is_some());
             assert_eq!(State::drain_status(eos, true, false), State::Running);
         }
-        let no_ack = State::drain_status(false, false, true);
-        assert!(no_ack.lost_finalization(true));
-        assert!(!no_ack.lost_finalization(false));
         assert_eq!(State::drain_status(true, false, true), State::Closed);
-        assert!(!State::Closed.lost_finalization(true));
+        assert!(State::Closed.finalization_error(&stop).is_none());
     }
 
     #[test]

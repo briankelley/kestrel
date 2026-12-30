@@ -33,6 +33,16 @@ pub fn local_minute() -> Option<u16> {
     Some((now.hour() * 60 + now.minute()) as u16)
 }
 
+/// Monday 00:00 is zero. Both occurrences of a repeated minute use the
+/// same rule. Build this from one clock read even at a midnight boundary.
+pub fn week_minute(at: &glib::DateTime) -> u16 {
+    (at.day_of_week() - 1) as u16 * DAY + (at.hour() * 60 + at.minute()) as u16
+}
+
+pub fn local_week_minute() -> Option<u16> {
+    Some(week_minute(&glib::DateTime::now_local().ok()?))
+}
+
 pub(crate) mod clock {
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 

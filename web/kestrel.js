@@ -581,7 +581,7 @@ function chime() {
 }
 
 function activeMotion(tile, now) {
-  return Boolean(session?.motion_only && tile.highlight && tile.status?.state === "watching"
+  return Boolean(session?.motion_only && tile.camera.motion !== false && tile.highlight && tile.status?.state === "watching"
     && tile.motionUntil > now && tile.motionExpiry > Date.now());
 }
 
@@ -621,7 +621,7 @@ function motionLink(tile, active) {
 function motionSummary(active, watched, unavailable) {
   if (active) return "Motion · " + active;
   if (unavailable) return "Recorder unavailable";
-  if (!tiles.some(t => t.highlight)) return "No cameras selected";
+  if (!tiles.some(t => t.camera.motion !== false && t.highlight)) return "No cameras selected";
   if (watched) return "Waiting for motion";
   return tiles.some(t => t.status) ? "Check recorder" : "Checking recorder…";
 }
@@ -639,7 +639,7 @@ function renderActivity() {
   for (const tile of tiles) {
     const status = tile.status;
     const motion = activeMotion(tile, now);
-    if (tile.highlight && status?.state === "watching") watched++;
+    if (tile.camera.motion !== false && tile.highlight && status?.state === "watching") watched++;
     if (motion) active++;
     motionLink(tile, bar && motion);
     if (motion) next = Math.min(next, tile.motionUntil - now);
@@ -733,7 +733,7 @@ $("motion-options").onclick = $("activity-options").onclick = () => {
     row.querySelector(".camera-name").textContent = tile.camera.name;
     tile.statusLabel = row.querySelector("small");
     const check = row.querySelector("input");
-    check.hidden = !session.motion_only;
+    check.hidden = !session.motion_only || tile.camera.motion === false;
     check.checked = tile.highlight;
     check.onchange = () => {
       tile.highlight = check.checked;
@@ -2077,7 +2077,7 @@ function sameAccess(grants) {
     grants.motion_only === session.motion_only && Array.isArray(grants.cameras) &&
     grants.cameras.length === session.cameras.length &&
     session.cameras.every(old => grants.cameras.some(c => c?.id === old.id && c.name === old.name &&
-      old.events === c.events && old.live === c.live && old.zones === c.zones));
+      old.events === c.events && old.live === c.live && old.zones === c.zones && old.motion === c.motion));
 }
 
 function allowedEvents(grants, camera) {
@@ -2371,7 +2371,7 @@ function canEditZones() {
 }
 
 function syncZoneTest() {
-  const enabled = editor?.ready && session?.motion_only && !session.sample && focusTile?.camera.zones;
+  const enabled = editor?.ready && session?.motion_only && !session.sample && focusTile?.camera.zones && focusTile.camera.motion !== false;
   $("zone-test").hidden = !enabled;
   if (!enabled || viewBlocked() || !canEditZones()) {
     clearTimeout(zoneTest?.timer);

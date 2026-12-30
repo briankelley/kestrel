@@ -85,7 +85,11 @@ pub(super) fn draw(cr: &cairo::Context, f: Frame, zones: &[Zone], selected: Opti
         let _ = cr.fill();
         cr.set_source_rgb(0.04, 0.09, 0.09);
         cr.move_to(x + 6., y + 15.);
-        let _ = cr.show_text(if z.exclude { "Ignore" } else { "Watch" });
+        if let Some(amount) = z.sensitivity {
+            let _ = cr.show_text(&format!("W · {amount}"));
+        } else {
+            let _ = cr.show_text(if z.exclude { "Ignore" } else { "Watch" });
+        }
     }
 }
 

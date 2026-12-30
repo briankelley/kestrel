@@ -696,6 +696,7 @@ fn recorder_retry_reaps_a_frozen_preview_without_stopping_the_companion() -> Res
     let source = activity::Address::new(&f.config, &Config::load(&f.config)?)?.listen()?;
     let publish = |state| {
         source.publish(&activity::Snapshot {
+            paused: None,
             cameras: vec![activity::CameraStatus {
                 state,
                 last_motion: None,
@@ -833,6 +834,7 @@ fn activity_is_live_only_scoped_per_request_and_expires() -> Result<()> {
             };
             source.publish(&activity::Snapshot {
                 storage: None,
+                paused: None,
                 cameras: vec![
                     status(activity::State::Watching, now, false),
                     status(activity::State::Denied, now, false),
@@ -1014,6 +1016,34 @@ fn zone_writes_require_a_current_camera_specific_version() -> Result<()> {
         zones::save_profile_checked(&file, &pair, &single)?,
         zones::SaveOutcome::Saved
     );
+
+    // A browser with an older all-day draft cannot flatten desktop filters
+    // or replace an entire weekly profile even if its default rule matches.
+    let mut filtered = single.clone();
+    filtered.day.filters.minimum_ms = 500;
+    let mut weekly = single.clone();
+    weekly.windows.push(zones::Window {
+        days: 31,
+        start: 540,
+        end: 1020,
+        settings: zones::Settings {
+            sensitivity: if single.day.sensitivity == 50 { 51 } else { 50 },
+            ..single.day.clone()
+        },
+    });
+    for advanced in [filtered, weekly] {
+        assert_eq!(
+            zones::save_profile_checked(&file, &single, &advanced)?,
+            zones::SaveOutcome::Saved
+        );
+        server.get(path, &cookie)?.expect(423);
+        put(80, &cached)?.expect(423);
+        assert_eq!(zones::load_profile(&file)?, advanced);
+        assert_eq!(
+            zones::save_profile_checked(&file, &advanced, &single)?,
+            zones::SaveOutcome::Saved
+        );
+    }
 
     // A malformed replacement is never treated as unconfigured.
     let tag = get_tag(path)?;

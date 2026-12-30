@@ -8,7 +8,7 @@ use crate::{
 };
 use gtk::{gdk, prelude::*, Button, Label, ResponseType, Window};
 use kestrel_wall::inventory::isapi::controls::{
-    Draft, Field, Limits, Page, Readback, Section, Target, BUSY, UNCONFIRMED,
+    Draft, Field, Limits, Page, Readback, Section, Target, BUSY, MISSING_LOGIN, UNCONFIRMED,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -323,6 +323,13 @@ impl Panel {
                             .is_ok_and(|t| t.offer_legacy_http(message))
                         {
                             panel.offer_http();
+                        } else if panel
+                            .target
+                            .borrow()
+                            .as_ref()
+                            .is_ok_and(|t| t.https_failed(message))
+                        {
+                            panel.form.add(&copy("Check the camera’s HTTPS service and trust its certificate on this desktop before reloading.", "zone-copy"));
                         }
                         panel.form.show_all();
                         panel.message(
@@ -587,9 +594,24 @@ impl Panel {
         let Some(parent) = self.window.upgrade() else {
             return;
         };
+        let weak = Rc::downgrade(self);
+        Self::question(&parent, title, text, verb, move |_| {
+            if let Some(panel) = weak.upgrade() {
+                proceed(&panel);
+            }
+        });
+    }
+
+    fn question(
+        parent: &Window,
+        title: &str,
+        text: &str,
+        verb: &str,
+        proceed: impl FnOnce(&Window) + 'static,
+    ) {
         let dialog = gtk::Dialog::new();
         dialog.set_modal(true);
-        dialog.set_transient_for(Some(&parent));
+        dialog.set_transient_for(Some(parent));
         dialog.set_destroy_with_parent(true);
         dialog.set_position(gtk::WindowPosition::CenterOnParent);
         dialog.set_decorated(false);
@@ -615,15 +637,18 @@ impl Panel {
         class(&cancel, "outline");
         class(&dialog.add_button(verb, ResponseType::Accept), "primary");
         dialog.set_default_response(ResponseType::Cancel);
-        let weak = Rc::downgrade(self);
+        let proceed = RefCell::new(Some(proceed));
         dialog.connect_response(move |d, response| {
+            let Some(proceed) = proceed.take() else {
+                return;
+            };
+            let parent = d.transient_for();
+            let accepted = response == ResponseType::Accept && d.is_mapped();
             if response != ResponseType::DeleteEvent {
                 d.close();
             }
-            if response == ResponseType::Accept {
-                if let Some(p) = weak.upgrade() {
-                    proceed(&p);
-                }
+            if let Some(parent) = parent.filter(|p| accepted && p.is_mapped()) {
+                proceed(&parent);
             }
         });
         dialog.show_all();
@@ -806,7 +831,59 @@ impl Panel {
     }
 }
 
-pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usize) {
+/// Settings has no Devices card, so it must obtain its own one-use grant.
+pub(crate) fn request(parent: &Window, config_path: &Path, cfg: &Rc<Config>, index: usize) {
+    let path = config_path.to_owned();
+    ask_login(parent, cfg.clone(), index, move |window, cfg, i| {
+        open_editor(window, cfg, i, Target::for_settings(&path, cfg, i));
+    });
+}
+
+fn ask_login(
+    parent: &Window,
+    cfg: Rc<Config>,
+    index: usize,
+    open: impl FnOnce(&Window, &Config, usize) + 'static,
+) {
+    let Some(prompt) = cfg
+        .camera
+        .get(index)
+        .and_then(super::devices::controls_prompt)
+    else {
+        return;
+    };
+    if cfg.username.is_empty() || cfg.password.is_empty() {
+        let dialog = gtk::MessageDialog::new(
+            Some(parent),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Info,
+            gtk::ButtonsType::Close,
+            MISSING_LOGIN,
+        );
+        dialog.set_title("Kestrel · Camera login needed");
+        dialog.connect_response(|dialog, _| dialog.close());
+        dialog.show_all();
+        return;
+    }
+    // Bind the approval to the immutable profile and camera that supplied
+    // the visible HTTPS origin. Reopening controls asks again.
+    Panel::question(
+        parent,
+        "Camera controls",
+        &prompt,
+        "Use login for controls",
+        move |window| {
+            open(window, &cfg, index);
+        },
+    );
+}
+
+// The Devices card already obtained consent in its inline confirmation.
+pub(super) fn show_confirmed(parent: &Window, config_path: &Path, cfg: &Config, index: usize) {
+    open_editor(parent, cfg, index, Target::new(config_path, cfg, index));
+}
+
+fn open_editor(parent: &Window, cfg: &Config, index: usize, target: Result<Target, &'static str>) {
     let Some(camera) = cfg.camera.get(index) else {
         return;
     };
@@ -915,7 +992,7 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
     window.add(&body);
     let panel = Rc::new(Panel {
         window: window.downgrade(),
-        target: RefCell::new(Target::new(config_path, cfg, index)),
+        target: RefCell::new(target),
         legacy,
         config: cfg.clone(),
         index,
@@ -1032,6 +1109,102 @@ pub(crate) fn show(parent: &Window, config_path: &Path, cfg: &Config, index: usi
 #[cfg(test)]
 mod tests {
     use super::{Encoding, Section};
+
+    fn settings_fixture() -> super::Config {
+        let mut cfg = super::Config::parse(include_str!("../../cameras.example.toml")).unwrap();
+        cfg.camera[0].url = "rtsp://192.168.1.2:8554/Streaming/Channels/101?token=hidden".into();
+        cfg.camera[1].url = "rtsp://192.168.1.3/unrecognized".into();
+        cfg
+    }
+
+    #[test]
+    fn settings_do_not_suggest_certificate_changes_after_an_https_response() {
+        use super::*;
+        let mut cfg = settings_fixture();
+        cfg.username = "viewer".into();
+        cfg.password = "fixture".into();
+        let target = Target::for_settings(Path::new("demo"), &cfg, 0).unwrap();
+        assert!(!target.https_failed("Access denied. Check the camera login and Digest support."));
+        assert!(!target.https_failed("This camera did not report editable controls for this page."));
+        assert!(!target.https_failed(BUSY));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable GTK display"]
+    fn settings_controls_wait_for_one_explicit_target_specific_approval() -> anyhow::Result<()> {
+        use super::*;
+        use std::net::{TcpListener, TcpStream};
+
+        gtk::init()?;
+        let parent = Window::new(gtk::WindowType::Toplevel);
+        parent.show_all();
+        let mut cfg = settings_fixture();
+        cfg.username.clear();
+        cfg.password.clear();
+        ask_login(&parent, Rc::new(cfg.clone()), 0, |_, _, _| {
+            panic!("Missing login authorized")
+        });
+        let notice = Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::MessageDialog>().ok())
+            .find(|d| d.is_mapped() && d.transient_for().as_ref() == Some(&parent))
+            .unwrap();
+        assert!(notice.widget_for_response(ResponseType::Accept).is_none());
+        notice.response(ResponseType::Close);
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
+        cfg.username = "viewer".into();
+        cfg.password = "fixture".into();
+        let cfg = Rc::new(cfg);
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        // Replace opening the editor with a loopback connection. The same
+        // immutable profile and index must reach the callback exactly once.
+        let opened = Rc::new(Cell::new(None));
+        let ask = |i| {
+            let seen = opened.clone();
+            let original = cfg.clone();
+            ask_login(&parent, cfg.clone(), i, move |_, profile, index| {
+                seen.set(Some((std::ptr::eq(profile, &*original), index)));
+                let _ = TcpStream::connect(address);
+            });
+            Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
+                .find(|d| d.is_mapped() && d.transient_for().as_ref() == Some(&parent))
+        };
+        assert!(ask(1).is_none());
+        assert!(ask(usize::MAX).is_none());
+        let first = ask(0).unwrap();
+        let cancel = first.widget_for_response(ResponseType::Cancel).unwrap();
+        assert!(cancel.is_focus() && cancel.has_default());
+        first.response(ResponseType::Cancel);
+        first.response(ResponseType::Accept);
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
+        let hidden = ask(0).unwrap();
+        hidden.hide();
+        hidden.response(ResponseType::Accept);
+        let second = ask(0).unwrap();
+        assert_eq!(opened.get(), None);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        second.response(ResponseType::Accept);
+        second.response(ResponseType::Accept);
+        listener.accept()?;
+        assert_eq!(opened.get(), Some((true, 0)));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        parent.close();
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a disposable GTK display"]

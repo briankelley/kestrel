@@ -23,6 +23,8 @@ mod tests;
 pub use fields::{Field, Limits};
 pub use grid::Grid;
 
+pub const MISSING_LOGIN: &str = "Add the top-level username and password fields to your private camera profile, then restart Kestrel.";
+
 /// The reservation failed before any settings write. The draft is safe to retry.
 pub const BUSY: &str =
     "Camera controls are busy. Your edits are still here. Try Apply again shortly.";
@@ -173,6 +175,7 @@ pub struct Target {
     password: String,
     origin: String,
     mode: transport::WriteMode,
+    allow_legacy: bool,
     id: u16,
 }
 
@@ -184,7 +187,7 @@ impl Target {
         let origin = survey_origin(camera).ok_or(UNSUPPORTED)?;
         let id = channel(camera).ok_or(UNSUPPORTED)?;
         if config.username.is_empty() || config.password.is_empty() {
-            return Err("Set a camera login in Camera setup before using camera controls.");
+            return Err(MISSING_LOGIN);
         }
         Ok(Self {
             profile: path.to_owned(),
@@ -194,22 +197,34 @@ impl Target {
             password: config.password.clone(),
             origin,
             mode: transport::WriteMode::VerifiedHttps,
+            allow_legacy: true,
             id,
         })
+    }
+
+    /// The Settings permission covers only the displayed HTTPS origin.
+    pub fn for_settings(path: &Path, config: &Config, index: usize) -> Result<Self> {
+        let mut target = Self::new(path, config, index)?;
+        target.allow_legacy = false;
+        Ok(target)
     }
 
     pub fn legacy_http(&self) -> bool {
         self.mode == transport::WriteMode::LegacyHttp
     }
 
+    pub fn https_failed(&self, error: &str) -> bool {
+        !self.legacy_http() && error == transport::FAILED
+    }
+
     pub fn offer_legacy_http(&self, error: &str) -> bool {
-        error == transport::FAILED && self.camera.url.starts_with("rtsp://") && !self.legacy_http()
+        self.allow_legacy && self.https_failed(error) && self.camera.url.starts_with("rtsp://")
     }
 
     /// Only after a separate operator confirmation for this editor. HTTP
     /// provides neither camera authentication nor message integrity.
     pub fn enable_legacy_http(&mut self) -> Result<()> {
-        if !self.camera.url.starts_with("rtsp://") || self.legacy_http() {
+        if !self.allow_legacy || !self.camera.url.starts_with("rtsp://") || self.legacy_http() {
             return Err(INVALID);
         }
         self.origin = self.origin.replacen("https://", "http://", 1);

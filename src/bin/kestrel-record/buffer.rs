@@ -24,6 +24,8 @@ use std::{
 pub(super) const RESERVE: u64 = 256 << 20;
 const QUANTUM: u64 = 64 << 10;
 const MAX_STEP: u64 = 1 << 20;
+// Leave room for a full admission step, not merely a byte above reserve.
+pub(super) const READY: u64 = RESERVE + MAX_STEP;
 const RESERVATION_FAILED: &str = "kestrel-motion-buffer-failed";
 // All inputs and lingering asynchronous sinks share the same admission lock.
 // Bound each critical section even for an unusually large encoded frame.
@@ -41,7 +43,19 @@ impl Reservation {
         bytes: u64,
         reserve: u64,
         open: impl FnOnce() -> Result<File>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.admit_with(bytes, reserve, open, |file, offset, len| {
+            fallocate(file, FallocateFlags::FALLOC_FL_KEEP_SIZE, offset, len)
+        })
+    }
+
+    fn admit_with(
+        &mut self,
+        bytes: u64,
+        reserve: u64,
+        open: impl FnOnce() -> Result<File>,
+        allocate: impl Fn(&File, i64, i64) -> nix::Result<()>,
+    ) -> Result<bool> {
         // mp4mux writes sequentially and seeks back to patch headers. Charging
         // even rewrites is conservative and does not alter the logical EOF.
         let end = self
@@ -66,21 +80,19 @@ impl Reservation {
                     .map_err(|_| anyhow::anyhow!("Reservation failed"))?;
                 let stat = fstatvfs(&file)?;
                 let available = stat.blocks_available().saturating_mul(stat.fragment_size());
-                ensure!(
-                    available.saturating_sub(reserve) >= step,
-                    "Low motion buffer space"
-                );
-                fallocate(
-                    &file,
-                    FallocateFlags::FALLOC_FL_KEEP_SIZE,
-                    self.allocated.try_into()?,
-                    step.try_into()?,
-                )?;
+                if available.saturating_sub(reserve) < step {
+                    return Ok(false);
+                }
+                match allocate(&file, self.allocated.try_into()?, step.try_into()?) {
+                    // Another tmpfs user can win after the free-space probe.
+                    Err(nix::errno::Errno::ENOSPC) => return Ok(false),
+                    result => result?,
+                }
                 self.allocated += step;
             }
         }
         self.sent = end;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -101,6 +113,7 @@ pub(super) struct Buffers {
     bus: glib::WeakRef<gst::Bus>,
     failed: Arc<OnceLock<()>>,
     cutoff: Arc<AtomicBool>,
+    low_space: Arc<AtomicBool>,
 }
 
 impl Buffers {
@@ -131,7 +144,7 @@ impl Buffers {
                 .and_then(|sink| sink.static_pad("sink"))
                 .and_then(|pad| active.watch(&pad, reserve));
             if probe.is_none() {
-                active.fail();
+                active.fail(false);
             }
             None
         });
@@ -156,7 +169,7 @@ impl Buffers {
                 Some(path)
             };
             let location = allocate().unwrap_or_else(|| {
-                open.fail();
+                open.fail(false);
                 INVALID.to_owned()
             });
             Some(location.to_value())
@@ -173,17 +186,18 @@ impl Buffers {
                 if active.exhausted() {
                     return gst::PadProbeReturn::Drop;
                 }
-                let admit = || -> Result<()> {
+                let admit = || -> Result<bool> {
                     let bytes = size(info).context("Invalid muxed buffer")?;
                     let mut held = reservation
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Reservation failed"))?;
                     held.admit(bytes, reserve, || active.source(pad))
                 };
-                if admit().is_err() {
+                let result = admit();
+                if !matches!(result, Ok(true)) {
                     // Latch the failure. Never allow a later write or publish
                     // a fragment that has had even one buffer refused.
-                    active.fail();
+                    active.fail(matches!(result, Ok(false)));
                     gst::PadProbeReturn::Drop
                 } else {
                     gst::PadProbeReturn::Ok
@@ -218,8 +232,9 @@ impl Buffers {
     // DROP to the first failing sink. A completed MP4 whose close message
     // was already on the bus is still safe to select. No close after this
     // boundary can be trusted, including another sink finalizing in parallel.
-    fn fail(&self) {
+    fn fail(&self, reserve_refused: bool) {
         self.failed.get_or_init(|| {
+            self.low_space.store(reserve_refused, Ordering::Release);
             let marker =
                 gst::message::Application::new(gst::Structure::new_empty(RESERVATION_FAILED));
             if self
@@ -241,6 +256,15 @@ impl Buffers {
             self.cutoff.store(true, Ordering::Release);
         }
         !self.cut_off()
+    }
+
+    #[cfg(test)]
+    pub fn simulate_reserve_refusal(&self) {
+        self.fail(true);
+    }
+
+    pub fn reserve_refused(&self) -> bool {
+        self.low_space.load(Ordering::Acquire)
     }
 
     pub fn cut_off(&self) -> bool {
@@ -270,8 +294,9 @@ mod tests {
         file.write_all(&[3])?;
         assert_eq!(file.metadata()?.len(), QUANTUM + 1);
         let previous = reservation.allocated;
+        assert!(!reservation.admit(QUANTUM, u64::MAX, || Ok(file.try_clone()?))?);
         assert!(reservation
-            .admit(QUANTUM, u64::MAX, || Ok(file.try_clone()?))
+            .admit(QUANTUM, 0, || anyhow::bail!("open failed"))
             .is_err());
         assert_eq!(
             (reservation.sent, reservation.allocated),
@@ -281,6 +306,19 @@ mod tests {
         drop(file);
         assert!(held_by_writer.metadata()?.blocks() * 512 >= 2 * QUANTUM);
         assert_eq!(held_by_writer.metadata()?.len(), QUANTUM + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tmpfs_can_fill_between_the_space_check_and_allocation() -> Result<()> {
+        let mut claim = Reservation::default();
+        let file = tempfile::tempfile_in("/dev/shm")?;
+        let mut try_reserve =
+            |error| claim.admit_with(1, 0, || Ok(file.try_clone()?), |_, _, _| Err(error));
+        assert!(try_reserve(nix::errno::Errno::EIO).is_err());
+        assert!(!try_reserve(nix::errno::Errno::ENOSPC)?);
+        assert_eq!((claim.sent, claim.allocated), (0, 0));
+        assert!(claim.admit(1, 0, || Ok(file))?);
         Ok(())
     }
 
@@ -298,7 +336,7 @@ mod tests {
         bus.post(close())?;
         std::thread::scope(|s| {
             for _ in 0..4 {
-                s.spawn(|| buffers.fail());
+                s.spawn(|| buffers.fail(false));
             }
         });
         bus.post(close())?;
@@ -309,6 +347,7 @@ mod tests {
         assert!(buffers.accept(&previous));
         assert!(!buffers.cut_off());
         assert!(!buffers.accept(&bus.pop().unwrap()));
+        assert!(!buffers.reserve_refused());
         let partial = bus.pop().unwrap();
         assert_eq!(partial.type_(), gst::MessageType::Element);
         assert!(!buffers.accept(&partial));
@@ -316,7 +355,7 @@ mod tests {
 
         // If there is no ordering guarantee, reject all further messages.
         let unavailable = Buffers::default();
-        unavailable.fail();
+        unavailable.fail(false);
         assert!(!unavailable.accept(&close()));
         Ok(())
     }
@@ -348,6 +387,7 @@ mod tests {
             );
             let done = result.context("synthetic mux stalled")?;
             assert_eq!(buffers.accept(&done), reserve == 0);
+            assert_eq!(buffers.reserve_refused(), reserve != 0);
             pipe.set_state(gst::State::Null)?;
             let files = buffers.files.lock().unwrap();
             if reserve == 0 {

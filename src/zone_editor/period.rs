@@ -43,7 +43,7 @@ impl Draft {
                 ..Period::default()
             })
             .unwrap_or_default();
-        let night = night.is_some_and(|n| at.is_some_and(|t| n.includes(t)));
+        let night = night.is_some_and(|n| at.is_some_and(|t| n.includes(t % hours::DAY)));
         let mut draft = Self {
             settings: original.day.clone(),
             original,
@@ -51,10 +51,14 @@ impl Draft {
             ..Self::default()
         };
         draft.select_period(night);
+        draft.load_weekly(at);
         draft
     }
 
     pub(super) fn baseline(&self) -> &Settings {
+        if let Some(saved) = self.window_baseline() {
+            return saved;
+        }
         if self.period.editing_night {
             if let Some(rule) = &self.original.night {
                 return &rule.settings;
@@ -64,6 +68,9 @@ impl Draft {
     }
 
     fn enable_night(&mut self, enabled: bool) {
+        if self.window_selected() {
+            return;
+        }
         self.period.enabled = enabled;
         if enabled && self.period.other.is_none() {
             self.period.other = Some(self.settings.clone());
@@ -72,7 +79,10 @@ impl Draft {
     }
 
     fn select_period(&mut self, night: bool) {
-        if night == self.period.editing_night || (night && !self.period.enabled) {
+        if self.window_selected()
+            || night == self.period.editing_night
+            || (night && !self.period.enabled)
+        {
             return;
         }
         if let Some(other) = self.period.other.as_mut() {
@@ -88,18 +98,25 @@ impl Draft {
 
     pub(super) fn profile(&self) -> anyhow::Result<Profile> {
         let p = &self.period;
+        let current = self.regular();
+        let windows = self.windows()?;
         if !p.enabled {
-            return Ok(self.settings.clone().into());
+            return Ok(Profile {
+                day: current.clone(),
+                night: None,
+                windows,
+            });
         }
         let (Some(start), Some(end), Some(other)) = (p.start, p.end, &p.other) else {
             anyhow::bail!("Enter both night times as HH:MM");
         };
         let (day, night) = if p.editing_night {
-            (other, &self.settings)
+            (other, current)
         } else {
-            (&self.settings, other)
+            (current, other)
         };
         Ok(Profile {
+            windows,
             day: day.clone(),
             night: Some(Night {
                 start,
@@ -110,6 +127,9 @@ impl Draft {
     }
 
     pub(super) fn schedule_warning(&self) -> Option<&'static str> {
+        if let Some(warning) = self.weekly_warning() {
+            return Some(warning);
+        }
         let p = &self.period;
         if !p.enabled {
             return None;
@@ -119,9 +139,9 @@ impl Draft {
         }
         if p.other.as_ref().is_none_or(|s| s.validate().is_err()) {
             return Some(if p.editing_night {
-                "Check Day. Leave some of the picture active."
+                "Check the watched area and filters in Day."
             } else {
-                "Check Night. Leave some of the picture active."
+                "Check the watched area and filters in Night."
             });
         }
         None
@@ -170,7 +190,7 @@ impl Controls {
         detail.set_no_show_all(true);
         body.add(&detail);
         let remove_notice = copy(
-            "Saving will remove the night rule and use Day at all hours.",
+            "Saving will remove the night rule from regular hours.",
             "zone-warning",
         );
         remove_notice.set_no_show_all(true);
@@ -207,18 +227,19 @@ impl Controls {
 
     pub(super) fn update(&self, d: &Draft) {
         let p = &d.period;
-        self.detail.set_visible(p.enabled);
+        self.enabled.set_visible(!d.window_selected());
+        self.detail.set_visible(!d.window_selected() && p.enabled);
         self.enabled.set_sensitive(d.drag.is_none());
         self.detail.set_sensitive(d.drag.is_none());
         self.remove_notice
-            .set_visible(!p.enabled && d.original.night.is_some());
+            .set_visible(!d.window_selected() && !p.enabled && d.original.night.is_some());
         active(&self.day, !p.editing_night);
         active(&self.night, p.editing_night);
     }
 }
 
 impl Editor {
-    fn show_period(&self) {
+    pub(super) fn show_period(&self) {
         let amount = {
             let d = self.draft.borrow();
             self.test.published(d.baseline());
@@ -326,6 +347,7 @@ mod tests {
         assert!(d.schedule_warning().is_some() && d.snapshot().is_err());
         d.period.start = Some(1200);
         d.settings.zones.push(super::super::Zone {
+            sensitivity: None,
             x: 0.,
             y: 0.,
             w: 1.,

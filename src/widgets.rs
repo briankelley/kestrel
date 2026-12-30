@@ -1,6 +1,60 @@
 use gtk::prelude::*;
 use gtk::{gdk, Align, Box as BoxUi, Button, Entry, Image, Label, Orientation};
 use kestrel_wall::hours::{minute, time, DAY};
+use kestrel_wall::model::{Camera, Config};
+
+pub(crate) fn camera_title(cfg: &Config, camera: &Camera) -> String {
+    // IDs cannot contain the separator. Qualify a name that could
+    // itself be mistaken for another camera's generated title.
+    if camera.name.contains(" · ")
+        || cfg
+            .camera
+            .iter()
+            .any(|other| other.id != camera.id && other.name == camera.name)
+    {
+        format!("{} · {}", camera.id, camera.name)
+    } else {
+        camera.name.clone()
+    }
+}
+
+#[test]
+fn titles_distinguish_duplicate_names_and_generated_titles() {
+    let cfg = Config::parse(
+        r#"
+        [[camera]]
+        id = "east"
+        name = "Gate"
+        url = "rtsp://127.0.0.1/e"
+        codec = "h264"
+        [[camera]]
+        id = "west"
+        name = "Gate"
+        url = "rtsp://127.0.0.1/w"
+        codec = "h264"
+        [[camera]]
+        id = "third"
+        name = "east · Gate"
+        url = "rtsp://127.0.0.1/t"
+        codec = "h264"
+        [[camera]]
+        id = "back"
+        name = "Yard"
+        url = "rtsp://127.0.0.1/b"
+        codec = "h264"
+    "#,
+    )
+    .unwrap();
+    let titles = cfg
+        .camera
+        .iter()
+        .map(|c| camera_title(&cfg, c))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        titles,
+        ["east · Gate", "west · Gate", "third · east · Gate", "Yard"]
+    );
+}
 pub fn class(w: &impl IsA<gtk::Widget>, s: &str) {
     w.style_context().add_class(s);
 }

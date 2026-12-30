@@ -319,6 +319,7 @@ impl Request {
             store_identity: cfg.store_identity.clone(),
             motion_only: cfg.motion_only,
             retention_hours: None,
+            recording: Default::default(),
             thumbnails: cfg.thumbnails.clone(),
             recordings: cfg.recordings.clone(),
         };

@@ -491,6 +491,7 @@ async fn cameras(
     State(app): State<Shared>,
     Extension(user): Extension<access::Profile>,
 ) -> Json<Value> {
+    let motion = !app.sample && user.live.iter().any(|id| app.config.is_motion(id));
     let items: Vec<_> = app
         .config
         .camera
@@ -499,8 +500,12 @@ async fn cameras(
             let live = user.live.contains(&cam.id);
             let events = user.events.contains(&cam.id);
             (live || events).then(|| {
-                json!({"id":cam.id, "name":cam.name,"live":live,"events":events,
-            "zones":!app.sample && user.zones.contains(&cam.id)})
+                let mut item = json!({"id":cam.id, "name":cam.name,"live":live,"events":events,
+                    "zones":!app.sample && user.zones.contains(&cam.id)});
+                if live && motion && !app.config.is_motion(&cam.id) {
+                    item["motion"] = Value::Bool(false);
+                }
+                item
             })
         })
         .collect();
@@ -508,7 +513,7 @@ async fn cameras(
         "username": user.username,
         "cameras": items,
         "sample": app.sample,
-        "motion_only": !app.sample && !user.live.is_empty() && app.config.motion_only,
+        "motion_only": motion,
     }))
 }
 
@@ -657,7 +662,7 @@ impl ZoneFile {
         let profile = zones::load_profile(&self.path).map_err(|_| StatusCode::CONFLICT)?;
         // The browser edits one all-day mask. Never flatten a scheduled
         // camera or return a validator for a partial view of its rules.
-        if profile.night.is_some() {
+        if profile.desktop_only() {
             return Err(StatusCode::LOCKED);
         }
         let current = profile.day;
@@ -740,7 +745,10 @@ async fn zone_test(
     Json(draft): Json<zones::Settings>,
 ) -> WebResult<Json<Value>> {
     let index = app.authorize(&user, &id, Permission::Zones)?;
-    if !app.config.motion_only {
+    if draft.advanced() {
+        return Err(StatusCode::LOCKED);
+    }
+    if !app.config.is_motion(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
     let address = app.activity.clone().ok_or(StatusCode::NOT_FOUND)?;
@@ -783,6 +791,9 @@ async fn set_zones(
     Json(input): Json<zones::Settings>,
 ) -> WebResult<Response> {
     let index = app.authorize(&user, &id, Permission::Zones)?;
+    if input.advanced() {
+        return Err(StatusCode::LOCKED);
+    }
     if !headers.contains_key(header::IF_MATCH) {
         return Err(StatusCode::PRECONDITION_REQUIRED);
     }
