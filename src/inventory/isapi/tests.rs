@@ -216,7 +216,13 @@ fn bad_input_stays_private_and_no_more_requests_follow_a_denial() {
     }
 }
 
-fn exchange(responses: Vec<String>) -> (Result<Option<String>>, Vec<String>) {
+pub(super) fn fixture_password() -> String {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).unwrap();
+    format!("{:032x}", u128::from_ne_bytes(random))
+}
+
+fn exchange(responses: Vec<String>, password: &str) -> (Result<Option<String>>, Vec<String>) {
     assert!(
         std::path::Path::new("/usr/bin/curl").is_file(),
         "Install curl at /usr/bin/curl to exercise the camera survey"
@@ -254,7 +260,7 @@ fn exchange(responses: Vec<String>) -> (Result<Option<String>>, Vec<String>) {
         }
         requests
     });
-    let reading = transport::loopback(&url, "fixture", "secret\\\"value");
+    let reading = transport::loopback(&url, "fixture", password);
     (reading, worker.join().unwrap())
 }
 
@@ -265,11 +271,13 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{INFO}",
         INFO.len()
     );
-    let (result, requests) = exchange(vec![challenge.into(), ok]);
+    let marker = fixture_password();
+    let password = format!(r#"{marker}\"value"#);
+    let (result, requests) = exchange(vec![challenge.into(), ok], &password);
     assert_eq!(result.as_ref().ok().and_then(|s| s.as_deref()), Some(INFO));
     assert!(requests
         .iter()
-        .all(|r| r.starts_with("GET /ISAPI/System/deviceInfo ") && !r.contains("secret")));
+        .all(|r| r.starts_with("GET /ISAPI/System/deviceInfo ") && !r.contains(&marker)));
     assert!(!requests[0].contains("Authorization:"));
     // Verify what curl received after unescaping the config, including
     // the literal backslash and quote in the fixture password.
@@ -284,7 +292,7 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
         .map(|(key, value)| (key, value.trim_matches('"')))
         .collect();
     let hash = |text: &str| format!("{:x}", Sha256::digest(text));
-    let user = hash(r#"fixture:test:secret\"value"#);
+    let user = hash(&format!("fixture:test:{password}"));
     let request = hash("GET:/ISAPI/System/deviceInfo");
     let (count, nonce) = (fields["nc"], fields["cnonce"]);
     assert_eq!(fields["username"], "fixture");
@@ -293,12 +301,12 @@ fn loopback_digest_get_never_sends_a_clear_password_or_follows_a_redirect() {
         hash(&format!("{user}:abc:{count}:{nonce}:auth:{request}"))
     );
     let basic = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nConnection: close\r\n\r\n";
-    assert!(exchange(vec![basic.into()])
+    assert!(exchange(vec![basic.into()], &password)
         .0
         .unwrap_err()
         .contains("denied"));
     let redirect = "HTTP/1.1 302 Found\r\nLocation: /other\r\nConnection: close\r\n\r\n";
-    assert!(exchange(vec![redirect.into()])
+    assert!(exchange(vec![redirect.into()], &password)
         .0
         .unwrap_err()
         .contains("redirect"));
@@ -312,7 +320,7 @@ fn plaintext_survey_never_connects_or_exposes_a_login() {
         listener.local_addr().unwrap()
     );
     listener.set_nonblocking(true).unwrap();
-    assert!(transport::get(&url, "fixture", "private").is_err());
+    assert!(transport::get(&url, "fixture", &fixture_password()).is_err());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -321,8 +329,14 @@ fn plaintext_survey_never_connects_or_exposes_a_login() {
 
 #[test]
 fn unsupported_logins_are_refused_before_process_launch() {
-    for (user, pw) in [("u:name", "pw"), ("user", "secret\nnext"), ("user\r", "pw")] {
+    let password = fixture_password();
+    let multiline = format!("{password}\nnext");
+    for (user, pw) in [
+        ("u:name", &password),
+        ("user", &multiline),
+        ("user\r", &password),
+    ] {
         let failure = transport::get("https://127.0.0.1:1/", user, pw).unwrap_err();
-        assert!(failure.contains("format") && !failure.contains("secret"));
+        assert!(failure.contains("format") && !failure.contains(&password));
     }
 }
