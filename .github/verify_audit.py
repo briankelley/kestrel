@@ -16,6 +16,17 @@ KNOWN = {
 }
 
 
+def yank_message(package):
+    # A local audit may see a different registry index. Only include a bounded
+    # crate name and plain numeric release in the CI log, never raw report text.
+    if isinstance(package, dict):
+        name, version = package.get("name"), package.get("version")
+        if (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name)
+                and isinstance(version, str) and re.fullmatch(r"[0-9]{1,20}(?:\.[0-9]{1,20}){2}", version)):
+            return f"Yanked package {name} {version} in Cargo.lock. Update the locked version."
+    return "Yanked package in Cargo.lock. Run cargo audit to identify it."
+
+
 def verify(report, known=KNOWN):
     findings = report["vulnerabilities"]
     if findings["count"] != 0 or findings["list"]:
@@ -26,11 +37,11 @@ def verify(report, known=KNOWN):
     for kind, entries in report["warnings"].items():
         for entry in entries:
             # A yanked crate can have no associated RustSec advisory.
+            if kind == "yanked":
+                raise ValueError(yank_message(entry.get("package")))
             advisory = entry.get("advisory")
             identifier = advisory.get("id") if isinstance(advisory, dict) else None
             if not isinstance(identifier, str) or not identifier.strip():
-                if kind == "yanked":
-                    raise ValueError("Yanked package in Cargo.lock. Run cargo audit to identify it.")
                 raise ValueError("Warning without an advisory ID. Run cargo audit to review it.")
             package = entry["package"]
             warnings.add((kind, identifier, package["name"], package["version"]))
@@ -81,11 +92,29 @@ class PolicyTests(unittest.TestCase):
         self.assertRaises(ValueError, verify, self.report, self.example)
 
     def test_yanked_package_alongside_known_warnings(self):
-        self.report["warnings"]["yanked"] = [
-            {"advisory": None, "package": {"name": "example-crate", "version": "1.0.0"}}
-        ]
-        with self.assertRaisesRegex(ValueError, "Yanked package"):
-            verify(self.report, self.example)
+        package = {"name": "field-offset", "version": "0.3.6"}
+        for advisory in (None, {"id": "RUSTSEC-0000-0002"}):
+            with self.subTest(advisory=advisory):
+                self.report["warnings"]["yanked"] = [{"advisory": advisory, "package": package}]
+                with self.assertRaises(ValueError) as error:
+                    verify(self.report, self.example)
+                self.assertEqual(str(error.exception),
+                                 "Yanked package field-offset 0.3.6 in Cargo.lock. Update the locked version.")
+
+    def test_yank_diagnostic_omits_untrusted_package_text(self):
+        for package in (None, {}, {"name": "example"}, {"name": 1, "version": "1.0.0"},
+                        {"name": "example", "version": 1},
+                        {"name": "x" * 65, "version": "1.0.0"},
+                        {"name": "example\n::warning::text", "version": "1.0.0"},
+                        {"name": "example", "version": "1.0.0\n"},
+                        {"name": "example", "version": "1.0.\uff10"},
+                        {"name": "example", "version": "1.0.0::warning::text"},
+                        {"name": "example", "version": "1.0." + "9" * 21}):
+            with self.subTest(package=package):
+                self.report["warnings"]["yanked"] = [{"advisory": None, "package": package}]
+                with self.assertRaises(ValueError) as error:
+                    verify(self.report, self.example)
+                self.assertEqual(str(error.exception), "Yanked package in Cargo.lock. Run cargo audit to identify it.")
 
     def test_missing_advisory_id(self):
         entry = self.report["warnings"]["unsound"][0]
