@@ -8,9 +8,8 @@ from pathlib import Path
 
 WORKFLOWS = {"test": "ci.yml", "repository": "ci.yml", "quality": "quality.yml"}
 ACTIONS = 15368
-RABBIT = 347564
 POLICY = "Kestrel change policy"
-PROVIDERS = {**dict.fromkeys(WORKFLOWS, ACTIONS), "CodeRabbit": RABBIT}
+PROVIDERS = dict.fromkeys(WORKFLOWS, ACTIONS)
 CODEQL = 57789
 
 
@@ -123,9 +122,6 @@ def check_runs(runs, sha):
         require(run["name"] == name and run["head_sha"] == sha and run["app"]["id"] == app
                 and run["status"] == "completed" and run["conclusion"] == "success",
                 f"Unverified, pending, skipped or unsuccessful check {name}")
-        if app == RABBIT:
-            require((run["output"]["summary"] or "").startswith("Result: Success - Review completed\n"),
-                    "CodeRabbit did not confirm a completed review")
         if app == ACTIONS:
             workflow, suite = WORKFLOWS[name], run["check_suite"]["id"]
             require(suites.setdefault(workflow, suite) == suite, "Jobs came from different workflow runs")

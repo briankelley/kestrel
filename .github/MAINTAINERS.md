@@ -2,7 +2,7 @@
 
 Use a trusted copy of the review tool outside the pull request checkout. It queries GitHub without building or importing contributor code. Review outside contributions in a disposable environment with no access to the workstation, cameras or credentials. Keep the workstation out of the runner pool.
 
-Run `python3 -I tools/review.py OWNER/REPO NUMBER` to check a revision. The tool checks the exact base and head, check providers, workflows, review threads and approvals. It rejects stale branches, incomplete comparisons and changes over 100 files. A successful CodeRabbit check can still contain findings. Resolve those before merging. A passing result cannot establish that an implementation is safe.
+Run `python3 -I tools/review.py OWNER/REPO NUMBER` to check a revision. The tool checks the exact base and head, check providers, workflows, review threads and approvals. It rejects stale branches, incomplete comparisons and changes over 100 files. Resolve findings in review summaries as well as inline comments before merging. A passing result cannot establish that an implementation is safe.
 
 An outside contribution needs the owner's approval on the current revision and active protection on GitHub. Allow only Rust or CSS under src and tests, Markdown under docs and the top-level README. Handle build, dependency, workflow and other sensitive changes in a separate maintainer PR. Treat dependency bots, other outside automation and mixed-origin work as outside contributions too.
 

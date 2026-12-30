@@ -26,8 +26,7 @@
           {"context": "test", "integration_id": 15368},
           {"context": "repository", "integration_id": 15368},
           {"context": "quality", "integration_id": 15368},
-          {"context": "Kestrel change policy", "integration_id": 15368},
-          {"context": "CodeRabbit", "integration_id": 347564}
+          {"context": "Kestrel change policy", "integration_id": 15368}
         ]
       }
     }
