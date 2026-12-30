@@ -128,6 +128,7 @@ pub(super) fn prepare_camera_time(db: &Connection, available: u64) -> rusqlite::
             "CREATE INDEX IF NOT EXISTS main.camera_time
              ON recordings(camera,start_time,end_time,path DESC)",
         )?;
+        super::events::index_aliases(&tx)?;
         tx.commit()
     };
     match install() {
@@ -281,6 +282,7 @@ impl Store {
         ensure!(journal == "wal", "Recording index requires WAL support");
         db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE; ROLLBACK;")?;
         verify()?;
+        kestrel_wall::model::register_dispute_paths(&db, &self.root)?;
         Ok(db)
     }
 
