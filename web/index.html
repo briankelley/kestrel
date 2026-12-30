@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101419">
+  <title>Kestrel</title>
+  <link rel="stylesheet" href="/kestrel.css">
+  <script src="/compare.js" defer></script>
+  <script src="/kestrel.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <path fill="currentColor" stroke="none" d="M1 4 18 8l6 5 5 1 2 4-6-1-7 5-7 8 2-10-9-3 9-2zm14 8 4 3h3l-3-2z" fill-rule="evenodd"/>
+    </symbol>
+    <symbol id="grid" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/>
+      <rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>
+    </symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="adjust" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
+    <symbol id="leave" viewBox="0 0 24 24"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m6-13 5 5-5 5m5-5H9"/></symbol>
+    <symbol id="left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M4 12h16"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+    <symbol id="shrink" viewBox="0 0 24 24"><path d="M9 4v5H4m16 0h-5V4m0 16v-5h5M4 15h5v5"/></symbol>
+    <symbol id="zone" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="18" height="18" rx="3" stroke-dasharray="4 4"/>
+      <rect x="8" y="8" width="8" height="8" rx="1"/>
+    </symbol>
+    <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6m2-12v6h-6"/></symbol>
+    <symbol id="clock-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="compare-icon" viewBox="0 0 24 24"><rect x="2" y="5" width="8" height="14" rx="1.5"/><rect x="14" y="5" width="8" height="14" rx="1.5"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="undo" viewBox="0 0 24 24"><path d="M9 4 4 9l5 5M5 9h10a5 5 0 0 1 0 10h-4"/></symbol>
+    <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  </svg>
+
+  <main id="welcome">
+    <form id="login" method="post" action="/api/login">
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Kestrel</div>
+      <fieldset id="credentials" disabled>
+        <label for="account">Account name</label>
+        <input id="account" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <label for="key">Access key</label>
+        <div class="key-field">
+          <input id="key" name="key" type="password" autocomplete="current-password" required>
+          <button type="button" id="reveal" class="icon" title="Show access key" aria-label="Show access key" aria-pressed="false"><svg aria-hidden="true"><use href="#eye"/></svg></button>
+        </div>
+        <button class="primary" type="submit">Sign in<svg aria-hidden="true"><use href="#right"/></svg></button>
+      </fieldset>
+      <p id="login-message" role="status">Connecting…</p>
+      <div id="session-retry" class="button-row" hidden>
+        <button id="retry-session" type="button" class="primary">Retry</button>
+        <button id="session-logout" type="button">Sign out</button>
+      </div>
+      <button id="retry-logout" type="button" hidden>Retry sign-out</button>
+      <button id="dismiss-logout" type="button" hidden>Return to sign-in</button>
+    </form>
+  </main>
+
+  <main id="app" hidden>
+    <section id="access-status" hidden>
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Kestrel</div>
+      <p id="access-message" role="status">Checking access…</p>
+      <div class="button-row">
+        <button id="retry-access" class="primary" hidden>Retry</button>
+        <button id="access-logout">Sign out</button>
+      </div>
+      <button id="access-exit" title="Exit full screen (Esc)" aria-keyshortcuts="Escape">Exit full screen</button>
+    </section>
+    <header>
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg><span>Kestrel</span></div>
+      <nav aria-label="Views">
+        <button id="live-tab" aria-controls="live"><svg aria-hidden="true"><use href="#grid"/></svg><span id="live-label">Wall</span></button>
+        <button id="events-tab" aria-controls="history" aria-keyshortcuts="E" title="Open events (E)"><svg aria-hidden="true"><use href="#activity"/></svg>Events</button>
+        <button id="compare" aria-label="Compare cameras" title="Compare cameras at this moment (C)" aria-keyshortcuts="C" aria-haspopup="dialog" hidden disabled><svg aria-hidden="true"><use href="#compare-icon"/></svg><span>Compare</span></button>
+      </nav>
+      <span id="sample" hidden>Sample</span>
+      <span id="username"></span>
+      <button id="logout" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#leave"/></svg><span>Sign out</span></button>
+    </header>
+    <p id="empty" class="empty" hidden>No cameras are available to this account.</p>
+    <section id="live" aria-label="Camera wall" hidden>
+      <div class="workspace">
+        <div id="wall"></div>
+        <form id="editor" hidden>
+          <div id="zone-scroll">
+            <div class="editor-title">
+              <h2>Motion zones</h2>
+              <strong id="editor-camera"></strong>
+            </div>
+            <fieldset id="tools" disabled>
+              <div class="button-row" role="group" aria-label="Drawing tool">
+                <button type="button" id="include" aria-pressed="true" title="Detect motion in this area"><svg aria-hidden="true"><use href="#plus"/></svg>Watch</button>
+                <button type="button" id="exclude" aria-pressed="false" title="Exclude an area from detection"><svg aria-hidden="true"><use href="#minus"/></svg>Ignore</button>
+                <button type="button" id="zone-edit" aria-pressed="false" title="Select a zone to edit (Page Up / Page Down)" aria-keyshortcuts="PageUp PageDown">Edit<span id="zone-number"></span></button>
+              </div>
+              <p>
+                <span id="zone-draw-hint">Drag to draw or press Enter on the picture. Tap a zone to edit. Without Watch zones, the full frame is watched. Ignore zones take priority.</span>
+                <span id="zone-edit-hint" hidden>Drag to move. Pull a corner to resize. Choose Edit again to switch zones.<span> Arrows move. Shift + arrows resize. Esc finishes editing a zone. Right-click to delete.</span></span>
+              </p>
+              <div class="button-row">
+                <button type="button" id="undo-zone" title="Undo a zone or sensitivity change (Ctrl + Z)" aria-keyshortcuts="Control+Z Meta+Z"><svg aria-hidden="true"><use href="#undo"/></svg>Undo</button>
+                <button type="button" id="delete-zone" title="Delete selected zone" aria-keyshortcuts="Delete">Delete</button>
+                <button type="button" id="clear-zones">Clear all</button>
+              </div>
+              <label for="sensitivity">Sensitivity <output id="level" for="sensitivity"></output></label>
+              <input id="sensitivity" type="range" min="1" max="100" step="1" title="Higher values detect smaller changes.">
+            </fieldset>
+            <section id="zone-test" aria-label="Motion test" title="Test the current draft using recent movement. Only saved settings affect recordings." hidden>
+              <div><strong>Motion test</strong><span id="zone-verdict"></span></div>
+              <progress id="zone-meter" value="0" max="1" aria-label="Changed pixels compared with the trigger threshold"></progress>
+              <div id="zone-counts">
+                <span id="zone-changed"></span><span id="zone-needed"></span><span id="zone-ignored"></span>
+              </div>
+            </section>
+          </div>
+          <p id="editor-message" role="status"></p>
+          <div class="button-row">
+            <button type="button" id="cancel">Cancel</button>
+            <button type="submit" id="save" class="primary" disabled>Save zones</button>
+          </div>
+        </form>
+      </div>
+      <footer id="overview">
+        <div id="overview-health">
+          <span id="health"></span>
+          <span id="recorder-warning" role="status" hidden>Recorder unavailable</span>
+        </div>
+        <div class="button-row" id="wall-paging" hidden>
+          <button id="wall-up" class="icon" title="Scroll up (Shift + wheel)" aria-label="Scroll up" aria-controls="wall"><svg aria-hidden="true"><use href="#left"/></svg></button>
+          <button id="wall-down" class="icon" title="Scroll down (Shift + wheel)" aria-label="Scroll down" aria-controls="wall"><svg aria-hidden="true"><use href="#right"/></svg></button>
+          <span>Shift + wheel to scroll</span>
+        </div>
+        <div class="button-row" id="activity-controls" hidden>
+          <button id="show-activity" aria-pressed="false" title="Show recorder status and recent motion on this wall">
+            <svg aria-hidden="true"><use href="#activity"/></svg><span id="activity-label">Motion</span>
+          </button>
+          <button id="activity-options" class="icon" aria-haspopup="dialog" title="Recorder status and motion highlights" aria-label="Recorder status and motion highlights" hidden>
+            <svg aria-hidden="true"><use href="#adjust"/></svg>
+          </button>
+        </div>
+        <time id="clock"></time>
+      </footer>
+      <footer id="focus-bar" hidden>
+        <button id="back" title="Back to all cameras (Esc)" aria-label="Back to all cameras" aria-keyshortcuts="Escape"><svg aria-hidden="true"><use href="#grid"/></svg><span>All cameras</span></button>
+        <div class="button-row" id="step">
+          <button id="previous" class="icon" aria-label="Previous camera" title="Previous camera (←)" aria-keyshortcuts="ArrowLeft"><svg aria-hidden="true"><use href="#left"/></svg></button>
+          <button id="next" class="icon" aria-label="Next camera" title="Next camera (→)" aria-keyshortcuts="ArrowRight"><svg aria-hidden="true"><use href="#right"/></svg></button>
+        </div>
+        <div class="button-row" id="zoom">
+          <button id="zoom-out" class="icon" aria-label="Zoom out" title="Zoom out (−)" aria-keyshortcuts="-"><svg aria-hidden="true"><use href="#minus"/></svg></button>
+          <button id="zoom-reset" aria-label="Reset zoom" aria-describedby="zoom-level" title="Reset zoom (0)" aria-keyshortcuts="0"><span id="zoom-level">1×</span></button>
+          <button id="zoom-in" class="icon" aria-label="Zoom in" title="Zoom in (+) or scroll over the picture" aria-keyshortcuts="="><svg aria-hidden="true"><use href="#plus"/></svg></button>
+        </div>
+        <button id="focus-events" aria-controls="history" aria-label="Camera events" title="Camera events (E)" hidden><svg aria-hidden="true"><use href="#activity"/></svg><span>Events</span></button>
+        <button id="edit" title="Motion zones" aria-label="Motion zones"><svg aria-hidden="true"><use href="#zone"/></svg><span>Motion zones</span></button>
+        <button id="fullscreen" class="icon" title="Full screen" aria-label="Full screen">
+          <svg aria-hidden="true"><use href="#expand"/></svg><span>Exit<span> full screen</span></span>
+        </button>
+      </footer>
+    </section>
+
+    <section id="history" aria-label="Motion events" hidden>
+      <aside>
+        <div class="filter">
+          <select id="camera" aria-label="Event camera"></select>
+          <button id="jump" class="icon" title="Jump to time" aria-label="Jump to time" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#clock-icon"/></svg></button>
+          <button id="refresh" class="icon" title="Refresh events" aria-label="Refresh events"><svg aria-hidden="true"><use href="#refresh-icon"/></svg></button>
+        </div>
+        <div id="event-range" class="button-row" hidden>
+          <button id="event-at" title="Change search time" aria-haspopup="dialog">
+            <span id="event-target"></span><span id="event-gap" role="status"></span>
+          </button>
+          <button id="latest" title="Return to latest events">Latest</button>
+        </div>
+        <p id="event-note" role="status"></p>
+        <div id="event-scroll">
+          <div id="event-top" class="button-row" hidden>
+            <button id="newer-events" hidden><svg aria-hidden="true"><use href="#left"/></svg>Newer events</button>
+            <button id="recent-events" title="Return to latest events" hidden>Latest</button>
+          </div>
+          <div id="event-list" role="group" aria-label="Recent events" aria-keyshortcuts="ArrowUp ArrowDown"></div>
+          <button id="older-events" hidden>Older events<svg aria-hidden="true"><use href="#right"/></svg></button>
+        </div>
+        <div id="event-keys">
+          <span><kbd>↑</kbd><kbd>↓</kbd> Events</span>
+          <span><kbd>←</kbd><kbd>→</kbd> Clips</span>
+          <span id="return-key"><kbd>Esc</kbd> <span id="return-label">Wall</span></span>
+        </div>
+      </aside>
+      <div id="playback">
+        <p id="player-message" class="empty" role="status"></p>
+        <div id="player" hidden>
+          <div id="clip-frame">
+            <canvas id="clip-fallback" aria-hidden="true" hidden></canvas>
+            <video controls muted playsinline preload="metadata" aria-label="Event playback"></video>
+          </div>
+          <div id="event-track">
+            <div id="timeline" role="slider" tabindex="0" aria-label="Event timeline" aria-valuemin="0"
+                 aria-describedby="timeline-help" hidden>
+              <div id="track-labels" aria-hidden="true">
+                <span id="track-start"></span><span id="track-caption"></span><span id="track-end"></span>
+              </div>
+              <div id="track" aria-hidden="true">
+                <div id="track-gaps"></div>
+                <svg id="track-motion" viewBox="0 0 1000 3" preserveAspectRatio="none">
+                  <path id="motion-marks" vector-effect="non-scaling-stroke"/>
+                </svg>
+              </div>
+            </div>
+            <div id="motion-nav" role="group" aria-label="Recorded motion" hidden>
+              <button id="previous-motion" class="icon" aria-label="Previous motion" aria-keyshortcuts="Shift+ArrowLeft"
+                      title="Previous motion (Shift + Left)"><svg aria-hidden="true"><use href="#left"/></svg></button>
+              <button id="next-motion" aria-keyshortcuts="Shift+ArrowRight">
+                Motion<svg aria-hidden="true"><use href="#right"/></svg>
+              </button>
+            </div>
+          </div>
+          <span id="timeline-help" hidden>Use arrows to seek one second, Page Up or Page Down for ten seconds, Home or End for the first or last frame. Stripes mark gaps. Drag and release to jump to the next available frame.</span>
+          <span id="motion-help" hidden>Blue marks show motion. Shift with Left or Right jumps to the previous or next mark and wraps at either end.</span>
+          <div class="media-bar">
+            <div id="clip-info">
+              <span id="event-time" title="Recorded time"></span>
+              <span id="event-coverage"></span>
+            </div>
+            <div id="inspect" class="button-row" role="group" aria-label="Playback zoom">
+              <button id="inspect-out" class="icon" title="Zoom out (−)" aria-label="Zoom out" disabled><svg aria-hidden="true"><use href="#minus"/></svg></button>
+              <button id="inspect-reset" title="Reset playback zoom (0)" aria-label="Reset playback zoom" aria-describedby="inspect-level" disabled><svg aria-hidden="true"><use href="#undo"/></svg><span id="inspect-level">1×</span></button>
+              <button id="inspect-in" class="icon" title="Zoom in (+) or scroll over the video" aria-label="Zoom in" disabled><svg aria-hidden="true"><use href="#plus"/></svg></button>
+            </div>
+            <div class="button-row" id="clip-controls">
+              <button id="previous-clip" class="icon" title="Previous clip (←)" aria-label="Previous clip" aria-keyshortcuts="ArrowLeft"><svg aria-hidden="true"><use href="#left"/></svg></button>
+              <select id="clips" aria-label="Clip" title="Jump to clip"></select>
+              <button id="next-clip" class="icon" title="Next clip (→)" aria-label="Next clip" aria-keyshortcuts="ArrowRight"><svg aria-hidden="true"><use href="#right"/></svg></button>
+            </div>
+            <label id="rate-control" title="Playback speed · [ slower · ] faster · Backspace for 1×">
+              <span>Speed</span>
+              <select id="speed" aria-label="Playback speed" aria-keyshortcuts="[ ] Backspace" autocomplete="off">
+                <option value="0.25">0.25×</option>
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+              </select>
+            </label>
+            <a id="download-clip" download title="Download original clip" aria-label="Download original clip"><svg aria-hidden="true"><use href="#download"/></svg><span>Download</span></a>
+          </div>
+          <div id="codec-warning" role="status" hidden>
+            <span id="codec-message"></span>
+            <button id="retry-playback" hidden>Retry</button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <p id="notice" role="status" hidden></p>
+    <dialog id="compare-dialog" aria-labelledby="compare-title" aria-describedby="compare-time">
+      <div class="compare-heading">
+        <h2 id="compare-title">Compare cameras</h2>
+        <time id="compare-time"></time>
+      </div>
+      <div id="compare-panes">
+        <figure>
+          <figcaption id="compare-from"></figcaption>
+          <div><canvas id="compare-original" aria-label="Current event frame"></canvas></div>
+        </figure>
+        <figure>
+          <figcaption class="button-row">
+            <button id="compare-previous" class="icon" title="Previous camera" aria-label="Previous comparison camera"><svg aria-hidden="true"><use href="#left"/></svg></button>
+            <select id="compare-camera" aria-label="Compare with" autofocus></select>
+            <button id="compare-next" class="icon" title="Next camera" aria-label="Next comparison camera"><svg aria-hidden="true"><use href="#right"/></svg></button>
+          </figcaption>
+          <div>
+            <canvas id="compare-frame" aria-label="Other camera at the selected time" hidden></canvas>
+            <p id="compare-status" role="status"></p>
+            <button id="compare-retry" hidden>Retry</button>
+          </div>
+        </figure>
+      </div>
+      <div id="compare-actions" class="button-row">
+        <button id="compare-close" title="Back to paused event (Esc)" aria-keyshortcuts="Escape"><svg aria-hidden="true"><use href="#left"/></svg>Back to event</button>
+        <button id="compare-open" class="primary" disabled>Open event<svg aria-hidden="true"><use href="#right"/></svg></button>
+      </div>
+    </dialog>
+    <dialog id="jump-dialog" aria-labelledby="jump-title">
+      <form id="jump-form" method="dialog" autocomplete="off">
+        <h2 id="jump-title">Jump to time</h2>
+        <p>Search 30 minutes before and after this local time.</p>
+        <div class="button-row">
+          <button type="button" id="jump-today">Today</button>
+          <button type="button" id="jump-yesterday">Yesterday</button>
+        </div>
+        <div id="jump-fields">
+          <label>Date<input id="jump-date" type="date" min="1969-12-31" max="10000-01-01" required></label>
+          <label>Local time<input id="jump-time" type="time" step="1" required></label>
+        </div>
+        <p id="jump-zone" role="status"></p>
+        <select id="jump-offset" aria-label="Repeated time" hidden></select>
+        <div class="button-row">
+          <button type="button" id="jump-cancel">Cancel</button>
+          <button type="submit" id="jump-go" class="primary">Go</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="activity-dialog" aria-labelledby="activity-title">
+      <h2 id="activity-title">Motion highlights</h2>
+      <p id="activity-help">Check recorder status and choose which cameras to highlight for eight seconds after motion. Choices reset on refresh or sign-out.</p>
+      <div id="activity-list"></div>
+      <button id="close-activity" class="primary" autofocus>Done</button>
+    </dialog>
+  </main>
+
+  <template id="camera-tile">
+    <button class="tile">
+      <canvas aria-hidden="true"></canvas>
+      <span class="placeholder">Connecting…</span>
+      <span class="badge"><span class="camera-name"></span><span class="magnification"></span><span class="recorder-state"></span></span>
+    </button>
+  </template>
+  <template id="activity-row">
+    <label>
+      <input type="checkbox">
+      <span class="camera-name"></span>
+      <small></small>
+    </label>
+  </template>
+</body>
+</html>
