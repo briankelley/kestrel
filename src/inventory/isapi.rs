@@ -1,4 +1,4 @@
-//! One operator-requested, read-only survey of the configured camera.
+//! On-demand camera surveys and explicit native controls for configured devices.
 use super::{Camera, Motion, Survey, CONTROLS};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::{
@@ -7,6 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub mod controls;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -138,14 +139,18 @@ fn number(root: Node<'_, '_>, key: &str) -> Result<u16> {
     value(root, key).and_then(|v| v.parse().ok()).ok_or(INVALID)
 }
 
+fn motion_enabled(text: &str) -> Option<bool> {
+    match text {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn grid(input: &str) -> Option<Motion> {
     let doc = xml(input, "MotionDetection").ok()?;
     let root = doc.root_element();
-    let enabled = match value(root, "enabled")? {
-        "true" | "1" => true,
-        "false" | "0" => false,
-        _ => return None,
-    };
+    let enabled = motion_enabled(value(root, "enabled")?)?;
     // Older ISAPI devices nest the grid in MotionDetectionLayout.
     let area = root
         .descendants()
@@ -160,6 +165,14 @@ fn grid(input: &str) -> Option<Motion> {
         sensitivity: sensitivity.map(str::parse).transpose().ok()?,
     };
     motion.valid().then_some(motion)
+}
+
+fn codec_name(value: &str) -> Option<&'static str> {
+    match value.to_ascii_uppercase().as_str() {
+        "H.264" | "H264" => Some("h264"),
+        "H.265" | "H265" => Some("h265"),
+        _ => None,
+    }
 }
 
 fn survey(id: u16, mut get: impl FnMut(&str) -> Result<Option<String>>) -> Result<Reading> {
@@ -178,15 +191,9 @@ fn survey(id: u16, mut get: impl FnMut(&str) -> Result<Option<String>>) -> Resul
         return Err(MISMATCH);
     }
     let video = child(stream, "Video").ok_or(INVALID)?;
-    let codec = match value(video, "videoCodecType")
-        .ok_or(INVALID)?
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "H.264" | "H264" => "h264",
-        "H.265" | "H265" => "h265",
-        _ => return Err(INVALID),
-    };
+    let codec = value(video, "videoCodecType")
+        .and_then(codec_name)
+        .ok_or(INVALID)?;
     let input = id / 100;
     if video
         .children()

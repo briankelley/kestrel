@@ -89,11 +89,12 @@ pub fn convert(
     );
     let seconds = movie_seconds(input).context("Missing clip duration")?;
     ensure!(seconds <= MAX_SECONDS, "Clip too long");
-    let codec = match cam.codec.as_str() {
+    let fallback = match cam.codec.as_str() {
         "h264" => "h264",
         "h265" => "h265",
         _ => bail!("Unsupported clip codec"),
     };
+    let codec = mp4::playback_codec(input).unwrap_or(fallback);
     let hardware_decode = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some();
     // Some distributions ship the legacy NVENC plugin alongside its CUDA
     // successor. Newer drivers may reject all the legacy preset identifiers.
@@ -413,6 +414,24 @@ mod tests {
             };
             let mut output = convert(&input, &cam, Instant::now() + TIMEOUT, || true)?;
             check_output(&mut output, square)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_follows_the_clip_after_a_profile_codec_change() -> Result<()> {
+        gst::init()?;
+        for (recorded, live) in [("h264", "h265"), ("h265", "h264")] {
+            let input = fixture(recorded, 10)?;
+            let cam = Camera {
+                id: "test".into(),
+                name: "Test".into(),
+                url: String::new(),
+                codec: live.into(),
+                force_square_pixels: false,
+            };
+            let mut movie = convert(&input, &cam, Instant::now() + TIMEOUT, || true)?;
+            check_output(&mut movie, false)?;
         }
         Ok(())
     }

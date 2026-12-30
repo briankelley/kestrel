@@ -223,6 +223,12 @@ pub(super) fn fixture_password() -> String {
 }
 
 fn exchange(responses: Vec<String>, password: &str) -> (Result<Option<String>>, Vec<String>) {
+    exchange_with(responses, |url| {
+        transport::loopback(url, "fixture", password)
+    })
+}
+
+fn exchange_with<T>(responses: Vec<String>, get: impl FnOnce(&str) -> T) -> (T, Vec<String>) {
     assert!(
         std::path::Path::new("/usr/bin/curl").is_file(),
         "Install curl at /usr/bin/curl to exercise the camera survey"
@@ -260,7 +266,7 @@ fn exchange(responses: Vec<String>, password: &str) -> (Result<Option<String>>, 
         }
         requests
     });
-    let reading = transport::loopback(&url, "fixture", password);
+    let reading = get(&url);
     (reading, worker.join().unwrap())
 }
 
@@ -345,5 +351,48 @@ fn unsupported_logins_are_refused_before_process_launch() {
     ] {
         let failure = transport::get("https://127.0.0.1:1/", user, pw).unwrap_err();
         assert!(failure.contains("format") && !failure.contains(&password));
+    }
+}
+
+pub(super) fn assert_anonymous(headers: &str, marker: &str) {
+    assert!(!headers.contains(marker));
+    assert!(!headers.to_ascii_lowercase().contains("\nauthorization:"));
+}
+
+fn anonymous_page(reply: String) -> Result<transport::Response> {
+    // An empty username must omit the login even with a nonempty password.
+    let marker = fixture_password();
+    let (response, requests) = exchange_with(vec![reply], |url| {
+        transport::page(url, "", &marker, transport::WriteMode::LegacyHttp)
+    });
+    assert_eq!(requests.len(), 1);
+    assert_anonymous(&requests[0], &marker);
+    response
+}
+
+#[test]
+fn a_large_etag_never_consumes_the_xml_budget() {
+    let xml = format!("<i>{}</i>", "x".repeat(64 * 1024 - 7));
+    for n in [256, 257, 16384] {
+        let tag = format!("\"{}\"", "z".repeat(n - 2));
+        let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\nETag: {tag}\r\n\r\n{xml}", xml.len());
+        let response = anonymous_page(reply).unwrap();
+        assert_eq!(response.text.len(), xml.len());
+        assert!(response.text == xml);
+        assert_eq!(response.revision, (n == 256).then_some(tag));
+    }
+    let oversized = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 65537\r\n\r\n";
+    let response = anonymous_page(oversized.into());
+    assert_eq!(response.err(), Some(INVALID));
+}
+
+#[test]
+fn unsupported_settings_are_distinct_from_connection_failure() {
+    for status in [404, 405, 501] {
+        let reply = format!(
+            "HTTP/1.1 {status} Unsupported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        let response = anonymous_page(reply);
+        assert_eq!(response.err(), Some(controls::UNSUPPORTED));
     }
 }

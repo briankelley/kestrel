@@ -54,15 +54,15 @@ pub fn guard_escape(window: &gtk::Window, panel: &gtk::Box) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Frame {
-    left: f64,
-    top: f64,
-    w: f64,
-    h: f64,
+pub(crate) struct Frame {
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) w: f64,
+    pub(crate) h: f64,
 }
 
 impl Frame {
-    fn fit((w, h): (i32, i32), aspect: f64) -> Option<Self> {
+    pub(crate) fn fit((w, h): (i32, i32), aspect: f64) -> Option<Self> {
         if w < 1 || h < 1 || !aspect.is_finite() || aspect <= 0. {
             return None;
         }
@@ -77,7 +77,7 @@ impl Frame {
         })
     }
 
-    fn point(&self, (x, y): Point, clamp: bool) -> Option<Point> {
+    pub(crate) fn point(&self, (x, y): Point, clamp: bool) -> Option<Point> {
         let x = (x - self.left) / self.w;
         let y = (y - self.top) / self.h;
         if !clamp && (!(0.0..=1.).contains(&x) || !(0.0..=1.).contains(&y)) {

@@ -1,5 +1,5 @@
 //! Read-only recorder health and opt-in desktop alerts. Stream details are
-//! passive. Only an explicit device refresh contacts the camera from this panel.
+//! passive. Device refresh and camera controls contact the selected camera.
 use crate::{wall::Wall, widgets::*};
 use gtk::{prelude::*, Align, Button, CheckButton, Label, Popover};
 use kestrel_wall::{
@@ -14,6 +14,7 @@ use std::{
 };
 
 mod alerts;
+pub(crate) mod camera_controls;
 mod devices;
 mod health;
 mod history;
