@@ -448,8 +448,8 @@ pub(super) fn index_aliases(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if motion {
-        for table in CLAIM_TABLES {
+    for table in CLAIM_TABLES {
+        if motion || table == "recordings" {
             tx.execute_batch(&format!(
                 "CREATE INDEX IF NOT EXISTS main.kestrel_aliases_{table}
                  ON {table}(path) WHERE {POSSIBLE_ALIAS}"
@@ -464,20 +464,28 @@ pub(super) fn index_aliases(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 // can only hold a file. Never use a normalized name to act on it.
 fn alias_claim(db: &Connection, path: &str) -> rusqlite::Result<bool> {
     for table in CLAIM_TABLES {
-        let mut query = db.prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM main.{table} WHERE ({POSSIBLE_ALIAS})
-             AND path COLLATE BINARY NOT IN (?1,?2,CAST(?1 AS BLOB))
-             AND (kestrel_dispute_key(?1,1) IN
-                    (kestrel_dispute_key(path,0),kestrel_dispute_key(path,1))
-                  OR (typeof(path)='blob' AND kestrel_dispute_key(?1,1) IN
-                    (kestrel_dispute_key(CAST(path AS TEXT),0),
-                     kestrel_dispute_key(CAST(path AS TEXT),1)))))"
-        ))?;
-        if query.query_row((path, path.as_bytes()), |r| r.get::<_, bool>(0))? {
+        if table_alias(db, table, path)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+pub(super) fn recording_alias(db: &Connection, path: &str) -> rusqlite::Result<bool> {
+    table_alias(db, "recordings", path)
+}
+
+fn table_alias(db: &Connection, table: &str, path: &str) -> rusqlite::Result<bool> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM main.{table} WHERE ({POSSIBLE_ALIAS})
+         AND path COLLATE BINARY NOT IN (?1,?2,CAST(?1 AS BLOB))
+         AND (kestrel_dispute_key(?1,1) IN
+                (kestrel_dispute_key(path,0),kestrel_dispute_key(path,1))
+              OR (typeof(path)='blob' AND kestrel_dispute_key(?1,1) IN
+                (kestrel_dispute_key(CAST(path AS TEXT),0),
+                 kestrel_dispute_key(CAST(path AS TEXT),1)))))"
+    ))?;
+    query.query_row((path, path.as_bytes()), |r| r.get(0))
 }
 
 fn origin(db: &Connection, path: &str) -> rusqlite::Result<PathKey> {
@@ -659,6 +667,40 @@ impl Version {
     }
 }
 
+// The match classification alone cannot detect the loss of one of several
+// conflicting rows. Stream the typed fields in a stable order so duplicate
+// keys need no in-memory copy and even malformed TEXT can be preserved.
+// This detects changes only. Removal still requires an exact unique match.
+fn recording_snapshot(db: &Connection, path: &str) -> rusqlite::Result<Option<[u8; 32]>> {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+
+    let mut stmt = db.prepare_cached(
+        "SELECT path,camera,start_time,end_time,bytes FROM main.recordings
+         WHERE path IN (?1,?2,CAST(?1 AS BLOB))
+         ORDER BY path COLLATE BINARY,camera COLLATE BINARY,start_time,end_time,bytes",
+    )?;
+    let mut rows = stmt.query((path, path.as_bytes()))?;
+    let mut snapshot = None;
+    while let Some(row) = rows.next()? {
+        let hash = snapshot.get_or_insert_with(Sha256::new);
+        for column in 0..5 {
+            let value = row.get_ref(column)?;
+            hash.update([value.data_type() as u8]);
+            match value {
+                ValueRef::Null => (),
+                ValueRef::Integer(n) => hash.update(n.to_le_bytes()),
+                ValueRef::Real(n) => hash.update(n.to_le_bytes()),
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                    hash.update(bytes.len().to_le_bytes());
+                    hash.update(bytes);
+                }
+            }
+        }
+    }
+    Ok(snapshot.map(|hash| hash.finalize().into()))
+}
+
 /// Keep a disputed file in place without presenting it as a verified clip
 /// or allowing the same pending operation to block every future startup.
 fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
@@ -666,7 +708,7 @@ fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
         Version::load(&tx, "motion_clips", path)?.context("Missing motion dispute intent")?;
     // A dispute trigger can rewrite either side of a conflict to make
     // an unrelated recording look eligible for removal.
-    let indexed = original.indexed(&tx, path)?;
+    let indexed = recording_snapshot(&tx, path)?;
     // A restored unique index can conflict on a different clip. Never
     // replace its dispute. Keep our original journal for a later replay.
     let preserved = tx.execute(
@@ -681,14 +723,14 @@ fn dispute(tx: Transaction<'_>, path: &str) -> Result<Outcome> {
     ensure!(
         preserved == 1
             && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original)
-            && original.indexed(&tx, path)? == indexed,
+            && recording_snapshot(&tx, path)? == indexed,
         "Motion dispute changed the journal or recording"
     );
     let removed = remove_indexed(&tx, path)?;
     clear_journal(&tx, path)?;
     let expected = if removed == 0 { indexed } else { None };
     ensure!(
-        original.indexed(&tx, path)? == expected
+        recording_snapshot(&tx, path)? == expected
             && Version::load(&tx, "motion_disputes", path)? == Some(original),
         "Motion dispute changed during publication"
     );
@@ -1328,7 +1370,7 @@ impl Retention {
             let (end, stamp) = (expected.end, &expected.stamp);
             // A trigger on either claim write could make a missing or
             // conflicting recording match the journal before replay.
-            let indexed = original.indexed(&tx, path)?;
+            let indexed = recording_snapshot(&tx, path)?;
             original.claim(&tx, path, cutoff)?;
             let changed = tx.execute(
                 "UPDATE OR ABORT motion_clips SET state=2 WHERE path=?1 AND state=1 AND end_time=?2 AND modified=?3",
@@ -1346,7 +1388,7 @@ impl Retention {
                     && origin(&tx, path)? != PathKey::Ambiguous
                     && !Version::expiry_blocked(&tx, path)?
                     && original.claimed(&tx, path)?
-                    && original.indexed(&tx, path)? == indexed
+                    && recording_snapshot(&tx, path)? == indexed
                     && Version::load(&tx, "motion_clips", path)?.as_ref() == Some(&original),
                 "Motion journal changed during expiry"
             );
@@ -2418,6 +2460,70 @@ mod tests {
     }
 
     #[test]
+    fn malformed_camera_text_does_not_block_a_dispute() -> Result<()> {
+        let (temp, cfg, store, db) = setup()?;
+        save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+        db.execute_batch("UPDATE recordings SET camera=CAST(x'ff' AS TEXT)")?;
+        assert_eq!(expire(&db, &store, 10.)?, 1);
+        assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+        assert!(db.query_one(
+            "SELECT CAST(camera AS BLOB)=x'ff' FROM recordings",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn dispute_preserves_each_conflicting_recording() -> Result<()> {
+        for change in [
+            "AFTER INSERT ON motion_disputes BEGIN
+             DELETE FROM recordings WHERE camera='second'; END",
+            "AFTER DELETE ON motion_clips BEGIN
+             UPDATE recordings SET bytes=99 WHERE camera='second'; END",
+        ] {
+            let (temp, cfg, store, db) = setup()?;
+            save(&db, &store, &cfg.camera[0], &source(temp.path(), 0)?)?;
+            db.execute_batch(&format!(
+                "ALTER TABLE recordings RENAME TO original;
+                 CREATE TABLE recordings AS SELECT * FROM original;
+                 UPDATE recordings SET camera='first';
+                 INSERT INTO recordings SELECT 'second',path,start_time,end_time,bytes FROM original;
+                 CREATE TEMP TRIGGER change_recording {change};"
+            ))?;
+            let check = || -> Result<()> {
+                assert_eq!(fs::read(store.media.join("motion-clip-0.mp4"))?, b"motion");
+                let rows = db
+                    .prepare("SELECT camera,bytes FROM recordings ORDER BY camera")?
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(
+                    rows,
+                    [("first".into(), 6), ("second".into(), 6)],
+                    "{change}"
+                );
+                Ok(())
+            };
+            let result = expire(&db, &store, 10.);
+            check()?;
+            assert!(result.is_err());
+            assert!(recover(&db, &store).is_err());
+            check()?;
+            db.execute_batch("DROP TRIGGER change_recording")?;
+            recover(&db, &store)?;
+            check()?;
+            assert_eq!(
+                db.query_one("SELECT state FROM motion_disputes", [], |r| r
+                    .get::<_, u8>(0))?,
+                2
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dispute_cannot_create_its_own_recording_match() -> Result<()> {
         for change in [
             "AFTER INSERT ON motion_disputes BEGIN
@@ -3277,6 +3383,15 @@ mod tests {
                 "AFTER UPDATE OF state ON motion_clips WHEN NEW.state=2
                  BEGIN UPDATE recordings SET camera=NEW.camera WHERE path=NEW.path; END",
                 1,
+            ),
+            (
+                "ALTER TABLE recordings RENAME TO original;
+                 CREATE TABLE recordings AS SELECT * FROM original;
+                 UPDATE recordings SET camera='other';
+                 INSERT INTO recordings SELECT * FROM recordings",
+                "AFTER INSERT ON kestrel_motion_expiry BEGIN
+                 DELETE FROM recordings WHERE rowid=2; END",
+                2,
             ),
             (
                 "DELETE FROM recordings",
