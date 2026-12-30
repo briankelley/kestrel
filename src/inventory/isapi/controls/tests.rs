@@ -415,20 +415,39 @@ enum Behavior {
     ReloadMotion,
 }
 
-const PROFILE: &str = r#"
+// The loopback client and its mock server must agree on the value
+// while checking that it never appears in request headers.
+fn simulator_password() -> &'static str {
+    static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PASSWORD.get_or_init(super::super::tests::fixture_password)
+}
+
+fn secure_profile() -> String {
+    format!(
+        r#"
 username="demo"
-password="local-test"
+password="{}"
 [[camera]]
 id="sample"
 name="Test"
 codec="h264"
 url="rtsps://192.168.4.1/Streaming/Channels/101"
-"#;
+"#,
+        simulator_password()
+    )
+}
+
+fn rotated_profile(profile: &str) -> String {
+    let password = simulator_password();
+    let updated = profile.replace(password, &format!("{password}-rotated"));
+    assert!(updated != profile);
+    updated
+}
 
 fn plain_profile() -> String {
     format!(
         "allow_insecure_rtsp=true\n{}",
-        PROFILE.replace("rtsps://", "rtsp://")
+        secure_profile().replace("rtsps://", "rtsp://")
     )
 }
 
@@ -454,7 +473,7 @@ fn accepting_plain_rtsp_does_not_grant_plain_settings_access() {
     assert!(!target.offer_legacy_http(transport::FAILED));
     assert!(!new().legacy_http());
 
-    let secure = Config::parse(PROFILE).unwrap();
+    let secure = Config::parse(&secure_profile()).unwrap();
     let mut target = Target::new(Path::new("demo"), &secure, 0).unwrap();
     assert!(!target.offer_legacy_http(transport::FAILED));
     assert!(target.enable_legacy_http().is_err());
@@ -472,11 +491,18 @@ fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
         format!("https://{address}/\nurl = http://{address}"),
     ] {
         assert_eq!(
-            transport::page(&url, "user", "test", VerifiedHttps).err(),
+            transport::page(&url, "user", simulator_password(), VerifiedHttps).err(),
             Some(INVALID)
         );
         assert_eq!(
-            transport::put(&url, "user", "test", IMAGE, None, VerifiedHttps),
+            transport::put(
+                &url,
+                "user",
+                simulator_password(),
+                IMAGE,
+                None,
+                VerifiedHttps
+            ),
             Err(transport::Failure::NotSent(INVALID))
         );
     }
@@ -488,7 +514,7 @@ fn verified_settings_reject_http_before_contact_and_never_retry_in_plaintext() {
         transport::put(
             &format!("https://{address}/"),
             "user",
-            "test",
+            simulator_password(),
             IMAGE,
             None,
             VerifiedHttps,
@@ -531,7 +557,7 @@ fn receive(stream: &mut BufReader<std::net::TcpStream>, request: &str) -> (Strin
         assert!(stream.read_line(&mut headers).unwrap() > 0);
     }
     assert!(headers.starts_with(request));
-    assert!(!headers.contains("local-test"));
+    assert!(!headers.contains(simulator_password()));
     let count = headers
         .lines()
         .find_map(|s| s.strip_prefix("Content-Length: "))
@@ -564,7 +590,7 @@ fn lost_reply_after_keep_alive_digest_counts_complete_puts() {
         transport::put(
             &url,
             "fixture",
-            "local-test",
+            simulator_password(),
             IMAGE,
             Some("\"rev1\""),
             transport::WriteMode::LegacyHttp,
@@ -727,7 +753,7 @@ fn fixture<T>(
                 // A non-cooperating editor ignores the directory lock
                 // during the last pre-dispatch identity request.
                 assert_eq!(request, "GET /ISAPI/System/deviceInfo ");
-                std::fs::write(&path, profile.replace("local-test", "changed")).unwrap();
+                std::fs::write(&path, rotated_profile(&profile)).unwrap();
             }
             if matches!(behavior, Behavior::Accept) && request.starts_with("PUT ") {
                 // The setup lock is still held while the authenticated PUT
@@ -1179,16 +1205,16 @@ fn video_reload_reports_the_codec_even_when_the_page_is_read_only() {
 fn changed_profile_or_missing_credentials_stop_before_contact() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("demo.toml");
-    let mut cfg = Config::parse(PROFILE).unwrap();
+    let mut cfg = Config::parse(&secure_profile()).unwrap();
     let target = Target::new(&path, &cfg, 0).unwrap();
-    std::fs::write(&path, PROFILE.replace("local-test", "changed")).unwrap();
+    std::fs::write(&path, rotated_profile(&secure_profile())).unwrap();
     assert_eq!(target.check().err(), Some(CONFIG));
     cfg.password.clear();
     assert!(Target::new(&path, &cfg, 0).is_err());
     assert!(transport::put(
         "https://127.0.0.1:1/",
         "demo",
-        "demo",
+        simulator_password(),
         "@file",
         None,
         transport::WriteMode::VerifiedHttps
@@ -1198,7 +1224,7 @@ fn changed_profile_or_missing_credentials_stop_before_contact() {
 
 #[test]
 fn one_writer_per_device_across_channels_profiles_and_protocols() {
-    let cfg = Config::parse(PROFILE).unwrap();
+    let cfg = Config::parse(&secure_profile()).unwrap();
     let mut target = Target::new(Path::new("test"), &cfg, 0).unwrap();
     let local = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     target.origin = format!("http://{}/", local.local_addr().unwrap());
@@ -1343,7 +1369,7 @@ fn unsafe_revision_values_stop_before_contact() {
             transport::put(
                 "https://127.0.0.1:1/",
                 "user",
-                "test",
+                simulator_password(),
                 IMAGE,
                 Some(revision),
                 transport::WriteMode::VerifiedHttps
