@@ -2,6 +2,61 @@
 use crate::model::{Camera, Config};
 use gst::prelude::*;
 
+fn libav_notice(version: &str) -> Option<&'static str> {
+    // gst-libav 1.24.2 fixed packet disposal in avviddec (GStreamer !6545).
+    // A distribution may have backported the fix without changing this tag.
+    matches!(version, "1.24.0" | "1.24.1").then_some(
+        "Software decoding may use more memory over time. Check for gst-libav 1.24.2 or newer.",
+    )
+}
+
+pub fn software_notice() -> Option<&'static str> {
+    static NOTICE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *NOTICE.get_or_init(|| {
+        let plugin = gst::Registry::get().find_plugin("libav")?;
+        libav_notice(&plugin.version())
+    })
+}
+
+/// Each live camera gets its own pool. Do not let libav create a worker
+/// for every CPU on every feed. Warn once, even on repeated reconnects.
+pub fn software_live(codec: &str) -> String {
+    static CHECK: std::sync::Once = std::sync::Once::new();
+    CHECK.call_once(|| {
+        if let Some(message) = software_notice() {
+            eprintln!("{message}");
+        }
+    });
+    format!("avdec_{codec} max-threads=2")
+}
+
+/// Some NVDEC plugins support the codec but predate the latency option.
+/// Inspect the class without allocating a decoder for every camera.
+pub fn low_delay(codec: &str) -> &'static str {
+    let supported = gst::ElementFactory::find(&format!("nv{codec}dec"))
+        .and_then(|factory| factory.load().ok())
+        .and_then(|factory| glib::Class::<gst::Element>::from_type(factory.element_type()))
+        .and_then(|class| class.find_property("max-display-delay"))
+        .is_some_and(|prop| prop.flags().contains(glib::ParamFlags::WRITABLE));
+    if supported {
+        " max-display-delay=0"
+    } else {
+        ""
+    }
+}
+
+/// Drop-only sampling cannot negotiate a fixed 3 fps output from slower
+/// cameras. Prefer 3 fps, then allow the input rate down to one frame per
+/// 30 seconds. Accepting 0/1 would let variable-rate feeds bypass sampling.
+pub fn motion_caps(cuda: bool) -> String {
+    let raw = if cuda {
+        "video/x-raw(memory:CUDAMemory)"
+    } else {
+        "video/x-raw"
+    };
+    format!("{raw},framerate=3/1;{raw},framerate=[1/30,3/1]")
+}
+
 /// The only interpolated values are a validated codec and fixed latency options.
 /// Camera URLs and credentials go through GObject properties.
 pub fn input(cam: &Camera, record: bool) -> String {
@@ -10,7 +65,10 @@ pub fn input(cam: &Camera, record: bool) -> String {
         _ => "h264",
     };
     let options = if record {
-        "latency=500"
+        // A reference picture can arrive two seconds ahead of its B
+        // pictures at 1 fps. A shorter jitter window can rewrite valid
+        // RTP times before either the detector or the muxer sees them.
+        "latency=2500"
     } else {
         "latency=120 drop-on-latency=true"
     };
@@ -23,21 +81,155 @@ pub fn configure(source: &gst::Element, config: &Config, cam: &Camera) {
         source.set_property("user-pw", &config.password);
     }
 }
+
+pub fn play(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+    start(pipeline, gst::State::Playing)
+}
+
+/// Prepare a recording for seeking without playing its lead-in.
+pub fn preroll(pipeline: &gst::Pipeline) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+    start(pipeline, gst::State::Paused)
+}
+
+/// Give each decoder the process's existing CUDA context. On a multi-camera
+/// wall, creating a CUDA context per input can serialize several seconds of
+/// driver startup. Weak references let the final idle preview release the GPU.
+fn start(
+    pipeline: &gst::Pipeline,
+    state: gst::State,
+) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+    use std::sync::Mutex;
+    const CUDA: &str = "gst.cuda.context";
+    static ACTIVE: Mutex<Vec<glib::WeakRef<gst::Pipeline>>> = Mutex::new(Vec::new());
+    let Ok(mut active) = ACTIVE.lock() else {
+        return pipeline.set_state(state);
+    };
+    // A review pipeline may be restarted for every segment in a long event.
+    active.retain(|p| p.upgrade().is_some_and(|live| &live != pipeline));
+    let context = active
+        .iter()
+        .filter_map(|p| p.upgrade())
+        .find_map(|p| p.context(CUDA));
+    if let Some(context) = context {
+        pipeline.set_context(&context);
+        active.push(pipeline.downgrade());
+        drop(active);
+        return pipeline.set_state(state);
+    }
+    // Serialize only the first transition, when the decoder creates the
+    // context. Never share the GL display, sinks, or camera-specific state.
+    let result = pipeline.set_state(state);
+    if result.is_ok() && pipeline.context(CUDA).is_some() {
+        active.push(pipeline.downgrade());
+    }
+    result
+}
+
+/// A live input can start partway through a group of pictures. Wait until a
+/// clean access unit can be decoded independently before using it for video,
+/// motion comparison or the first file. Subsequent delta frames pass unchanged.
+pub fn wait_for_keyframe(parsed: &gst::Element) -> anyhow::Result<()> {
+    use anyhow::Context;
+    parsed
+        .static_pad("src")
+        .context("Missing parsed video")?
+        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if info.buffer().is_some_and(independent) {
+                gst::PadProbeReturn::Remove
+            } else {
+                gst::PadProbeReturn::Drop
+            }
+        })
+        .context("Cannot monitor the first keyframe")?;
+    Ok(())
+}
+
+fn independent(buffer: &gst::Buffer) -> bool {
+    !buffer
+        .flags()
+        .intersects(gst::BufferFlags::DELTA_UNIT | gst::BufferFlags::CORRUPTED)
+        && buffer.pts().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn no_interpolation() {
+    fn only_known_affected_software_plugin_releases_get_the_packet_notice() {
+        for version in ["1.24.0", "1.24.1"] {
+            assert!(libav_notice(version).is_some());
+        }
+        for version in ["1.22.8", "1.24.2", "1.24.10", "1.26.0", ""] {
+            assert!(libav_notice(version).is_none());
+        }
+    }
+
+    #[test]
+    fn motion_sampler_keeps_slow_frames_and_limits_variable_rates() -> anyhow::Result<()> {
+        gst::init()?;
+        // videorate only needs timestamps. Exercise both memory features
+        // without loading a CUDA device or allocating real video frames.
+        for cuda in [false, true] {
+            let memory = if cuda { "(memory:CUDAMemory)" } else { "" };
+            let caps = motion_caps(cuda);
+            for (advertised, actual) in [(0, 30u64), (1, 1), (2, 2), (3, 3), (30, 30)] {
+                let pipe = gst::parse_launch(&format!(
+                    "fakesrc num-buffers={actual} format=time sizetype=fixed sizemax=1 datarate={actual} ! \
+                     video/x-raw{memory},format=GRAY8,width=1,height=1,framerate={advertised}/1 ! \
+                     videorate name=rate drop-only=true ! {caps} ! fakesink sync=false"
+                ))?.downcast::<gst::Pipeline>().unwrap();
+                pipe.set_state(gst::State::Playing)?;
+                let done = pipe.bus().unwrap().timed_pop_filtered(
+                    gst::ClockTime::from_seconds(2),
+                    &[gst::MessageType::Error, gst::MessageType::Eos],
+                );
+                let count = pipe.by_name("rate").unwrap().property::<u64>("out");
+                pipe.set_state(gst::State::Null)?;
+                assert!(done.is_some_and(|m| m.type_() == gst::MessageType::Eos));
+                assert_eq!(count, actual.min(3), "{memory} at {advertised} fps");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyframe_gate_rejects_mid_group_and_corrupt_starts() {
+        gst::init().unwrap();
+        let mut buffer = gst::Buffer::new();
+        assert!(!independent(&buffer));
+        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        for flag in [gst::BufferFlags::DELTA_UNIT, gst::BufferFlags::CORRUPTED] {
+            buffer.get_mut().unwrap().set_flags(flag);
+            assert!(!independent(&buffer));
+            buffer.get_mut().unwrap().unset_flags(flag);
+        }
+        assert!(independent(&buffer));
+    }
+    #[test]
+    fn private_source_properties_and_independent_recording_latency() -> anyhow::Result<()> {
+        gst::init()?;
         let camera = Camera {
             id: "a".into(),
             name: "Gate".into(),
             url: "rtsp://invalid.example/ ! fakesink".into(),
             codec: "h265".into(),
+            force_square_pixels: false,
         };
         for record in [false, true] {
             let desc = input(&camera, record);
             assert!(!desc.contains("invalid.example"));
             assert!(desc.contains("rtph265depay"));
+            let pipe = gst::parse_launch(&format!("{desc} ! fakesink"))?
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let source = pipe.by_name("source").unwrap();
+            assert_eq!(
+                source.property::<u32>("latency"),
+                if record { 2500 } else { 120 }
+            );
+            assert_eq!(source.property::<bool>("drop-on-latency"), !record);
         }
+        Ok(())
     }
 }

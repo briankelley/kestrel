@@ -11,6 +11,7 @@ pub enum Program {
 pub struct Options {
     pub path: PathBuf,
     pub samples: bool,
+    pub import_device: Option<(String, PathBuf)>,
 }
 
 impl Program {
@@ -18,7 +19,7 @@ impl Program {
         let options = self.parse(std::env::args_os().skip(1))?;
         if options.is_none() {
             println!("{}", match self {
-                Self::Viewer => "Usage: kestrel [--sample] [CONFIG]\n\n  --sample    Loop archived clips without opening camera connections",
+                Self::Viewer => "Usage: kestrel [CONFIG] [--sample | --import-device ID FILE]\n\n  --sample                   Loop archived clips without opening camera connections\n  --import-device ID FILE    Save an offline device survey from private JSON and exit\n  --import-device=ID FILE    Use this form for IDs starting with --",
                 Self::Recorder => "Usage: kestrel-record [CONFIG]\n\n  Set store in CONFIG before recording. Ctrl+C finalizes active segments.\n  KESTREL_LIMIT_GIB sets the recording budget (default 30).",
             });
             println!("\nDefault config: ~/.config/kestrel/cameras.toml");
@@ -26,22 +27,56 @@ impl Program {
         Ok(options)
     }
 
-    fn parse(self, args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
+    fn parse(self, mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
         let mut samples = false;
         let mut path = None;
-        for arg in args {
+        let mut import_device = None;
+        while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
                 Some("--sample") if self == Self::Viewer => samples = true,
-                Some(s) if s.starts_with('-') => bail!("Unknown option. See --help."),
+                Some(flag)
+                    if self == Self::Viewer
+                        && (flag == "--import-device" || flag.starts_with("--import-device=")) =>
+                {
+                    let usage = "Use --import-device ID FILE once. See --help.";
+                    ensure!(import_device.is_none(), usage);
+                    let id = if let Some(id) = flag.strip_prefix("--import-device=") {
+                        id.to_owned()
+                    } else {
+                        let Some(id) = args.next().and_then(|arg| arg.into_string().ok()) else {
+                            bail!(usage)
+                        };
+                        ensure!(!id.starts_with("--") && id != "-h", usage);
+                        id
+                    };
+                    let Some(file) = args.next() else {
+                        bail!(usage)
+                    };
+                    ensure!(
+                        !id.is_empty()
+                            && !file.is_empty()
+                            && !file.as_encoded_bytes().starts_with(b"-"),
+                        usage
+                    );
+                    import_device = Some((id, PathBuf::from(file)));
+                }
+                _ if arg.as_encoded_bytes().starts_with(b"-") => {
+                    bail!("Unknown option. See --help.")
+                }
                 _ => {
                     ensure!(path.is_none(), "Use one configuration path. See --help.");
                     path = Some(PathBuf::from(arg));
                 }
             }
         }
+        ensure!(
+            !samples || import_device.is_none(),
+            "Import surveys separately from sample playback"
+        );
         Ok(Some(Options {
             samples,
+            import_device,
             path: path.unwrap_or_else(|| glib::user_config_dir().join("kestrel/cameras.toml")),
         }))
     }
@@ -50,6 +85,38 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_import_never_falls_through_to_a_camera_mode() {
+        let parse = |program: Program, line: &str| {
+            program.parse(line.split_whitespace().map(OsString::from))
+        };
+        for invalid in [
+            "--import-device",
+            "--import-device gate",
+            "--import-device gate --sample",
+            "--import-device --sample survey",
+            "--sample --import-device gate survey",
+            "--import-device gate survey --sample",
+            "--import-device gate survey --import-device gate other",
+            "--import-device= survey",
+            "--import-device=--gate",
+            "--import-device=--gate --sample",
+            "--import-device=--gate survey --setup",
+            "--import-device=--gate survey --import-device gate other",
+            "--import-device -h survey",
+        ] {
+            assert!(parse(Program::Viewer, invalid).is_err());
+        }
+        let line = "config --import-device gate survey";
+        assert!(parse(Program::Recorder, line).is_err());
+        let opts = parse(Program::Viewer, line).unwrap().unwrap();
+        assert_eq!(opts.import_device, Some(("gate".into(), "survey".into())));
+        assert_eq!(opts.path, PathBuf::from("config"));
+        let line = "--import-device=--gate survey";
+        assert!(parse(Program::Recorder, line).is_err());
+        let opts = parse(Program::Viewer, line).unwrap().unwrap();
+        assert_eq!(opts.import_device, Some(("--gate".into(), "survey".into())));
+    }
     #[test]
     fn a_typo_must_not_start_live_cameras() {
         for program in [Program::Viewer, Program::Recorder] {
@@ -64,6 +131,9 @@ mod tests {
         }
         assert!(Program::Recorder
             .parse(["--sample".into()].into_iter())
+            .is_err());
+        assert!(Program::Viewer
+            .parse(["--check-store".into()].into_iter())
             .is_err());
         assert!(
             Program::Viewer

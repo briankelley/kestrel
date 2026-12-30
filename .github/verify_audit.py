@@ -13,9 +13,18 @@ KNOWN = {
     # Legacy GTK / GStreamer transitive dependencies.
     ("unmaintained", "RUSTSEC-2024-0370", "proc-macro-error", "1.0.4"),
     ("unmaintained", "RUSTSEC-2024-0436", "paste", "1.0.15"),
-    # Replacing the time library needs timestamp and timezone regression tests.
-    ("unmaintained", "RUSTSEC-2026-0543", "chrono", "0.4.46"),
 }
+
+
+def yank_message(package):
+    # A local audit may see a different registry index. Only include a bounded
+    # crate name and plain numeric release in the CI log, never raw report text.
+    if isinstance(package, dict):
+        name, version = package.get("name"), package.get("version")
+        if (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name)
+                and isinstance(version, str) and re.fullmatch(r"[0-9]{1,20}(?:\.[0-9]{1,20}){2}", version)):
+            return f"Yanked package {name} {version} in Cargo.lock. Update the locked version."
+    return "Yanked package in Cargo.lock. Run cargo audit to identify it."
 
 
 def verify(report, known=KNOWN):
@@ -27,8 +36,15 @@ def verify(report, known=KNOWN):
     warnings = set()
     for kind, entries in report["warnings"].items():
         for entry in entries:
+            # A yanked crate can have no associated RustSec advisory.
+            if kind == "yanked":
+                raise ValueError(yank_message(entry.get("package")))
+            advisory = entry.get("advisory")
+            identifier = advisory.get("id") if isinstance(advisory, dict) else None
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise ValueError("Warning without an advisory ID. Run cargo audit to review it.")
             package = entry["package"]
-            warnings.add((kind, entry["advisory"]["id"], package["name"], package["version"]))
+            warnings.add((kind, identifier, package["name"], package["version"]))
     if warnings != known:
         # Never echo arbitrary lockfile strings into workflow commands or Markdown.
         new = sorted({w[1] for w in warnings - known if re.fullmatch(r"RUSTSEC-\d{4}-\d+", w[1])})
@@ -75,9 +91,46 @@ class PolicyTests(unittest.TestCase):
         self.report["settings"]["ignore"] = ["RUSTSEC-0000-0000"]
         self.assertRaises(ValueError, verify, self.report, self.example)
 
+    def test_yanked_package_alongside_known_warnings(self):
+        package = {"name": "field-offset", "version": "0.3.6"}
+        for advisory in (None, {"id": "RUSTSEC-0000-0002"}):
+            with self.subTest(advisory=advisory):
+                self.report["warnings"]["yanked"] = [{"advisory": advisory, "package": package}]
+                with self.assertRaises(ValueError) as error:
+                    verify(self.report, self.example)
+                self.assertEqual(str(error.exception),
+                                 "Yanked package field-offset 0.3.6 in Cargo.lock. Update the locked version.")
+
+    def test_yank_diagnostic_omits_untrusted_package_text(self):
+        for package in (None, {}, {"name": "example"}, {"name": 1, "version": "1.0.0"},
+                        {"name": "example", "version": 1},
+                        {"name": "x" * 65, "version": "1.0.0"},
+                        {"name": "example\n::warning::text", "version": "1.0.0"},
+                        {"name": "example", "version": "1.0.0\n"},
+                        {"name": "example", "version": "1.0.\uff10"},
+                        {"name": "example", "version": "1.0.0::warning::text"},
+                        {"name": "example", "version": "1.0." + "9" * 21}):
+            with self.subTest(package=package):
+                self.report["warnings"]["yanked"] = [{"advisory": None, "package": package}]
+                with self.assertRaises(ValueError) as error:
+                    verify(self.report, self.example)
+                self.assertEqual(str(error.exception), "Yanked package in Cargo.lock. Run cargo audit to identify it.")
+
+    def test_missing_advisory_id(self):
+        entry = self.report["warnings"]["unsound"][0]
+        for advisory in (None, {}, {"id": ""}, {"id": 1}):
+            with self.subTest(advisory=advisory):
+                entry["advisory"] = advisory
+                with self.assertRaisesRegex(ValueError, "Warning without an advisory ID"):
+                    verify(self.report, self.example)
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--test"]:
         unittest.main(argv=sys.argv[:1])
     else:
-        summary(verify(json.loads(Path(sys.argv[1]).read_text())))
+        report = json.loads(Path(sys.argv[1]).read_text())
+        try:
+            summary(verify(report))
+        except ValueError as error:
+            sys.exit(str(error))

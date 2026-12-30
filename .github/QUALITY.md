@@ -10,9 +10,9 @@ Verify that the entire change is covered. An author's name or access to the
 repository alone is insufficient. The same checks apply in either case.
 Check the revision again after every push and after changes to the base branch.
 
-- **Wait** if checks are missing, skipped, pending or failing, a review is
-  rate-limited, or a discussion is unresolved. A green CodeRabbit check
-  confirms completion and can accompany actionable findings.
+- **Wait** if required checks are missing, skipped, pending or failing, a review
+  is rate-limited, or a discussion is unresolved. Read existing review comments
+  and summaries even when all checks pass.
 - **Investigate** any finding affecting camera access, recording loss, data
   deletion, dependencies, build scripts, permissions or the checks themselves.
   Ask for evidence and a regression test. Use an isolated runner for outside
@@ -39,6 +39,13 @@ direction require attention. Remove retired entries from
 [the list](verify_audit.py) as part of an upgrade. Never regenerate the list
 blindly. A proposed exception needs a concrete impact assessment and removal
 plan. Dependabot proposes weekly Cargo updates.
+
+The GTK 3 bindings currently require glib 0.18.5, which is affected by
+[RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html).
+Clippy rejects direct use of `Variant::array_iter_str` and `VariantStrIter`
+in Kestrel. This check does not cover calls inside dependencies. Keep the
+warning visible until the GTK and GStreamer bindings can move together to
+a patched glib version (0.20 or later). Recheck downstream uses on upgrades.
 
 The required quality result is feedback from the proposed revision. The PR
 can change the workflow itself. Before giving a go-ahead, independently check
