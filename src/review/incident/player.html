@@ -55,7 +55,7 @@ summary small {float:right}
 <video id="player" controls muted playsinline preload="metadata" aria-label="Incident review"></video>
 <nav><button id="play" type="button">Play incident</button><button id="previous" type="button">Previous</button><button id="next" type="button">Next</button><small id="position"></small></nav>
 <p id="status" role="status"></p>
-<p id="files">Playback shows cameras in sequence and skips gaps. MP4 links save the complete originals, including footage outside this window.</p>
+<p id="files">Playback shows cameras in sequence and skips gaps. MP4 links open or save the complete originals, including footage outside this window.</p>
 </section>
 <aside>
 <div class="heading"><h2>Camera clips</h2><select aria-label="Filter the clip list by camera" id="camera"><option value="">All cameras</option></select></div>
@@ -72,7 +72,13 @@ summary small {float:right}
 "use strict";
 const byId = id => document.getElementById(id);
 const data = JSON.parse(byId("manifest").textContent);
-const video = byId("player"), clips = data.clips, order = data.playback_order;
+const video = byId("player");
+const clips = Array.isArray(data.clips) ? data.clips : [];
+const order = Array.isArray(data.playback_order) ? data.playback_order : [];
+// Match the exporter's numbering. Playback order can skip or reorder originals.
+// Only names generated here are used for playback and download links.
+const originals = Array.from({length: clips.length}, (_, i) => String(i + 1).padStart(6,"0") + ".mp4");
+const reelFile = "incident.mp4";
 const short = text => text.slice(0,23).replace("T"," ");
 const span = range => short(range.start_utc) + " – " + short(range.end_utc);
 const put = (parent,tag,content) => {
@@ -124,7 +130,7 @@ function play(index, selection = "clip") {
   video.pause();
   const item = clips[index], excerpt = item.excerpt, cut = cuts[indexByClip.get(index)];
   usingReel = !!cut;
-  const file = cut ? data.compilation.file : item.file;
+  const file = cut ? reelFile : originals[index];
   const from = cut ? cut.start_seconds : excerpt ? excerpt.start_unix - item.recorded.start_unix : 0;
   cutEnd = !cut && excerpt ? excerpt.end_unix - item.recorded.start_unix : null;
   byId("status").textContent = usingReel ? "" : data.compilation_unavailable || "";
@@ -164,7 +170,7 @@ video.addEventListener("timeupdate", () => {
 video.addEventListener("ended", () => { if (!usingReel && video.ended) advance(1, mode); });
 video.addEventListener("error", () => {
   if (!video.error) return;
-  const file = usingReel ? data.compilation.file : clips[current].file;
+  const file = usingReel ? reelFile : originals[current];
   const skipped = mode === "sequence" && !usingReel && advance(1, mode);
   byId("status").textContent = (skipped ? "Skipped " + file + ". " : "Cannot play " + file + ". ") +
     "Open the original in a desktop video player.";
@@ -183,8 +189,12 @@ function list() {
     button.onclick = () => play(i);
     buttons.set(i,button);
     const link = put(line,"a","MP4");
-    link.href = item.file; link.download = item.file;
-    link.setAttribute("aria-label","Save original " + item.file);
+    link.href = originals[i];
+    link.download = originals[i];
+    // Some browsers open file: links even when download is requested.
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.setAttribute("aria-label","Open or save original " + originals[i]);
   }
   if (!buttons.size) put(byId("clips"),"p","No available clips for this camera.");
   byId("clips").scrollTop = 0;
@@ -200,15 +210,22 @@ function filter() {
   page = 0;
   list();
 }
-byId("play").onclick = () => play(order[0], "sequence");
-byId("previous").onclick = () => advance(-1);
-byId("next").onclick = () => advance(1);
-byId("earlier").onclick = () => { page--; list(); };
-byId("later").onclick = () => { page++; list(); };
-byId("camera").onchange = filter;
-byId("reel").hidden = !data.compilation;
-filter();
-play(order[0], "preview");
+if (clips.some((clip, i) => !clip || clip.file !== originals[i]) ||
+    (data.compilation && data.compilation.file !== reelFile) ||
+    !order.length || order.some(i => !Number.isInteger(i) || i < 0 || i >= clips.length)) {
+  byId("status").textContent = "The file list or playback order is inconsistent. Check manifest.json and the original files.";
+  for (const id of ["play", "previous", "next", "camera"]) byId(id).disabled = true;
+} else {
+  byId("play").onclick = () => play(order[0], "sequence");
+  byId("previous").onclick = () => advance(-1);
+  byId("next").onclick = () => advance(1);
+  byId("earlier").onclick = () => { page--; list(); };
+  byId("later").onclick = () => { page++; list(); };
+  byId("camera").onchange = filter;
+  byId("reel").hidden = !data.compilation;
+  filter();
+  play(order[0], "preview");
+}
 </script>
 </body>
 </html>
