@@ -106,6 +106,26 @@ impl PlaybackFile {
     }
 }
 
+// A flushing seek resets the decoder, but an earlier EOS may still be
+// queued on the bus. Keep the sequence number of the accepted seek so
+// errors and an immediate EOS from the new segment still reach the player.
+fn send_seek(pipeline: &gst::Pipeline, rate: f64, target: gst::ClockTime) -> Option<gst::Seqnum> {
+    let event = gst::event::Seek::new(
+        rate,
+        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+        gst::SeekType::Set,
+        target,
+        gst::SeekType::None,
+        gst::ClockTime::NONE,
+    );
+    let seqnum = event.seqnum();
+    pipeline.send_event(event).then_some(seqnum)
+}
+
+fn current_eos(message: &gst::MessageRef, seek: Option<gst::Seqnum>) -> bool {
+    seek.is_none_or(|seqnum| message.seqnum() >= seqnum)
+}
+
 pub struct Feed {
     pub pipeline: gst::Pipeline,
     pub widget: gtk::Widget,
@@ -126,6 +146,8 @@ pub struct Feed {
     watch: Option<gst::bus::BusWatchGuard>,
     live: bool,
     frames: u64,
+    last_seek: f64,
+    seek_seqnum: Option<gst::Seqnum>,
     counter: u64,
     last: Instant,
     state: Health,
@@ -599,6 +621,8 @@ impl Feed {
         self.pipeline.bus().unwrap().set_flushing(false);
         self.state = Health::Waiting;
         self.frames = 0;
+        self.last_seek = 0.;
+        self.seek_seqnum = None;
         // The widget can outlive the clip. End any gesture held across it.
         self.viewport_revision = self.viewport_revision.wrapping_add(1);
         self.counter = next_counter();
@@ -699,6 +723,8 @@ impl Feed {
             watch: None,
             live: file.is_none(),
             frames: 0,
+            last_seek: 0.,
+            seek_seqnum: None,
             counter: next_counter(),
             last: Instant::now(),
             state: Health::Waiting,
@@ -848,22 +874,14 @@ impl Feed {
             };
             self.trim = Some(trim);
         }
-        let accepted = self
-            .pipeline
-            .seek(
-                rate,
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                gst::SeekType::Set,
-                target,
-                gst::SeekType::None,
-                gst::ClockTime::NONE,
-            )
-            .is_ok();
-        if accepted {
-            self.counter = next_counter();
-            self.state = Health::Running;
-        }
-        accepted
+        let Some(seqnum) = send_seek(&self.pipeline, rate, target) else {
+            return false;
+        };
+        self.seek_seqnum = Some(seqnum);
+        self.last_seek = seconds.max(0.);
+        self.counter = next_counter();
+        self.state = Health::Running;
+        true
     }
     pub fn displayed_time(&self) -> Option<f64> {
         self.painted_time.get()
@@ -874,6 +892,19 @@ impl Feed {
         let pts = segment.to_stream_time(sample.buffer()?.pts()?)?;
         Some(pts.nseconds() as f64 / 1e9)
     }
+    // At EOS the container duration is an exclusive bound, unlike the
+    // timestamp of the last frame. A seek past a short file can itself
+    // produce EOS, so never rewind across the requested offset.
+    pub fn ended_span(&self) -> Option<f64> {
+        if self.state != Health::Ended {
+            return None;
+        }
+        self.pipeline
+            .query_duration::<gst::ClockTime>()
+            .filter(|duration| !duration.is_zero())
+            .map(|duration| (duration.nseconds() as f64 / 1e9).max(self.last_seek))
+    }
+
     pub fn position(&self) -> Option<f64> {
         self.pipeline
             .query_position::<gst::ClockTime>()
@@ -898,7 +929,9 @@ impl Feed {
 
     fn terminal(&mut self, msg: &gst::MessageRef) -> bool {
         match msg.view() {
-            gst::MessageView::Eos(_) => self.state = Health::Ended,
+            gst::MessageView::Eos(_) if current_eos(msg, self.seek_seqnum) => {
+                self.state = Health::Ended
+            }
             gst::MessageView::Error(e) => {
                 // Error details can contain private RTSP URLs.
                 eprintln!(
@@ -1073,6 +1106,31 @@ mod tests {
     }
 
     #[test]
+    fn seeking_back_ignores_queued_eos_but_keeps_the_next_end() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse::launch("videotestsrc num-buffers=1 ! fakesink")?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let bus = pipeline.bus().unwrap();
+        let end = || {
+            bus.timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Eos])
+                .context("Missing end of stream")
+        };
+        let result = (|| -> Result<_> {
+            pipeline.set_state(gst::State::Playing)?;
+            let first = end()?;
+            let seek = send_seek(&pipeline, 1., gst::ClockTime::ZERO).context("Seek rejected")?;
+            Ok((first, seek, end()?))
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        let (first, seek, next) = result?;
+        assert!(current_eos(&first, None));
+        assert!(!current_eos(&first, Some(seek)));
+        assert!(current_eos(&next, Some(seek)));
+        Ok(())
+    }
+
+    #[test]
     fn decoder_pressure_allows_async_replacement_cancellation_and_timeout() -> Result<()> {
         static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let ctx = glib::MainContext::new();
@@ -1176,6 +1234,8 @@ mod tests {
                     watch: None,
                     live: false,
                     frames: 0,
+                    last_seek: 0.,
+                    seek_seqnum: None,
                     counter: next_counter(),
                     last: Instant::now(),
                     state: Health::Waiting,
@@ -1555,6 +1615,9 @@ mod tests {
         assert_eq!(feed.check_message(Some(&end)), Health::Ended);
         assert!(feed.gl_update.is_none());
         assert!(feed.seek(0.));
+        // A delayed watch notification from the previous loop is stale.
+        assert!(!feed.terminal(&end));
+        assert_eq!(feed.ended_span(), None);
         assert!(feed.editing_aspect().is_none());
         feed.picture.as_ref().unwrap().lock().unwrap().draw();
         assert_eq!(feed.editing_aspect(), Some(4. / 3.));

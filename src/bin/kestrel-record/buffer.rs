@@ -184,7 +184,7 @@ impl Buffers {
             gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
             move |pad, info| {
                 if active.exhausted() {
-                    return gst::PadProbeReturn::Drop;
+                    return kestrel_wall::stream::DISCARD_PROBE_DATA;
                 }
                 let admit = || -> Result<bool> {
                     let bytes = size(info).context("Invalid muxed buffer")?;
@@ -198,7 +198,7 @@ impl Buffers {
                     // Latch the failure. Never allow a later write or publish
                     // a fragment that has had even one buffer refused.
                     active.fail(matches!(result, Ok(false)));
-                    gst::PadProbeReturn::Drop
+                    kestrel_wall::stream::DISCARD_PROBE_DATA
                 } else {
                     gst::PadProbeReturn::Ok
                 }

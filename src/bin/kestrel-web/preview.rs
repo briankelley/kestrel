@@ -464,7 +464,7 @@ fn on_demand(
                 if wanted {
                     gst::PadProbeReturn::Ok
                 } else {
-                    gst::PadProbeReturn::Drop
+                    stream::DISCARD_PROBE_DATA
                 }
             },
         )

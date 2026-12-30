@@ -263,7 +263,7 @@ impl Detector {
                     ));
                 }
                 if flags.intersects(INVALID_FRAME) {
-                    gst::PadProbeReturn::Drop
+                    stream::DISCARD_PROBE_DATA
                 } else {
                     gst::PadProbeReturn::Ok
                 }
@@ -428,7 +428,7 @@ fn guard_analysis(input: &gst::Element, sampler: gst::Pad) -> Result<()> {
                         if flags.intersects(INVALID_FRAME | gst::BufferFlags::DELTA_UNIT)
                             || buf.pts().is_none()
                         {
-                            return gst::PadProbeReturn::Drop;
+                            return stream::DISCARD_PROBE_DATA;
                         }
                         buf.make_mut().set_flags(gst::BufferFlags::DISCONT);
                         waiting.store(false, Ordering::Relaxed);

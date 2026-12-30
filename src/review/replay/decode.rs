@@ -295,13 +295,13 @@ pub(super) fn analyze_indexed(
                 gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
                 move |pad, info| {
                     let Ok(mut state) = state.lock() else {
-                        return gst::PadProbeReturn::Drop;
+                        return stream::DISCARD_PROBE_DATA;
                     };
                     if state.failure.is_none() {
                         state.failure = state.record(name, pad, info).err();
                     }
                     if state.failure.is_some() {
-                        gst::PadProbeReturn::Drop
+                        stream::DISCARD_PROBE_DATA
                     } else {
                         gst::PadProbeReturn::Ok
                     }

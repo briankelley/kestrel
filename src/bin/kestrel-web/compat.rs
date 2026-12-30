@@ -239,7 +239,7 @@ fn limit_output(sink: &gst::Element, pipeline: &gst::Pipeline) -> Result<()> {
                             .build(),
                         );
                     }
-                    return gst::PadProbeReturn::Drop;
+                    return kestrel_wall::stream::DISCARD_PROBE_DATA;
                 }
                 gst::PadProbeReturn::Ok
             },

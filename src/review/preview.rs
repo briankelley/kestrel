@@ -1092,7 +1092,7 @@ pub(super) mod tests {
                 .unwrap()
                 .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                     if first.swap(false, Ordering::Relaxed) {
-                        gst::PadProbeReturn::Drop
+                        kestrel_wall::stream::DISCARD_PROBE_DATA
                     } else {
                         gst::PadProbeReturn::Remove
                     }

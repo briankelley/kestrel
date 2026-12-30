@@ -451,12 +451,12 @@ impl Capture {
                 move |_, info| {
                     if let Some(event) = info.event() {
                         if event.type_() == gst::EventType::Eos && input.close_if_empty() {
-                            return gst::PadProbeReturn::Drop;
+                            return stream::DISCARD_PROBE_DATA;
                         }
                         return gst::PadProbeReturn::Ok;
                     }
                     if !input.admit(origin.elapsed()) {
-                        return gst::PadProbeReturn::Drop;
+                        return stream::DISCARD_PROBE_DATA;
                     }
                     if let Some(d) = info.buffer().and_then(|b| b.duration()) {
                         duration.store(d.nseconds(), Ordering::Relaxed);
@@ -2058,7 +2058,7 @@ mod tests {
             .unwrap()
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if first.swap(false, Ordering::Relaxed) {
-                    return gst::PadProbeReturn::Drop;
+                    return stream::DISCARD_PROBE_DATA;
                 }
                 info.buffer_mut()
                     .unwrap()
