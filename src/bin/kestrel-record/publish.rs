@@ -1330,6 +1330,19 @@ mod tests {
                 events::recover(&db, &store)?;
                 assert!(path.exists());
             }
+            let generation = db.query_row(
+                "SELECT generation FROM kestrel_notebook WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            let holds = [1, 2].map(|id| {
+                db.query_row(
+                    "SELECT activation FROM kestrel_hold_tokens WHERE bookmark_id=?1",
+                    [id],
+                    |r| r.get::<_, [u8; 16]>(0),
+                )
+                .unwrap()
+            });
             let stop = Arc::new(AtomicBool::new(!startup));
             let output = Output::new(db, &cfg, store.clone(), lock, 54, stop.clone())?;
             let check = || -> Result<()> {
@@ -1349,10 +1362,17 @@ mod tests {
             }
             assert!(output.paused());
             assert_eq!(output.storage().unwrap().used_bytes, 55);
-            for id in [1, 2] {
+            for (id, activation) in [1, 2].into_iter().zip(holds) {
                 assert_eq!(std::fs::read(&path)?, vec![1; 5]);
                 assert_eq!(
-                    change(&cfg, &Action::Protect { id, protect: false })?,
+                    change(
+                        &cfg,
+                        &Action::Release {
+                            id,
+                            generation,
+                            activation
+                        }
+                    )?,
                     Answer::Saved
                 );
                 // Success on the desk is insufficient to start recording.
@@ -1506,6 +1526,7 @@ mod tests {
             (1,'gate','First',5,8,1),(2,'gate','Second',6,7,1),
             (3,'gate','Released',5,7,0),(4,'garage','Other',5,8,1)",
         )?;
+        crate::desk::repair(&db)?;
         let mut budget = Budget::default();
         for n in [4, 5, 6, 7, 8] {
             insert(&mut budget, &db, &cfg, &store, n)?;
@@ -1543,6 +1564,10 @@ mod tests {
     #[test]
     fn suppressed_pin_keeps_publication_pending_until_recovery() -> Result<()> {
         for trigger in [
+            "AFTER INSERT ON recordings BEGIN
+                UPDATE kestrel_hold_tokens SET activation=x'01010101010101010101010101010101';
+             END",
+            "AFTER INSERT ON kestrel_protected BEGIN DELETE FROM kestrel_hold_tokens; END",
             "BEFORE INSERT ON kestrel_protected BEGIN SELECT RAISE(IGNORE); END",
             "AFTER INSERT ON kestrel_protected BEGIN
                 DELETE FROM kestrel_protected WHERE bookmark_id=NEW.bookmark_id;
@@ -1553,7 +1578,8 @@ mod tests {
             super::super::desk::tables(&db)?;
             db.execute_batch(&format!(
                 "INSERT INTO kestrel_bookmarks VALUES(1,'gate','Foo',5,8,1);
-            CREATE TEMP TRIGGER skip_pin {trigger}"
+                 INSERT INTO kestrel_hold_tokens VALUES(1,zeroblob(16));
+                 CREATE TEMP TRIGGER skip_pin {trigger}"
             ))?;
             assert!(insert(&mut Budget::default(), &db, &cfg, &store, 6).is_err());
             let path = store.media.join("continuous-gate-1-00000001.part");
@@ -1570,6 +1596,12 @@ mod tests {
                 )?)
             };
             assert_eq!(count()?, (0, 0));
+            assert!(db
+                .prepare(
+                    "SELECT 1 FROM kestrel_hold_tokens
+                          WHERE bookmark_id=1 AND activation=zeroblob(16)"
+                )?
+                .exists([])?);
             db.execute_batch("DROP TRIGGER skip_pin")?;
             events::prepare(&db, &cfg, &store, 100)?;
             assert_eq!(count()?, (2, 2));
@@ -1720,6 +1752,7 @@ mod tests {
              INSERT INTO motion_clips SELECT 'held-'||i,'garage',1.,2.,1,1,x'01',2 FROM n;
              INSERT INTO kestrel_bookmarks VALUES(1,'garage','Test',5,7,1);",
         )?;
+        crate::desk::repair(&db)?;
         let staged = store.media.join("continuous-garage-1-00000001.part");
         std::fs::write(&staged, b"video")?;
         continuous::Stage::open(&store, "garage", &staged)?.publish(&db, &store, 5., 7.)?;
@@ -1729,10 +1762,20 @@ mod tests {
              INSERT INTO kestrel_protected SELECT path,2 FROM motion_clips WHERE state=2;",
         )?;
         events::prepare_index(&db, &cfg, &store)?;
+        let generation: [u8; 16] = db.query_row(
+            "SELECT generation FROM kestrel_notebook WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
         assert!(events::protected(
             &db,
             store.root.join(file.file_name().unwrap()).to_str().unwrap()
         )?);
+        let activation = db.query_row(
+            "SELECT activation FROM kestrel_hold_tokens WHERE bookmark_id=1",
+            [],
+            |r| r.get::<_, [u8; 16]>(0),
+        )?;
         let mut control = super::super::desk::Control::new(&db, &cfg);
         let mut turns = 0;
         events::replay(
@@ -1749,9 +1792,10 @@ mod tests {
                     let reply = thread::spawn(move || {
                         change(
                             &client,
-                            &Action::Protect {
+                            &Action::Release {
                                 id: 1,
-                                protect: false,
+                                generation,
+                                activation,
                             },
                         )
                     });
@@ -1786,12 +1830,35 @@ mod tests {
 
     #[test]
     fn an_upgrade_can_reclaim_a_legacy_motion_claim_before_new_ddl() -> Result<()> {
-        for partial in ["none", "pins", "bookmarks", "desk", "pending"] {
+        for partial in [
+            "none",
+            "pins",
+            "bookmarks",
+            "prior_desk",
+            "pending",
+            "desk",
+            "legacy_hold",
+            "orphan",
+        ] {
             let (_temp, cfg, store, db) = accounting_store()?;
             insert(&mut Budget::default(), &db, &cfg, &store, 7)?;
             let path = store.media.join("motion-segment-7.mp4");
             let staged = store.media.join("continuous-garage-1-00000001.part");
-            if matches!(partial, "desk" | "pending") {
+            if partial == "legacy_hold" {
+                // A prior desktop release has pins and a generation but
+                // cannot identify the current activation yet.
+                super::super::desk::tables(&db)?;
+                db.execute_batch(
+                    "DROP TABLE kestrel_hold_tokens;
+                     INSERT INTO kestrel_bookmarks VALUES(1,'gate','Hold',7,8,1);
+                     INSERT INTO kestrel_protected SELECT path,1 FROM motion_clips WHERE start_time=7;"
+                )?;
+            } else if partial == "prior_desk" {
+                // A pre-notebook archive already has both hold tables.
+                // Creating only the new generation table can exhaust SQLite.
+                super::super::desk::tables(&db)?;
+                db.execute_batch("DROP TABLE kestrel_notebook; DROP TABLE kestrel_hold_tokens")?;
+            } else if matches!(partial, "desk" | "pending") {
                 crate::desk::tables(&db)?;
                 if partial == "pending" {
                     // Leave a sealed continuous publication pending across the
@@ -1813,6 +1880,10 @@ mod tests {
             } else if partial != "pins" {
                 db.execute_batch("DROP TABLE kestrel_protected")?;
             }
+            if partial == "orphan" {
+                db.execute_batch("CREATE TABLE kestrel_hold_tokens(bookmark_id INTEGER PRIMARY KEY,activation BLOB);
+                     INSERT INTO kestrel_hold_tokens VALUES(1,randomblob(16));")?;
+            }
             if partial == "bookmarks" {
                 db.execute_batch(
                     "CREATE TABLE kestrel_bookmarks(id,camera,title,start_time,end_time,protected);
@@ -1833,8 +1904,9 @@ mod tests {
             db.execute_batch(&format!("PRAGMA max_page_count={pages}"))?;
             let result = events::prepare_index(&db, &cfg, &store);
             assert!(db.is_autocommit());
-            if matches!(partial, "none" | "desk" | "pending") {
+            if matches!(partial, "none" | "prior_desk" | "desk" | "pending") {
                 result?;
+                assert!(db.prepare("SELECT generation FROM kestrel_notebook WHERE id=1 AND length(generation)=16")?.exists([])?);
                 if matches!(partial, "desk" | "pending") {
                     events::replay(&db, &store, || false, || Ok(()))?;
                 }
@@ -1858,6 +1930,20 @@ mod tests {
                 assert!(result.is_err());
                 assert_eq!(std::fs::read(&path)?, vec![1; 7]);
                 assert!(events::Interrupted::unfinished(&db)?);
+                if partial == "legacy_hold" {
+                    assert!(!db.table_exists(Some("main"), "kestrel_hold_tokens")?);
+                    db.execute_batch(&format!("PRAGMA max_page_count={}", pages + 100))?;
+                    events::prepare_index(&db, &cfg, &store)?;
+                    assert!(db.prepare(
+                        "SELECT 1 FROM kestrel_hold_tokens h JOIN kestrel_protected p USING(bookmark_id)
+                         WHERE h.bookmark_id=1 AND length(h.activation)=16"
+                    )?.exists([])?);
+                    assert_eq!(std::fs::read(&path)?, vec![1; 7]);
+                } else if partial == "orphan" {
+                    db.execute_batch(&format!("PRAGMA max_page_count={}", pages + 100))?;
+                    assert!(events::prepare_index(&db, &cfg, &store).is_err());
+                    assert_eq!(std::fs::read(&path)?, vec![1; 7]);
+                }
             }
         }
         Ok(())

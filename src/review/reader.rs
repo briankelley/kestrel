@@ -1,6 +1,6 @@
 //! Keep clip queries, filesystem access and publication checks off GTK and
 //! independent of the thumbnail decoder. A slow archive must not block Leave.
-use crate::model::{Archive, ArchiveIdentity, Camera, Clip, Event, Overview};
+use crate::model::{Archive, ArchiveIdentity, BookmarkSource, Camera, Clip, Event, Overview};
 use crate::video::PlaybackFile;
 use anyhow::Result;
 use std::{
@@ -12,7 +12,8 @@ use tokio::sync::oneshot;
 pub(super) struct Index {
     pub events: Vec<Event>,
     pub overview: Overview,
-    identity: ArchiveIdentity,
+    pub identity: ArchiveIdentity,
+    pub bookmark: Option<BookmarkSource>,
     // Retain the original directory and catalog while private readers
     // reopen and verify their identities, preventing inode reuse.
     _pin: Archive,
@@ -24,6 +25,9 @@ impl Index {
             events: std::mem::take(&mut archive.events),
             overview: std::mem::take(&mut archive.overview),
             identity: archive.identity(),
+            // Native scans build this index on the reader worker. A failed
+            // notebook read must not stop playback or grant fresh edits.
+            bookmark: archive.bookmark_source().ok(),
             _pin: archive,
         }
     }
@@ -54,6 +58,15 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    // A timeout or cancellation can complete the GTK task while its worker
+    // still holds the reply waker for the test's private context.
+    #[cfg(test)]
+    pub(super) fn watch_publication(&self) -> std::sync::mpsc::Receiver<bool> {
+        let (signal, sent) = std::sync::mpsc::sync_channel(1);
+        self.published.replace(Some(signal));
+        sent
+    }
+
     pub fn cancel(&self) {
         if let Some(task) = self.pending.take() {
             task.abort();
@@ -89,12 +102,31 @@ impl Reader {
         read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
         done: impl FnOnce(Result<Option<T>, glib::FutureWithTimeoutError>) + 'static,
     ) {
+        self.request_bound(index, cfg, timeout, None, read, done);
+    }
+
+    /// Only a proven identity mismatch uses the supplied stale result.
+    /// A timeout or failed disk read can succeed on retry.
+    pub fn request_bound<T: Send + 'static>(
+        &self,
+        index: &Index,
+        cfg: &crate::model::Config,
+        timeout: std::time::Duration,
+        stale: Option<T>,
+        read: impl FnOnce(&Archive, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        done: impl FnOnce(Result<Option<T>, glib::FutureWithTimeoutError>) + 'static,
+    ) {
         self.cancel();
         let identity = index.identity;
         let mut cfg = cfg.clone();
         cfg.username.clear();
         cfg.password.clear();
-        cfg.camera.clear();
+        // An imported catalog may equate two distinct profile IDs. Keep
+        // every ID so a private reader applies the same scope as the list.
+        for camera in &mut cfg.camera {
+            camera.name = String::new();
+            camera.url = String::new();
+        }
         let slots = self
             .private_slots
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
@@ -115,24 +147,31 @@ impl Reader {
                         if !active() {
                             return;
                         }
-                        let Ok(mut db) = identity.reopen_desktop(&cfg) else {
-                            return;
+                        let value = identity.reopen_desktop(&cfg).and_then(|mut db| {
+                            anyhow::ensure!(active(), "Read canceled");
+                            db.desktop_read(
+                                move || {
+                                    pending.strong_count() == 0
+                                        || std::time::Instant::now() >= deadline
+                                },
+                                |db| read(db, &active),
+                            )
+                        });
+                        let value = match value {
+                            Ok(value) => Some(value),
+                            Err(error)
+                                if error.downcast_ref()
+                                    == Some(&crate::model::LookupFailure::ArchiveChanged) =>
+                            {
+                                stale
+                            }
+                            Err(_) => None,
                         };
-                        if !active() {
-                            return;
-                        }
-                        let value = db.desktop_read(
-                            move || {
-                                pending.strong_count() == 0 || std::time::Instant::now() >= deadline
-                            },
-                            |db| read(db, &active),
-                        );
-                        drop(db);
                         drop(slot);
                         // GTK may not poll until both the reply and timer
                         // are ready. Stamp completion on the worker.
                         let finished = std::time::Instant::now();
-                        let _ = reply.send((finished, value.ok()));
+                        let _ = reply.send((finished, value));
                         #[cfg(test)]
                         if let Some(published) = published {
                             let _ = published.send(finished < deadline);
@@ -691,6 +730,52 @@ mod tests {
     }
 
     #[test]
+    fn private_import_camera_scope_preserves_only_unambiguous_aliases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = fixture(temp.path())?;
+        rusqlite::Connection::open(temp.path().join("index.db"))?.execute_batch(
+            "DROP TABLE recordings;
+             CREATE TABLE recordings(camera TEXT COLLATE NOCASE,path,start_time,end_time);
+             INSERT INTO recordings VALUES ('GATE','first.mp4',10,14);",
+        )?;
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| -> Result<()> {
+            let reader = Reader::default();
+            for expected in [1, 0] {
+                let index = Index::new(Archive::open(&cfg)?);
+                let cam = cfg.camera[0].clone();
+                let (tx, rx) = oneshot::channel();
+                reader.request_private(
+                    &index,
+                    &cfg,
+                    Duration::from_secs(2),
+                    move |db, active| {
+                        // Count SQL candidates independently of file availability.
+                        let mut rows = 0;
+                        db.visit_recordings_bounded(
+                            &cam,
+                            10.0..14.,
+                            active,
+                            |_| {
+                                rows += 1;
+                                true
+                            },
+                            |_| {},
+                        )?;
+                        Ok(rows)
+                    },
+                    move |result| {
+                        let _ = tx.send(result);
+                    },
+                );
+                assert_eq!(ctx.block_on(rx)?, Some(expected));
+                cfg.camera[1].id = "GATE".into();
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
     fn refresh_supersedes_the_decoder_wait_before_it_can_cancel_the_new_read() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cfg = fixture(temp.path())?;
@@ -734,8 +819,7 @@ mod tests {
                 let (tx, rx) = oneshot::channel();
                 let (begin, begun) = sync_channel(1);
                 let (release, waiting) = sync_channel(1);
-                let (signal, sent) = sync_channel(1);
-                reader.published.replace(Some(signal));
+                let sent = reader.watch_publication();
                 reader.request_private_timed(
                     &index,
                     &cfg,
@@ -819,6 +903,7 @@ mod tests {
             let (started, running) = sync_channel(1);
             let (release, wait) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
+            let sent = reader.watch_publication();
             reader.request_private_timed(
                 &index,
                 &cfg,
@@ -852,6 +937,7 @@ mod tests {
             fs::rename(temp.path().join("index.db"), temp.path().join("old.db"))?;
             fixture(temp.path())?;
             assert!(index.identity.reopen_desktop(&cfg).is_err());
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }
@@ -893,6 +979,7 @@ mod tests {
             let (release, wait) = sync_channel(1);
             let (finished, observed) = sync_channel(1);
             let (tx, rx) = oneshot::channel();
+            let sent = reader.watch_publication();
             reader.request_private(
                 &index,
                 &cfg,
@@ -913,6 +1000,7 @@ mod tests {
             assert_eq!(ctx.block_on(rx)?, None);
             release.send(())?;
             assert!(!observed.recv_timeout(Duration::from_secs(2))?);
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }
@@ -934,6 +1022,7 @@ mod tests {
                 let replies = replies.clone();
                 move |result| replies.borrow_mut().push(result)
             };
+            let sent = reader.watch_publication();
             reader.request_private(
                 &index,
                 &cfg,
@@ -982,6 +1071,7 @@ mod tests {
                 (true, false)
             );
             assert_eq!(jobs.try_iter().collect::<Vec<_>>(), [4]);
+            sent.recv_timeout(Duration::from_secs(2))?;
             Ok(())
         })?
     }

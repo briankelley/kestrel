@@ -1,5 +1,6 @@
 """Offline companion checks. Pass WebAssets to run only dependency-free markup tests."""
 import base64
+import json
 import re
 import shutil
 import subprocess
@@ -172,6 +173,124 @@ class WebInteractions(unittest.TestCase):
             self.serve_video(route)
         else:
             route.fulfill(status=404)
+
+    @staticmethod
+    def incident_span(start, end):
+        return dict(start_unix=start, end_unix=end, start_utc=f"2026-01-01T00:00:{start:02}Z",
+                    end_utc=f"2026-01-01T00:00:{end:02}Z")
+
+    def incident_manifest(self, *, garage_first=False):
+        gate, garage = self.incident_span(0, 4), self.incident_span(4, 8)
+        if garage_first:
+            gate, garage = garage, gate
+        cameras = [dict(id="gate", coverage=[gate], gaps=[garage]),
+                   dict(id="garage", coverage=[garage], gaps=[gate])]
+        clips = [dict(camera="gate", file="000001.mp4", recorded=gate, excerpt=gate),
+                 dict(camera="garage", file="000002.mp4", recorded=garage, excerpt=garage)]
+        return dict(window=self.incident_span(0, 8), cameras=cameras, clips=clips,
+                    playback_order=[1, 0] if garage_first else [0, 1], compilation=None)
+
+    def open_incident(self, manifest):
+        player = WEB.parent / "src/review/incident/player.html"
+        html = player.read_text(encoding="utf-8").replace("<!--KestrelManifest-->", json.dumps(manifest))
+
+        def incident(route):
+            if route.request.url.endswith("/index.html"):
+                route.fulfill(content_type="text/html", body=html)
+            elif route.request.url.endswith(("/000002.mp4", "/incident.mp4")):
+                # Use the portable test video at the actual export filenames.
+                if self.video is None:
+                    self.video = synthetic_clip()
+                self.serve_video(route)
+            else:
+                route.fulfill(content_type="video/mp4", body=b"damaged")
+
+        self.page.route("**/incident/*", incident)
+        self.page.goto("http://kestrel.invalid/incident/index.html")
+
+    def test_offline_incident_checks_names_before_playback_and_download(self):
+        for error in ("original", "compilation", "order", "missing order", "missing clips"):
+            with self.subTest(error=error):
+                manifest = self.incident_manifest()
+                if error == "original":
+                    manifest["clips"][1]["file"] = "000003.mp4"
+                elif error == "compilation":
+                    manifest["compilation"] = dict(file="review.mp4", chapters=[dict(start_seconds=0)])
+                elif error == "order":
+                    manifest["playback_order"] = [0, 2]
+                elif error == "missing order":
+                    del manifest["playback_order"]
+                else:
+                    del manifest["clips"]
+                self.open_incident(manifest)
+                self.assertIn("Check manifest.json", self.page.inner_text("#status"))
+                self.assertTrue(self.page.is_disabled("#play"))
+                self.assertIsNone(self.page.get_attribute("#player", "src"))
+                self.assertTrue(self.page.is_hidden("#reel"))
+                self.assertEqual(self.page.locator("#clips a").count(), 0)
+
+    def test_offline_incident_separates_playback_order_from_numbered_downloads(self):
+        page = self.page
+        manifest = self.incident_manifest(garage_first=True)
+        self.open_incident(manifest)
+        self.assertEqual(page.get_attribute("#player", "src"), "000002.mp4")
+        manifest["compilation"] = dict(file="incident.mp4", chapters=[
+            dict(start_seconds=0), dict(start_seconds=4)])
+        self.open_incident(manifest)
+        self.assertEqual(page.get_attribute("#player", "src"), "incident.mp4")
+        self.assertTrue(page.is_visible("#reel"))
+        self.assertEqual(page.get_attribute("#reel", "href"), "incident.mp4")
+        links = page.locator("#clips a")
+        self.assertEqual(links.count(), 2)
+        for i, name in enumerate(["000001.mp4", "000002.mp4"]):
+            self.assertEqual(links.nth(i).get_attribute("href"), name)
+            self.assertEqual(links.nth(i).get_attribute("download"), name)
+            self.assertEqual(links.nth(i).get_attribute("target"), "_blank")
+            self.assertEqual(links.nth(i).get_attribute("rel"), "noopener")
+
+    def test_offline_incident_keeps_overlapping_original_out_of_reel_order(self):
+        from playwright.sync_api import expect
+
+        manifest = self.incident_manifest()
+        manifest["clips"][1]["file"] = "000003.mp4"
+        manifest["clips"].insert(1, dict(camera="gate", file="000002.mp4",
+                                         recorded=self.incident_span(1, 3), excerpt=None))
+        manifest["playback_order"] = [0, 2]
+        manifest["compilation"] = dict(file="incident.mp4", chapters=[
+            dict(start_seconds=0, source="000001.mp4"), dict(start_seconds=4, source="000003.mp4")])
+        self.open_incident(manifest)
+        page = self.page
+        video = page.locator("#player")
+        expect(video).to_have_js_property("readyState", 4)
+        page.click("#next")
+        self.assertIn("garage", page.inner_text("#caption"))
+        self.assertEqual(page.inner_text("#position"), "2 / 2")
+        self.assertEqual(video.get_attribute("src"), "incident.mp4")
+        self.assertGreaterEqual(video.evaluate("v => v.currentTime"), 4)
+        page.locator("#clips button", has_text="Overlapping original").click()
+        self.assertEqual(video.get_attribute("src"), "000002.mp4")
+        self.assertEqual(page.inner_text("#position"), "")
+        self.assertLess(video.evaluate("v => v.currentTime"), 1)
+        links = page.locator("#clips a")
+        self.assertEqual([a.get_attribute("download") for a in links.all()],
+                         ["000001.mp4", "000002.mp4", "000003.mp4"])
+
+    def test_offline_incident_skips_failed_originals_only_in_sequence(self):
+        from playwright.sync_api import expect
+
+        page = self.page
+        self.open_incident(self.incident_manifest())
+        page.locator('#status:text("Cannot play 000001.mp4")').wait_for()
+        self.assertEqual(page.inner_text("#position"), "1 / 2")
+        page.click("#play")
+        page.locator('#status:text("Skipped 000001.mp4")').wait_for()
+        expect(page.locator("video")).not_to_have_js_property("currentTime", 0)
+        self.assertEqual(page.inner_text("#position"), "2 / 2")
+        self.assertIn("000001.mp4", page.inner_text("#status"))
+        page.locator("#clips button").first.click()
+        page.locator('#status:text("Cannot play 000001.mp4")').wait_for()
+        self.assertEqual(page.inner_text("#position"), "1 / 2")
+        self.assertIn("000001.mp4", page.inner_text("#status"))
 
     def login_page(self, block_storage=False):
         context = self.browser.new_context(service_workers="block")

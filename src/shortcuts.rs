@@ -59,6 +59,7 @@ const SECTIONS: [Section; 6] = [
             ("Zoom / pan", "Scroll / drag"),
             ("Scrub the timeline", "Drag"),
             ("Refresh results", "F5"),
+            ("Bookmarks and incidents", "B"),
             ("Save a copy", "Ctrl + S"),
         ],
     ),

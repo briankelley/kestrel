@@ -394,15 +394,6 @@ struct Document {
 }
 
 // Pin the directory throughout a save, including creation of the temporary file.
-// A child started during I/O can inherit the open file description
-// until exec. Release our advisory lock even if a duplicate survives.
-struct DirectoryLock<'a>(&'a File);
-impl Drop for DirectoryLock<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 fn directory(path: &Path, create: bool) -> Result<Option<File>> {
     let parent = path.parent().context("Missing motion settings directory")?;
     let parent = if parent.as_os_str().is_empty() {
@@ -546,7 +537,7 @@ fn load_with(
     // Do not block its other cameras behind a potentially slow disk sync.
     dir.try_lock_shared()
         .context("Motion settings are busy. Try again shortly.")?;
-    let mut _lock = DirectoryLock(&dir);
+    let dir = crate::LockedDirectory(dir);
     let target = pinned(&dir, path)?;
     let current = || -> Result<()> {
         if !active_directory(path, &dir) {
@@ -561,10 +552,9 @@ fn load_with(
     let recovering = guarded(&target);
     if recovering {
         // Another loader can finish recovery while we change locks.
-        drop(_lock);
+        dir.unlock()?;
         dir.try_lock()
             .context("Motion settings are busy. Try again shortly.")?;
-        _lock = DirectoryLock(&dir);
         if guarded(&target) {
             private(&dir)?;
             recover(&dir, &target, current)?;
@@ -897,9 +887,11 @@ impl std::error::Error for UnconfirmedSave {}
 impl UnconfirmedSave {
     /// Retry only the sync and verification, never the write.
     pub fn recheck(&self, path: &Path, settings: &Profile) -> Result<SaveOutcome> {
-        self.dir.try_lock().context("Motion settings are busy")?;
-        let _lock = DirectoryLock(&self.dir);
-        confirm(path, &self.dir, &self.published, settings, File::sync_all)
+        // Give each retry an independent lock on the original directory.
+        let dir = File::open(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))?;
+        dir.try_lock().context("Motion settings are busy")?;
+        let locked = crate::LockedDirectory(dir);
+        confirm(path, &locked, &self.published, settings, File::sync_all)
     }
 }
 
@@ -970,7 +962,7 @@ fn publish(
         Err(fs::TryLockError::WouldBlock) => return Ok((SaveOutcome::Conflict, None)),
         Err(e) => return Err(e).context("Cannot lock motion settings"),
     }
-    let _lock = DirectoryLock(&dir);
+    let lock = crate::LockedDirectory(&dir);
     let target = pinned(&dir, path)?;
     // A prior exchange can leave its guarded draft in place. Restore the
     // verified baseline under the same exclusive lock before comparing it.
@@ -1023,7 +1015,7 @@ fn publish(
         }
     }
     let result = confirm(path, &dir, &published, settings, sync_directory);
-    drop(_lock);
+    drop(lock);
     let receipt = UnconfirmedSave { dir, published };
     match result {
         Ok(outcome) => Ok((outcome, Some(receipt))),

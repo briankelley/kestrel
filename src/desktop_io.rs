@@ -76,6 +76,7 @@ pub enum Setting {
     Camera(String, kestrel_wall::inventory::isapi::controls::Section),
     Recording,
     Detection(u32),
+    Bookmarks,
     Login,
     Zones(std::path::PathBuf),
 }
@@ -246,6 +247,18 @@ fn save_job<T: Send + 'static>(
 // its warning must not finish another setting's active write.
 pub fn settled(setting: Setting, outcome: Outcome) {
     SAVES.with_borrow_mut(|state| state.record(setting, outcome));
+}
+
+// Only a visible terminal recorder reply can retire the timeout warning.
+// A connection error leaves the edit's outcome unknown even when shown.
+pub fn bookmark_reply(received: bool, outcome: Outcome) {
+    SAVES.with_borrow_mut(|state| {
+        if received && matches!(outcome, Outcome::WarningShown) && !state.closing {
+            state.unseen.remove(&Setting::Bookmarks);
+        } else {
+            state.record(Setting::Bookmarks, outcome);
+        }
+    });
 }
 
 // A definitive rejection or connection failure can arrive while Settings
@@ -503,6 +516,26 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_bookmark_rejection_only_clears_a_visible_terminal_warning() {
+        SAVES.set(Saves::default());
+        settled(Setting::Bookmarks, Outcome::WarningUnseen);
+        bookmark_reply(false, Outcome::WarningShown);
+        assert!(unconfirmed(), "a lost reply cannot confirm the result");
+        bookmark_reply(true, Outcome::WarningUnseen);
+        assert!(unconfirmed());
+        SAVES.with_borrow_mut(|state| state.closing = true);
+        bookmark_reply(true, Outcome::WarningShown);
+        assert!(unconfirmed());
+        SAVES.with_borrow_mut(|state| state.closing = false);
+        settled(Setting::Detection(1), Outcome::WarningUnseen);
+        bookmark_reply(true, Outcome::WarningShown);
+        assert!(unconfirmed(), "other settings retain their warnings");
+        settled(Setting::Detection(1), Outcome::Saved);
+        assert!(!unconfirmed());
+        SAVES.set(Saves::default());
+    }
+
+    #[test]
     fn delayed_detection_reply_updates_only_its_own_warning() {
         SAVES.set(Saves {
             pending: 2,
@@ -689,10 +722,19 @@ mod tests {
     fn delayed_read_can_be_cancelled_while_gtk_dispatches_other_work() -> Result<()> {
         let context = glib::MainContext::new();
         context.with_thread_default(|| -> Result<()> {
+            // The read may still release its GLib waker after cancellation
+            // or delivery. Keep this private context alive through both
+            // worker exits, including the send after the work closure returns.
+            thread_local! {
+                static WORKER: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+            }
+            let (worker, exited) = mpsc::channel();
+            let blocked = worker.clone();
             let (release, wait) = sync_channel(1);
             let (start, started) = sync_channel(1);
             let task = read(
                 move || {
+                    WORKER.set(Some(blocked));
                     start.send(())?;
                     wait.recv_timeout(Duration::from_secs(2))?;
                     Ok(())
@@ -702,15 +744,23 @@ mod tests {
             context.iteration(false);
             started.recv_timeout(Duration::from_secs(2))?;
             task.abort();
+            drop(task);
             let (send, result) = tokio::sync::oneshot::channel();
             read(
-                || Ok(8),
+                move || {
+                    WORKER.set(Some(worker));
+                    Ok(8)
+                },
                 move |value| {
                     let _ = send.send(value);
                 },
             );
             assert_eq!(context.block_on(result)??, 8);
             release.send(())?;
+            assert_eq!(
+                exited.recv_timeout(Duration::from_secs(2)),
+                Err(RecvTimeoutError::Disconnected)
+            );
             Ok(())
         })?
     }
