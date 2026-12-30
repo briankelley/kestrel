@@ -209,6 +209,10 @@ class Review(unittest.TestCase):
         template = json.loads(Path(__file__).with_name("main-ruleset.json").read_text())
         self.assertEqual(template["enforcement"], "disabled")
         rules = template["rules"]
+        checks = next(r["parameters"]["required_status_checks"] for r in rules
+                      if r["type"] == "required_status_checks")
+        self.assertCountEqual([(c["context"], c["integration_id"]) for c in checks],
+                              [(name, 15368) for name in ("test", "repository", "quality", "Kestrel change policy")])
         gate["check_protection"](rules)
         self.assertRaises(ValueError, gate["check_protection"], [])
         for rule in rules:
@@ -260,16 +264,16 @@ class Review(unittest.TestCase):
         jobs = [dict(name=n, head_sha="new", app={"id": gate["ACTIONS"]}, check_suite={"id": suites[path]},
                      status="completed", conclusion="success") for n, path in gate["WORKFLOWS"].items()]
         codeql = dict(jobs[0], name="CodeQL", app={"id": gate["CODEQL"]})
-        bot = dict(jobs[0], name="CodeRabbit", app={"id": gate["RABBIT"]},
-                   output={"summary": "Result: Success - Review completed\n"})
-        checks = [*jobs, bot, codeql]
+        checks = [*jobs, codeql]
         self.assertEqual(gate["check_runs"](checks, "new"), suites)
         for item in checks:
-            self.assertRaises(ValueError, gate["check_runs"], [r for r in checks if r != item], "new")
-        for bad in [[bot, bot], [dict(bot, head_sha="old")], [dict(bot, app={"id": 0})],
-                    [dict(bot, conclusion="skipped")], [dict(bot, status="in_progress")],
-                    [dict(bot, output={"summary": "Review skipped"})]]:
-            self.assertRaises(ValueError, gate["check_runs"], jobs + [codeql] + bad, "new")
+            others = [r for r in checks if r != item]
+            with self.subTest(check=item["name"]):
+                self.assertRaises(ValueError, gate["check_runs"], others, "new")
+                self.assertRaises(ValueError, gate["check_runs"], checks + [item], "new")
+                for change in (dict(head_sha="old"), dict(app={"id": 0}), dict(conclusion="skipped"),
+                               dict(conclusion="failure"), dict(status="in_progress")):
+                    self.assertRaises(ValueError, gate["check_runs"], others + [dict(item, **change)], "new")
         self.assertRaises(ValueError, gate["check_runs"], [dict(jobs[0], check_suite={"id": 4}),
                                                           *checks[1:]], "new")
 
