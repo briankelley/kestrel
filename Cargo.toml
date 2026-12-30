@@ -5,6 +5,8 @@ unused_lifetimes = "deny"
 unused_macro_rules = "deny"
 
 [lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
 allow_attributes_without_reason = "deny"
 ignore_without_reason = "deny"
 should_panic_without_expect = "deny"
@@ -42,19 +44,22 @@ path = "src/main.rs"
 
 [dependencies]
 gtk = "0.18"
-glib = "0.18"
+glib = { version = "0.18", features = ["v2_66"] }
 gst = { package = "gstreamer", version = "0.21", features = ["v1_22"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-chrono = "0.4"
-rusqlite = { version = "0.44", features = ["bundled", "fallible_uint", "hooks"] }
+toml_edit = "0.20"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint", "functions", "hooks"] }
 anyhow = "1"
 fs2 = "0.4"
-nix = { version = "0.32", features = ["fs", "user"] }
+nix = { version = "0.32", features = ["fs", "user", "socket", "inotify", "ioctl"] }
 ctrlc = { version = "3.4", features = ["termination"] }
+tempfile = "3.27.0"
+tokio = { version = "1", features = ["sync"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+getrandom = "0.4"
+sha2 = "0.10"
+subtle = "2.6"
 
 [profile.dev]
 debug = 0
-
-[dev-dependencies]
-tempfile = "3.27.0"
