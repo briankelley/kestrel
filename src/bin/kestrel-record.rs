@@ -3,6 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use gst::prelude::*;
 use kestrel_wall::{
     activity::{Address, CameraStatus, Snapshot, State as CameraState},
+    hours,
     model::{Camera, Config},
     mp4, seal, stream,
     zones::{self, Settings},
@@ -24,6 +25,7 @@ mod store;
 #[path = "kestrel-record/timing.rs"]
 mod timing;
 use std::{
+    cell::LazyCell,
     collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
@@ -768,13 +770,13 @@ impl Capture {
 // The worker owns only its sidecar path and channels, never the store lease.
 struct ZoneReader {
     request: mpsc::SyncSender<()>,
-    results: mpsc::Receiver<Result<Settings>>,
+    results: mpsc::Receiver<Result<zones::Profile>>,
     pending: bool,
     ready: bool,
 }
 
 impl ZoneReader {
-    fn spawn(mut load: impl FnMut() -> Result<Settings> + Send + 'static) -> Result<Self> {
+    fn spawn(mut load: impl FnMut() -> Result<zones::Profile> + Send + 'static) -> Result<Self> {
         let (request, requests) = mpsc::sync_channel(1);
         let (send, results) = mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -794,7 +796,7 @@ impl ZoneReader {
         })
     }
 
-    fn poll(&mut self, refresh: bool) -> Option<Result<Settings>> {
+    fn poll(&mut self, refresh: bool) -> Option<Result<zones::Profile>> {
         if self.pending {
             let result = match self.results.try_recv() {
                 Ok(result) => result,
@@ -826,9 +828,8 @@ struct Source {
     retry: Instant,
     mux_retry: Duration,
     denied: bool,
+    rules: motion::Rules,
     detector_stalled: bool,
-    settings: Settings,
-    invalid_settings: bool,
     last_motion: Option<(u64, u64)>,
 }
 
@@ -844,8 +845,7 @@ impl Source {
             mux_retry: RETRY,
             denied: false,
             detector_stalled: false,
-            settings: Settings::default(),
-            invalid_settings: false,
+            rules: motion::Rules::default(),
             last_motion: None,
         }
     }
@@ -896,43 +896,37 @@ impl Source {
         CameraStatus {
             state,
             last_motion: self.last_motion.map(|(wall, _)| wall),
-            invalid_zones: self.invalid_settings,
+            invalid_zones: self.rules.invalid,
         }
     }
 
-    fn reload(&mut self, refresh: bool) -> bool {
+    fn reload(&mut self, refresh: bool, minute: impl FnOnce() -> Option<u16>) -> bool {
         let Some(reader) = self.reader.as_mut() else {
             return true;
         };
-        // Wait for this camera's initial settings before first capture.
-        // Reconnects keep using its last known mask while a refresh runs.
-        let Some(result) = reader.poll(refresh) else {
-            return reader.ready;
-        };
-        match result {
-            Ok(settings) => {
-                if let Some(m) = self.feed.as_ref().and_then(|f| f.motion.as_ref()) {
-                    m.configure(&settings);
-                }
-                self.settings = settings;
-                self.invalid_settings = false;
+        let result = reader.poll(refresh);
+        // Only a good initial read permits capture. Later failures keep
+        // the last profile and still advance its day/night schedule.
+        if let (false, Some(Err(error))) = (reader.ready, &result) {
+            if !self.rules.invalid {
+                eprintln!(
+                    "{}: waiting for valid motion settings before capture",
+                    self.cam.id
+                );
             }
-            Err(error) => {
-                if !self.invalid_settings {
-                    let action = if reader.ready {
-                        "keeping previous settings"
-                    } else {
-                        "waiting for valid settings before starting motion capture"
-                    };
-                    eprintln!("{}: motion zones unavailable, {action}", self.cam.id);
-                }
-                self.invalid_settings = true;
-                if !reader.ready && !zones::busy(&error) {
-                    // Retry a held editor lock on the next poll. Back off
-                    // damaged files or a stopped reader until a regular refresh.
-                    self.retry = Instant::now() + Duration::from_secs(3);
-                }
+            self.rules.invalid = true;
+            if !zones::busy(error) {
+                self.retry = Instant::now() + Duration::from_secs(3);
             }
+            return false;
+        }
+        if result.is_some() || refresh {
+            self.rules.update(
+                result,
+                &self.cam.id,
+                minute(),
+                self.feed.as_ref().and_then(|f| f.motion.as_ref()),
+            );
         }
         reader.ready
     }
@@ -985,7 +979,7 @@ fn main() -> Result<()> {
         .map(|c| {
             let reader = if cfg.motion_only {
                 let sidecar = zones::camera_path_resolved(&path, c);
-                Some(ZoneReader::spawn(move || zones::load(&sidecar))?)
+                Some(ZoneReader::spawn(move || zones::load_profile(&sidecar))?)
             } else {
                 None
             };
@@ -1036,6 +1030,9 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // Read the clock only when updating motion rules. Cameras
+        // on this tick must agree even if the minute changes in the loop.
+        let minute = LazyCell::new(hours::local_minute);
         for s in &mut sources {
             match s.reap(&output) {
                 Ok(true) => {}
@@ -1054,13 +1051,13 @@ fn main() -> Result<()> {
             }
             let connecting =
                 s.feed.is_none() && !stop.load(Ordering::Relaxed) && Instant::now() >= s.retry;
-            if !s.reload(refresh || connecting) {
+            if cfg.motion_only && !s.reload(refresh || connecting, || *minute) {
                 continue;
             }
             if connecting {
                 let session = Session::new(&store, &lock);
                 s.session = Some(session.clone());
-                match Capture::connect(&cfg, &s.cam, session, &s.settings) {
+                match Capture::connect(&cfg, &s.cam, session, s.rules.active()) {
                     Ok(feed) => s.feed = Some(feed),
                     Err(error) => {
                         reason =
@@ -1235,7 +1232,8 @@ mod tests {
             Ok(Settings {
                 sensitivity,
                 ..Settings::default()
-            })
+            }
+            .into())
         })?;
         let mut slow = Source::new(&cfg.camera[0], Some(reader));
         let mut peer = Source::new(
@@ -1244,50 +1242,56 @@ mod tests {
                 Ok(Settings {
                     sensitivity: 78,
                     ..Settings::default()
-                })
+                }
+                .into())
             })?),
         );
         let finish = |source: &mut Source| {
             let until = Instant::now() + Duration::from_secs(2);
             while source.reader.as_ref().unwrap().pending {
-                source.reload(false);
+                source.reload(false, || Some(0));
                 assert!(Instant::now() < until);
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        assert!(!slow.reload(true));
+        assert!(!slow.reload(true, || Some(0)));
         attempts.recv_timeout(Duration::from_secs(2))?;
-        assert!(!peer.reload(true));
+        assert!(!peer.reload(true, || Some(0)));
         finish(&mut peer);
-        assert_eq!(peer.settings.sensitivity, 78);
-        assert!(!slow.reload(true));
+        assert_eq!(peer.rules.active().sensitivity, 78);
+        assert!(!slow.reload(true, || Some(0)));
         for failed in [1, 0] {
             release.send(failed)?;
             finish(&mut slow);
-            assert!(!slow.reload(false));
+            assert!(!slow.reload(false, || Some(0)));
             assert!(slow.status().invalid_zones);
-            assert!(peer.reload(false));
-            assert!(!slow.reload(true));
+            let mut clock_read = false;
+            assert!(peer.reload(false, || {
+                clock_read = true;
+                Some(0)
+            }));
+            assert!(!clock_read);
+            assert!(!slow.reload(true, || Some(0)));
             attempts.recv_timeout(Duration::from_secs(2))?;
         }
         release.send(21)?;
         finish(&mut slow);
-        assert!(slow.reload(true));
+        assert!(slow.reload(true, || Some(0)));
         attempts.recv_timeout(Duration::from_secs(2))?;
         for _ in 0..100 {
-            assert!(slow.reload(true));
-            assert_eq!(slow.settings.sensitivity, 21);
+            assert!(slow.reload(true, || Some(0)));
+            assert_eq!(slow.rules.active().sensitivity, 21);
         }
         release.send(0)?;
         finish(&mut slow);
-        assert!(slow.invalid_settings && attempts.try_recv().is_err());
-        assert_eq!(slow.settings.sensitivity, 21);
-        assert!(slow.reload(true));
+        assert!(slow.rules.invalid && attempts.try_recv().is_err());
+        assert_eq!(slow.rules.active().sensitivity, 21);
+        assert!(slow.reload(true, || Some(0)));
         release.send(37)?;
         finish(&mut slow);
-        assert!(!slow.invalid_settings);
-        assert_eq!(slow.settings.sensitivity, 37);
-        assert_eq!(peer.settings.sensitivity, 78);
+        assert!(!slow.rules.invalid);
+        assert_eq!(slow.rules.active().sensitivity, 37);
+        assert_eq!(peer.rules.active().sensitivity, 78);
         Ok(())
     }
 

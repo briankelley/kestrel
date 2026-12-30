@@ -7,6 +7,7 @@ use crate::{
 mod history;
 mod interaction;
 mod labels;
+mod period;
 mod preview;
 mod trail;
 use gtk::{cairo, gdk, gdk::keys::constants as key, prelude::*, Button, Label};
@@ -103,7 +104,8 @@ fn usable(z: &Zone) -> bool {
 #[derive(Default)]
 pub(crate) struct Draft {
     path: PathBuf,
-    original: Settings,
+    original: zones::Profile,
+    period: period::Period,
     settings: Settings,
     history: Vec<Change>,
     slider: Slider,
@@ -118,6 +120,10 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub(crate) fn load(path: PathBuf) -> anyhow::Result<Self> {
+        Self::load_at(path, kestrel_wall::hours::local_minute())
+    }
+
+    pub(crate) fn load_at(path: PathBuf, minute: Option<u16>) -> anyhow::Result<Self> {
         use std::time::{Duration, Instant};
         const LIMIT: Duration = Duration::from_secs(2);
         let start = Instant::now();
@@ -138,10 +144,8 @@ impl Draft {
             if let Some((submitted, receipt)) = &entry.unconfirmed {
                 return Ok(Self {
                     path,
-                    original: submitted.clone(),
-                    settings: submitted.clone(),
                     confirmation: Some(receipt.clone()),
-                    ..Self::default()
+                    ..Self::from_profile(submitted.clone(), minute)
                 });
             }
         }
@@ -150,7 +154,7 @@ impl Draft {
         // lock. Both live and replay load on workers. Bound the wait so the
         // caller can offer another attempt without installing a default.
         let loaded = loop {
-            match zones::load(&path) {
+            match zones::load_profile(&path) {
                 Err(e) if zones::busy(&e) => {
                     if start.elapsed() >= LIMIT {
                         return Err(e);
@@ -160,21 +164,18 @@ impl Draft {
                 result => break result,
             }
         };
-        let invalid_file = loaded.is_err();
-        let settings = loaded.unwrap_or_default();
         Ok(Self {
             path,
-            original: settings.clone(),
-            settings,
-            invalid_file,
-            ..Self::default()
+            invalid_file: loaded.is_err(),
+            ..Self::from_profile(loaded.unwrap_or_default(), minute)
         })
     }
 
     fn snapshot(&self) -> anyhow::Result<Publication> {
         anyhow::ensure!(!self.invalid_file, "Invalid motion settings file");
         anyhow::ensure!(self.drag.is_none(), "Finish drawing the zone first");
-        self.settings.validate()?;
+        let settings = self.profile()?;
+        settings.validate()?;
         let mut paths = PUBLICATIONS.lock().unwrap();
         let entry = paths.entry(self.path.clone()).or_default();
         anyhow::ensure!(!entry.writing, "Another save is in progress.");
@@ -182,7 +183,7 @@ impl Draft {
             let current = self.confirmation.as_ref().or(self.sync_retry.as_ref());
             anyhow::ensure!(
                 current.is_some_and(|r| Arc::ptr_eq(r, receipt))
-                    && (self.confirmation.is_none() || submitted == &self.settings),
+                    && (self.confirmation.is_none() || submitted == &settings),
                 "Reopen Motion zones to check the last save."
             );
         }
@@ -190,12 +191,12 @@ impl Draft {
         Ok(Publication {
             path: self.path.clone(),
             original: self.original.clone(),
-            settings: self.settings.clone(),
             confirmation: self.confirmation.clone(),
             sync_retry: self
                 .sync_retry
                 .clone()
-                .filter(|_| self.settings == self.original),
+                .filter(|_| settings == self.original),
+            settings,
         })
     }
 
@@ -210,12 +211,15 @@ impl Draft {
         if outcome == SaveOutcome::VisibleNotSynced {
             // The rename already succeeded. A retry must compare against the
             // newly visible settings and still detect another writer.
-            self.original.clone_from(&self.settings);
+            if let Ok(profile) = self.profile() {
+                self.original = profile;
+            }
         }
     }
 
     fn needs_image(&self) -> bool {
-        self.confirmation.is_none() && (self.sync_retry.is_none() || self.original != self.settings)
+        self.confirmation.is_none()
+            && (self.sync_retry.is_none() || self.profile().ok().as_ref() != Some(&self.original))
     }
 }
 
@@ -224,7 +228,7 @@ impl Draft {
 #[derive(Default)]
 struct PublicationState {
     writing: bool,
-    unconfirmed: Option<(Settings, Arc<zones::UnconfirmedSave>)>,
+    unconfirmed: Option<(zones::Profile, Arc<zones::UnconfirmedSave>)>,
 }
 
 // At most one receipt per camera in this viewer. Only the save worker
@@ -235,8 +239,8 @@ static PUBLISHED: Condvar = Condvar::new();
 
 struct Publication {
     path: PathBuf,
-    original: Settings,
-    settings: Settings,
+    original: zones::Profile,
+    settings: zones::Profile,
     confirmation: Option<Arc<zones::UnconfirmedSave>>,
     sync_retry: Option<Arc<zones::UnconfirmedSave>>,
 }
@@ -333,6 +337,8 @@ pub struct Editor {
     summary: Label,
     feedback: Label,
     sensitivity: gtk::Scale,
+    trigger: Label,
+    period: period::Controls,
     controls: gtk::ScrolledWindow,
     test: Preview,
     draft: RefCell<Draft>,
@@ -421,6 +427,7 @@ impl Editor {
         let body = col(10);
         controls.add(&body);
         panel.pack_start(&controls, true, true, 0);
+        let period = period::Controls::new(&body);
         let hint = copy("", "zone-copy");
         body.add(&hint);
         let tools = row(6);
@@ -466,6 +473,9 @@ impl Editor {
         sensitivity.set_can_focus(true);
         sensitivity.set_round_digits(0);
         body.add(&sensitivity);
+        let trigger = copy("", "zone-copy");
+        trigger.set_tooltip_text(Some("Number of watched pixels that must change in each of two consecutive comparisons of the 160 × 90 detection image."));
+        body.add(&trigger);
         let explanation = copy("Higher values detect smaller changes.", "zone-copy");
         body.add(&explanation);
         sensitivity.set_tooltip_text(Some(
@@ -542,6 +552,8 @@ impl Editor {
             summary,
             feedback,
             sensitivity,
+            trigger,
+            period,
             controls,
             test,
             draft: RefCell::new(Draft::default()),
@@ -554,6 +566,7 @@ impl Editor {
             aspect: Cell::new(None),
             sample,
         });
+        e.connect_period();
         let cancel = e.cancel.clone();
         close.connect_clicked(move |_| cancel.emit_clicked());
         let weak = Rc::downgrade(&e);
@@ -737,7 +750,7 @@ impl Editor {
                 {
                     draft.add_centered();
                 }
-                editor.test.start(probe, &draft.original);
+                editor.test.start(probe, draft.baseline());
                 // A reconnect or resize may have changed the aspect while loading.
                 editor.begin(&name, draft, editor.aspect.get());
             },
@@ -751,7 +764,7 @@ impl Editor {
         draft: Draft,
         samples: impl Iterator<Item = &'a kestrel_wall::changes::Sample>,
     ) {
-        self.test.recorded(samples, &draft.original);
+        self.test.recorded(samples, draft.baseline());
         self.begin(name, draft, None);
     }
 
@@ -780,6 +793,7 @@ impl Editor {
     }
 
     fn begin(&self, name: &str, draft: Draft, aspect: Option<f64>) {
+        self.period.restore(&draft);
         let checking = draft.confirmation.is_some();
         let sensitivity = draft.settings.sensitivity;
         *self.draft.borrow_mut() = draft;
@@ -936,7 +950,7 @@ impl Editor {
                             outcome == SaveOutcome::Conflict && receipt.is_some();
                         editor.draft.borrow_mut().published(outcome, receipt);
                         if outcome == SaveOutcome::VisibleNotSynced {
-                            editor.test.published(&editor.draft.borrow().original);
+                            editor.test.published(editor.draft.borrow().baseline());
                         }
                         if editor.draft.borrow().sync_retry.is_some() {
                             editor.cancel.set_label("Close");
@@ -1020,7 +1034,10 @@ impl Editor {
             self.watch.upcast_ref(),
             self.ignore.upcast_ref(),
             self.edit.upcast_ref(),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.period.focus_controls())
+        {
             let weak = Rc::downgrade(self);
             let on_picture = widget == picture;
             let down = held.clone();
@@ -1136,6 +1153,7 @@ impl Editor {
             };
             accessible.set_name(&name);
         }
+        self.period.update(&d);
         let coverage = self.update_summary(&d.settings);
         self.update_undo();
         self.clear
@@ -1154,6 +1172,8 @@ impl Editor {
             "The saved file is unreadable. It will be preserved."
         } else if self.aspect.get().is_none() && d.needs_image() {
             "Waiting for the camera image…"
+        } else if let Some(problem) = d.schedule_warning() {
+            problem
         } else if coverage == 0. {
             "Leave some of the picture active."
         } else {
@@ -1171,9 +1191,14 @@ impl Editor {
     fn update_summary(&self, settings: &Settings) -> f64 {
         let zones = &settings.zones;
         let included = zones.iter().filter(|z| !z.exclude).count();
-        let coverage = self.test.mask(settings).watched_pixels() as f64
-            / (zones::WIDTH * zones::HEIGHT) as f64
-            * 100.;
+        let watched = self.test.mask(settings).watched_pixels();
+        let pixels = settings.effective_threshold(watched);
+        let unit = if pixels == 1 { "pixel" } else { "pixels" };
+        let threshold = format!("{pixels} changed {unit} · 2 checks");
+        if self.trigger.text().as_str() != threshold {
+            self.trigger.set_text(&threshold);
+        }
+        let coverage = watched as f64 / (zones::WIDTH * zones::HEIGHT) as f64 * 100.;
         let desc = if zones.is_empty() {
             "Watching the full frame".to_string()
         } else {
@@ -1316,6 +1341,52 @@ mod tests {
         Ok(())
     }
 
+    fn scheduled() -> zones::Profile {
+        zones::Profile {
+            day: Settings::default(),
+            night: Some(zones::Night {
+                start: 20 * 60 + 30,
+                end: 5 * 60 + 15,
+                settings: Settings {
+                    sensitivity: 27,
+                    zones: vec![rect((0., 0.), (0.5, 1.), false)],
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn checking_a_night_save_rejects_an_unsubmitted_day_change() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("pair.toml");
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &scheduled())?,
+            SaveOutcome::Saved
+        );
+        let mut night = Draft::load_at(path.clone(), Some(0))?;
+        night.settings.sensitivity = 41;
+        let request = night.snapshot()?;
+        let (_, receipt) = zones::save_tracked(&path, &request.original, &request.settings)?;
+        let (visible, pending) = request.complete(Ok((SaveOutcome::VisibleNotSynced, receipt)))?;
+        assert_eq!(visible, SaveOutcome::VisibleNotSynced);
+        assert!(pending.is_some());
+        drop(request);
+        let check = Draft::load_at(path.clone(), Some(0))?;
+        let mut altered = check.profile()?;
+        altered.day.sensitivity = 68;
+        let stale = Draft {
+            path: path.clone(),
+            confirmation: check.confirmation.clone(),
+            ..Draft::from_profile(altered, Some(0))
+        };
+        assert_eq!(stale.settings, check.settings);
+        assert!(stale.snapshot().is_err());
+        let day = Draft::load_at(path, Some(12 * 60))?;
+        assert_eq!(day.profile()?, night.profile()?);
+        assert_eq!(day.snapshot()?.save()?, SaveOutcome::Saved);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a private GTK display"]
     fn replay_checks_a_dismissed_wall_save_without_rewriting_or_requiring_an_image(
@@ -1329,11 +1400,22 @@ mod tests {
                 context.iteration(true);
             }
         };
-        for early in [true, false] {
-            let path = root.path().join(format!("gate-{early}.toml"));
+        for (early, paired) in [(true, false), (false, false), (true, true), (false, true)] {
+            let path = root.path().join(format!("gate-{early}-{paired}.toml"));
+            if paired {
+                assert_eq!(
+                    zones::save_profile_checked(&path, &zones::Profile::default(), &scheduled())?,
+                    SaveOutcome::Saved
+                );
+            }
             let live = Editor::new(false, true);
-            live.begin("Gate", Draft::load(path.clone())?, Some(16. / 9.));
+            live.begin(
+                "Gate",
+                Draft::load_at(path.clone(), Some(12 * 60))?,
+                Some(16. / 9.),
+            );
             live.sensitivity.set_value(82.);
+            let submitted = live.draft.borrow().profile()?;
             live.commit_with(
                 || {},
                 move |request| {
@@ -1358,16 +1440,23 @@ mod tests {
             assert!(desktop_io::unconfirmed());
             let pinned = fs::File::open(&path)?;
             let replay = Editor::for_clip(false, true, &Button::new());
-            replay.recorded("Gate", Draft::load(path.clone())?, std::iter::empty());
+            // Replay can reopen at a different period from the live wall.
+            replay.recorded(
+                "Gate",
+                Draft::load_at(path.clone(), Some(0))?,
+                std::iter::empty(),
+            );
+            assert_eq!(replay.draft.borrow().profile()?, submitted);
             assert_eq!(replay.save.label().as_deref(), Some("Check save"));
             assert!(replay.save.is_sensitive() && !replay.surface.is_sensitive());
-            assert_eq!(replay.sensitivity.value(), 82.);
+            assert_eq!(replay.sensitivity.value(), if paired { 27. } else { 82. });
             let done = Rc::new(Cell::new(false));
             let confirmed = done.clone();
             replay.commit(move || confirmed.set(true));
             wait();
             assert!(done.get() && !desktop_io::unconfirmed());
             assert_eq!(path.metadata()?.ino(), pinned.metadata()?.ino());
+            assert_eq!(zones::load_profile(&path)?, submitted);
             replay.close();
         }
         Ok(())
@@ -1485,7 +1574,7 @@ mod tests {
         let mut draft = Draft::load(path.clone())?;
         draft.settings.sensitivity = 83;
         let snapshot = draft.snapshot()?;
-        let (_, receipt) = zones::save_tracked(&path, &draft.original, &draft.settings)?;
+        let (_, receipt) = zones::save_tracked(&path, &snapshot.original, &snapshot.settings)?;
         let (outcome, receipt) = snapshot.complete(Ok((SaveOutcome::VisibleNotSynced, receipt)))?;
         drop(snapshot);
         draft.published(outcome, receipt);
@@ -1604,20 +1693,38 @@ mod tests {
         use std::{sync::mpsc::sync_channel, time::Duration};
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("other.toml");
-        let mut draft = Draft::load(path.clone())?;
-        draft.settings.sensitivity = 76;
-        assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
+        let mut profile = zones::Profile::default();
+        profile.day.sensitivity = 76;
+        profile.night = Some(zones::Night {
+            start: 1080,
+            end: 360,
+            settings: Settings {
+                sensitivity: 32,
+                ..Settings::default()
+            },
+        });
+        assert_eq!(
+            zones::save_profile_checked(&path, &zones::Profile::default(), &profile)?,
+            SaveOutcome::Saved
+        );
         let lock = std::fs::File::open(tmp.path())?;
         lock.lock()?;
         let (send, result) = sync_channel(1);
         let other = path.clone();
-        let reader = std::thread::spawn(move || send.send(Draft::load(other)).unwrap());
+        let reader = std::thread::spawn(move || send.send(Draft::load_at(other, Some(0))).unwrap());
         assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
         drop(lock);
         let loaded = result.recv_timeout(Duration::from_secs(3))??;
         reader.join().unwrap();
-        assert_eq!(loaded.original, draft.settings);
-        assert!(loaded.snapshot().is_ok());
+        assert_eq!(loaded.original, profile);
+        assert_eq!(loaded.settings.sensitivity, 32);
+        assert_eq!(loaded.snapshot()?.settings, profile);
+        assert_eq!(
+            Draft::load_at(path.clone(), Some(720))?
+                .settings
+                .sensitivity,
+            76
+        );
         std::fs::write(&path, "invalid")?;
         assert!(Draft::load(path)?.snapshot().is_err());
         Ok(())
@@ -1638,7 +1745,7 @@ mod tests {
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Conflict);
         assert!(zones::load(&path).is_err());
         drop(lock);
-        assert_eq!(zones::load(&path)?, draft.original);
+        assert_eq!(zones::load_profile(&path)?, draft.original);
         assert_eq!(draft.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(zones::load(&path)?.sensitivity, 79);
         Ok(())
@@ -1656,7 +1763,7 @@ mod tests {
         assert_eq!(first.snapshot()?.save()?, SaveOutcome::Conflict);
         assert_eq!(zones::load(&path)?, other.settings);
         let mut reopened = Draft::load(path.clone())?;
-        assert_eq!(reopened.original, other.settings);
+        assert_eq!(reopened.original.day, other.settings);
         reopened.settings.sensitivity = 60;
         assert_eq!(reopened.snapshot()?.save()?, SaveOutcome::Saved);
         assert_eq!(first.snapshot()?.save()?, SaveOutcome::Conflict);

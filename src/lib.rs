@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod activity;
 pub mod changes;
+pub mod hours;
 pub mod inventory;
 pub mod model;
 pub mod mp4;
