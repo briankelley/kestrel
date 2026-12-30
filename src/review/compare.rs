@@ -2,7 +2,6 @@
 //! original selection remains pinned even while another camera is playing.
 use super::*;
 use anyhow::{ensure, Context, Result};
-use std::fs::File;
 mod day;
 mod jump;
 
@@ -136,7 +135,7 @@ fn bounded_offset(start: f64, end: f64, offset: f64) -> Option<f64> {
 }
 
 enum Opened {
-    Ready(Point, File),
+    Ready(Point, PlaybackFile),
     Unavailable,
 }
 
@@ -748,12 +747,13 @@ impl Review {
                     Err(_) if active() => return Ok(Opened::Unavailable),
                     Err(error) => return Err(error),
                 };
+                let file = PlaybackFile::inspect(file);
                 // Only a stepped pin justifies reading timestamps here. A
                 // different camera may have a different frame cadence.
                 if match_frame {
                     let clip = &point.clips[point.index];
                     if let Some(offset) =
-                        frames::near_frame(&file, point.offset, clip.end - clip.start, active)
+                        frames::near_frame(file.file(), point.offset, clip.end - clip.start, active)
                     {
                         point.offset = offset;
                         point.exact = true;
@@ -800,7 +800,7 @@ impl Review {
         }
     }
 
-    fn show_point(&self, point: Point, file: Option<File>) {
+    fn show_point(&self, point: Point, file: Option<PlaybackFile>) {
         let comparison = self.comparing();
         let offset = point.offset;
         let elapsed = point.relative_to(point.clips[0].start);
@@ -810,7 +810,9 @@ impl Review {
             Arc::ptr_eq(&point.clips, &p.clips)
                 && p.active == point.index
                 && p.zoom == point.zoom
-                && p.feed.is_some()
+                && p.feed
+                    .as_ref()
+                    .is_some_and(|feed| file.as_ref().is_none_or(|input| feed.can_reopen(input)))
                 && !p.finished
         };
         if !reuse {
@@ -827,6 +829,11 @@ impl Review {
                 "{}    /    {context}",
                 self.cfg.camera[point.camera].name
             ));
+            self.save.set_tooltip_text(Some(if alternate {
+                "Save only this camera’s clips on the timeline, in full. Includes neighboring clips within 30 seconds of the pinned time.  (Ctrl+S)"
+            } else {
+                SAVE_RESULT
+            }));
             self.timeline.pin(&point.clips, point.at);
         } else if let Some(selected) = self.selected() {
             self.describe(&selected, &point.clips);
@@ -932,7 +939,7 @@ mod tests {
         cfg.camera[0].codec = "h264".into();
         std::io::copy(
             &mut frames::fixture()?,
-            &mut File::create(dir.join("gate.mp4"))?,
+            &mut fs::File::create(dir.join("gate.mp4"))?,
         )?;
         let at = midnight() as f64 - 3.;
         let choices = cfg
@@ -942,8 +949,9 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         let gate = choices[0].as_ref().unwrap();
         let original = Point::other(0, at, gate, vec![gate.clone()])?;
-        let review = Review::new(Rc::new(cfg), Some(archive), false);
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&window, dir.join("test.toml"));
+        let review = Review::new(Rc::new(cfg), Some(archive), false, copies);
         window.add(&review.view);
         window.show_all();
         review.open.set(true);

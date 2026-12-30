@@ -56,7 +56,7 @@ struct Nearby {
 }
 
 enum Answer {
-    Open(Point, File),
+    Open(Point, PlaybackFile),
     Gap(Vec<Option<Nearby>>),
 }
 
@@ -100,12 +100,12 @@ pub(super) fn checked_moment(
     at: f64,
     clip: &Clip,
     active: &dyn Fn() -> bool,
-) -> Result<(Point, File)> {
+) -> Result<(Point, PlaybackFile)> {
     let clips = db.comparison_clips_for(cam, at, clip, active)?;
     let point = Point::other(camera, at, clip, clips)?;
     ensure!(active(), "Time search canceled");
     let file = db.open_clip_active(&point.clips[point.index], active)?;
-    Ok((point, file))
+    Ok((point, PlaybackFile::inspect(file)))
 }
 
 pub(super) struct Search {
@@ -572,7 +572,7 @@ impl Review {
         )
     }
 
-    pub(super) fn open_moment(&self, point: Point, file: File) {
+    pub(super) fn open_moment(&self, point: Point, file: PlaybackFile) {
         let previous = self.compare.close().unwrap_or_else(|| {
             Point::capture(self)
                 .map(Back::Result)
@@ -599,8 +599,9 @@ mod tests {
         assert_eq!(times.len(), 2);
         let archive = Archive::imported_reader(&cfg)?;
         let mut clip = archive.clips(&cfg.camera[0], 101, 102)?.remove(0);
-        let review = Review::new(Rc::new(cfg), Some(archive), false);
         let parent = Window::new(gtk::WindowType::Toplevel);
+        let copies = Copies::new(&parent, dir.path().join("test.toml"));
+        let review = Review::new(Rc::new(cfg), Some(archive), false, copies);
         parent.add(&review.view);
         parent.show_all();
         let dialog = Search::new(&review, &parent);
@@ -691,7 +692,7 @@ mod tests {
             };
             assert_eq!(point.at, 102.);
             assert_eq!(point.offset, 1.75);
-            assert_eq!(file.metadata()?.len(), "outer".len() as u64);
+            assert_eq!(file.file().metadata()?.len(), "outer".len() as u64);
             assert!(find(&archive, camera, 0, 102, None, &|| false).is_err());
         }
         Ok(())

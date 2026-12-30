@@ -71,10 +71,24 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        Self::read_config(File::open(path).context("Cannot open the camera configuration")?)
+        let file = File::open(path).context("Cannot open the camera configuration")?;
+        let version = file.metadata()?;
+        let config = Self::read_config(&file)?;
+        // A save can roll back between open and lock acquisition. Only
+        // start retention from the inode that still occupies this path.
+        ensure!(
+            seal::unchanged(&version, &file.metadata()?)
+                && seal::unchanged(&version, &path.metadata()?),
+            "Camera configuration changed during loading"
+        );
+        Ok(config)
     }
 
-    pub(crate) fn read_config(file: File) -> Result<Self> {
+    pub(crate) fn read_config(file: &File) -> Result<Self> {
+        // The desktop holds an exclusive lock on the draft from staging
+        // through validation of the displaced profile or rollback.
+        file.try_lock_shared()
+            .context("Cannot verify the camera configuration. Retry after saving.")?;
         use std::io::Read;
         const LIMIT: u64 = 1024 * 1024;
         let mut data = Vec::new();

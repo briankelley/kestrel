@@ -1,10 +1,10 @@
 //! Keep clip queries, filesystem access and publication checks off GTK and
 //! independent of the thumbnail decoder. A slow archive must not block Leave.
 use crate::model::{Archive, ArchiveIdentity, Camera, Clip, Event, Overview};
+use crate::video::PlaybackFile;
 use anyhow::Result;
 use std::{
     cell::{OnceCell, RefCell},
-    fs::File,
     sync::Arc,
 };
 use tokio::sync::oneshot;
@@ -165,7 +165,7 @@ pub(super) struct Selection {
     pub clips: Vec<Clip>,
     pub index: usize,
     pub offset: f64,
-    pub file: Option<File>,
+    pub file: Option<PlaybackFile>,
 }
 
 // A catalog match is provisional until the content seal verifies. Preserve
@@ -174,10 +174,10 @@ fn open_at(
     archive: &Archive,
     clips: &[Clip],
     preferred: (usize, f64),
-) -> Option<(usize, f64, File)> {
+) -> Option<(usize, f64, PlaybackFile)> {
     let (i, offset) = preferred;
     let first = clips.get(i)?;
-    if let Ok(file) = archive.open_clip(first) {
+    if let Ok(file) = archive.open_clip(first).map(PlaybackFile::inspect) {
         return Some((i, offset, file));
     }
     // Translate the actual seek destination, including the first picture
@@ -187,18 +187,25 @@ fn open_at(
         if j == i || !(0.0..clip.end - clip.start).contains(&t) {
             return None;
         }
-        archive.open_clip(clip).ok().map(|file| (j, t, file))
+        archive
+            .open_clip(clip)
+            .map(PlaybackFile::inspect)
+            .ok()
+            .map(|file| (j, t, file))
     })
 }
 
 // Retention may retire a clip between discovery and this final open.
 // Only an unfiltered first visit may advance across a gap. Reuse the
 // bounded window so cancellation and the original scan budget still apply.
-fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, File)> {
-    clips
-        .iter()
-        .enumerate()
-        .find_map(|(index, clip)| archive.open_clip(clip).ok().map(|file| (index, 0., file)))
+fn open_initial(archive: &Archive, clips: &[Clip]) -> Option<(usize, f64, PlaybackFile)> {
+    clips.iter().enumerate().find_map(|(index, clip)| {
+        archive
+            .open_clip(clip)
+            .map(PlaybackFile::inspect)
+            .ok()
+            .map(|file| (index, 0., file))
+    })
 }
 
 impl Selection {
@@ -234,7 +241,11 @@ impl Selection {
                     if candidate.start - clip.start <= offset {
                         return None;
                     }
-                    archive.open_clip(candidate).ok().map(|file| (i, 0., file))
+                    archive
+                        .open_clip(candidate)
+                        .map(PlaybackFile::inspect)
+                        .ok()
+                        .map(|file| (i, 0., file))
                 })
             })
             .ok_or_else(|| anyhow::anyhow!("No verified clip at this time"))?;
@@ -330,6 +341,7 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::model::Config;
+    use std::fs::File;
     use std::{
         fs,
         path::Path,
@@ -519,7 +531,7 @@ mod tests {
         assert_eq!(std::io::read_to_string(file)?, "second");
         let (index, offset, file) = open_initial(&archive, &clips).unwrap();
         assert_eq!((index, offset), (1, 0.));
-        assert_eq!(std::io::read_to_string(file)?, "second");
+        assert_eq!(std::io::read_to_string(file.file())?, "second");
         Ok(())
     }
 
@@ -647,7 +659,7 @@ mod tests {
         let selected = read(false)?;
         assert_eq!(selected.clips.len(), 2);
         assert_eq!((selected.index, selected.offset), (1, 1.));
-        assert_eq!(selected.file.unwrap().metadata()?.len(), 6);
+        assert_eq!(selected.file.unwrap().file().metadata()?.len(), 6);
         let filtered = Selection::read(
             &archive,
             &cfg.camera[0],
