@@ -695,9 +695,11 @@ impl Review {
         r.update_days(None);
         r.compare.connect(&r);
         r.event_bar.connect(r.weak.clone());
-        r.timeline
-            .motion
-            .connect_clicked(glib::clone!(@weak r => move |_| r.jump_motion(false)));
+        r.timeline.motion.connect_clicked(glib::clone!(
+            #[weak]
+            r,
+            move |_| r.jump_motion(false)
+        ));
         let weak = Rc::downgrade(&r);
         r.save.connect_clicked(move |_| {
             if let Some(review) = weak.upgrade() {
@@ -799,12 +801,16 @@ impl Review {
             });
         }
         let weak = Rc::downgrade(&r);
-        r.scale.connect_change_value(
-            glib::clone!(@weak r => @default-return glib::Propagation::Proceed,move |_,_,_| {
+        r.scale.connect_change_value(glib::clone!(
+            #[weak]
+            r,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, _, _| {
                 r.event_bar.cancel_seek();
                 glib::Propagation::Proceed
-            }),
-        );
+            }
+        ));
         r.timeline.connect_seek(move |value| {
             if let Some(r) = weak.upgrade() {
                 r.scrub(value, false);
@@ -2186,7 +2192,7 @@ mod tests {
     #[test]
     fn resume_waits_for_the_queued_seek_before_playing() -> anyhow::Result<()> {
         gst::init()?;
-        let pipeline = gst::parse_launch("videotestsrc ! fakesink sync=true")?
+        let pipeline = gst::parse::launch("videotestsrc ! fakesink sync=true")?
             .downcast::<gst::Pipeline>()
             .unwrap();
         let wait = gst::ClockTime::from_seconds(3);

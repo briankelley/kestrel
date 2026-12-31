@@ -133,7 +133,7 @@ impl Still {
         } else {
             "videoconvertscale add-borders=false ! video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=[1,4096],height=[1,4096]"
         };
-        let pipeline = gst::parse_launch(&format!(
+        let pipeline = gst::parse::launch(&format!(
             "filesrc name=input ! qtdemux name=m m.video_0 ! {codec}parse name=parsed ! \
              video/x-{codec},width=[1,4096],height=[1,4096] ! avdec_{codec} max-threads=2 ! \
              {convert} ! jpegenc quality=95 ! fakesink name=output enable-last-sample=true"
@@ -209,7 +209,7 @@ mod tests {
             ),
         ] {
             let input = tempfile::tempfile()?;
-            let pipeline = gst::parse_launch(&format!(
+            let pipeline = gst::parse::launch(&format!(
                 "videotestsrc num-buffers=8 pattern=ball ! \
                  video/x-raw,format=I420,width=160,height=90,framerate=5/1 ! \
                  {encoder} tune=zerolatency speed-preset=ultrafast ! {recorded}parse ! \

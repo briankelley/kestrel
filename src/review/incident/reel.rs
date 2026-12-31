@@ -302,7 +302,7 @@ impl Drop for Pipe {
 impl Pipe {
     fn new(spec: &str) -> Result<Self> {
         Ok(Self(
-            gst::parse_launch(spec)
+            gst::parse::launch(spec)
                 .map_err(|_| UNAVAILABLE)?
                 .downcast::<gst::Pipeline>()
                 .map_err(|_| UNAVAILABLE)?,
@@ -389,7 +389,7 @@ impl<'a> Encoder<'a> {
                 gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
                 move |_, info| {
                     if refusal.get().is_some() {
-                        return gst::PadProbeReturn::Drop;
+                        return kestrel_wall::stream::DISCARD_PROBE_DATA;
                     }
                     let admit = || {
                         guard.check()?;
@@ -406,7 +406,7 @@ impl<'a> Encoder<'a> {
                     };
                     if let Err(error) = admit() {
                         let _ = refusal.set(error);
-                        gst::PadProbeReturn::Drop
+                        kestrel_wall::stream::DISCARD_PROBE_DATA
                     } else {
                         gst::PadProbeReturn::Ok
                     }

@@ -146,6 +146,11 @@ fn start(
     Some(result)
 }
 
+/// Discard a buffer, buffer list or downstream event in a data probe.
+/// The Rust 0.25 bindings already release the item. Handled tells native
+/// GStreamer to stop forwarding it without attempting a second release.
+pub const DISCARD_PROBE_DATA: gst::PadProbeReturn = gst::PadProbeReturn::Handled;
+
 /// A live input can start partway through a group of pictures. Wait until a
 /// clean access unit can be decoded independently before using it for video,
 /// motion comparison or the first file. Subsequent delta frames pass unchanged.
@@ -158,7 +163,7 @@ pub fn wait_for_keyframe(parsed: &gst::Element) -> anyhow::Result<()> {
             if info.buffer().is_some_and(independent) {
                 gst::PadProbeReturn::Remove
             } else {
-                gst::PadProbeReturn::Drop
+                DISCARD_PROBE_DATA
             }
         })
         .context("Cannot monitor the first keyframe")?;
@@ -185,7 +190,7 @@ mod tests {
         };
         gst::init()?;
         let fake = || {
-            gst::parse_launch("fakesrc num-buffers=1 ! fakesink")
+            gst::parse::launch("fakesrc num-buffers=1 ! fakesink")
                 .unwrap()
                 .downcast::<gst::Pipeline>()
                 .unwrap()
@@ -237,7 +242,7 @@ mod tests {
             let memory = if cuda { "(memory:CUDAMemory)" } else { "" };
             let caps = motion_caps(cuda);
             for (advertised, actual) in [(0, 30u64), (1, 1), (2, 2), (3, 3), (30, 30)] {
-                let pipe = gst::parse_launch(&format!(
+                let pipe = gst::parse::launch(&format!(
                     "fakesrc num-buffers={actual} format=time sizetype=fixed sizemax=1 datarate={actual} ! \
                      video/x-raw{memory},format=GRAY8,width=1,height=1,framerate={advertised}/1 ! \
                      videorate name=rate drop-only=true ! {caps} ! fakesink sync=false"
@@ -253,6 +258,57 @@ mod tests {
                 assert_eq!(count, actual.min(3), "{memory} at {advertised} fps");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_probe_data_is_released_once() -> anyhow::Result<()> {
+        // GLib normally only logs an invalid release. Make it fatal in a
+        // private process so other tests can run in parallel unchanged.
+        if std::env::var("G_DEBUG").as_deref() != Ok("fatal-criticals") {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "stream::tests::discarded_probe_data_is_released_once",
+                ])
+                .env("G_DEBUG", "fatal-criticals")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Ok(());
+        }
+
+        gst::init()?;
+        let pad = gst::Pad::builder(gst::PadDirection::Sink)
+            .chain_function(|_, _, _| Err(gst::FlowError::Error))
+            .chain_list_function(|_, _, _| Err(gst::FlowError::Error))
+            .event_function(|_, _, event| event.type_() != gst::EventType::Eos)
+            .build();
+        pad.set_active(true)?;
+        assert!(pad.send_event(gst::event::StreamStart::new("test")));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        assert!(pad.send_event(gst::event::Segment::new(&segment)));
+        pad.add_probe(gst::PadProbeType::DATA_DOWNSTREAM, |_, _| {
+            DISCARD_PROBE_DATA
+        })
+        .unwrap();
+
+        // No item should reach the rejecting sink, even after a discarded EOS.
+        let eos = gst::event::Eos::new();
+        assert!(pad.send_event(eos.clone()));
+        assert!(eos.is_writable());
+        let buffer = gst::Buffer::new();
+        assert_eq!(pad.chain(buffer.clone()), Ok(gst::FlowSuccess::Ok));
+        assert!(buffer.is_writable());
+        let mut list = gst::BufferList::new();
+        list.get_mut().unwrap().add(buffer);
+        assert_eq!(pad.chain_list(list.clone()), Ok(gst::FlowSuccess::Ok));
+        assert!(list.is_writable());
+        pad.set_active(false)?;
         Ok(())
     }
 
@@ -283,7 +339,7 @@ mod tests {
             let desc = input(&camera, record);
             assert!(!desc.contains("invalid.example"));
             assert!(desc.contains("rtph265depay"));
-            let pipe = gst::parse_launch(&format!("{desc} ! fakesink"))?
+            let pipe = gst::parse::launch(&format!("{desc} ! fakesink"))?
                 .downcast::<gst::Pipeline>()
                 .unwrap();
             let source = pipe.by_name("source").unwrap();

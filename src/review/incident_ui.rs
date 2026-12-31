@@ -418,29 +418,41 @@ pub(crate) fn show(
         (current, true, true),
         (none, false, false),
     ] {
-        b.connect_clicked(glib::clone!(@weak ui => move |_| {
-            for (i, c) in ui.cameras.iter().enumerate() {
-                c.set_active(select && (!only_current || Some(i) == camera));
-            }
-        }));
-    }
-    reset.connect_clicked(glib::clone!(@weak ui => move |_| {
-        ui.start.set(start);
-        ui.end.set(end);
-        ui.refresh();
-    }));
-    extend.connect_clicked(glib::clone!(@weak ui => move |_| {
-        if let Ok(span) = ui.range() {
-            match window(span.start - 30., span.end + 30.) {
-                Ok(expanded) => {
-                    ui.start.set(expanded.start);
-                    ui.end.set(expanded.end);
-                    ui.refresh();
+        b.connect_clicked(glib::clone!(
+            #[weak]
+            ui,
+            move |_| {
+                for (i, c) in ui.cameras.iter().enumerate() {
+                    c.set_active(select && (!only_current || Some(i) == camera));
                 }
-                Err(problem) => ui.message(problem, true),
+            }
+        ));
+    }
+    reset.connect_clicked(glib::clone!(
+        #[weak]
+        ui,
+        move |_| {
+            ui.start.set(start);
+            ui.end.set(end);
+            ui.refresh();
+        }
+    ));
+    extend.connect_clicked(glib::clone!(
+        #[weak]
+        ui,
+        move |_| {
+            if let Ok(span) = ui.range() {
+                match window(span.start - 30., span.end + 30.) {
+                    Ok(expanded) => {
+                        ui.start.set(expanded.start);
+                        ui.end.set(expanded.end);
+                        ui.refresh();
+                    }
+                    Err(problem) => ui.message(problem, true),
+                }
             }
         }
-    }));
+    ));
     ui.connect(&dialog);
     body.show_all();
     ui.progress.hide();
@@ -460,32 +472,54 @@ pub(crate) fn show(
 impl Dialog {
     fn connect(self: &Rc<Self>, dialog: &Window) {
         for (start, endpoint) in [(true, &self.start), (false, &self.end)] {
-            endpoint
-                .entry
-                .connect_changed(glib::clone!(@weak self as ui => move |_| {
+            endpoint.entry.connect_changed(glib::clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |_| {
                     let endpoint = if start { &ui.start } else { &ui.end };
                     endpoint.update_occurrences();
                     ui.refresh();
-                }));
-            endpoint
-                .occurrence
-                .connect_changed(glib::clone!(@weak self as ui => move |_| ui.refresh()));
+                }
+            ));
+            endpoint.occurrence.connect_changed(glib::clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |_| ui.refresh()
+            ));
         }
         for camera in &self.cameras {
-            camera.connect_toggled(glib::clone!(@weak self as ui => move |_| ui.refresh()));
+            camera.connect_toggled(glib::clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |_| ui.refresh()
+            ));
         }
-        self.choose
-            .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.destination()));
-        self.close
-            .connect_clicked(glib::clone!(@weak self as ui, @weak dialog => move |_| {
+        self.choose.connect_clicked(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_| ui.destination()
+        ));
+        self.close.connect_clicked(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            #[weak]
+            dialog,
+            move |_| {
                 if !ui.cancel() {
                     dialog.close();
                 }
-            }));
-        self.hide
-            .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.background()));
-        self.open
-            .connect_clicked(glib::clone!(@weak self as ui => move |_| ui.reveal()));
+            }
+        ));
+        self.hide.connect_clicked(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_| ui.background()
+        ));
+        self.open.connect_clicked(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_| ui.reveal()
+        ));
         dialog.connect_key_press_event(|dialog, event| {
             if event.keyval() == gdk::keys::constants::Escape {
                 dialog.close();
@@ -494,16 +528,20 @@ impl Dialog {
                 glib::Propagation::Proceed
             }
         });
-        dialog.connect_delete_event(
-            glib::clone!(@weak self as ui => @default-return glib::Propagation::Proceed, move |_, _| {
+        dialog.connect_delete_event(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, _| {
                 if ui.job.borrow().is_some() {
                     ui.background();
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
                 }
-            }),
-        );
+            }
+        ));
     }
 
     fn background(&self) {

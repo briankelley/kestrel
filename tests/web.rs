@@ -1204,7 +1204,7 @@ fn sample_previews_deliver_jpegs_but_never_allow_zone_edits() -> Result<()> {
     let f = Fixture::new()?;
     gst::init()?;
     let encode = |file: &std::path::Path, width: u32| -> Result<()> {
-        let pipe = gst::parse_launch(&format!(
+        let pipe = gst::parse::launch(&format!(
             "videotestsrc pattern=black num-buffers=12 ! video/x-raw,format=I420,width={width},height=720,framerate=6/1 ! \
              x264enc tune=zerolatency speed-preset=ultrafast threads=2 ! h264parse ! mp4mux ! filesink name=out",
         ))?.downcast::<gst::Pipeline>().unwrap();

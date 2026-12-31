@@ -49,7 +49,7 @@ pub(crate) fn run() -> Result<()> {
 fn stalled_teardown(file: File) -> Result<()> {
     use gst::prelude::*;
     let pipeline =
-        gst::parse_launch("filesrc location=/proc/self/fd/0 ! fakesink name=out sync=false")?
+        gst::parse::launch("filesrc location=/proc/self/fd/0 ! fakesink name=out sync=false")?
             .downcast::<gst::Pipeline>()
             .unwrap();
     let (running, wait) = std::sync::mpsc::sync_channel(1);

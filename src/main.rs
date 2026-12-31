@@ -330,11 +330,17 @@ fn main() -> anyhow::Result<()> {
     {
         let events = review.clone();
         let recordings = library.clone();
-        replay
-            .button
-            .connect_clicked(glib::clone!(@weak replay => move |_| {
-                replay.open(if recordings.open.get() { &recordings } else { &events });
-            }));
+        replay.button.connect_clicked(glib::clone!(
+            #[weak]
+            replay,
+            move |_| {
+                replay.open(if recordings.open.get() {
+                    &recordings
+                } else {
+                    &events
+                });
+            }
+        ));
     }
     pages.add_named(&library.view, "recordings");
     pages.add_named(&review.view, "review");

@@ -184,7 +184,7 @@ impl Buffers {
             gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
             move |pad, info| {
                 if active.exhausted() {
-                    return gst::PadProbeReturn::Drop;
+                    return kestrel_wall::stream::DISCARD_PROBE_DATA;
                 }
                 let admit = || -> Result<bool> {
                     let bytes = size(info).context("Invalid muxed buffer")?;
@@ -198,7 +198,7 @@ impl Buffers {
                     // Latch the failure. Never allow a later write or publish
                     // a fragment that has had even one buffer refused.
                     active.fail(matches!(result, Ok(false)));
-                    gst::PadProbeReturn::Drop
+                    kestrel_wall::stream::DISCARD_PROBE_DATA
                 } else {
                     gst::PadProbeReturn::Ok
                 }
@@ -365,7 +365,7 @@ mod tests {
         gst::init()?;
         let dir = tempfile::tempdir_in("/dev/shm")?;
         for reserve in [0, u64::MAX] {
-            let pipe = gst::parse_launch(
+            let pipe = gst::parse::launch(
                 "videotestsrc num-buffers=8 ! video/x-raw,width=160,height=90,framerate=4/1 ! \
                  x264enc tune=zerolatency speed-preset=ultrafast key-int-max=2 ! h264parse ! \
                  splitmuxsink name=writer async-finalize=true muxer-factory=mp4mux max-size-time=1000000000",

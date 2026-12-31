@@ -43,9 +43,9 @@ name = "kestrel"
 path = "src/main.rs"
 
 [dependencies]
-gtk = "0.18"
-glib = { version = "0.18", features = ["v2_66"] }
-gst = { package = "gstreamer", version = "0.21", features = ["v1_22"] }
+gtk = "0.19"
+glib = { version = "0.22", features = ["v2_66"] }
+gst = { package = "gstreamer", version = "0.25", features = ["v1_22"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 toml_edit = "0.20"
