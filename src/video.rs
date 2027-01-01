@@ -14,6 +14,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod live_h264;
+
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub enum Health {
     Waiting,
@@ -680,9 +682,9 @@ impl Feed {
             link_video(&pipeline)?;
         } else {
             live_source(&source, config, cam);
-            kestrel_wall::stream::wait_for_keyframe(
-                &pipeline.by_name("parsed").context("Missing parser")?,
-            )?;
+            let parsed = pipeline.by_name("parsed").context("Missing parser")?;
+            kestrel_wall::stream::wait_for_keyframe(&parsed)?;
+            live_h264::watch(&parsed);
         }
         let sink = pipeline.by_name("output").context("No video widget")?;
         if cam.force_square_pixels {
