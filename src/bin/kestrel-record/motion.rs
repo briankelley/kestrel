@@ -445,6 +445,7 @@ pub(super) fn branch(codec: &str) -> String {
     let cuda = gst::ElementFactory::find(&format!("nv{codec}dec")).is_some()
         && gst::ElementFactory::find("cudadownload").is_some();
     let caps = stream::motion_caps(cuda);
+    let grid = stream::motion_grid();
     let decode = if cuda {
         let delay = stream::low_delay(codec);
         format!(
@@ -457,8 +458,7 @@ pub(super) fn branch(codec: &str) -> String {
     };
     format!(
         "tee name=encoded encoded. ! {ANALYSIS_QUEUE} ! {decode} ! {SAMPLE_QUEUE} ! \
-        videoscale add-borders=false ! video/x-raw,width=160,height=90 ! videoconvert ! \
-        video/x-raw,format=GRAY8 ! fakesink name=detector sync=false async=false encoded. ! "
+        {grid} ! fakesink name=detector sync=false async=false encoded. ! "
     )
 }
 

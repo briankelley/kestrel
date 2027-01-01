@@ -133,6 +133,10 @@ impl Preview {
         line.add(&state);
         panel.add(&line);
         let bar = ProgressBar::new();
+        bar.set_tooltip_text(Some(
+            "The bar shows one comparison. A trigger needs two qualifying comparisons \
+             in a row in the same area and must pass all motion filters.",
+        ));
         panel.add(&bar);
         let modes = ["No marks", "Latest", "30 s trail"].map(Button::with_label);
         let tools = row(4);

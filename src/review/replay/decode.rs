@@ -270,12 +270,12 @@ pub(super) fn analyze_indexed(
     // Follow the recorder's scaling and grayscale order exactly. Stretch
     // the image branch without borders, then let GTK apply the native PAR.
     let caps = stream::motion_caps(false);
+    let grid = stream::motion_grid();
     let pipeline = gst::parse::launch(&format!(
         "filesrc name=input ! qtdemux name=demux demux.video_0 ! {codec}parse name=parsed ! \
          video/x-{codec},width=[1,4096],height=[1,4096] ! avdec_{codec} max-threads=1 ! \
          videorate name=rate drop-only=true ! {caps} ! tee name=views \
-         views. ! videoscale add-borders=false ! video/x-raw,width=160,height=90 ! videoconvert ! \
-         video/x-raw,format=GRAY8 ! fakesink name=gray sync=false async=false enable-last-sample=false \
+         views. ! {grid} ! fakesink name=gray sync=false async=false enable-last-sample=false \
          views. ! videoconvertscale add-borders=false ! video/x-raw,width=960,height=540,format=I420 ! \
          jpegenc quality=82 ! fakesink name=image sync=false async=false enable-last-sample=false"
     ))?.downcast::<gst::Pipeline>().ok().context("Missing replay pipeline")?;
