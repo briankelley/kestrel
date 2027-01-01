@@ -475,10 +475,11 @@ impl Editor {
         let line = row(8);
         line.add(&label("Default sensitivity", "evtitle"));
         spacer(&line);
-        let value = label("", "zone-camera");
+        let sensitivity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1., 100., 1.);
+        // Loading the minimum leaves the slider unchanged, so no value-changed signal fires.
+        let value = label(&sensitivity.value().to_string(), "zone-camera");
         line.add(&value);
         body.add(&line);
-        let sensitivity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1., 100., 1.);
         sensitivity.set_draw_value(false);
         sensitivity.set_can_focus(true);
         sensitivity.set_round_digits(0);

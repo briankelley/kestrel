@@ -13,6 +13,10 @@ Suppose a small gate is far from the camera and branches move near the driveway.
 
 ## Reduce unwanted triggers
 
+Sensitivity runs from 1 to 100. At 1, more pixels must change to trigger motion. To reduce flicker from fine textures like gravel, Kestrel blends nearby pixels when building the 160 × 90 detection grid. This leaves the live picture and saved video unchanged. Very small or faint objects can be harder to detect, so try a recording with the smallest subject you want to catch.
+
+The **Motion test** bar shows one comparison. A full bar can mean **Needs repeat**. For **Would trigger**, the same watched area must reach its threshold twice in a row and pass all enabled filters.
+
 Open **Motion filters**. All three filters start off. They affect the selected rule, including its independent Watch areas.
 
 | Control | Effect | What to check |
@@ -25,7 +29,7 @@ Set either numeric filter to zero to disable it. The editor warns if no watched 
 
 **Motion test** reports **Too short**, **Too small** or **Light change** when a filter blocks a candidate. Use **30 s trail** and **Hold** to compare saved and draft settings against the same recent observations. This Hold button freezes the trail for editing. The recorder keeps running.
 
-For a recording, use **Next trigger** to jump between qualifying checks. Scrubbing or changing playback speed leaves the measured intervals unchanged. The preview applies the selected rule to the whole test segment so you can compare rules. Live tests use the recorder’s stream timestamps for Hold. They restart the duration clock after a missed comparison. With older recorders that send only comparison numbers, Hold uses the time between polls as an estimate. Recorders without a per-camera sequence can show individual changes but cannot confirm a sustained run. Recorded tests start timing again at the segment boundary.
+Recorded tests use the current detector, so results can differ from what triggered an older recording. Use **Next trigger** to jump between qualifying checks. Scrubbing or changing playback speed leaves the measured intervals unchanged. The preview applies the selected rule to the whole test segment so you can compare rules. Live tests use the recorder’s stream timestamps for Hold. They restart the duration clock after a missed comparison. With older recorders that send only comparison numbers, Hold uses the time between polls as an estimate. Recorders without a per-camera sequence can show individual changes but cannot confirm a sustained run. Recorded tests start timing again at the segment boundary.
 
 ## Override regular hours
 

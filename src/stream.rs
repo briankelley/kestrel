@@ -57,6 +57,19 @@ pub fn motion_caps(cuda: bool) -> String {
     format!("{raw},framerate=3/1;{raw},framerate=[1/30,3/1]")
 }
 
+/// Live detection and recorded motion tests must sample the same grid.
+/// Two-tap scaling can fill a cell from just four source pixels, turning
+/// fine texture flicker into motion. Scale the filter with the reduction
+/// ratio, keeping the Lanczos window short to preserve thin moving edges
+/// and limit the cost on high-resolution sources.
+pub fn motion_grid() -> String {
+    use crate::zones::{HEIGHT, WIDTH};
+    format!(
+        "videoscale method=lanczos envelope=1.25 sharpness=1.5 add-borders=false ! \
+         video/x-raw,width={WIDTH},height={HEIGHT} ! videoconvert ! video/x-raw,format=GRAY8"
+    )
+}
+
 /// The only interpolated values are a validated codec and fixed latency options.
 /// Camera URLs and credentials go through GObject properties.
 pub fn input(cam: &Camera, record: bool) -> String {
@@ -309,6 +322,97 @@ mod tests {
         assert_eq!(pad.chain_list(list.clone()), Ok(gst::FlowSuccess::Ok));
         assert!(list.is_writable());
         pad.set_active(false)?;
+        Ok(())
+    }
+
+    fn textured_frame(step: usize) -> Vec<u8> {
+        let mut pixels = vec![128u8; 1920 * 1080 * 3 / 2];
+        // At 1080p each detection cell covers 12 by 12 pixels.
+        // Flicker just the central 2 by 2 on scattered cells.
+        for y in (40..80).step_by(4) {
+            for x in (10..150).step_by(4) {
+                for row in [12 * y + 5, 12 * y + 6] {
+                    let offset = 1920 * row + 12 * x + 5;
+                    pixels[offset..offset + 2].fill([96, 160][step % 2]);
+                }
+            }
+        }
+        // Move a two-cell-wide silhouette on the final two checks.
+        // Its contrast is just above the 24-level change cutoff.
+        let x = 240 + step.saturating_sub(2) * 24;
+        for row in 192..408 {
+            let offset = row * 1920 + x;
+            pixels[offset..offset + 24].fill(153);
+        }
+        pixels
+    }
+
+    #[test]
+    fn motion_grid_rejects_fine_flicker_but_keeps_a_dim_moving_target() -> anyhow::Result<()> {
+        use crate::changes::Sample;
+        use crate::zones::Settings;
+        use anyhow::Context;
+
+        gst::init()?;
+        let least_sensitive = Settings {
+            sensitivity: 1,
+            ..Settings::default()
+        };
+        for format in ["NV12", "I420"] {
+            let grid = motion_grid();
+            let pipe = gst::parse::launch(&format!(
+                "appsrc name=source format=time caps=\"video/x-raw,format={format},\
+                 width=1920,height=1080,framerate=3/1\" ! {grid} ! appsink name=out sync=false"
+            ))?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let input = pipe.by_name("source").unwrap();
+            let output = pipe.by_name("out").unwrap();
+            let run = || -> anyhow::Result<_> {
+                pipe.set_state(gst::State::Playing)?;
+                let mut frames = Vec::new();
+                for step in 0..5 {
+                    let mut frame = gst::Buffer::from_mut_slice(textured_frame(step));
+                    frame
+                        .get_mut()
+                        .unwrap()
+                        .set_pts(gst::ClockTime::from_mseconds(step as u64 * 333));
+                    input
+                        .emit_by_name::<gst::FlowReturn>("push-buffer", &[&frame])
+                        .into_result()?;
+                    let sample = output
+                        .emit_by_name::<Option<gst::Sample>>(
+                            "try-pull-sample",
+                            &[&3_000_000_000u64],
+                        )
+                        .context("Missing detector image")?;
+                    frames.push(
+                        sample
+                            .buffer()
+                            .context("Missing detector buffer")?
+                            .map_readable()?
+                            .to_vec(),
+                    );
+                }
+                Ok(frames)
+            };
+            let result = run();
+            let stopped = pipe.set_state(gst::State::Null);
+            let frames = result?;
+            stopped?;
+            let mut changes = Sample::default();
+            for (n, pair) in frames.windows(2).enumerate() {
+                assert!(changes.advance(&pair[0], &pair[1]));
+                assert!(
+                    (40..80).all(|y| (0..crate::zones::WIDTH).all(|x| !changes.changed_at(x, y)))
+                );
+                let score = changes.score(&least_sensitive);
+                if n < 2 {
+                    assert_eq!(score.changed, 0, "{format} flicker");
+                }
+                assert_eq!(score.triggered, n == 3, "{format} check {n}: {score:?}");
+            }
+        }
         Ok(())
     }
 
