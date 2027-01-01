@@ -10,33 +10,42 @@ struct Cadence {
     previous: Option<gst::ClockTime>,
     // None until a keyframe. Count consecutive delta inputs without output.
     pending: Option<u8>,
-    keep_auto: bool,
+    reordered: bool,
     flexible: bool,
 }
 
 impl Cadence {
+    fn discard_group(&mut self) {
+        self.pending = None;
+        self.flexible = false;
+    }
+
     fn input(&mut self, pts: Option<gst::ClockTime>, flags: gst::BufferFlags) {
         let invalid =
             gst::BufferFlags::CORRUPTED | gst::BufferFlags::GAP | gst::BufferFlags::DECODE_ONLY;
-        if flags.intersects(invalid) {
-            *self = Self::default();
-            return;
-        }
         if flags.contains(gst::BufferFlags::DISCONT) {
             *self = Self::default();
         }
+        // A missing or duplicate time spoils this group. Retain the last
+        // known time so a gap cannot hide reordering (e.g. 9, missing, 7).
+        if flags.intersects(invalid) || pts.is_none() || pts == self.previous {
+            self.discard_group();
+            return;
+        }
         // Flexible compliance can release a reference picture too early
-        // on reordered streams. Stay on auto if timing is ever ambiguous.
-        let ordered = pts.is_some_and(|p| self.previous.is_none_or(|prev| p > prev));
-        if !ordered {
-            self.keep_auto = true;
-            self.flexible = false;
+        // on reordered streams. Stay on auto until a stream reset.
+        if let (Some(prev), Some(p)) = (self.previous, pts) {
+            self.reordered |= p < prev;
+        }
+        if self.reordered {
+            self.discard_group();
+            return;
         }
         self.previous = pts;
         if !flags.contains(gst::BufferFlags::DELTA_UNIT) {
             // Switch only at a keyframe after observing a whole ordered
             // group. Allow normal one- or two-picture decode latency.
-            self.flexible |= !self.keep_auto && self.pending.is_some_and(|n| n >= 3);
+            self.flexible |= self.pending.is_some_and(|n| n >= 3);
             self.pending = Some(0);
         } else if let Some(n) = &mut self.pending {
             *n = n.saturating_add(1);
@@ -100,19 +109,17 @@ pub(super) fn watch(parsed: &gst::Element) {
         let before = state.flexible;
         if let Some(b) = info.buffer() {
             state.input(b.pts(), b.flags());
-        } else if info.buffer_list().is_some()
-            || matches!(
-                info.event().map(|e| e.type_()),
-                Some(
-                    gst::EventType::StreamStart
-                        | gst::EventType::Caps
-                        | gst::EventType::Segment
-                        | gst::EventType::Gap
-                        | gst::EventType::FlushStop
-                )
-            )
-        {
-            *state = Cadence::default();
+        } else if info.buffer_list().is_some() {
+            state.discard_group();
+        } else if let Some(event) = info.event() {
+            match event.type_() {
+                gst::EventType::StreamStart
+                | gst::EventType::Caps
+                | gst::EventType::Segment
+                | gst::EventType::FlushStop => *state = Cadence::default(),
+                gst::EventType::Gap => state.discard_group(),
+                _ => {}
+            }
         }
         let after = state.flexible;
         drop(state);
@@ -190,13 +197,43 @@ mod tests {
         state.input(picture(6), Flags::empty());
         assert!(state.flexible);
         state.input(picture(9), Flags::DELTA_UNIT);
+        state.input(None, Flags::DELTA_UNIT);
         state.input(picture(7), Flags::DELTA_UNIT);
+        state.input(None, Flags::DELTA_UNIT);
+        state.input(picture(10), Flags::empty());
         assert!(!state.flexible);
-        for n in 10..17 {
+        for n in 11..17 {
             state.input(picture(n), Flags::DELTA_UNIT);
         }
         state.input(picture(17), Flags::empty());
         assert!(!state.flexible);
+    }
+
+    #[test]
+    fn an_isolated_bad_timestamp_requires_a_fresh_ordered_group() {
+        for (bad, flags) in [
+            (None, Flags::DELTA_UNIT),
+            (None, Flags::empty()),
+            (picture(6), Flags::DELTA_UNIT),
+            (picture(6), Flags::empty()),
+        ] {
+            let mut state = Cadence::default();
+            stalled_group(&mut state);
+            state.input(picture(6), Flags::empty());
+            assert!(state.flexible);
+            state.input(bad, flags);
+            assert!(!state.flexible);
+            for n in 7..12 {
+                state.input(picture(n), Flags::DELTA_UNIT);
+            }
+            state.input(picture(12), Flags::empty());
+            assert!(!state.flexible);
+            for n in 13..18 {
+                state.input(picture(n), Flags::DELTA_UNIT);
+            }
+            state.input(picture(18), Flags::empty());
+            assert!(state.flexible);
+        }
     }
 
     #[test]
