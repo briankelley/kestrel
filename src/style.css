@@ -9,6 +9,13 @@ button, combobox button { background:transparent; background-image:none; border:
 button:hover { color:white; background:#2a313c; }
 button:active { background:#353e4b; }
 button.tab { padding:8px 16px; }
+.motion-control button { color:#88dfce; background:#182c2b; border-color:#2e514e; }
+.motion-control button:first-child:not(:last-child) { border-radius:6px 0 0 6px; }
+.motion-control button:last-child:not(:first-child) { border-radius:0 6px 6px 0; border-left:0; padding:7px 4px; }
+.motion-control button:hover { background:#25423e; }
+.motion-control.paused button { color:#ffbd58; background:#412e18; border-color:#96682b; }
+.motion-control.paused button:hover { background:#573f24; }
+.motion-control button:disabled { color:#839098; background:#1c222a; border-color:#303842; }
 button.active { color:#81ebc1; background:#193a32; border-color:#285045; }
 button.outline, combobox button { background:#1e242c; border-color:#343d49; color:#ecf0f6; }
 button.outline:hover { background:#2b3541; }

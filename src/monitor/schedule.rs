@@ -165,7 +165,7 @@ impl Controls {
 
     pub fn update(&self, hours: AlertHours, quiet: bool, paused: bool) {
         let text = match hours.0 {
-            _ if paused => "Paused on this wall. Resume in Alerts. Recording continues.".into(),
+            _ if paused => "Wall alerts are quiet. Resume them in Alerts.".into(),
             None => "Highlights last 8 seconds. Recording is unaffected.".into(),
             Some((a, b)) if AlertHours::parse(&self.start.text(), &self.end.text()).is_none() => {
                 format!(

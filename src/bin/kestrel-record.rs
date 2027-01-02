@@ -5,8 +5,7 @@ use kestrel_wall::{
     activity::{Address, CameraStatus, Snapshot, State as CameraState},
     hours,
     model::{Camera, Config},
-    mp4, seal, stream,
-    zones::{self, Settings},
+    mp4, seal, stream, zones,
 };
 use nix::sys::stat::{umask, Mode};
 #[path = "kestrel-record/buffer.rs"]
@@ -21,6 +20,8 @@ mod events;
 mod motion;
 #[path = "kestrel-record/objects.rs"]
 mod objects;
+#[path = "kestrel-record/pause.rs"]
+mod pause;
 #[path = "kestrel-record/publish.rs"]
 mod publish;
 use publish::{Admission, Closed, Finalized, Output};
@@ -377,7 +378,7 @@ impl Capture {
         cfg: &Config,
         cam: &Camera,
         session: Arc<Session>,
-        settings: &Settings,
+        rules: &motion::Rules,
     ) -> Result<Self> {
         let source = stream::input(cam, true);
         let parse = match cam.codec.as_str() {
@@ -403,7 +404,7 @@ impl Capture {
             cam,
         );
         stream::wait_for_keyframe(&pipe.by_name("parsed").context("Missing parser")?)?;
-        let mut capture = Self::start(pipe, cam, session, settings)?;
+        let mut capture = Self::start(pipe, cam, session, rules)?;
         if let Some(motion) = &mut capture.motion {
             motion.configure_buffer(cfg.policy(&cam.id));
         }
@@ -413,14 +414,14 @@ impl Capture {
         pipe: gst::Pipeline,
         cam: &Camera,
         session: Arc<Session>,
-        settings: &Settings,
+        rules: &motion::Rules,
     ) -> Result<Self> {
         timing::attach(&pipe)?;
         let stamp = capture_id(SystemTime::now())?;
         let writer = pipe.by_name("writer").context("Missing splitmuxsink")?;
         let motion = if let Some(sink) = pipe.by_name("detector") {
             let stem = events::motion_stem(cam, stamp);
-            Some(motion::Motion::attach(&sink, &writer, stem, settings)?)
+            Some(motion::Motion::attach(&sink, &writer, stem, rules)?)
         } else {
             None
         };
@@ -1052,6 +1053,15 @@ fn main() -> Result<()> {
         if stop.load(Ordering::Relaxed) && exit.is_none() {
             exit = Some(Instant::now() + Duration::from_secs(8));
         }
+        // Apply a single snapshot to every detector before reporting it.
+        // A motion pause never enters the storage drain path.
+        let motion_status = output.motion_status();
+        let hold =
+            motion_status.is_some_and(|s| s.mode != kestrel_wall::activity::MotionMode::Running);
+        for source in &mut sources {
+            let motion = source.feed.as_ref().and_then(|f| f.motion.as_ref());
+            source.rules.pause(hold, motion);
+        }
         let paused = output.paused();
         if paused || exit.is_some() {
             for s in &mut sources {
@@ -1094,7 +1104,7 @@ fn main() -> Result<()> {
             if connecting {
                 let session = Session::new(&store, &lock);
                 s.session = Some(session.clone());
-                match Capture::connect(&cfg, &s.cam, session, s.rules.active()) {
+                match Capture::connect(&cfg, &s.cam, session, &s.rules) {
                     Ok(feed) => s.feed = Some(feed),
                     Err(error) => {
                         reason =
@@ -1187,7 +1197,7 @@ fn main() -> Result<()> {
             let ticks = sources
                 .iter()
                 .map(|s| s.last_motion.map_or(0, |(_, tick)| tick));
-            let _ = server.publish_observation(
+            let _ = server.publish_motion(
                 &Snapshot {
                     cameras,
                     pending: output.pending(),
@@ -1195,6 +1205,7 @@ fn main() -> Result<()> {
                     paused: output.pause(),
                 },
                 ticks,
+                motion_status,
             );
         }
         if sources.iter().all(|s| s.denied) {
@@ -1233,6 +1244,7 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::{fs, path::Path};
+    use zones::Settings;
 
     fn session(cfg: &Config, root: &Path) -> Result<Arc<Session>> {
         let mut cfg = cfg.clone();
@@ -1554,7 +1566,7 @@ mod tests {
                 pipe,
                 cam,
                 Session::new(&store, &lease._lock),
-                &Settings::default(),
+                &motion::Rules::default(),
             )?;
             if let Some(code) = error {
                 let source = capture.pipeline.by_name("source").unwrap();
@@ -1639,7 +1651,7 @@ mod tests {
             })
             .context("Missing test probe")?;
         let (output, _) = continuous(&lease)?;
-        let mut capture = Capture::start(pipe, &cfg.camera[0], lease, &Settings::default())?;
+        let mut capture = Capture::start(pipe, &cfg.camera[0], lease, &motion::Rules::default())?;
         entered.recv_timeout(Duration::from_secs(3))?;
         capture.mux.progress = Some(Instant::now() - MUX_TIMEOUT);
         assert_eq!(capture.poll(&output, &cfg.camera[0])?, State::Running);
@@ -1688,7 +1700,7 @@ mod tests {
         let pipe = gst::parse::launch(
             "appsrc is-live=true ! queue name=ingress ! splitmuxsink name=writer async-finalize=true"
         )?.downcast::<gst::Pipeline>().unwrap();
-        let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, lease.clone(), &motion::Rules::default())?;
         let location = capture
             .writer
             .emit_by_name::<String>("format-location", &[&0u32]);
@@ -1766,7 +1778,7 @@ mod tests {
         let pipe = gst::parse::launch(
             "appsrc is-live=true ! queue name=ingress ! splitmuxsink name=writer async-finalize=true",
         )?.downcast::<gst::Pipeline>().unwrap();
-        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, lease, &motion::Rules::default())?;
         let location = capture
             .writer
             .emit_by_name::<String>("format-location", &[&0u32]);
@@ -1856,7 +1868,7 @@ mod tests {
         let pipe = gst::parse::launch(
             "appsrc is-live=true ! queue name=ingress ! splitmuxsink name=writer async-finalize=true",
         )?.downcast::<gst::Pipeline>().unwrap();
-        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, lease, &motion::Rules::default())?;
         let location = capture
             .writer
             .emit_by_name::<String>("format-location", &[&0u32]);
@@ -1930,7 +1942,7 @@ mod tests {
         ))?
         .downcast::<gst::Pipeline>()
         .unwrap();
-        let mut capture = Capture::start(pipe, cam, lease.clone(), &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, lease.clone(), &motion::Rules::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while capture.fragments.is_empty() {
             assert_eq!(capture.poll(&output, cam)?, State::Running);
@@ -1991,7 +2003,7 @@ mod tests {
         .unwrap();
         let (output, db) = continuous(&lease)?;
         let mut slot = Some(lease.clone());
-        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, lease, &motion::Rules::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while capture.poll(&output, cam)? == State::Running {
             assert!(Instant::now() < deadline);
@@ -2111,7 +2123,7 @@ mod tests {
         let mut source = Source::new(cam, None);
         let session = Session::new(&lease.store, &lease._lock);
         source.session = Some(session.clone());
-        let mut capture = Capture::start(pipe, cam, session.clone(), &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, session.clone(), &motion::Rules::default())?;
         let slots = (0..36).map(|_| output.occupy_slot()).collect::<Vec<_>>();
         let deadline = Instant::now() + Duration::from_secs(5);
         while capture.waiting.is_none() {
@@ -2147,7 +2159,7 @@ mod tests {
                 pipe,
                 cam,
                 lease.clone(),
-                &Settings::default(),
+                &motion::Rules::default(),
             )?);
             assert!(source.reap(&output)?);
             assert!(source.session.is_some() && !source.deferred.is_empty());
@@ -2199,7 +2211,7 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let lease = session(&cfg, temp.path())?;
         let (output, db) = continuous(&lease)?;
-        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, lease, &motion::Rules::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while capture.poll(&output, cam)? == State::Running {
             assert!(Instant::now() < deadline);
@@ -2246,7 +2258,7 @@ mod tests {
         )?.downcast::<gst::Pipeline>().unwrap();
         let lease = session(&cfg, temp.path())?;
         let (output, db) = continuous(&lease)?;
-        let mut capture = Capture::start(pipe, cam, lease, &Settings::default())?;
+        let mut capture = Capture::start(pipe, cam, lease, &motion::Rules::default())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while capture.activity.last() < Duration::from_millis(600) || capture.fragments.is_empty() {
             assert!(Instant::now() < deadline, "Missing video input");

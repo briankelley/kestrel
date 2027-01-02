@@ -1,7 +1,8 @@
-//! Read-only recorder health and opt-in desktop alerts. Stream details are
+//! Recorder health, temporary motion control and opt-in desktop alerts. Stream details are
 //! passive. Device refresh and camera controls contact the selected camera.
 use crate::{wall::Wall, widgets::*};
 use gtk::{prelude::*, Align, Button, CheckButton, Label, Popover};
+use kestrel_wall::activity::{MotionMode, MotionStatus};
 use kestrel_wall::{
     activity::{Address, CameraStatus, Snapshot, State, Storage},
     model::Config,
@@ -20,6 +21,7 @@ pub mod footer;
 mod health;
 mod history;
 mod notifications;
+mod pause;
 mod schedule;
 mod streams;
 pub(crate) use notifications::{NotificationEdits, Notifications};
@@ -49,6 +51,7 @@ pub struct Monitor {
     quiet: bool,
     hours: AlertHours,
     rows: Vec<Row>,
+    pause: Option<std::rc::Rc<pause::Controls>>,
     changes: Receiver<Report>,
     report: Report,
 }
@@ -59,9 +62,14 @@ struct Report {
     received: Instant,
     snapshot: Option<Snapshot>,
     ticks: Vec<u64>,
+    motion: Option<MotionStatus>,
 }
 
 impl Report {
+    fn motion_paused(&self) -> bool {
+        self.motion.is_some_and(|s| s.mode != MotionMode::Running)
+    }
+
     fn refresh(&mut self, incoming: Option<Self>, now: Instant) -> bool {
         let changed = incoming.is_some();
         if let Some(next) = incoming {
@@ -71,6 +79,7 @@ impl Report {
         // Never restart the freshness period when the UI eventually reads it.
         if now.saturating_duration_since(self.received) >= REPORT_LIFETIME {
             self.snapshot = None;
+            self.motion = None;
             return true;
         }
         changed
@@ -402,14 +411,15 @@ impl Monitor {
                         return;
                     };
                     loop {
-                        let (snapshot, ticks) = addr
-                            .desktop_observation()
-                            .map(|(status, ticks)| (Some(status), ticks))
+                        let (snapshot, ticks, motion) = addr
+                            .wall_observation()
+                            .map(|report| (Some(report.snapshot), report.ticks, report.motion))
                             .unwrap_or_default();
                         let report = Report {
                             received: Instant::now(),
                             snapshot,
                             ticks,
+                            motion,
                         };
                         if send.send(report).is_err() {
                             break;
@@ -433,13 +443,19 @@ impl Monitor {
             quiet: false,
             hours: AlertHours::default(),
             rows,
+            pause: (recording && has_motion).then(|| pause::Controls::new(cfg)),
             changes,
             report: Report {
                 received: Instant::now(),
                 snapshot: None,
                 ticks: Vec::new(),
+                motion: None,
             },
         }
+    }
+
+    pub fn pause_bar(&self) -> Option<gtk::Box> {
+        self.pause.as_ref().map(|ui| ui.bar.clone())
     }
 
     pub fn connect_web(&self, open: impl Fn() + 'static) {
@@ -605,6 +621,9 @@ impl Monitor {
         let refresh = self.report.refresh(self.changes.try_recv().ok(), clock) || crossed;
         let snapshot = self.report.snapshot.as_ref();
         if refresh {
+            if let Some(ui) = &self.pause {
+                ui.observe(self.report.motion, self.report.received);
+            }
             if let Some(health) = &self.health {
                 health.observe(snapshot, now);
             }
@@ -636,6 +655,9 @@ impl Monitor {
             }
             row.status.set_text(match (problem, status) {
                 (Some(problem), _) => problem.label(),
+                (_, Some(s)) if s.state == State::Watching && self.report.motion_paused() => {
+                    "Paused"
+                }
                 (_, Some(s)) if s.state == State::Watching => "Watching",
                 (_, Some(_)) => "Recording",
                 (_, None) => "Unknown",
@@ -661,6 +683,9 @@ impl Monitor {
         let detail = if let Some(s) = snapshot {
             let mut text =
                 warning.map_or_else(|| format!("{active} of {total} ready"), str::to_owned);
+            if self.report.motion_paused() {
+                text.push_str("   /   Motion paused");
+            }
             if s.pending > 0 {
                 let unit = if s.pending == 1 { "clip" } else { "clips" };
                 text.push_str(&format!("   /   {} {unit} pending", s.pending));
@@ -698,6 +723,10 @@ mod tests {
         let report = |received| Report {
             received,
             ticks: Vec::new(),
+            motion: Some(MotionStatus {
+                revision: [1; 16],
+                mode: MotionMode::Paused,
+            }),
             snapshot: Some(Snapshot {
                 cameras: Vec::new(),
                 pending: 1,
@@ -709,11 +738,14 @@ mod tests {
         let late = start + Duration::from_secs(4);
         assert!(cached.refresh(Some(report(start)), late));
         assert!(cached.snapshot.is_none());
+        assert!(cached.motion.is_none());
         assert!(cached.refresh(Some(report(late)), late));
         assert!(!cached.refresh(None, late + Duration::from_secs(2)));
         assert!(cached.snapshot.is_some());
+        assert!(cached.motion_paused());
         assert!(cached.refresh(None, late + Duration::from_secs(3)));
         assert!(cached.snapshot.is_none());
+        assert!(cached.motion.is_none());
     }
 
     #[test]

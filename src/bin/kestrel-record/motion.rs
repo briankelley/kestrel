@@ -47,11 +47,27 @@ const WRITER_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct Rules {
     profile: zones::Profile,
+    paused: bool,
     minute: Option<u16>,
     pub(super) invalid: bool,
 }
 
 impl Rules {
+    pub(super) fn pause(&mut self, paused: bool, motion: Option<&Motion>) {
+        if self.paused != paused {
+            self.paused = paused;
+            self.apply(motion, false);
+        }
+    }
+
+    fn apply(&self, motion: Option<&Motion>, clock_only: bool) {
+        if let Some(motion) = motion {
+            if let Ok(mut detector) = motion.detector.lock() {
+                detector.apply(self, clock_only);
+            }
+        }
+    }
+
     pub(super) fn active(&self) -> &Settings {
         self.minute
             .map_or(&self.profile.day, |minute| self.profile.at(minute))
@@ -100,9 +116,7 @@ impl Rules {
                 self.invalid = true;
             }
         }
-        if let Some(motion) = motion {
-            motion.configure(self.active(), clock_only);
-        }
+        self.apply(motion, clock_only);
     }
 }
 
@@ -124,6 +138,7 @@ struct Detector {
     analyzed_through: Option<Duration>,
     last_motion: Option<(u64, u64)>,
     settings: Settings,
+    paused: bool,
     mask: CompiledMask,
     tracker: Tracker,
 }
@@ -146,6 +161,7 @@ impl Default for Detector {
             last_frame: None,
             analyzed_through: None,
             last_motion: None,
+            paused: false,
             mask: CompiledMask::new(&settings),
             tracker: Tracker::default(),
             settings,
@@ -154,6 +170,16 @@ impl Default for Detector {
 }
 
 impl Detector {
+    fn apply(&mut self, rules: &Rules, clock_only: bool) {
+        if self.paused != rules.paused {
+            self.paused = rules.paused;
+            // Do not carry a qualifying pair or a hold timer across a pause.
+            // Already earned hits still select their original buffered clips.
+            self.reset_comparisons();
+        }
+        self.configure(rules.active(), clock_only);
+    }
+
     fn configure(&mut self, settings: &Settings, clock_only: bool) {
         if settings == &self.settings {
             return;
@@ -374,7 +400,8 @@ impl Detector {
         // Count quiet pairs too. A polling editor must see every pair in
         // this stream before crediting an uninterrupted duration.
         self.comparison_id = kestrel_wall::activity::next_comparison(self.comparison_id);
-        if self.qualified(time) {
+        // Keep the analysis watermark, health and zone previews live.
+        if !self.paused && self.qualified(time) {
             self.hits.push_back(time);
             self.last_motion = Some((super::now() as u64, glib::monotonic_time() as u64));
             if self.hits.len() > MAX_MARKS {
@@ -558,11 +585,11 @@ impl Motion {
         sink: &gst::Element,
         writer: &gst::Element,
         stem: String,
-        settings: &Settings,
+        rules: &Rules,
     ) -> Result<Self> {
         let buffers = Buffers::attach(writer, stem)?;
         let mut d = Detector::default();
-        d.configure(settings, false);
+        d.apply(rules, false);
         let detector = Arc::new(Mutex::new(d));
         Detector::attach(sink, detector.clone())?;
         Ok(Self {
@@ -581,6 +608,7 @@ impl Motion {
         }
     }
 
+    #[cfg(test)]
     fn configure(&self, settings: &Settings, clock_only: bool) {
         if let Ok(mut d) = self.detector.lock() {
             d.configure(settings, clock_only);
@@ -934,6 +962,69 @@ mod tests {
         assert!(done.is_some_and(|m| m.type_() == gst::MessageType::Eos));
         assert_eq!(stats.get::<u64>("rendered")?, 3);
         assert_eq!(queue.property::<u32>("max-size-buffers"), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn pausing_preserves_earned_clips_and_probes_but_requires_fresh_hits_on_resume() -> Result<()> {
+        let mut motion = synthetic();
+        let mut rules = Rules::default();
+        let observe = |motion: &Motion, at: u64| {
+            let v = if at.is_multiple_of(2) { 0 } else { 255 };
+            motion
+                .detector
+                .lock()
+                .unwrap()
+                .observe(&[v; PIXELS], Duration::from_secs(at));
+        };
+        for at in 0..=2 {
+            observe(&motion, at);
+        }
+        let earned = motion.last_motion();
+        assert!(earned.is_some());
+        rules.pause(true, Some(&motion));
+        let mut settings = Settings::default();
+        settings.filters.minimum_ms = 1000;
+        rules.update(
+            Some(Ok(settings.into())),
+            "fixture",
+            Some(600),
+            Some(&motion),
+        );
+        for at in 3..=20 {
+            observe(&motion, at);
+        }
+        assert_eq!(motion.last_motion(), earned);
+        let sample = motion.sample().unwrap();
+        assert!(sample.score(&Settings::default()).triggered);
+        {
+            let d = motion.detector.lock().unwrap();
+            assert_eq!(d.analyzed_through, Some(secs(20.)));
+            assert_eq!(d.hits, [secs(2.)]);
+        }
+        let mut saved = Vec::new();
+        motion.waiting.push_back(pending(0.)?);
+        motion.waiting.push_back(pending(15.)?);
+        motion.flush_to(true, |segment, _| {
+            saved.push(segment.start);
+            Ok(None)
+        })?;
+        assert_eq!(saved, [100.]);
+
+        // A new pipeline also inherits the override before frame one.
+        let peer = synthetic();
+        peer.detector.lock().unwrap().apply(&rules, false);
+        for at in 0..=10 {
+            observe(&peer, at);
+        }
+        assert_eq!(peer.last_motion(), None);
+        rules.pause(false, Some(&peer));
+        for at in 11..=13 {
+            observe(&peer, at);
+        }
+        assert_eq!(peer.last_motion(), None);
+        observe(&peer, 14);
+        assert_eq!(peer.detector.lock().unwrap().hits, [secs(14.)]);
         Ok(())
     }
 

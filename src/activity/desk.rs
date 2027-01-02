@@ -36,6 +36,12 @@ pub enum Action {
         id: i64,
         generation: [u8; 16],
     },
+    /// Change only the temporary override seen in the matching wall report.
+    SetMotion {
+        revision: [u8; 16],
+        mode: MotionMode,
+        sent_us: i64,
+    },
     Classify {
         camera: usize,
         threshold: Option<u8>,
