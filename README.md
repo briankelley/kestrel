@@ -242,6 +242,14 @@ Draw a Watch or Ignore area and compare how many checks would trigger before and
 
 The test uses one software decoder and accepts H.264 or H.265 segments up to 30 seconds, 512 MiB and 4096 pixels per side. The viewer reports a timeout after 12 seconds and limits preview images to 32 MiB. A blocked disk read or decoder shutdown can continue in the background.
 
+### Pause motion recording
+
+On **Live**, click **Pause all** to stop new motion triggers across the wall. If some cameras record continuously, the button reads **Pause motion**. Use the arrow beside it to pause for **15 minutes**, **1 hour** or **4 hours** instead. The amber **Resume** button shows any time remaining. Click it to resume early.
+
+Live video, motion tests and continuous recording keep running. An event already in progress can finish saving. A new event after you resume can include buffered video from just before it. Pausing leaves camera settings unchanged.
+
+The recorder keeps the pause even if you close the viewer. A manual pause ends when you click **Resume** or restart the recorder. A recorder restart also cancels a timer. The button needs a matching recorder reporting its current state. For a quiet wall that still records motion, use **Quiet for 15 min** under **Alerts**.
+
 ### Check recorder health
 
 The bottom bar separates live video from recorder health. Select the recorder count to inspect a warning or pending work. Select the latest camera and time to review that motion. The storage meter shows budget use alongside free space on wider windows.
@@ -280,7 +288,7 @@ For continuous capture, Kestrel tracks a finished segment in `kestrel_continuous
 
 ### Upgrades and rollback
 
-Update the viewer and recorder together. Bookmark and classifier changes use a local socket in the recording folder’s private `.kestrel-control` directory. Keep the directory private and run both programs as the same user.
+Update the viewer and recorder together. Motion pause, bookmark and classifier changes use a local socket in the recording folder’s private `.kestrel-control` directory. Keep the directory private and run both programs as the same user.
 
 Use a single recorder service. Never remove or replace `recorder.lock` while capture is running. Before upgrading, keep a private backup of the working camera profile and its matching binaries outside the archive. The profile can contain credentials.
 
@@ -344,6 +352,8 @@ cargo build --locked
 The recording check runs without a display. It verifies all ten camera IDs, codecs, clip durations and finalization after a graceful stop. The motion check uses eight moving and two still sources and verifies that the still sources leave no recordings. The zone check isolates moving pixels to one half of each frame and verifies that saved settings take effect without reconnecting.
 
 The restart check kills its own test recorder after the first motion clips are published. It restarts against the same temporary store and verifies the original checksums, new recordings, SQLite integrity and cleanup of the in-memory buffer.
+
+Run `/usr/bin/python3 -I tools/check_pause.py` after a debug build to exercise Pause and Resume with motion and continuous feeds on a private Xvfb display. The test checks trigger times across a viewer restart, camera settings and the recording index.
 
 For an optional desktop check, run `/usr/bin/python3 tools/check_viewer.py` after a debug build. It creates a disposable Xvfb display and a two-clip sample archive. It checks timeline hover, seeking over a gap and dismissing the Save a copy chooser. See the script for the additional test packages.
 

@@ -34,7 +34,7 @@ def route_for(i, zones):
     return f"/{source}/sim{i}" if zones else f"/{source}"
 
 
-def serve(motion=False, zones=False):
+def serve(motion=False, zones=False, context=None):
     server = GstRtspServer.RTSPServer.new()
     server.set_address("127.0.0.1")
     server.set_service("0")
@@ -60,7 +60,7 @@ def serve(motion=False, zones=False):
                     mounts.add_factory(route_for(i, True), stream)
         else:
             mounts.add_factory("/" + route, stream)
-    if not server.attach(None):
+    if not server.attach(context):
         raise RuntimeError("Cannot bind a local RTSP port")
     return server
 

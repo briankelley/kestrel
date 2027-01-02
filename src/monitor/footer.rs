@@ -36,7 +36,7 @@ fn age(seconds: u64) -> String {
     }
 }
 
-fn status(s: &Snapshot) -> (String, bool) {
+fn status(s: &Snapshot, motion_paused: bool) -> (String, bool) {
     let mut watching = 0;
     let mut continuous = 0;
     for camera in &s.cameras {
@@ -60,6 +60,12 @@ fn status(s: &Snapshot) -> (String, bool) {
         (message.to_owned(), true)
     } else if missing > 0 {
         (format!("Recorder · {missing} need attention"), true)
+    } else if motion_paused {
+        let mut text = "Motion paused".to_owned();
+        if continuous > 0 {
+            text.push_str(&format!(" · {continuous} continuous"));
+        }
+        (text, true)
     } else {
         let text = match (watching, continuous) {
             (0, c) => format!("{c} recording"),
@@ -185,7 +191,7 @@ impl Footer {
             .as_ref()
             .filter(|_| monitor.recording);
         let (title, warning) = match snapshot {
-            Some(s) => status(s),
+            Some(s) => status(s, monitor.report.motion_paused()),
             None if self.samples => ("Sample archive".to_owned(), false),
             None if !monitor.recording => ("Live view only".to_owned(), false),
             None => ("Recorder unavailable".to_owned(), true),
@@ -290,6 +296,7 @@ mod tests {
         let report = |active| Report {
             received: Instant::now(),
             ticks: vec![],
+            motion: None,
             snapshot: Some(Snapshot {
                 cameras: (0..2)
                     .map(|i| CameraStatus {
@@ -363,26 +370,33 @@ mod tests {
             storage: None,
             paused: None,
         };
-        let (text, warning) = status(&snapshot);
+        let (text, warning) = status(&snapshot, false);
+        assert_eq!(
+            status(&snapshot, true).0,
+            "Motion paused · 1 continuous · 2 pending"
+        );
         assert!(
             !warning && text.contains("1 motion · 1 continuous") && text.ends_with("2 pending")
         );
         snapshot.cameras.push(camera(State::Retry));
-        assert!(status(&snapshot).1);
+        assert!(status(&snapshot, false).1);
         snapshot.paused = Some(kestrel_wall::activity::Pause::Buffer);
-        assert!(status(&snapshot).0.contains("motion buffer"));
+        assert!(status(&snapshot, true).0.contains("motion buffer"));
+        assert!(status(&snapshot, false).0.contains("motion buffer"));
         snapshot.paused = Some(kestrel_wall::activity::Pause::Archive);
-        assert!(status(&snapshot).0.contains("check recording storage"));
+        assert!(status(&snapshot, false)
+            .0
+            .contains("check recording storage"));
         snapshot.storage = Some(Storage {
             used_bytes: 40,
             budget_bytes: 40,
             available_bytes: RECORDING_RESERVE_BYTES,
             stale: false,
         });
-        let paused = status(&snapshot).0;
+        let paused = status(&snapshot, false).0;
         assert!(paused.contains("Capture paused") && paused.contains("budget reached"));
         snapshot.paused = None;
-        assert!(!status(&snapshot).0.contains("Capture paused"));
+        assert!(!status(&snapshot, false).0.contains("Capture paused"));
         assert_eq!(age(65), "1m ago");
     }
 }

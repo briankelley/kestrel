@@ -249,6 +249,16 @@ fn main() -> anyhow::Result<()> {
     zone_editor::guard_escape(&window, &wall.editor.panel);
     spacer(&top);
     top.add(&wall.nav);
+    let panel = monitor::Monitor::new(&path, &cfg, samples);
+    let pause_bar = panel.pause_bar();
+    if let Some(bar) = &pause_bar {
+        panel
+            .button
+            .bind_property("sensitive", bar, "sensitive")
+            .sync_create()
+            .build();
+        top.add(bar);
+    }
     top.add(&wall.layout_button);
     top.add(&wall.arrange.button);
     let replay = review::Replay::new(&window, (!samples).then(|| path.clone()));
@@ -263,7 +273,6 @@ fn main() -> anyhow::Result<()> {
     top.add(&replay.button);
     let motion = !samples && cfg.store.is_some() && cfg.any_motion();
     let monitor = {
-        let panel = monitor::Monitor::new(&path, &cfg, samples);
         top.add(&panel.button);
         let b = panel.button.clone();
         wall.editor
@@ -412,6 +421,9 @@ fn main() -> anyhow::Result<()> {
                 // opened it. Never hide an active wall edit behind review.
                 if show_events && (wall.arranging() || wall.editing()) {
                     return;
+                }
+                if let Some(bar) = &pause_bar {
+                    bar.set_visible(!show_events);
                 }
                 test.set_visible(show_events);
                 marks.set_visible(show_events && !samples);

@@ -541,6 +541,8 @@ fn edit(
         }
     }
     match action {
+        // The in-memory switch is handled before opening a transaction.
+        Action::SetMotion { .. } => return Ok(Answer::Invalid),
         Action::Bookmark {
             camera,
             start,
@@ -744,6 +746,7 @@ fn apply_edit(
 
 pub(super) struct Control {
     pub objects: Objects,
+    pub motion: Option<super::pause::Switch>,
     desk: Option<Desk>,
     retry_at: Instant,
 }
@@ -755,6 +758,7 @@ impl Control {
         }
         Self {
             objects: Objects::new(db, cfg),
+            motion: cfg.any_motion().then(super::pause::Switch::new).flatten(),
             desk,
             retry_at: Instant::now() + RETRY,
         }
@@ -769,6 +773,16 @@ impl Control {
         let mut changed = false;
         if let Some(desk) = &mut self.desk {
             desk.next_edit(|action| {
+                if let Action::SetMotion {
+                    revision,
+                    mode,
+                    sent_us,
+                } = action
+                {
+                    return self.motion.as_ref().map_or(Answer::Invalid, |switch| {
+                        switch.request(revision, mode, sent_us)
+                    });
+                }
                 let available = !matches!(
                     action,
                     Action::Classify {
@@ -820,6 +834,46 @@ mod tests {
             generation: notebook_generation(db)?,
             activation: activation(db, id)?.unwrap(),
         })
+    }
+
+    #[test]
+    fn pause_requires_the_latest_motion_report_and_leaves_the_catalog_alone() -> Result<()> {
+        use kestrel_wall::activity::{desk::change, MotionMode};
+        let (_temp, store, db, mut cfg) = fixture()?;
+        cfg.motion_only = true;
+        let mut control = Control::new(&db, &cfg);
+        let switch = control.motion.clone().unwrap();
+        let version = db.total_changes();
+        let mut send = |revision, mode| -> Result<Answer> {
+            let profile = cfg.clone();
+            let action = Action::SetMotion {
+                revision,
+                mode,
+                sent_us: glib::monotonic_time(),
+            };
+            let request = std::thread::spawn(move || change(&profile, &action));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !request.is_finished() && Instant::now() < deadline {
+                assert!(!control.tick(&db, &store, &cfg));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            request.join().unwrap()
+        };
+        let initial = switch.status().unwrap();
+        assert_eq!(
+            send(initial.revision, MotionMode::Timed(900))?,
+            Answer::Saved
+        );
+        let paused = switch.status().unwrap();
+        assert!(matches!(paused.mode, MotionMode::Timed(1..=900)));
+        assert_eq!(
+            send(initial.revision, MotionMode::Running)?,
+            Answer::Changed
+        );
+        assert_eq!(send(paused.revision, MotionMode::Running)?, Answer::Saved);
+        assert_eq!(switch.status().unwrap().mode, MotionMode::Running);
+        assert_eq!(db.total_changes(), version);
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Read-only recorder status and per-camera change masks for testing zones.
 //! Linux abstract sockets go away with the listener.
 //! Each client waits for a fresh update. The recorder never reads a request.
-//! The desktop can read a second, optional packet of hit clocks.
+//! Desktop readers can also receive hit clocks and live wall status.
 use crate::{
     changes::{Sample, BYTES},
     model::Config,
@@ -76,6 +76,56 @@ pub struct Snapshot {
     pub storage: Option<Storage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<Pause>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WallObservation {
+    pub snapshot: Snapshot,
+    /// Monotonic hit times in camera order, or empty on older recorders.
+    pub ticks: Vec<u64>,
+    /// None means the recorder did not confirm a motion control state.
+    pub motion: Option<MotionStatus>,
+}
+
+/// The global gate for new motion hits, independent of storage and stream health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionStatus {
+    pub revision: [u8; 16],
+    pub mode: MotionMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MotionMode {
+    Running,
+    Paused,
+    /// Remaining seconds, rounded up.
+    Timed(u32),
+}
+
+// Keep the tag on the packet so a later extension cannot be mistaken for a
+// confirmed command revision.
+#[derive(Serialize, Deserialize)]
+enum WallPacket {
+    MotionV1(MotionStatus),
+}
+
+impl MotionMode {
+    pub const MAX_SECONDS: u32 = 14_400;
+
+    pub fn valid(self) -> bool {
+        match self {
+            MotionMode::Timed(seconds) => (1..=Self::MAX_SECONDS).contains(&seconds),
+            _ => true,
+        }
+    }
+}
+
+impl MotionStatus {
+    fn decode(packet: &[u8]) -> Option<Self> {
+        let WallPacket::MotionV1(status) = serde_json::from_slice(packet).ok()?;
+        status.mode.valid().then_some(status)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,15 +258,14 @@ fn packet_until<'a>(client: &OwnedFd, data: &'a mut [u8], deadline: Instant) -> 
     Ok(&data[..n])
 }
 
+// A snapshot or probe, optionally followed by clocks and wall extensions.
+type Frames = [Vec<u8>; 3];
+
 /// No allocation or payload work until the first verified reader. A missing
 /// sample closes all pending readers for this tick without sending a packet.
-fn send_updates(
-    listener: &OwnedFd,
-    encode: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> Result<()>,
-) -> Result<()> {
+fn send_updates(listener: &OwnedFd, encode: impl FnOnce(&mut Frames) -> Result<()>) -> Result<()> {
     let mut encode = Some(encode);
-    let mut packet = Vec::new();
-    let mut clocks = Vec::new();
+    let mut frames = Frames::default();
     for _ in 0..READERS_PER_TICK {
         let client = match accept4(listener, FLAGS) {
             Ok(client) => client,
@@ -228,13 +277,13 @@ fn send_updates(
             continue;
         }
         if let Some(encode) = encode.take() {
-            encode(&mut packet, &mut clocks)?;
+            encode(&mut frames)?;
             ensure!(
-                packet.len().max(clocks.len()) <= MAX_PACKET,
+                frames.iter().all(|packet| packet.len() <= MAX_PACKET),
                 "Recorder packet too large"
             );
         }
-        for bytes in [&packet, &clocks] {
+        for bytes in &frames {
             // SOCK_SEQPACKET sends atomically. Disconnected or slow clients
             // miss this update without affecting capture or other readers.
             if bytes.is_empty()
@@ -266,17 +315,17 @@ impl Login {
         listener: &OwnedFd,
         encode: impl FnOnce(&mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        self.send_frames(listener, |packet, _| encode(packet))
+        self.send_frames(listener, |[packet, ..]| encode(packet))
     }
 
     fn send_frames(
         &self,
         listener: &OwnedFd,
-        encode: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> Result<()>,
+        encode: impl FnOnce(&mut Frames) -> Result<()>,
     ) -> Result<()> {
-        send_updates(listener, |packet, clocks| {
-            encode(packet, clocks)?;
-            for packet in [packet, clocks] {
+        send_updates(listener, |frames| {
+            encode(frames)?;
+            for packet in frames {
                 if let Some(id) = self.0.filter(|_| !packet.is_empty()) {
                     let mut salt = [0u8; 16];
                     getrandom::fill(&mut salt)
@@ -426,20 +475,35 @@ impl Address {
     /// Same snapshot, with the recorder's monotonic microseconds for each
     /// last hit when available. Old recorders close after the first packet.
     pub fn desktop_observation(&self) -> Result<(Snapshot, Vec<u64>)> {
+        let report = self.observe(false)?;
+        Ok((report.snapshot, report.ticks))
+    }
+
+    /// Read the live wall's status on the same connection and within
+    /// the same deadline as the snapshot. Only the v3 listener can send it.
+    pub fn wall_observation(&self) -> Result<WallObservation> {
+        self.observe(true)
+    }
+
+    fn observe(&self, include_wall: bool) -> Result<WallObservation> {
         let start = Instant::now();
         connected(&self.capture)
-            .and_then(|client| self.receive_observation(client, start + PREFERRED_BUDGET))
+            .and_then(|client| {
+                self.receive_observation(client, start + PREFERRED_BUDGET, include_wall)
+            })
             .or_else(|_| {
                 self.receive_observation(
                     connected(&self.desktop)?,
                     start + Duration::from_millis(525),
+                    false,
                 )
             })
             .or_else(|_| {
-                Ok((
-                    self.receive_until(&connected(&self.addr)?, start + READ_BUDGET)?,
-                    Vec::new(),
-                ))
+                Ok(WallObservation {
+                    snapshot: self.receive_until(&connected(&self.addr)?, start + READ_BUDGET)?,
+                    ticks: Vec::new(),
+                    motion: None,
+                })
             })
     }
 
@@ -447,10 +511,11 @@ impl Address {
         &self,
         client: OwnedFd,
         deadline: Instant,
-    ) -> Result<(Snapshot, Vec<u64>)> {
+        include_wall: bool,
+    ) -> Result<WallObservation> {
         let snapshot = self.receive_until(&client, deadline)?;
         let mut data = [0u8; MAX_PACKET + 1];
-        let clocks = packet_until(&client, &mut data, deadline)
+        let ticks: Vec<u64> = packet_until(&client, &mut data, deadline)
             .and_then(|packet| self.login.payload(packet))
             .ok()
             .filter(|bytes| bytes.len() == self.cameras * 8)
@@ -464,7 +529,32 @@ impl Address {
                     .collect()
             })
             .unwrap_or_default();
-        Ok((snapshot, clocks))
+        let mut report = WallObservation {
+            snapshot,
+            ticks,
+            motion: None,
+        };
+        // Some v3 recorders insert one capture byte per camera before motion.
+        // Skip only a complete, recognized vector. A bad extension must never
+        // discard the earlier packets or grant permission to change a pause.
+        if include_wall && !report.ticks.is_empty() {
+            for slot in 0..2 {
+                let Ok(bytes) = packet_until(&client, &mut data, deadline)
+                    .and_then(|packet| self.login.payload(packet))
+                else {
+                    break;
+                };
+                if slot == 0
+                    && bytes.len() == self.cameras
+                    && bytes.iter().all(|b| matches!(b, b'C' | b'I' | b'R' | b'D'))
+                {
+                    continue;
+                }
+                report.motion = MotionStatus::decode(bytes);
+                break;
+            }
+        }
+        Ok(report)
     }
 
     fn receive(&self, client: OwnedFd) -> Result<Snapshot> {
@@ -494,6 +584,17 @@ impl Server {
         snapshot: &Snapshot,
         ticks: impl Iterator<Item = u64> + Clone,
     ) -> Result<()> {
+        self.publish_motion(snapshot, ticks, None)
+    }
+
+    /// Only v3 wall clients receive the extra packet. Existing readers can
+    /// stop after any of the preceding packets.
+    pub fn publish_motion(
+        &self,
+        snapshot: &Snapshot,
+        ticks: impl Iterator<Item = u64> + Clone,
+        motion: Option<MotionStatus>,
+    ) -> Result<()> {
         ensure!(snapshot.cameras.len() == self.cameras, "Wrong status count");
         self.login.send(&self.listener, |packet| {
             // Explicit v1 allowlist for old clients and the web companion.
@@ -513,24 +614,30 @@ impl Server {
         })?;
         for (listener, legacy) in [(&self.capture, false), (&self.desktop, true)] {
             let Some(listener) = listener else { continue };
-            self.login.send_frames(listener, |packet, clocks| {
-                // Older desktops reject any unknown field in the first packet.
-                if legacy && snapshot.paused.is_some() {
-                    let mut status = snapshot.clone();
-                    status.paused = None;
-                    serde_json::to_writer(packet, &status)?;
-                } else {
-                    serde_json::to_writer(packet, snapshot)?;
-                }
-                for tick in ticks.clone().take(self.cameras + 1) {
-                    clocks.extend_from_slice(&tick.to_le_bytes());
-                }
-                ensure!(
-                    clocks.is_empty() || clocks.len() == 8 * self.cameras,
-                    "Wrong clock count"
-                );
-                Ok(())
-            })?;
+            self.login
+                .send_frames(listener, |[packet, clocks, extra]| {
+                    // Older desktops reject any unknown field in the first packet.
+                    if legacy && snapshot.paused.is_some() {
+                        let mut status = snapshot.clone();
+                        status.paused = None;
+                        serde_json::to_writer(packet, &status)?;
+                    } else {
+                        serde_json::to_writer(packet, snapshot)?;
+                    }
+                    for tick in ticks.clone().take(self.cameras + 1) {
+                        clocks.extend_from_slice(&tick.to_le_bytes());
+                    }
+                    ensure!(
+                        clocks.is_empty() || clocks.len() == 8 * self.cameras,
+                        "Wrong clock count"
+                    );
+                    if !legacy && !clocks.is_empty() {
+                        if let Some(status) = motion.filter(|s| s.mode.valid()) {
+                            serde_json::to_writer(extra, &WallPacket::MotionV1(status))?;
+                        }
+                    }
+                    Ok(())
+                })?;
         }
         Ok(())
     }
@@ -854,7 +961,7 @@ camera = [
             let reader = thread::spawn(move || probe.read_timed());
             while !reader.is_finished() {
                 if let Some(listener) = &server.timed {
-                    send_updates(listener, |_, _| Ok(()))?;
+                    send_updates(listener, |_| Ok(()))?;
                 }
                 server.publish_numbered(|| Some((17, Sample::default())))?;
                 thread::sleep(Duration::from_millis(2));
@@ -893,7 +1000,7 @@ camera = [
             let reader = thread::spawn(move || probe.read_numbered());
             while !reader.is_finished() {
                 if let Some(payload) = payload {
-                    send_updates(&occupied, |packet, _| {
+                    send_updates(&occupied, |[packet, ..]| {
                         packet.extend_from_slice(payload);
                         Ok(())
                     })?;
@@ -1117,15 +1224,35 @@ camera = [
         let current = connected(&addr.capture)?;
         let mut paused = full.clone();
         paused.paused = Some(Pause::Archive);
-        server.publish_observation(&paused, 1..=36)?;
+        let motion = MotionStatus {
+            revision: [255; 16],
+            mode: MotionMode::Timed(MotionMode::MAX_SECONDS),
+        };
+        let client = addr.clone();
+        let reader = thread::spawn(move || client.wall_observation());
+        while !reader.is_finished() {
+            server.publish_motion(&paused, 1..=36, Some(motion))?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        let wall = reader.join().unwrap()?;
+        assert_eq!(wall.motion, Some(motion));
+        assert_eq!(wall.snapshot, paused);
+        assert_eq!(wall.ticks, (1..=36).collect::<Vec<_>>());
         assert_eq!(addr.receive(old)?, full);
         assert_eq!(
             addr.receive_until(&web, Instant::now() + READ_BUDGET)?,
             full
         );
         assert!(receive_packet(&web, &mut [0; MAX_PACKET + 1]).is_err());
-        let read = |fd| addr.receive_observation(fd, Instant::now() + PREFERRED_BUDGET);
-        assert_eq!(read(new)?, (full.clone(), (1..=36).collect()));
+        let read = |fd| {
+            addr.receive_observation(fd, Instant::now() + PREFERRED_BUDGET, false)
+                .map(|report| (report.snapshot, report.ticks))
+        };
+        // Even a reader looking for extensions finds none on the v2 socket.
+        let v2 = addr.receive_observation(new, Instant::now() + PREFERRED_BUDGET, true)?;
+        assert_eq!(v2.snapshot, full);
+        assert_eq!(v2.ticks, (1..=36).collect::<Vec<_>>());
+        assert_eq!(v2.motion, None);
         assert_eq!(read(current)?, (paused, (1..=36).collect()));
         let client = connected(&addr.desktop)?;
         server.publish(&full)?;
@@ -1135,12 +1262,65 @@ camera = [
         let short = connected(&addr.desktop)?;
         server
             .login
-            .send_frames(server.desktop.as_ref().unwrap(), |packet, clocks| {
+            .send_frames(server.desktop.as_ref().unwrap(), |[packet, clocks, ..]| {
                 serde_json::to_writer(packet, &full)?;
                 clocks.extend_from_slice(&99_u64.to_le_bytes());
                 Ok(())
             })?;
         assert_eq!(read(short)?, (full, vec![]));
+        Ok(())
+    }
+
+    #[test]
+    fn motion_status_accepts_both_wall_formats_and_rejects_bad_extensions() -> Result<()> {
+        let addr = address(&config()?)?;
+        let full = snapshot(2);
+        let read = |extra: &[&[u8]]| -> Result<WallObservation> {
+            let (sender, client) =
+                socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS)?;
+            let write = |bytes: &[u8]| send(sender.as_raw_fd(), bytes, MsgFlags::MSG_NOSIGNAL);
+            write(&serde_json::to_vec(&full)?)?;
+            write(&[0; 16])?;
+            for packet in extra {
+                write(packet)?;
+            }
+            drop(sender);
+            let report =
+                addr.receive_observation(client, Instant::now() + PREFERRED_BUDGET, true)?;
+            assert_eq!(report.snapshot, full);
+            assert_eq!(report.ticks, [0, 0]);
+            Ok(report)
+        };
+
+        let status = |mode| MotionStatus {
+            revision: [8; 16],
+            mode,
+        };
+        let packet = |mode| serde_json::to_vec(&WallPacket::MotionV1(status(mode)));
+        for mode in [
+            MotionMode::Running,
+            MotionMode::Paused,
+            MotionMode::Timed(1),
+        ] {
+            let bytes = packet(mode)?;
+            let basic = read(&[&bytes])?;
+            assert_eq!(basic.motion, Some(status(mode)));
+            let extended = read(&[b"ID", &bytes])?;
+            assert_eq!(extended.motion, basic.motion);
+        }
+        let missing = read(&[])?;
+        assert_eq!(missing.motion, None);
+        let valid = packet(MotionMode::Running)?;
+        for bad in [
+            b"{".to_vec(),
+            b"I?".to_vec(),
+            serde_json::to_vec(&status(MotionMode::Running))?,
+            packet(MotionMode::Timed(0))?,
+            packet(MotionMode::Timed(MotionMode::MAX_SECONDS + 1))?,
+        ] {
+            assert_eq!(read(&[&bad, &valid])?, missing);
+            assert_eq!(read(&[b"ID", &bad])?, read(&[b"ID"])?);
+        }
         Ok(())
     }
 
@@ -1157,7 +1337,7 @@ camera = [
             let reader = thread::spawn(move || client.desktop_snapshot());
             while !reader.is_finished() {
                 if !silent {
-                    send_updates(&other, |packet, _| {
+                    send_updates(&other, |[packet, ..]| {
                         packet.extend_from_slice(b"invalid");
                         Ok(())
                     })?;

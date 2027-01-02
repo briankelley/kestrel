@@ -569,6 +569,7 @@ enum Job {
 }
 
 pub(super) struct Publisher {
+    motion_switch: Option<super::pause::Switch>,
     classifiers: super::objects::Shutdown,
     pending: SyncSender<Job>,
     clips: Arc<AtomicUsize>,
@@ -765,6 +766,7 @@ impl Publisher {
         let storage = Arc::new(StorageCache::default());
         let mut budget = Budget::default();
         let mut control = super::desk::Control::new(&db, &cfg);
+        let motion_switch = control.motion.clone();
         // Keep the same authenticated listener through recovery and normal
         // operation. No camera can start until recovery and accounting finish.
         if !stop.load(Ordering::Relaxed) {
@@ -876,6 +878,7 @@ impl Publisher {
                 }
             })?;
         Ok(Self {
+            motion_switch,
             classifiers,
             pending,
             storage,
@@ -1027,6 +1030,10 @@ impl Output {
 
     pub fn pause(&self) -> Option<Pause> {
         self.writer().storage.pause()
+    }
+
+    pub fn motion_status(&self) -> Option<kestrel_wall::activity::MotionStatus> {
+        self.writer().motion_switch.as_ref()?.status()
     }
 
     pub fn storage(&self) -> Option<Storage> {
@@ -2660,6 +2667,7 @@ mod tests {
             let _ = hold.recv();
         });
         let p = Publisher {
+            motion_switch: None,
             classifiers: Default::default(),
             pending,
             worker,
